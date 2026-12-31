@@ -1,0 +1,43 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (+ 1 2)
+3
+user=> (kernel)
+"Linux version 7.3.11-0-virt (kd@kd) (gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1) #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-23 12:06:21"
+user=> (mounts)
+at       kind      what
+/        ext2      /dev/vda
+/exe     ext2      /dev/vdb
+/arbace  ext2      /dev/vdb
+/proc    proc      proc
+/sys     sysfs     sysfs
+/dev     devtmpfs  devtmpfs
+/tmp     tmpfs     tmpfs
+user=> (mapv (juxt :pid :name :parent) (ps))
+[[1 "arbace" 0]]
+user=> (defn hello [] "the first text")
+#'user/hello
+user=> (hello)
+"the first text"
+user=> (defn hello [] "another, from the same prompt")
+#'user/hello
+user=> (hello)
+"another, from the same prompt"
+user=> (spit "/note" "a line of my own")
+nil
+user=> (slurp "/note")
+"a line of my own"
+user=> (/ 1 0)
+Execution error (ArithmeticException) at user/eval (REPL:1).
+Divide by zero
+user=> (run "/arbace" "-e" "(System/exit 3)")
+3
+user=> (leave-orphan)
+3
+user=> (settle)
+nil
+user=> (zombies)
+[]
+user=> @reaped
+[{:name "arbace", :status 7}]
+user=> (halt)
+init: the end

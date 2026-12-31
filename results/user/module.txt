@@ -1,0 +1,77 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (load-file "/src/module.ae")
+#'module/taint
+user=> (refer 'module)
+nil
+user=> (quiet)
+nil
+user=> (taint)
+8192
+user=> (define "sq" "int sq(int n) { return n * n; }")
+:ok
+user=> [(ask "sq" 7) (ask "sq" -12)]
+[49 144]
+user=> [(modules) (taint)]
+[[["sq" 12288 "Live" "(OE)"] ["virtio_blk" 32768 "Live" "(E)"] ["ext2" 126976 "Live" "(E)"] ["mbcache" 20480 "Live" "(E)"]] 12288]
+user=> (define "sq" "int sq(int n) { if (n > 10) return 1000; return n * n + 1; }")
+:ok
+user=> [(ask "sq" 7) (ask "sq" 12)]
+[50 1000]
+user=> (define "cube" "int cube(int n) { return n * n * n; }")
+:ok
+user=> [(ask "cube" 3) (ask "sq" 3)]
+[27 10]
+user=> [(forget "cube") (said "cube")]
+[:ok ["Spectre V2 : System may be vulnerable to spectre v2" "cube: loading module not compiled with retpoline compiler." "cube: in" "cube: out"]]
+user=> (define "sq" "int sq(int n) { return 0; }" {:crcs {"_printk" "0x00000001"}})
+"EINVAL"
+user=> (define "sq" "int sq(int n) { return 0; }" {:magic "7.3.11-0-virt preempt mod_unload modversions "})
+"ENOEXEC"
+user=> [(ask "sq" 7) (ask "sq" 12)]
+[50 1000]
+user=> (define "sq" "int sq(int n) { return n; }" {:magic "7.3.11-9-virt SMP preempt mod_unload modversions "})
+:ok
+user=> [(ask "sq" 7) (ask "sq" 12)]
+[7 12]
+user=> (define "sq" "int sq(int n) { if (n > 10) return 1000; return n * n + 1; }" {:mutant "branch:sq:0"})
+:ok
+user=> [(ask "sq" 7) (ask "sq" 12)]
+[1000 145]
+user=> (forget "sq")
+:ok
+user=> (mapv first (modules))
+["virtio_blk" "ext2" "mbcache"]
+user=> (run! println (said "sq"))
+sq: loading out-of-tree module taints kernel.
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: disagrees about version of symbol _printk
+sq: Unknown symbol _printk (err -22)
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+sq: version magic '7.3.11-0-virt preempt mod_unload modversions ' should be '7.3.11-0-virt SMP preempt mod_unload modversions '
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+Spectre V2 : System may be vulnerable to spectre v2
+sq: loading module not compiled with retpoline compiler.
+sq: in
+sq: out
+nil
+user=> (halt)
+init: the end

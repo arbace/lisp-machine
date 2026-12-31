@@ -1,0 +1,53 @@
+(in-ns 'go.kdvmm) (go/file "rip.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [fmt "fmt"]
+    ^{:line 6} [runtime "runtime"]
+    ^{:line 7} [strings "strings"]
+    ^{:line 8} [atomic "sync/atomic"]
+    ^{:line 9} [syscall "syscall"]
+    ^{:line 10} [unsafe "unsafe"]])
+
+
+
+
+
+
+(go/const ^{:val 3222843013 :doc "Where a guest that stopped short stands: its RIP, and the words of its stack that may be return addresses into the kernel's text, for\na kernel that dies silent (to be named by its System.map). At the timeout the vCPU's thread is kicked out of KVM_RUN by\na signal, for its registers can be read by that thread alone while it runs. After a triple fault an AMD host's KVM has reset the vCPU:\nits RIP then says nothing (0xfff0), and -trace's order of first runs is what is left.\n"} kvmTranslate 0xC018AE85)
+
+
+(go/type kicker "kicker holds the vCPU's thread and what the timeout asks of it.\n" (struct
+    ^{:line 21 :tag int} tid
+    ^{:line 22 :tag atomic/Bool} asked))
+
+
+^{:go/end 28} (go/func newKicker ^{:tag (* kicker)} []
+  (runtime/LockOSThread)
+  (addr (lit kicker :tid (syscall/Gettid))))
+
+
+
+^{:go/end 34} (go/method kick "kick asks for the stop; the signal is Go's own preemption signal, whose handler ignores one it did not ask for.\n" [^{:tag (* kicker)} k]
+  (.Store (.-asked k) true)
+  (syscall/Tgkill (syscall/Getpid) (.-tid k) syscall/SIGURG))
+
+
+
+^{:go/end 54} (go/func where "where is \" at rip X\" and the stack's text-looking words, innermost first.\n" ^string [^uintptr vcpu ^{:tag (slice byte)} mem]
+  (let [^regs r (zero regs)]
+    (when [(values _ err) (ioctl vcpu kvmGetRegs (conv uintptr (conv unsafe/Pointer (addr r))))] (!= err nil)
+      (return ""))
+
+    (let [^{:tag (slice string)} st (zero (slice string))]
+      (for [i (conv uint64 0)] (and (< i 512) (< (len st) 24)) (inc! i)
+        (let [a (+ (bit-and-not (.-RSP r) 7) (* 8 i))
+            ^{:line 45} t (lit (array 3 uint64) a)] ; struct kvm_translation: linear, physical, valid and two more bytes
+          (when [(values _ err) (ioctl vcpu kvmTranslate (conv uintptr (conv unsafe/Pointer (addr t))))] (or (!= err nil) (== (bit-and (aget t 2) 0xff) 0) (> (+ (aget t 1) 8) (conv uint64 (len mem))))
+            (break))
+
+          (when [v (.Uint64 binary/LittleEndian (subslice mem (aget t 1)))] (and (>= v (+ kernelMap kernelAddr)) (< v (+ kernelMap (conv uint64 (len mem)))))
+            (set! st (append st (fmt/Sprintf "%#x" v))))))
+
+
+      (fmt/Sprintf " at rip %#x, stack [%s]" (.-RIP r) (strings/Join st " ")))))

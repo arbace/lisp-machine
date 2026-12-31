@@ -1,0 +1,45 @@
+# services, orphans, the network inside the machine and the second prompt (bin/boot-user serve, plan/SERVE.md)
+(defn until [f] (loop [n 600] (or (f) (when (pos? n) (Thread/sleep 100) (recur (dec n))))))
+(mapv (juxt :name :up) (net))
+(ports)
+(services)
+(serve "web" "/arbace" "/web.ae")
+(until #(seq (ports)))
+(ports)
+(= (fetch "/init.ae") (slurp "/init.ae"))
+(fetch "/")
+(fetch "/no/such/file")
+(log "web" 1)
+(fetch "/proc/cmdline")
+# its process ended by somebody: it runs again
+(stop (:pid (first (services))))
+(until #(= 2 (:times (first (services)))))
+(until #(seq (ports)))
+(= (fetch "/init.ae") (slurp "/init.ae"))
+# stopped, it stays stopped
+(stop "web")
+(mapv (juxt :name :state :times) (services))
+(fetch "/init.ae")
+(start "web")
+(until #(seq (ports)))
+(subs (fetch "/init.ae") 0 2)
+# one that always fails is given up
+(serve "bad" "/arbace" "-e" "(System/exit 4)")
+(until #(= :gave-up (:state (second (services)))))
+(mapv (juxt :name :state :times :status) (services))
+(serve "bad")
+(show "/services.ae")
+# an orphan; and no look while nothing ends
+(leave-orphan)
+(settle)
+(zombies)
+@reaped
+(let [a @looks] (Thread/sleep 10000) (- @looks a))
+# the second prompt: a form runs at the first meanwhile, and what it wrote is there on return
+(def x 41)
+(do (Thread/sleep 3000) (println "from the first") :over)
+#keys ":over)\r\n" "\x18"
+(do (Thread/sleep 9000) (inc x))
+#keys "42\r\n2 user=> " "\x18"
+#keys "\x1b[7C" "(+ x 2)\r"
+(halt)

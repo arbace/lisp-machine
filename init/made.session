@@ -1,0 +1,7 @@
+# a unit's object made in the machine by our own back end (bin/boot-user made), held to the functions that run; the last with a planted fault
+(load-file "/src/kernel.ae")
+(refer 'kernel)
+(made "lib/bcd")
+(made "lib/clz_ctz")
+(made "lib/bcd" "raw-params")
+(halt)

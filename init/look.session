@@ -1,0 +1,10 @@
+# functions in three languages (bin/boot-user look): two of our own init/own.c, then the running kernel's, whose text stays in the store
+(load-file "/src/kernel.ae")
+(refer 'kernel)
+(look "own" "ranked")
+(look "own" "ones")
+(where "hex_to_bin")
+(look "hex_to_bin")
+(look "get_option")
+(look "sort_r")
+(halt)

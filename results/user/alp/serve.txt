@@ -1,0 +1,86 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (defn until [f] (loop [n 600] (or (f) (when (pos? n) (Thread/sleep 100) (recur (dec n))))))
+#'user/until
+user=> (mapv (juxt :name :up) (net))
+[["lo" true]]
+user=> (ports)
+[]
+user=> (services)
+[]
+user=> (serve "web" "/arbace" "/web.ae")
+:runs
+user=> (until #(seq (ports)))
+({:address "127.0.0.1", :port 8000})
+user=> (ports)
+address    port
+127.0.0.1  8000
+user=> (= (fetch "/init.ae") (slurp "/init.ae"))
+true
+user=> (fetch "/")
+".cache/\narbace\ndev/\neditor.ae\nexe/\nfirst\ninit.ae\nlost+found/\nnet.ae\nproc/\nprompt.ae\nserve.ae\nservices.ae\nsys/\ntmp/\nweb.ae\nwords.ae\n"
+user=> (fetch "/no/such/file")
+Execution error (ExceptionInfo) at net/fetch (net.ae:17).
+404 Not Found: there is no /no/such/file
+user=> (log "web" 1)
+GET /no/such/file HTTP/1.0 -> 404 26
+nil
+user=> (fetch "/proc/cmdline")
+Execution error (ExceptionInfo) at net/fetch (net.ae:17).
+404 Not Found: there is no /proc/cmdline
+user=> (stop (:pid (first (services))))
+:gone
+user=> (until #(= 2 (:times (first (services)))))
+true
+user=> (until #(seq (ports)))
+({:address "127.0.0.1", :port 8000})
+user=> (= (fetch "/init.ae") (slurp "/init.ae"))
+true
+user=> (stop "web")
+:gone
+user=> (mapv (juxt :name :state :times) (services))
+[["web" :stopped 2]]
+user=> (fetch "/init.ae")
+Execution error (ConnectException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:50).
+Connection refused
+user=> (start "web")
+:runs
+user=> (until #(seq (ports)))
+({:address "127.0.0.1", :port 8000})
+user=> (subs (fetch "/init.ae") 0 2)
+";;"
+user=> (serve "bad" "/arbace" "-e" "(System/exit 4)")
+:runs
+user=> (until #(= :gave-up (:state (second (services)))))
+true
+user=> (mapv (juxt :name :state :times :status) (services))
+[["web" :runs 3 143] ["bad" :gave-up 5 4]]
+user=> (serve "bad")
+:gone
+user=> (show "/services.ae")
+;; what runs beside the prompt, from the top (plan/SERVE.md)
+[{:name "web", :run ["/arbace" "/web.ae"], :again true}]
+nil
+user=> (leave-orphan)
+3
+user=> (settle)
+nil
+user=> (zombies)
+[]
+user=> @reaped
+[{:name "arbace", :status 7}]
+user=> (let [a @looks] (Thread/sleep 10000) (- @looks a))
+0
+user=> (def x 41)
+#'user/x
+user=> (do (Thread/sleep 3000) (println "from the first") :over)
+
+;; a second prompt in the same world; Ctrl-X goes back
+2 user=> (do (Thread/sleep 9000) (inc x))
+42
+2 user=> 
+from the first
+:over
+user=> user=> [K[7C(+ x 2)
+43
+user=> (halt)
+init: the end

@@ -1,0 +1,31 @@
+;; The network inside the machine (plan/SERVE.md): what a prompt asks of it. It has the kernel's own device lo and no other. Nothing here listens or changes anything.
+(ns net (:require [arbace.string :as str] [words]) (:import (java.io ByteArrayOutputStream File) (java.net InetAddress InetSocketAddress Socket)))
+(defn- no-net [] (throw (ex-info "this kernel has no network (B4 has none; B4c and Alpine's configuration do)" {})))
+(defn- table [ks ms] (with-meta (vec ms) {:words/columns ks}))
+
+(defn fetch "The text of PATH from the server of this machine, port 8000 or PORT (init/web.ae); what isn't there is refused with the server's own words."
+  ([path] (fetch 8000 path))
+  ([port path]
+   (when-not (.exists (File. "/proc/net/tcp")) (no-net))
+   (with-open [c (doto (Socket.) (.setSoTimeout 30000) (.connect (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int port)) 5000))]
+     (doto (.getOutputStream c) (.write (.getBytes (str "GET " path " HTTP/1.0\r\n\r\n") "ISO-8859-1")) (.flush))
+     (let [all (.readAllBytes (.getInputStream c)), head (String. all "ISO-8859-1"), i (.indexOf head "\r\n\r\n")
+           [_ code word] (re-find #"^HTTP/1\.[01] (\d+) ([^\r\n]*)" head), size (some-> (re-find #"(?i)\r\ncontent-length: (\d+)" (if (neg? i) "" (subs head 0 i))) second parse-long)]
+       (when (or (nil? code) (neg? i)) (throw (ex-info "that was no answer of HTTP's" {})))
+       (let [body (String. all (int (+ i 4)) (int (- (alength all) i 4)) "UTF-8")]
+         (when (and size (not= size (- (alength all) i 4))) (throw (ex-info (str "the answer was cut short: " (- (alength all) i 4) " bytes of " size) {})))
+         (if (= "200" code) body (throw (ex-info (str code " " word ": " (str/trim body)) {}))))))))
+
+(defn net "The network's devices, and the bytes that went through each." []
+  (when-not (.exists (File. "/proc/net/dev")) (no-net))
+  (table [:name :up :received :sent]
+         (for [l (drop 2 (str/split-lines (slurp "/proc/net/dev"))) :let [[_ nm more] (re-matches #"\s*(\S+):\s*(.*)" l) ns (when more (mapv parse-long (str/split more #"\s+")))] :when ns]
+           {:name nm :up (odd? (Long/decode (str/trim (slurp (str "/sys/class/net/" nm "/flags"))))) :received (ns 0) :sent (ns 8)})))
+
+(defn- address "The kernel's words for a place, an address of 4 bytes in the processor's order and a port." [s]
+  (let [[a p] (str/split s #":")] [(str/join "." (reverse (map #(Long/parseLong (apply str %) 16) (partition 2 a)))) (Long/parseLong p 16)]))
+(defn ports "Who listens in this machine: address and port." []
+  (when-not (.exists (File. "/proc/net/tcp")) (no-net))
+  (table [:address :port]
+         (for [l (rest (str/split-lines (slurp "/proc/net/tcp"))) :let [w (str/split (str/trim l) #"\s+") [a p] (address (w 1))] :when (= "0A" (w 3))] {:address a :port p})))
+(words/add! "the network inside" #'net #'ports #'fetch)

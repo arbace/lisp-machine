@@ -1,0 +1,205 @@
+;; The prompt's terminal (plan/USER.md, plan/SERVE.md): a line is edited here, in Arbace, and not by the kernel; so the arrows, the lines typed before, Tab and Ctrl-C work. One line, two prompts:
+;; Ctrl-X exchanges them. Loaded by the first program (init/user.ae) into its own namespace, behind the words and the editor; nothing here changes a system, and bin/user-prompt tries it on a host.
+(ns go.term (:require [arbace.go :as go]))
+(go/file "term.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func Raw
+  "Raw has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number.\n"
+  ^int []
+  (let [t (lit syscall/Termios)
+        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
+    (when (!= e 0) (return (conv int e)))
+    (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ICANON syscall/ECHO syscall/ISIG syscall/IEXTEN)))
+    (set! (.-Iflag t) (bit-and-not (.-Iflag t) (bit-or syscall/ICRNL syscall/INLCR syscall/IGNCR syscall/IXON syscall/ISTRIP)))
+    (set! (aget (.-Cc t) syscall/VMIN) 1)
+    (set! (aget (.-Cc t) syscall/VTIME) 0)
+    (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCSETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
+      (return (conv int e2)))))
+
+(in-ns 'init)
+(defn- terminal
+  "A prompt's side of the one line: :typed the keys not taken yet; :editing whether a line is being edited, for then Ctrl-C is a key as any other; :turn how many lines were asked for, for a Ctrl-C belongs to its line;
+  :asker the thread whose prompt it is; :shown what stands before the line; :here the prompt's namespace; :history; :behind what it wrote while the other was in front; :full whether the editor has the screen."
+  [n]
+  {:n n :typed (java.util.concurrent.LinkedBlockingQueue.) :editing (atom false) :turn (atom 0) :asker (atom nil) :shown (atom "") :here (atom nil) :history (atom []) :behind (StringBuilder.) :full (atom false)})
+(def ^:private terminals [(terminal 1) (terminal 2)])
+(def ^:private front "The one that has the keys and the screen; Ctrl-X exchanges them." (atom (first terminals)))
+(def ^:private ^:dynamic *terminal* "The one of the prompt that runs here." (first terminals))
+(defn- typed ^java.util.concurrent.LinkedBlockingQueue [] (:typed *terminal*))
+(defn- mine? "Whether the prompt of this thread is still its terminal's." [] (identical? (Thread/currentThread) @(:asker *terminal*)))
+(defonce ^{:doc "Whether the machine is being halted."} ending (atom false))
+(def cols (or (some #(some-> (re-matches #"cols=(\d+)" %) second parse-long) *command-line-args*) 80))
+
+(def ^:private most "How much of what a prompt writes behind the other is kept." 65536)
+(def ^:private line "Held by whoever writes to the line, or changes who is in front." (Object.))
+(defn- out! "The text S to the line, or kept while the other prompt is in front; not kept of an editor, which is drawn anew." [t ^String s]
+  (locking line
+    (when-let [[_ on] (last (re-seq #"\u001b\[\?1049([hl])" s))] (reset! (:full t) (= on "h")))
+    (cond (identical? t @front) (do (.print System/out s) (.flush System/out))
+          (not @(:full t)) (let [^StringBuilder b (:behind t)] (.append b s) (when (< (* 2 most) (.length b)) (.delete b 0 (- (.length b) most)))))))
+(defn- writer "What a prompt's *out* and *err* are." [t]
+  (java.io.PrintWriter.
+    (java.io.BufferedWriter.
+      (proxy [java.io.Writer] []
+        (write ([x] (out! t (cond (string? x) x (integer? x) (str (char x)) :else (String. ^chars x))))
+               ([x off len] (out! t (if (string? x) (subs x off (+ off len)) (String. ^chars x (int off) (int len))))))
+        (flush [])
+        (close [])))
+    true))
+(defn- show [& s] (out! *terminal* (apply str s)))
+(defn- key! "The next key; an interrupt that comes while one is waited for is a Ctrl-C." [] (try (.take (typed)) (catch InterruptedException _ \u0003)))
+
+(defn- redraw
+  "The line L again with the cursor at P, on one row: of a longer line the part about the cursor."
+  [l p]
+  (let [pr @(:shown *terminal*), w (max 10 (- cols (count pr) 1)), from (if (< p w) 0 (- p (quot w 2))), at (+ (count pr) (- p from))]
+    (show "\r" pr (subs l from (min (count l) (+ from w))) "\u001b[K\r" (if (pos? at) (str "\u001b[" at "C") ""))))
+
+(defn- word-start [l p] (loop [i p] (cond (zero? i) 0 (and (< i p) (re-matches #"[\s()\[\]{}\"]" (subs l (dec i) i)) (not (re-matches #"[\s()\[\]{}\"]*" (subs l i p)))) i :else (recur (dec i)))))
+(defn- word-end [l p] (let [m (re-matcher #"[\s()\[\]{}\"]*[^\s()\[\]{}\"]*" l)] (.region m p (count l)) (if (.lookingAt m) (.end m) (count l))))
+
+(defn- completions "What the name before the cursor may become, in the prompt's namespace." [^String w]
+  (let [i (.indexOf w "/"), a (when (pos? i) (symbol (subs w 0 i))), n (when a (or (get (ns-aliases *ns*) a) (find-ns a)))]
+    (sort (filter #(.startsWith ^String % w)
+                  (cond n (map #(str a "/" %) (keys (ns-publics n))) a []
+                        :else (concat (map str (keys (ns-map *ns*))) (map str (keys (ns-aliases *ns*)))))))))
+
+(defn- file-names "What the file name before the cursor may become; a directory with its slash." [^String w]
+  (let [i (inc (.lastIndexOf w "/")) at (subs w 0 i) begun (subs w i)]
+    (sort (for [^File f (.listFiles (File. (if (= "" at) "." at))) :when (.startsWith (.getName f) begun)] (str at (.getName f) (when (.isDirectory f) "/"))))))
+
+(defn- common [ss] (reduce (fn [a b] (subs a 0 (count (take-while true? (map = a b))))) ss))
+
+(defn- escape "The key an escape sequence stands for." []
+  (let [c (key!)]
+    (if-not (#{\[ \O} c)
+      (case c \b :word-left \f :word-right \d :kill-word :none)
+      (let [s (loop [s ""] (let [c (key!)] (if (or (Character/isLetter ^char c) (= c \~)) (str s c) (recur (str s c)))))]
+        (case s "A" :up "B" :down "C" :right "D" :left ("H" "1~" "7~") :home ("F" "4~" "8~") :end "3~" :delete
+          ("1;5C" "1;3C") :word-right ("1;5D" "1;3D") :word-left :none)))))
+
+(defn- edit-line
+  "One line, typed and edited; nil when Ctrl-C left it."
+  []
+  (loop [l "" p 0 h (count @(:history *terminal*)) kept ""]
+    (let [c (key!), k (int c), n (count l)
+          at (fn [l p] (redraw l p) [l p])
+          act (case k 27 (escape) 1 :home 5 :end 2 :left 6 :right 16 :up 14 :down 11 :kill 21 :kill-back 23 :rub-word 12 :clear 9 :tab 4 :delete 0xE000 :again
+                (127 8) :rub (13 10) :enter 3 :leave (if (< k 32) :none :self))]
+      (case act
+        :enter (do (reset! (:editing *terminal*) false) (when (not= p n) (redraw l n)) (show "\n")
+                   (when-not (or (str/blank? l) (= l (peek @(:history *terminal*)))) (swap! (:history *terminal*) conj l))
+                   (if (.contains (typed) \u0003) (do (.clear (typed)) (show "^C\n") nil) l))      ; it came before the line was begun
+        :again (do (redraw l p) (recur l p h kept))                                   ; in front once more
+        :leave (do (redraw l n) (show "^C\n") nil)
+        (:up :down) (let [h2 (if (= act :up) (dec h) (inc h))]
+                      (if (<= 0 h2 (count @(:history *terminal*)))
+                        (let [kept (if (= h (count @(:history *terminal*))) l kept), l2 (get @(:history *terminal*) h2 kept)] (redraw l2 (count l2)) (recur l2 (count l2) h2 kept))
+                        (recur l p h kept)))
+        :tab (let [quoted (let [q (.lastIndexOf l "\"" (int (dec p)))] (when (and (pos? p) (odd? (count (re-seq #"\"" (subs l 0 p))))) (inc q)))
+                   s (or quoted (loop [i p] (if (and (pos? i) (not (re-matches #"[\s()\[\]{}\"'@#^`~,;]" (subs l (dec i) i)))) (recur (dec i)) i)))
+                   w (subs l s p), cs (if quoted (file-names w) (when (< s p) (completions w))), c1 (if (seq cs) (common cs) w)]
+               (if (and (= c1 w) (next cs))
+                 (do (show "\n" (str/join "  " (take 40 cs)) (if (> (count cs) 40) "  ..." "") "\n") (redraw l p) (recur l p h kept))
+                 (let [l2 (str (subs l 0 s) c1 (subs l p)) p2 (+ s (count c1))] (redraw l2 p2) (recur l2 p2 h kept))))
+        :self (let [l2 (str (subs l 0 p) c (subs l p))]
+                (if (and (= p n) (< (+ n 2 (count @(:shown *terminal*))) cols)) (show c) (redraw l2 (inc p)))
+                (recur l2 (inc p) h kept))
+        (let [[l2 p2] (case act
+                        :left [l (max 0 (dec p))] :right [l (min n (inc p))] :home [l 0] :end [l n]
+                        :word-left [l (word-start l p)] :word-right [l (word-end l p)]
+                        :rub (if (pos? p) [(str (subs l 0 (dec p)) (subs l p)) (dec p)] [l p])
+                        :delete (if (< p n) [(str (subs l 0 p) (subs l (inc p))) p] [l p])
+                        :kill [(subs l 0 p) p] :kill-back [(subs l p) 0]
+                        :rub-word (let [s (word-start l p)] [(str (subs l 0 s) (subs l p)) s])
+                        :kill-word [(str (subs l 0 p) (subs l (word-end l p))) p]
+                        :clear (do (show "\u001b[H\u001b[2J") [l p])
+                        [l p])]
+          (when (or (= act :clear) (not= [l p] [l2 p2])) (redraw l2 p2))
+          (recur l2 p2 h kept))))))
+
+(defn- lines "What the prompt reads from: the lines, each edited when it is asked for." []
+  (let [left (atom "")]
+    (arbace.lang.LineNumberingPushbackReader.
+      (proxy [java.io.Reader] []
+        (close [])
+        (ready [] false)
+        (read ([] (throw (UnsupportedOperationException.)))
+              ([b] (throw (UnsupportedOperationException.)))
+              ([b off len]
+               (when (= "" @left)
+                 (when-not (mine?) (throw (ex-info "left behind" {::end true})))
+                 (let [l (try (swap! (:turn *terminal*) inc) (reset! (:editing *terminal*) true) (edit-line) (finally (reset! (:editing *terminal*) false)))]
+                   (reset! (:shown *terminal*) "")
+                   (when-not l (throw (ex-info "left by Ctrl-C" {::leave true})))
+                   (reset! left (str l "\n"))))
+               (let [^String s @left n (min len (count s))]
+                 (.getChars s 0 n b off) (reset! left (subs s n)) (int n))))))))
+
+(declare prompt-thread)
+(defn- caught [e]
+  (let [r (main/root-cause e) d (ex-data r)]
+    (cond (or (::end d) (instance? ThreadDeath r)) (throw (ThreadDeath.)) (::leave d) nil :else (main/repl-caught e))))
+
+(defn- prompt-thread "A prompt of its own thread, in the namespace NS." [ns]
+  (let [t *terminal*, w (writer t)
+        th (Thread. nil (fn []
+                         (binding [*terminal* t *out* w *err* w]
+                           (while (mine?)
+                             (try (binding [*in* (lines)]
+                                    (main/repl :init #(do (in-ns (ns-name ns)) nil) :caught caught
+                                               :print words/draw
+                                               :prompt #(let [p (str (when-not (= 1 (:n t)) (str (:n t) " ")) (ns-name *ns*) "=> ")] (reset! (:shown *terminal*) p) (reset! (:here *terminal*) *ns*) (print p))))
+                                  (catch ThreadDeath _ nil)))))
+                   (str "prompt " (:n t)) (bit-shift-left 512 20))]
+    (reset! (:asker t) th) (.setDaemon th true) (.start th)))
+
+(defn- ctrl-c "Ctrl-C while something runs: it is interrupted; what doesn't heed that in a second is left behind, for no thread can be stopped." []
+  (.clear (typed)) (show "^C\n")
+  (let [t ^Thread @(:asker *terminal*), n @(:turn *terminal*)]
+    (.interrupt t)
+    (doto (Thread. (bound-fn [] (Thread/sleep 1000)
+                        (when (and (identical? t @(:asker *terminal*)) (= n @(:turn *terminal*)) (not @(:editing *terminal*)) (not @ending))
+                          (show "\u001b[?2004l\u001b[?1049l" "init: it does not stop; it goes on behind this new prompt\n"
+                                (if-let [ps (seq (keys @words/unsaved))] (str "init: not saved, and kept: " (str/join " " (sort ps)) "; (edit) opens it\n") "")) (prompt-thread @(:here *terminal*)))))
+      (.setDaemon true) (.start))))
+
+(defn- exchange "The other prompt in front: what it wrote meanwhile, and the line or the editor it was left with; at the first time it begins." []
+  (let [was @front, t (first (remove #(identical? was %) terminals)), new? (nil? @(:asker t))]
+    (locking line
+      (.print System/out (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n"))
+      (reset! front t)
+      (let [^StringBuilder b (:behind t)]
+        (when new? (.print System/out ";; a second prompt in the same world; Ctrl-X goes back\n"))
+        (.print System/out (str b)) (.setLength b 0)
+        (when @(:full t) (.print System/out "\u001b[?1049h\u001b[?2004h")))
+      (.flush System/out))
+    (cond new? (binding [*terminal* t] (prompt-thread (find-ns 'user)))
+          @(:full t) (.put ^java.util.concurrent.LinkedBlockingQueue (:typed t) (char 12))             ; the editor's Ctrl-L: all of it, by the window's size now
+          @(:editing t) (.put ^java.util.concurrent.LinkedBlockingQueue (:typed t) (char 0xE000)))))
+
+(defn- console "The keys, taken as they come, for ever." []
+  (let [r (java.io.InputStreamReader. System/in "UTF-8")]
+    (loop []
+      (let [k (.read r)]
+        (when (neg? k) (throw (java.io.EOFException. "the console is gone")))
+        (if (= k 24) (when-not @ending (exchange))
+          (binding [*terminal* @front]
+            (if (and (= k 3) (not @(:editing *terminal*))) (when-not @ending (ctrl-c)) (.put (typed) (char k)))))
+        (recur)))))
+
+;; ---- the editor's terminal: the same keys, and the whole screen
+(def rows (or (some #(some-> (re-matches #"rows=(\d+)" %) second parse-long) *command-line-args*) 24))
+(defn- key-in "The next key, or nil when none comes in MS." [ms] (if ms (.poll (typed) ms java.util.concurrent.TimeUnit/MILLISECONDS) (key!)))
+(defn- window "The terminal's rows and columns by its own answer, asked for only when no key waits; one that gives none has those it was started with." []
+  (or (when (.isEmpty (typed))
+        (show "\u001b[999;999H\u001b[6n")
+        (let [s (loop [s ""] (let [c (key-in 500)] (cond (nil? c) s (= c \R) (str s c) :else (recur (str s c))))) [answer r c] (re-find #"\u001b\[(\d+);(\d+)R$" s)
+              early (subs s 0 (- (count s) (count answer))) later (java.util.ArrayList.)]
+          (when (seq early) (.drainTo (typed) later) (doseq [k (concat early later)] (.put (typed) k)))      ; what was typed meanwhile is the editor's
+          (when r [(parse-long r) (parse-long c)])))
+      [rows cols]))
+(reset! words/terminal {:key key-in :write show :size window
+                        :with (fn [f] (reset! (:editing *terminal*) true) (try (f) (finally (when (mine?) (reset! (:editing *terminal*) false)))))})
+(reset! words/around (fn [f] (reset! (:editing *terminal*) false)
+                       (try (f) (finally (when-not (mine?) (throw (ThreadDeath.))) (Thread/interrupted) (reset! (:editing *terminal*) true)))))

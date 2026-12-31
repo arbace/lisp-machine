@@ -1,0 +1,79 @@
+;; What init/machine.ae needs of the host's kernel and Go's packages, as Go forms: the lock a machine keeps, the terminal's settings (what stty does), and
+;; the monitor's process with the signals that end it.
+(ns go.machine (:require [arbace.go :as go]))
+(go/file "machine.go" :imports [[syscall "syscall"] [signal "os/signal"] [os "os"] [unsafe "unsafe"] [strings "strings"]])
+
+(go/func Lock "Lock opens PATH and takes it for this process and what it starts; the descriptor, or -1 where another has it, -2 where it can't be opened.\n"
+  ^int [^string path]
+  (let [(values fd e) (syscall/Open path (bit-or syscall/O_RDWR syscall/O_CREAT) 0644)]
+    (when (!= e nil) (return -2))
+    (when (!= (syscall/Flock fd (bit-or syscall/LOCK_EX syscall/LOCK_NB)) nil) (syscall/Close fd) (return -1))
+    (return fd)))
+
+(go/func Unlock "Unlock gives the lock's descriptor back.\n" [^int fd] (syscall/Close fd))
+
+(go/func Modes "Modes is the terminal's settings at the descriptor fd, nil where it is none.\n"
+  ^{:tag (* syscall/Termios)} [^int fd]
+  (let [t (addr (lit syscall/Termios))
+        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr fd) (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer t)))]
+    (when (!= e 0) (return nil))
+    (return t)))
+
+(go/func SetModes "SetModes puts the settings back; 0, or the error's number.\n"
+  ^int [^int fd ^{:tag (* syscall/Termios)} t]
+  (let [(values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr fd) (conv uintptr syscall/TCSETS) (conv uintptr (conv unsafe/Pointer t)))]
+    (return (conv int e))))
+
+(go/func Raw "Raw is stty raw -echo: every byte as it comes and as it goes, no signal of a key.\n"
+  ^int [^int fd]
+  (let [t (Modes fd)]
+    (when (== t nil) (return 25))
+    (set! (.-Iflag t) (bit-and-not (.-Iflag t) (bit-or syscall/IGNBRK syscall/BRKINT syscall/IGNPAR syscall/PARMRK syscall/INPCK syscall/ISTRIP syscall/INLCR
+                                                       syscall/IGNCR syscall/ICRNL syscall/IXON syscall/IXOFF syscall/IXANY syscall/IMAXBEL)))
+    (set! (.-Oflag t) (bit-and-not (.-Oflag t) syscall/OPOST))
+    (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ISIG syscall/ICANON syscall/ECHO)))
+    (set! (aget (.-Cc t) syscall/VMIN) 1)
+    (set! (aget (.-Cc t) syscall/VTIME) 0)
+    (return (SetModes fd t))))
+
+(go/func Size "Size is the terminal's rows and columns at fd; nil where it has none.\n"
+  ^{:tag (slice int)} [^int fd]
+  (let [w (addr (lit (array 4 uint16)))
+        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr fd) (conv uintptr syscall/TIOCGWINSZ) (conv uintptr (conv unsafe/Pointer w)))]
+    (when (!= e 0) (return nil))
+    (return (lit (slice int) (conv int (aget w 0)) (conv int (aget w 1))))))
+
+(go/func Deaf "Deaf lets a hang-up and a request to end pass by.\n" [] (signal/Ignore syscall/SIGHUP syscall/SIGTERM))
+
+(go/func Run "Run starts the program of the words in args, a zero byte between them, with the terminal, its errors into the file errs, and waits for it. A hang-up, a request to end or an interrupt
+that comes meanwhile ends it first. Its status, and the signal that came, or 0.\n"
+  ^{:tag (slice int)} [^string args ^string errs]
+  (let [argv (strings/Split args "\u0000")
+        (values efd e0) (syscall/Open errs (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC) 0644)]
+    (when (!= e0 nil) (return (lit (slice int) 126 0)))
+    (let [came (make (chan os/Signal) 4)
+          ended (make (chan int) 1)]
+      (signal/Notify came syscall/SIGHUP syscall/SIGTERM syscall/SIGINT)
+      (let [(values pid e1) (syscall/ForkExec (aget argv 0) argv (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files (lit (slice uintptr) 0 1 (conv uintptr efd)))))]
+        (syscall/Close efd)
+        (when (!= e1 nil) (signal/Stop came) (return (lit (slice int) 127 0)))
+        (go ((fn []
+               (let [ws (addr (lit (array 1 syscall/WaitStatus)))]
+                 (while true
+                   (let [(values p e2) (syscall/Wait4 pid (addr (aget ws 0)) 0 nil)]
+                     (when (and (== p pid) (== e2 nil)) (break))
+                     (when (and (!= e2 nil) (!= e2 syscall/EINTR)) (break))))
+                 (let [s (aget ws 0)]
+                   (if (.Exited s) (>! ended (.ExitStatus s)) (>! ended (+ 128 (conv int (.Signal s))))))))))
+        (let [got 0
+              st 0]
+          (select
+            (case [s (<! came)]
+              (set! got (conv int (assert syscall/Signal s)))
+              (signal/Ignore syscall/SIGHUP syscall/SIGTERM)
+              (syscall/Kill pid syscall/SIGTERM)
+              (set! st (<! ended)))
+            (case [s2 (<! ended)]
+              (set! st s2)))
+          (signal/Stop came)
+          (return (lit (slice int) st got)))))))

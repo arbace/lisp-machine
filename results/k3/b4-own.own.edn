@@ -1,0 +1,18 @@
+;; bin/own-kernel record: B4's kernel made from its configuration file by Arbace's bin/lib/kernel-build --only-ours, nothing copied from a build of another's
+{:arbace "86723e2d74ae5733e6bd29c8146b3ebb578e2221" :configuration-sha256 "1eff2adbd6b87159f0a83f55d7afaa02521144fe176946fd94f9f6d22470752d"
+ :asked-sha256 "71086f1611068b833c2998bc123510cc9c4ede28749a5c8781030a94f17e3374"  ;; pin/b4-own.tsv
+ :started [  ;; every program the build started, its digest, how often; no shell
+  ["arbace" "89883e7574c9f6e6e32f7d69afdb91f26314611fe5d9181bc4ec9c8b31d9552f" 3]
+  ["cirun" "816ca397cccd8e9dd0316367bdfc1cb46f65451dfb4f020312a4ab81d2b57d00" 8]]
+ :bytes {  ;; what the objects bring to their links: objects, bytes of code, bytes of data that are not zeros
+  "the kernel" {"Arbace's assembler or linker" [30 24277 379164] "Arbace's compiler" [774 6611407 3659104]}
+  "the real-mode part" {"Arbace's assembler or linker" [4 793 302]}
+  "the setup part" {"Arbace's assembler or linker" [4 350 315] "Arbace's compiler" [20 15716 1452]}
+  "the vDSO" {"Arbace's assembler or linker" [2 380 160] "Arbace's compiler" [5 7939 17977]}
+  "the wrapper" {"Arbace's assembler or linker" [4 1127 3505839] "Arbace's compiler" [8 38097 4139]}}
+ :vmlinux-sha256 "916d9555ee47efecdf58f1e7329304a272e9b7c58654515e2340ac0eadfaa0b4"
+ :bzImage-sha256 "967d437391a372183456dd63c55d9c180276444e4ae8acaddc1cf17b25735b56" :bzImage-bytes 3572736
+ :slices [  ;; when it began, seconds, jobs at once, seconds of the processor, exit (3: its time was over), the load of the host at its end; nil: not written down
+  ["2026-12-29T07:12:21Z" 2458 14 nil 1 nil]
+  ["2026-12-29T08:15:30Z" 6358 14 nil 3 nil]
+  ["2026-12-29T10:23:31Z" 1371 8 nil 0 nil]]}

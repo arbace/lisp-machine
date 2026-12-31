@@ -1,0 +1,44 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (load-file "/src/klink.ae")
+#'klink/changed
+user=> (refer 'klink)
+WARNING: kernel already refers to: #'init/kernel in namespace: user, being replaced by: #'klink/kernel
+nil
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+Execution error (ExceptionInfo) at klink/kernel (klink.ae:76).
+the machine had no memory left for it, so its process was ended
+user=> (map (juxt :pid :parent) (ps))
+([1 0])
+user=> (def text (str (:linux @@#'klink/at) "/init/calibrate.c"))
+#'user/text
+user=> (def was (sum text))
+#'user/was
+user=> (unit "init/calibrate" (number "calibrate_delay" 500000) 1000000)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+^C
+Execution error (ExceptionInfo) at klink/compiled$fn (klink.ae:108).
+stopped by Ctrl-C
+user=> (= was (sum text))
+true
+user=> (.lastModified (java.io.File. text))
+0
+user=> (map (juxt :pid :parent) (ps))
+([1 0])
+user=> (def child (future (try (unit "init/calibrate" (number "calibrate_delay" 500000) 1000000) (catch Exception e (ex-message e)))))
+#'user/child
+user=> [(do (Thread/sleep 1500) (= was (sum text))) @child]
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+[false "init/calibrate: the machine had no memory left for it, so its process was ended"]
+user=> (= was (sum text))
+true
+user=> (units "init/calibrate" "lib/ctype")
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+{:ours 0, :refused {"init/calibrate" "the machine had no memory left for it, so its process was ended", "lib/ctype" "the machine had no memory left for it, so its process was ended"}}
+user=> (count (ps))
+1
+user=> (+ 1 2)
+3
+user=> (halt)
+init: the end

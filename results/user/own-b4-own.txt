@@ -1,0 +1,32 @@
+;; Arbace as process 1 on b4-own, B4 by Arbace's own compiler, assembler and linker (bin/own-kernel), judged against the records of gcc's kernel (run, words, control and kept on 2026-12-29, 10:59 to 11:52 UTC; kernel, look, made, kexec and klink on 2026-12-31, 01:15 to 03:46 UTC).
+;; RUST=DIR LAID=BUILD bin/boot-user run words control; kexec kept; on the 31st OWN=BUILD KERNEL=own bin/boot-user kernel look made kexec, MONITOR=go ... klink: the lines each step said that begin with ok or FAIL
+;; bzImage-sha256 967d437391a372183456dd63c55d9c180276444e4ae8acaddc1cf17b25735b56
+ok: run: the machine halted, and our check and e2fsck find the disk clean, the file written at the prompt on it
+ok: run: the session is results/user/session.txt, 43 lines
+ok: words: the machine halted, and our check and e2fsck find the disk clean
+ok: words: the session is results/user/words.txt, 169 lines
+ok: control: the machine halted, and our check and e2fsck find the disk clean, the file written at the prompt on it
+ok: control: without the reaping the orphan stays, and only that differs:
+ok: kernel: the machine halted, and our check and e2fsck find the disk clean
+ok: usersaid: 5 answers that tell of the image are what its own symbols and objects say
+ok: kernel: the session is results/user/kernel.txt, 21 lines, with the version of the Arbace that runs
+ok: made: the machine halted, and our check and e2fsck find the disk clean
+ok: usersaid: 3 answers that tell of the image are what its own symbols and objects say
+ok: made: the session is results/user/made.txt, 14 lines
+ok: made: the 2 objects made in the machine are the host's, byte for byte
+ok: made: the object with the planted fault is none of them
+ok: look: the machine halted, and our check and e2fsck find the disk clean
+ok: usersaid: 1 answers that tell of the image are what its own symbols and objects say
+ok: look-own: the session is results/user/look-own.txt, 94 lines
+ok: kexec: the machine halted, and our check and e2fsck find the disk clean
+ok: usersaid: 1 answers that tell of the image are what its own symbols and objects say
+ok: kexec: the session is results/user/kexec.txt, 55 lines
+ok: kept: the session is results/user/kept.txt, 34 lines
+ok: klink: the machine halted, and our check and e2fsck find the disk clean
+;; arch/x86/boot/bzImage: 1113 files in 244230 ms
+;; init/calibrate: compiled in 83851 ms
+;; arch/x86/boot/bzImage: 24 files in 116931 ms
+;; arch/x86/boot/bzImage: 24 files in 118138 ms
+ok: klink: the session is results/user/klink.txt, 54 lines
+ok: klink: the bzImage made in the machine, the change undone, is the host's, byte for byte
+ok: klink: the changed kernel says one line otherwise, 2445 BogoMIPS for 4890; the numbers of its layout are its own image's

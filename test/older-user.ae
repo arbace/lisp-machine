@@ -1,0 +1,84 @@
+;; init/user.ae as it stood on 2026-12-26, before the words and the editor (the machine began in kernel-demo): bin/lib/userkept.py puts it on a disk, as an older image's.
+;; The first program's one file (plan/USER.md): Arbace as process 1. The kernel starts `/arbace /init.ae`; this mounts, reaps, and gives a prompt.
+;; `noreap` behind it leaves the reaping out (the control). No program but /arbace is on the disk.
+(ns init
+  (:require [go.syscall :as sc] [arbace.string :as str] [arbace.main :as main])
+  (:import (java.io File)))
+
+;; ---- what is mounted
+(def places [["proc" "/proc" "proc"] ["sysfs" "/sys" "sysfs"] ["devtmpfs" "/dev" "devtmpfs"] ["tmpfs" "/tmp" "tmpfs"]])
+
+(defn mounts "What is mounted: [place, file system]."
+  [] (mapv (fn [l] (let [[_ at fs] (str/split l #" ")] [at fs])) (str/split-lines (slurp "/proc/mounts"))))
+
+(defn- mount! [[what at fs]]
+  (sc/Mount what at fs 0 ""))
+
+;; ---- processes
+(defn- stat
+  "A process as /proc tells it, or nil when it is gone: its number, name, state, parent and, of one that ended, its exit code."
+  [pid]
+  (try (let [s (slurp (str "/proc/" pid "/stat")), e (.lastIndexOf s ")"), f (str/split (str/trim (subs s (+ e 2))) #" ")]
+         {:pid pid :name (subs s (inc (.indexOf s "(")) e) :state (f 0) :parent (parse-long (f 1))
+          :status (bit-and (bit-shift-right (parse-long (f 49)) 8) 255)})
+       (catch java.io.IOException _ nil)))
+
+(defn ps "The processes, but for the kernel's own threads."
+  [] (->> (.list (File. "/proc")) (keep parse-long) sort (keep stat) (remove #(or (= 2 (:pid %)) (= 2 (:parent %)))) vec))
+
+(defn zombies "Children of process 1 that ended and that nobody has waited for."
+  [] (filterv #(and (= "Z" (:state %)) (= 1 (:parent %))) (ps)))
+
+(def reaped "The orphans taken so far, each with its exit status." (atom []))
+
+(defn- reap-once
+  "Waits for each zombie that stood there at the look before too. A child that this program started is waited for at once by whoever started
+  it, so it doesn't stand there twice; one that does is an orphan. Gives the zombies of this look."
+  [before]
+  (let [now (zombies)]
+    (doseq [{:keys [pid] :as z} now :when (contains? before pid)]
+      (sc/Wait4 pid nil 1 nil)                          ; 1: WNOHANG
+      (swap! reaped conj (select-keys z [:name :status])))
+    (into #{} (map :pid) now)))
+
+(defn- reaper []
+  (doto (Thread. (fn [] (loop [before #{}] (Thread/sleep 250) (recur (try (reap-once before) (catch Throwable _ #{}))))))
+    (.setDaemon true) (.start)))
+
+(defn run "Runs a program to its end, its lines on the console; its exit status."
+  [& words] (.waitFor (.start (.inheritIO (ProcessBuilder. ^java.util.List (vec words))))))
+
+(defn leave-orphan "A child that starts a child of its own and ends without waiting for it; the first one's status."
+  [] (run "/arbace" "-e" (pr-str '(do (.start (ProcessBuilder. ["/arbace" "-e" "(System/exit 7)"])) (System/exit 3)))))
+
+(defn settle "Waits until process 1 has no running child, then a second more." 
+  [] (while (some #(and (= 1 (:parent %)) (not= "Z" (:state %))) (ps)) (Thread/sleep 100)) (Thread/sleep 1000))
+
+(defn kernel "The running kernel, in its own words." [] (str/trim (slurp "/proc/version")))
+
+;; ---- the end
+(defn halt "Ends what runs, writes the disk, leaves it clean, and asks for the power off."
+  []
+  (println "init: the end") (flush)
+  (doseq [sig [15 9]]
+    (doseq [p (ps) :when (not= 1 (:pid p))] (try (sc/Kill (:pid p) sig) (catch Throwable _)))
+    (Thread/sleep 200))
+  (sc/Sync)
+  (doseq [at ["/tmp" "/sys"]] (sc/Unmount at 0))
+  (when-let [e (sc/Mount "" "/" "" 33 "")]              ; MS_REMOUNT and MS_RDONLY
+    (println "init: the disk stays writable:" (str e)) (flush))
+  (sc/Sync)
+  (Thread/sleep 100)                                     ; the serial line's last bytes
+  (sc/Reboot 0x4321fedc))                                ; LINUX_REBOOT_CMD_POWER_OFF
+
+;; ---- the start
+(doseq [[_ at :as p] places]
+  (when-not (and (.exists (File. "/proc/mounts")) (some #(= at (first %)) (mounts)))
+    (when-let [e (mount! p)] (println "init:" at (str e)))))
+(when-not (some #{"noreap"} *command-line-args*) (reaper))
+(println (str "init: process " (sc/Getpid) " is Arbace " (:describe (read-string (str (System/getProperty "arbace.version")))) ", on Linux "
+              (str/trim (slurp "/proc/sys/kernel/osrelease")))) (flush)
+(in-ns 'user)
+(refer 'init)
+(while true                                               ; if process 1 ends, the kernel panics: the prompt's end is a new prompt
+  (arbace.main/repl))

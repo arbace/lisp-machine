@@ -1,0 +1,506 @@
+;; An ext2 read and checked, in Arbace (beside disk.ae, which makes them): what the machine's scripts asked of debugfs, dumpe2fs and e2fsck. It reads what
+;; disk.ae writes, what mke2fs made before it (resize_inode's reserved blocks, a directory's index, both only looked over) and what Linux's ext2
+;; leaves after writing to either. `check` finds what e2fsck -fn would of such a disk and changes nothing: the superblock's own fields and state, each
+;; inode reached from the root (its blocks, their count, its size, its links), inodes in use that nothing names, blocks claimed twice, the bitmaps and
+;; the counts of free ones and of directories. A disk with a feature it doesn't know is a fault by name. It was held to e2fsck on disks with one bit of their
+;; tables flipped, not proven its equal; it repairs nothing.
+(ns diskfs
+  (:import (java.io File RandomAccessFile)
+           (java.nio ByteBuffer)
+           (java.util HashMap ArrayList)))
+(when-not (find-ns 'disk) (load-file (str (or (.getParent (File. ^String *file*)) ".") "/disk.ae")))
+(in-ns 'diskfs)
+(require '[disk])
+
+(defn- u32 ^long [^ByteBuffer b at] (bit-and (long (.getInt b (int at))) 0xffffffff))
+(defn- u16 ^long [^ByteBuffer b at] (bit-and (long (.getShort b (int at))) 0xffff))
+(defn- u8 ^long [^ByteBuffer b at] (bit-and (long (.get b (int at))) 0xff))
+(defn- bytes-at ^bytes [^RandomAccessFile f ^long at n]
+  (let [b (byte-array n)] (.seek f at) (.readFully f b) b))
+(defn- text [^bytes b at n]
+  (let [n (loop [i 0] (if (and (< i (long n)) (not (zero? (aget b (+ (long at) i))))) (recur (inc i)) i))]
+    (String. b (int at) (int n) "UTF-8")))
+(defn- uuid-text [^bytes b at]
+  (let [h (apply str (for [i (range 16)] (format "%02x" (bit-and (aget b (+ (long at) (long i))) 0xff))))]
+    (str (subs h 0 8) "-" (subs h 8 12) "-" (subs h 12 16) "-" (subs h 16 20) "-" (subs h 20))))
+
+(defn- fault [& ws] (throw (ex-info (apply str ws) {::fault true})))
+
+(defn superblock
+  "The superblock of the open file F, as a map; fails by name where F holds no ext2 that can be read here."
+  [^RandomAccessFile f]
+  (when (< (.length f) 2048) (fault "it is no ext2: " (.length f) " bytes"))
+  (let [raw (bytes-at f 1024 1024), b (disk/le raw)]
+    (when-not (= 0xef53 (u16 b 56)) (fault "it is no ext2: no magic number"))
+    (let [log (u32 b 24), bs (bit-shift-left 1024 log), rev (u32 b 76)
+          s {:inodes (u32 b 0) :blocks (u32 b 4) :reserved-blocks (u32 b 8) :free-blocks (u32 b 12) :free-inodes (u32 b 16) :first (u32 b 20) :bs bs
+             :bpg (u32 b 32) :ipg (u32 b 40) :state (u16 b 58) :rev rev :first-ino (if (zero? rev) 11 (u32 b 84)) :inode-size (if (zero? rev) 128 (u16 b 88))
+             :compat (u32 b 92) :incompat (u32 b 96) :ro-compat (u32 b 100) :uuid (uuid-text raw 104) :label (text raw 120 16)
+             :reserved-gdt (u16 b 206) :orphan (u32 b 232)
+             ;; the journal's id, inode and device, and the quotas' inodes: zero on a disk that has neither
+             :no-feature (mapv #(u32 b %) [208 212 216 220 224 228 576 580 620])
+             :fragments [(u32 b 28) (u32 b 36)]}]
+      (when (> log 2) (fault "it has blocks of " bs " bytes"))
+      (when-not (zero? (bit-and-not (long (:incompat s)) 0x2)) (fault "it has a feature this doesn't know: incompatible " (:incompat s)))
+      (when-not (zero? (bit-and-not (long (:ro-compat s)) 0x3)) (fault "it has a feature this doesn't know: read-only compatible " (:ro-compat s)))
+      (when-not (zero? (bit-and-not (long (:compat s)) 0x38)) (fault "it has a feature this doesn't know: compatible " (:compat s))) ; ext_attr, resize_inode, dir_index
+      (when-not (and (#{128 256 512 1024} (:inode-size s)) (<= (long (:inode-size s)) bs)) (fault "it has inodes of " (:inode-size s) " bytes"))
+      (when (or (zero? (long (:ipg s))) (not= (:fragments s) [log (:bpg s)]) (not= (:bpg s) (* 8 bs)) (> (long (:ipg s)) (* 8 bs)) (not= (:first s) (if (= bs 1024) 1 0)) (zero? (long (:blocks s))))
+        (fault "its superblock is inconsistent"))
+      s)))
+
+(defn open-disk
+  "The disk of PATH, opened (with WRITE, to be changed): {:file :super :shape :groups}, a group {:block-bitmap :inode-bitmap :inode-table :free-blocks
+  :free-inodes :dirs}. Close it (:file) after use."
+  ([path] (open-disk path false))
+  ([path write]
+   (when-not (.isFile (File. (str path))) (fault "there is no file " path))
+   (let [f (RandomAccessFile. (str path) (if write "rw" "r"))]
+     (try
+       (let [sb (superblock f)
+             {:keys [bs blocks bpg first ipg]} sb
+             bs (long bs), blocks (long blocks)
+             ngroups (quot (+ (- blocks (long first)) (long bpg) -1) (long bpg))
+             _ (when-not (= (:inodes sb) (* ngroups (long ipg))) (fault "its superblock is inconsistent: " (:inodes sb) " inodes in " ngroups " groups"))
+             _ (when (< (.length f) (* blocks bs)) (fault "it is cut short: " (.length f) " bytes of " (* blocks bs)))
+             gdt (quot (+ (* 32 ngroups) bs -1) bs)
+             d (disk/le (bytes-at f (* (inc (long first)) bs) (* 32 ngroups)))
+             table (quot (+ (* (long ipg) (long (:inode-size sb))) bs -1) bs)
+             groups (vec (for [g (range ngroups)]
+                           (let [at (* 32 (long g))]
+                             {:block-bitmap (u32 d at) :inode-bitmap (u32 d (+ at 4)) :inode-table (u32 d (+ at 8))
+                              :free-blocks (u16 d (+ at 12)) :free-inodes (u16 d (+ at 14)) :dirs (u16 d (+ at 16))})))
+             shape {:bs bs :blocks blocks :first first :bpg bpg :ipg ipg :table table :gdt gdt :groups ngroups}]
+         (dotimes [g ngroups]
+           (let [start (disk/group-start shape g), end (+ start (disk/group-size shape g))]
+             (doseq [[k n] [[:block-bitmap 1] [:inode-bitmap 1] [:inode-table table]]]
+               (let [at (long (k (nth groups g)))]
+                 (when-not (and (<= start at) (<= (+ at (long n)) end)) (fault "group " g "'s " (name k) " lies outside it, at " at))))))
+         {:file f :path (str path) :super sb :shape shape :groups groups})
+       (catch Throwable e (.close f) (throw e))))))
+
+(defn close [d] (.close ^RandomAccessFile (:file d)))
+
+(defmacro with-disk "BODY with NAME the opened disk of PATH, closed after it." [[name path & [write]] & body]
+  `(let [~name (open-disk ~path ~write)] (try ~@body (finally (close ~name)))))
+
+(defn block-bytes ^bytes [d n] (let [bs (long (:bs (:shape d)))] (bytes-at (:file d) (* (long n) bs) bs)))
+
+(defn inode-at "Where the inode INO lies in the file." ^long [d ^long ino]
+  (let [{:keys [ipg bs]} (:shape d), i (dec ino)]
+    (+ (* (long (:inode-table (nth (:groups d) (quot i (long ipg))))) (long bs)) (* (rem i (long ipg)) (long (:inode-size (:super d)))))))
+
+(defn- parse-inode [ino ^bytes raw at]
+  (let [b (disk/le (java.util.Arrays/copyOfRange raw (int at) (int (+ (long at) 128))))
+        mode (u16 b 0), size (u32 b 4)
+        roots (int-array 15)]
+    (dotimes [i 15] (aset roots i (.getInt b (int (+ 40 (* 4 i))))))
+    {:ino ino :mode mode :type (some (fn [[t m]] (when (= m (bit-and mode 0170000)) t)) disk/type-bits)
+     :uid (bit-or (u16 b 2) (bit-shift-left (u16 b 120) 16)) :gid (bit-or (u16 b 24) (bit-shift-left (u16 b 122) 16))
+     :size (if (= 0100000 (bit-and mode 0170000)) (bit-or size (bit-shift-left (u32 b 108) 32)) size)
+     :atime (u32 b 8) :ctime (u32 b 12) :mtime (u32 b 16) :dtime (u32 b 20) :links (u16 b 26) :sectors (u32 b 28) :flags (u32 b 32)
+     :roots roots :raw-block (java.util.Arrays/copyOfRange raw (int (+ (long at) 40)) (int (+ (long at) 100))) :acl (u32 b 104)}))
+
+(defn inode "The inode INO of the disk D." [d ino]
+  (when-not (<= 1 (long ino) (long (:inodes (:super d)))) (fault "there is no inode " ino))
+  (parse-inode ino (bytes-at (:file d) (inode-at d ino) 128) 0))
+
+(defn- fast-link? [d n]
+  (and (= :link (:type n)) (< (long (:size n)) 60) (zero? (- (long (:sectors n)) (if (zero? (long (:acl n))) 0 (quot (long (:bs (:shape d))) 512))))))
+
+(defn blocks-of
+  "The blocks of the inode N: {:data an int array of its file's blocks by their place (0 a hole), :indirect the blocks that lead to them, :beyond the
+  blocks mapped past the last one its size asks for, :wild a number that is no block, or nil}."
+  [d n]
+  (let [{:keys [bs blocks first]} (:shape d)
+        bs (long bs), p (quot bs 4)
+        want (quot (+ (long (:size n)) bs -1) bs)
+        ^ints roots (:roots n)
+        data (int-array (if (> want (long blocks)) 0 want))
+        indirect (ArrayList.), beyond (ArrayList.), wild (volatile! nil)
+        block? (fn [^long b] (and (>= b (long first)) (< b (long blocks))))
+        place (fn [^long i ^long b]
+                (when-not (zero? b)
+                  (cond (not (block? b)) (vreset! wild b)
+                        (< i (alength data)) (aset data i (int b))
+                        :else (.add beyond b))))
+        span [1 p (* p p) (* p p p)]
+        walk (fn walk [^long at level ^long b]
+               (when-not (zero? b)
+                 (cond (not (block? b)) (vreset! wild b)
+                       (zero? (long level)) (place at b)
+                       (< (.size indirect) (long blocks))
+                       (let [x (disk/le (block-bytes d b)), each (long (nth span (dec (long level))))]
+                         (.add indirect b)
+                         (dotimes [i p] (walk (+ at (* i each)) (dec (long level)) (u32 x (* 4 i))))))))]
+    (when-not (or (fast-link? d n) (#{:chr :blk :fifo :sock} (:type n)))
+      (dotimes [i 12] (place i (bit-and (long (aget roots i)) 0xffffffff)))
+      (walk 12 1 (bit-and (long (aget roots 12)) 0xffffffff))
+      (walk (+ 12 p) 2 (bit-and (long (aget roots 13)) 0xffffffff))
+      (walk (+ 12 p (* p p)) 3 (bit-and (long (aget roots 14)) 0xffffffff)))
+    {:data data :indirect (vec indirect) :beyond (vec beyond) :wild @wild}))
+
+(defn read-content
+  "Hands the file's bytes of the inode N to EMIT (buffer offset length), in order, blocks that follow each other at once."
+  [d n emit]
+  (let [bs (long (:bs (:shape d))), size (long (:size n))
+        {:keys [data wild]} (blocks-of d n), ^ints data data
+        _ (when (or wild (not= (alength data) (quot (+ size bs -1) bs))) (fault "inode " (:ino n) " leads to no file: " (or wild size)))
+        buf (byte-array 1048576), most (quot (alength buf) bs)
+        ^RandomAccessFile f (:file d)]
+    (loop [i 0]
+      (when (< i (alength data))
+        (let [b (long (aget data i))
+              k (long (loop [k 1] (if (and (< k most) (< (+ i k) (alength data)) (= (long (aget data (+ i k))) (if (zero? b) 0 (+ b k)))) (recur (inc k)) k)))
+              len (int (min (* k bs) (- size (* i bs))))]
+          (if (zero? b) (java.util.Arrays/fill buf (byte 0))
+            (do (.seek f (* b bs)) (.readFully f buf 0 len)))
+          (emit buf 0 len)
+          (recur (+ i k)))))))
+
+(defn content "All the bytes of the inode N, of a file of less than 2 GiB." ^bytes [d n]
+  (let [out (byte-array (:size n)), at (volatile! 0)]
+    (read-content d n (fn [b off len] (System/arraycopy b off out (long @at) len) (vswap! at + len)))
+    out))
+
+(defn link-target [d n]
+  (if (fast-link? d n) (text (:raw-block n) 0 (:size n)) (String. (content d n) "UTF-8")))
+
+(defn entries-in
+  "The entries in the directory block B: [{:at :len :ino :name :type}], those of no inode too; fails where the block is no list of entries."
+  [^bytes b where]
+  (let [x (disk/le b), end (alength b)]
+    (loop [at 0, out (transient [])]
+      (if (= at end) (persistent! out)
+        (do (when (> (+ at 8) end) (fault where ": an entry past the block's end"))
+            (let [ino (u32 x at), len (u16 x (+ at 4)), nl (u8 x (+ at 6))]
+              (when (or (< len 8) (pos? (rem len 4)) (> (+ at len) end) (> (+ 8 nl) len)) (fault where ": an entry of " len " bytes at " at))
+              (recur (+ at len) (conj! out {:at at :len len :ino ino :name (String. b (int (+ at 8)) (int nl) "UTF-8") :type (u8 x (+ at 7))}))))))))
+
+(defn dir-entries "The names in the directory of the inode N, . and .. among them, and what they name." [d n]
+  (let [{:keys [data wild]} (blocks-of d n)]
+    (when wild (fault "inode " (:ino n) " leads to no block: " wild))
+    (vec (for [b data :when (pos? (long b)), e (entries-in (block-bytes d b) (str "inode " (:ino n))) :when (pos? (long (:ino e)))] e))))
+
+(defn lookup "The inode of PATH from the root, links not followed; nil where there is none." [d path]
+  (loop [n (inode d 2), [^String nm & more :as names] (remove #{""} (.split (str path) "/"))]
+    (cond (empty? names) n
+          (not= :dir (:type n)) nil
+          :else (when-let [e (first (filter #(= nm (:name %)) (dir-entries d n)))] (recur (inode d (:ino e)) more)))))
+
+(defn file-bytes "The bytes of the file PATH, or nil where there is none." [d path]
+  (when-let [n (lookup d path)] (when (= :file (:type n)) (content d n))))
+
+(defn walk "Everything on the disk, [PATH INODE] by the order of names, the root first." [d]
+  (letfn [(go [path n]
+            (cons [path n]
+                  (when (= :dir (:type n))
+                    (lazy-seq (apply concat (for [e (sort-by :name (remove #(#{"." ".."} (:name %)) (dir-entries d n)))]
+                                              (go (str (when-not (= "/" path) path) "/" (:name e)) (inode d (:ino e)))))))))]
+    (go "/" (inode d 2))))
+
+;; ---------------------------------------------------------------- the check
+(defn- bit? [^bytes b ^long i] (not (zero? (bit-and (aget b (quot i 8)) (bit-shift-left 1 (rem i 8))))))
+
+(defn- differ
+  "Where the bitmap B differs from what WANT says of its first N bits and from 1 past them: [how many marked and free, how many used and unmarked, the first of each]."
+  [^bytes b ^long n ^booleans want ^long from]
+  (loop [i 0, extra 0, missing 0, a nil, z nil]
+    (if (< i (* 8 (alength b)))
+      (let [w (or (>= i n) (aget want (+ from i))), h (bit? b i)]
+        (cond (and h (not w)) (recur (inc i) (inc extra) missing (or a i) z)
+              (and w (not h)) (recur (inc i) extra (inc missing) a (or z i))
+              :else (recur (inc i) extra missing a z)))
+      (when (or (pos? extra) (pos? missing)) [extra missing a z]))))
+
+(defn check
+  "What is wrong with the disk of PATH, a list of sentences, none when it is whole: see this file's head."
+  [path]
+  (try
+    (with-disk [d path]
+      (let [{:keys [super shape groups]} d
+            {:keys [bs blocks first bpg ipg table gdt]} shape
+            bs (long bs), blocks (long blocks), ipg (long ipg)
+            ngroups (long (:groups shape))
+            inodes (long (:inodes super))
+            isize (long (:inode-size super))
+            resize? (pos? (bit-and (long (:compat super)) 0x10))
+            reserved (long (:reserved-gdt super))
+            faults (ArrayList.)
+            fault! (fn [& ws] (when (< (.size faults) 100) (.add faults (apply str ws))))
+            used (boolean-array blocks)
+            owner (HashMap.)
+            claim! (fn [^long b ino]
+                     (cond (or (< b (long first)) (>= b blocks)) (fault! "inode " ino " has a block that is none, " b)
+                           (aget used b) (fault! "block " b " is claimed twice: by inode " ino " and by " (if-let [o (.get owner b)] (str "inode " o) "the disk's own tables"))
+                           :else (do (aset used b true) (.put owner b ino))))
+            own! (fn [^long b] (when (aget used b) (fault! "block " b " holds two of the disk's tables")) (aset used b true))
+            tables (vec (for [g (range ngroups)]
+                          (bytes-at (:file d) (* (long (:inode-table (nth groups g))) bs) (* ipg isize))))
+            the-inode (fn [ino] (let [i (dec (long ino))] (parse-inode ino (nth tables (quot i ipg)) (* (rem i ipg) isize))))
+            filetype? (pos? (bit-and (long (:incompat super)) 2))
+            seen (int-array (inc inodes))                                    ; entries that name each
+            used-dirs (int-array ngroups)
+            ;; what an inode holds that its kind, or a disk of these features, can't
+            odd! (fn [n path]
+                   (let [ino (:ino n), t (:type n), i (dec (long ino)), x (disk/le (nth tables (quot i ipg))), at (* (rem i ipg) isize)
+                         size (long (:size n))
+                         ;; encrypted, huge file, extents, verity, holds attributes, inline data, a project's, names without case; an index without the feature
+                         no-flag (bit-or 0x800 0x40000 0x80000 0x100000 0x200000 0x10000000 0x20000000 0x40000000 (if (pos? (bit-and (long (:compat super)) 0x20)) 0 0x1000))
+                         is (str path " (inode " ino ")")]
+                     (when (and (not= :file t) (pos? (u32 x (+ at 108)))) (fault! is " has a size that is none for its kind"))
+                     (when (or (pos? (u32 x (+ at 112))) (pos? (u32 x (+ at 116)))) (fault! is " has bytes set where all are zero"))
+                     (when (pos? (bit-and (long (:flags n)) no-flag)) (fault! is " has a flag of a feature the disk has not"))
+                     (when (#{:chr :blk :fifo :sock} t)
+                       (when (pos? size) (fault! is " is no file and has a size"))
+                       (when (some pos? (drop (if (#{:chr :blk} t) 2 0) (:roots n))) (fault! is " is no file and has blocks")))
+                     (when (= :link t)
+                       (if (or (zero? size) (>= size bs)) (fault! is " is a link to a name of " size " bytes")
+                         ;; the name is SIZE bytes with none of zero, and a zero after it
+                         (try (let [fast (fast-link? d n)
+                                    ^bytes b (if fast (:raw-block n) (block-bytes d (aget ^ints (:data (blocks-of d n)) 0)))]
+                                (when-not (= size (count (take-while (complement zero?) b))) (fault! is " is a link to a name that is not " size " bytes")))
+                              (catch Exception e (fault! (.getMessage e))))))))]
+        (when-not (= 1 (bit-and (long (:state super)) 1)) (fault! "it isn't marked clean: what wrote it did not finish"))
+        (when (pos? (bit-and (long (:state super)) 2)) (fault! "it is marked as holding errors"))
+        (when (pos? (long (:orphan super))) (fault! "it has a list of files removed and still held"))
+        (when (some pos? (:no-feature super)) (fault! "its superblock names a journal or a quota, and it has neither"))
+        (dotimes [i first] (aset used i true))
+        (dotimes [g ngroups]
+          (let [start (disk/group-start shape g)
+                {:keys [block-bitmap inode-bitmap inode-table]} (nth groups g)]
+            (when (disk/backup? g)
+              (dotimes [i (+ 1 (long gdt) reserved)] (own! (+ start i))))
+            (own! block-bitmap) (own! inode-bitmap)
+            (dotimes [i table] (own! (+ (long inode-table) i)))))
+        ;; the reserved inodes that may own blocks: the bad blocks' and, with resize_inode, the one that holds the reserved descriptor blocks
+        (doseq [ino (range 1 11) :when (not= 2 ino)]
+          (let [n (the-inode ino)]
+            (if (and resize? (= 7 ino))
+              (let [^ints r (:roots n), dind (long (aget r 13))] (when (pos? dind) (claim! dind 7)))
+              (when (or (pos? (long (:sectors n))) (some pos? (:roots n))) (fault! "the reserved inode " ino " has blocks")))
+            (when (and (not= 7 ino) (or (pos? (long (:size n))) (pos? (u32 (disk/le (nth tables (quot (dec ino) ipg))) (+ (* (rem (dec ino) ipg) isize) 108)))))
+              (fault! "the reserved inode " ino " has a size"))
+            (when (pos? (long (:flags n))) (fault! "the reserved inode " ino " has flags"))))
+        ;; from the root: every entry, every inode once
+        (let [queue (java.util.ArrayDeque.)
+              visit (fn [ino parent path]
+                      (let [n (the-inode ino)]
+                        (when (or (zero? (long (:links n))) (nil? (:type n))) (fault! path " names inode " ino ", which is not in use"))
+                        (when (pos? (long (:dtime n))) (fault! path " names inode " ino ", which is marked deleted"))
+                        (when (:type n) (odd! n path))
+                        (when (:type n)
+                          (let [{:keys [data indirect beyond wild]} (blocks-of d n)
+                                ^ints data data
+                                acl (long (:acl n))]
+                            (when wild (fault! path " (inode " ino ") has a block that is none, " wild))
+                            (dotimes [i (alength data)] (when (pos? (aget data i)) (claim! (aget data i) ino)))
+                            (doseq [b indirect] (claim! b ino))
+                            (doseq [b beyond] (claim! b ino))
+                            (when (seq beyond) (fault! path " (inode " ino ") has blocks past its size of " (:size n) " bytes"))
+                            (when (and (pos? acl) (not (.containsKey owner acl))) (claim! acl ino))
+                            (let [mapped (+ (loop [i 0, k 0] (if (< i (alength data)) (recur (inc i) (if (pos? (aget data i)) (inc k) k)) k))
+                                            (count indirect) (count beyond) (if (pos? acl) 1 0))
+                                  sectors (* mapped (quot bs 512))]
+                              (when (and (not wild) (not= sectors (:sectors n))) (fault! path " (inode " ino ") counts " (:sectors n) " sectors and has " sectors)))
+                            (when (= :dir (:type n))
+                              (let [g (quot (dec (long ino)) ipg)] (aset used-dirs g (inc (aget used-dirs g))))
+                              (when (or (pos? (rem (long (:size n)) bs)) (zero? (long (:size n)))) (fault! path " is a directory of " (:size n) " bytes"))
+                              (.add queue [ino parent path data]))))))]
+          (visit 2 2 "/")
+          (loop []
+            (when-let [[ino parent path ^ints data] (.poll queue)]
+              (let [names (java.util.HashSet.)]
+                (dotimes [i (alength data)]
+                  (let [b (long (aget data i))]
+                    (if (zero? b) (fault! path " is a directory with a hole")
+                      (doseq [[k e] (map-indexed vector (try (entries-in (block-bytes d b) path) (catch Exception x (fault! (.getMessage x)) nil)))]
+                        (let [{nm :name to :ino t :type} e, sub (str (when-not (= "/" path) path) "/" nm), to (long to)]
+                          (cond
+                            (and (zero? i) (< k 2)) (do (if (and (= (if (= 0 k) "." "..") nm) (= to (if (= 0 k) ino parent))) (aset seen to (inc (aget seen to)))
+                                                          (fault! path (if (= 0 k) " does not begin with itself" " does not name its parent")))
+                                                        (when (and filetype? (not= 2 t)) (fault! path "'s entry " nm " says it is no directory")))
+                            (zero? to) nil
+                            (or (< to 1) (> to inodes) (and (< to 11) (not= to 2))) (fault! sub " names no inode a file may have, " to)
+                            (or (= "" nm) (= "." nm) (= ".." nm) (not (neg? (.indexOf ^String nm "/"))) (not (neg? (.indexOf ^String nm (int 0))))) (fault! path " has a name that is none: " (pr-str nm))
+                            (not (.add names nm)) (fault! sub " stands twice")
+                            :else (let [first? (zero? (aget seen to))
+                                        n (the-inode to)]
+                                    (aset seen to (inc (aget seen to)))
+                                    (when (and filetype? (:type n) (not= t (disk/entry-types (:type n))))
+                                      (fault! sub "'s entry says another kind than its inode"))
+                                    (if first? (visit to ino sub)
+                                      (when (= :dir (:type n)) (fault! sub " is a second name of a directory")))))))))))
+              (recur))))
+        (when-not (lookup d "/lost+found") (fault! "there is no /lost+found"))
+        ;; links, and inodes in use that nothing names
+        (let [inode-used (boolean-array inodes)]
+          (dotimes [i 10] (aset inode-used i true))
+          (dotimes [g ngroups]
+            (let [^bytes t (nth tables g), x (disk/le t)]
+              (dotimes [j ipg]
+                (let [ino (inc (+ (* (long g) ipg) j)), at (* j isize)
+                      links (u16 x (+ at 26)), names (long (aget seen ino))]
+                  (when (or (= ino 2) (> ino 10))
+                    (cond (pos? names) (do (aset inode-used (dec ino) true)
+                                           (when-not (= links names) (fault! "inode " ino " counts " links " links and has " names)))
+                          (pos? links) (fault! "inode " ino " is in use and nothing names it")
+                          (and (pos? (u16 x at)) (zero? (u32 x (+ at 20)))) (fault! "inode " ino " was removed and has no time of it")
+                          ;; a removed inode's time is a time: a small number there is the next of a list of files still to be removed
+                          (< 0 (u32 x (+ at 20)) inodes) (fault! "inode " ino " stands in a list of files removed and still held")))))))
+          ;; the bitmaps and the counts
+          (let [free-blocks (volatile! 0), free-inodes (volatile! 0)]
+            (dotimes [g ngroups]
+              (let [{:keys [block-bitmap inode-bitmap] :as gr} (nth groups g)
+                    start (disk/group-start shape g), n (disk/group-size shape g)
+                    free (loop [i 0, k 0] (if (< i n) (recur (inc i) (if (aget used (+ start i)) k (inc k))) k))
+                    ifree (loop [i 0, k 0] (if (< i ipg) (recur (inc i) (if (aget inode-used (+ (* (long g) ipg) i)) k (inc k))) k))]
+                (vswap! free-blocks + free) (vswap! free-inodes + ifree)
+                (when-let [[extra missing a z] (differ (block-bytes d block-bitmap) n used start)]
+                  (fault! "group " g "'s block bitmap differs: " extra " marked and free" (when a (str " (the first " (+ start (long a)) ")"))
+                          ", " missing " used and not marked" (when z (str " (the first " (+ start (long z)) ")"))))
+                (when-let [[extra missing a z] (differ (block-bytes d inode-bitmap) ipg inode-used (* (long g) ipg))]
+                  (fault! "group " g "'s inode bitmap differs: " extra " marked and free" (when a (str " (the first " (+ 1 (* (long g) ipg) (long a)) ")"))
+                          ", " missing " used and not marked" (when z (str " (the first " (+ 1 (* (long g) ipg) (long z)) ")"))))
+                (when-not (= free (:free-blocks gr)) (fault! "group " g " counts " (:free-blocks gr) " free blocks and has " free))
+                (when-not (= ifree (:free-inodes gr)) (fault! "group " g " counts " (:free-inodes gr) " free inodes and has " ifree))
+                (when-not (= (aget used-dirs g) (:dirs gr)) (fault! "group " g " counts " (:dirs gr) " directories and has " (aget used-dirs g)))))
+            (when-not (= @free-blocks (:free-blocks super)) (fault! "the disk counts " (:free-blocks super) " free blocks and has " @free-blocks))
+            (when-not (= @free-inodes (:free-inodes super)) (fault! "the disk counts " (:free-inodes super) " free inodes and has " @free-inodes))))
+        (vec faults)))
+    (catch Exception e (if (::fault (ex-data e)) [(.getMessage e)] (throw e)))))
+
+;; ---------------------------------------------------------------- a file put into a disk that is there
+;; What the machine does to the user's disk (kept-renew): a file of the root directory replaced or added. Only the first superblock and descriptors are
+;; written, as Linux does.
+(defn- bump! "Adds BY to the number of SIZE bytes at AT of the file." [^RandomAccessFile f at size by]
+  (let [b (bytes-at f at size), x (disk/le b)]
+    (if (= 2 size) (.putShort x 0 (unchecked-short (+ (u16 x 0) (long by)))) (.putInt x 0 (unchecked-int (+ (u32 x 0) (long by)))))
+    (.seek f (long at)) (.write f b)))
+
+(defn- counted! "BY more blocks (or inodes) of the group G are free." [d g by kind]
+  (let [{:keys [first bs]} (:shape d)]
+    (bump! (:file d) (+ (* (inc (long first)) (long bs)) (* 32 (long g)) (if (= :blocks kind) 12 14)) 2 by)
+    (bump! (:file d) (+ 1024 (if (= :blocks kind) 12 16)) 4 by)))
+
+(defn- mark! "Sets the bit I of the bitmap in the block AT to ON." [d at i on]
+  (let [bs (long (:bs (:shape d))), j (+ (* (long at) bs) (quot (long i) 8)), ^RandomAccessFile f (:file d)
+        _ (.seek f j)
+        v (.read f), m (bit-shift-left 1 (rem (long i) 8))]
+    (.seek f j)
+    (.write f (int (if on (bit-or v m) (bit-and v (bit-not m)))))))
+
+(defn- take! "A free bit of the groups' bitmaps KIND, from the bit LOW of the first, marked: [group bit]." [d kind low]
+  (let [{:keys [shape groups]} d]
+    (or (first (for [g (range (:groups shape))
+                     :let [k (if (= :blocks kind) :block-bitmap :inode-bitmap)
+                           b (block-bytes d (k (nth groups g)))
+                           n (if (= :blocks kind) (disk/group-size shape g) (:ipg shape))
+                           i (first (filter #(not (bit? b %)) (range (if (zero? (long g)) (long low) 0) n)))]
+                     :when i]
+                 (do (mark! d (k (nth groups g)) i true) (counted! d g -1 kind) [g i])))
+        (fault "it is full: no free " (if (= :blocks kind) "block" "inode")))))
+
+(defn- take-block! [d] (let [[g i] (take! d :blocks 0)] (+ (disk/group-start (:shape d) g) (long i))))
+
+(defn- free-block! [d b]
+  (let [{:keys [shape groups]} d, n (- (long b) (long (:first shape))), g (quot n (long (:bpg shape)))]
+    (mark! d (:block-bitmap (nth groups g)) (rem n (long (:bpg shape))) false)
+    (counted! d g 1 :blocks)))
+
+(defn- write-inode! [d ino ^bytes b]
+  (let [^RandomAccessFile f (:file d)]
+    (.seek f (inode-at d ino))
+    (.write f b 0 (int (min (alength b) (long (:inode-size (:super d))))))))
+
+(defn- patch-inode! "Writes numbers into the inode INO: [offset bytes value]..." [d ino & patches]
+  (let [at (inode-at d ino), ^RandomAccessFile f (:file d)]
+    (doseq [[off size v] patches]
+      (let [b (byte-array size), x (disk/le b)]
+        (if (= 2 size) (.putShort x 0 (unchecked-short v)) (.putInt x 0 (unchecked-int v)))
+        (.seek f (+ at (long off))) (.write f b)))))
+
+(defn- unlink! "Frees the file of the inode INO when its last name goes." [d ino]
+  (let [n (inode d ino)]
+    (if (< 1 (long (:links n)))
+      (patch-inode! d ino [26 2 (dec (long (:links n)))])
+      (let [{:keys [data indirect beyond]} (blocks-of d n)]
+        (when (pos? (long (:acl n))) (fault "inode " ino " has extended attributes"))
+        (doseq [b (concat (remove zero? (seq data)) indirect beyond)] (free-block! d b))
+        (write-inode! d ino (byte-array (:inode-size (:super d))))
+        (let [i (dec (long ino)), ipg (long (:ipg (:shape d))), g (quot i ipg)]
+          (mark! d (:inode-bitmap (nth (:groups d) g)) (rem i ipg) false)
+          (counted! d g 1 :inodes))))))
+
+(defn- room "What an entry of the name NAME takes." ^long [^String name] (* 4 (quot (+ 8 (alength (disk/utf8 name)) 3) 4)))
+
+(defn- entry-bytes [d ^bytes block at len ino ^String name]
+  (let [x (disk/le block), nm (disk/utf8 name)]
+    (.putInt x (int at) (unchecked-int ino)) (.putShort x (int (+ at 4)) (unchecked-short len))
+    (.put x (int (+ at 6)) (unchecked-byte (alength nm))) (.put x (int (+ at 7)) (unchecked-byte (if (pos? (bit-and (long (:incompat (:super d))) 2)) 1 0)))
+    (System/arraycopy nm 0 block (+ (long at) 8) (alength nm))))
+
+(defn- write-block! [d b ^bytes bytes]
+  (let [^RandomAccessFile f (:file d)] (.seek f (* (long b) (long (:bs (:shape d))))) (.write f bytes)))
+
+(defn- remove-entry! "The name NAME out of the directory of the inode DIR; the inode it named, or nil." [d dir name]
+  (let [n (inode d dir)]
+    (first (for [b (:data (blocks-of d n))
+                 :let [block (block-bytes d b)
+                       es (entries-in block (str "inode " dir))
+                       k (first (keep-indexed (fn [k e] (when (and (pos? (long (:ino e))) (= name (:name e))) k)) es))]
+                 :when k]
+             (let [e (nth es k), x (disk/le block)]
+               (if (zero? (long k))
+                 (.putInt x (int (:at e)) 0)
+                 (let [before (nth es (dec (long k)))] (.putShort x (int (+ (long (:at before)) 4)) (unchecked-short (+ (long (:len before)) (long (:len e)))))))
+               (write-block! d b block)
+               (:ino e))))))
+
+(defn- add-entry! "The name NAME for the inode INO into the directory of the inode DIR, in the first room there is, else in a block more." [d dir name ino]
+  (let [n (inode d dir), bs (long (:bs (:shape d))), need (room name)
+        {:keys [data indirect]} (blocks-of d n)]
+    (or (first (for [b data
+                     :let [block (block-bytes d b)
+                           e (first (filter (fn [e] (>= (- (long (:len e)) (if (zero? (long (:ino e))) 0 (room (:name e)))) need)) (entries-in block (str "inode " dir))))]
+                     :when e]
+                 (let [used (if (zero? (long (:ino e))) 0 (room (:name e)))]
+                   (when (pos? used) (.putShort (disk/le block) (int (+ (long (:at e)) 4)) (unchecked-short used)))
+                   (entry-bytes d block (+ (long (:at e)) used) (- (long (:len e)) used) ino name)
+                   (write-block! d b block)
+                   true)))
+        (let [k (quot (long (:size n)) bs), p (quot bs 4)
+              _ (when (>= k (+ 12 p)) (fault "the directory of inode " dir " is too full"))
+              new (take-block! d)
+              block (byte-array bs)
+              more (cond (< k 12) (do (patch-inode! d dir [(+ 40 (* 4 k)) 4 new]) 1)
+                         :else (let [^ints r (:roots n)
+                                     old (long (aget r 12))
+                                     ind (if (pos? old) old (take-block! d))
+                                     x (if (pos? old) (block-bytes d ind) (byte-array bs))]
+                                 (.putInt (disk/le x) (int (* 4 (- k 12))) (unchecked-int new))
+                                 (write-block! d ind x)
+                                 (if (pos? old) 1 (do (patch-inode! d dir [88 4 ind]) 2))))]
+          (entry-bytes d block 0 bs ino name)
+          (write-block! d new block)
+          (patch-inode! d dir [4 4 (* bs (inc k))] [28 4 (+ (long (:sectors n)) (* (long more) (quot bs 512)))])
+          true))
+    (patch-inode! d dir [32 4 (bit-and-not (long (:flags n)) 0x1000)])))  ; an index of names, if it had one, holds no more
+
+(defn put!
+  "Makes /NAME of the disk D, opened to be changed, a file of the bytes B and the mode MODE, at time 0, in place of the file of that name."
+  [d path ^bytes b mode]
+  (let [name (subs (str path) 1)
+        _ (when-not (and (= \/ (first (str path))) (not= "" name) (neg? (.indexOf name "/")) (<= (alength (disk/utf8 name)) 255)) (fault "no name of the root directory: " path))
+        old (lookup d path)]
+    (when (and old (not= :file (:type old))) (fault path " is no file"))
+    (when old (unlink! d (remove-entry! d 2 name)))
+    (let [{:keys [shape]} d, bs (long (:bs shape))
+          [g i] (take! d :inodes 10)
+          ino (inc (+ (* (long g) (long (:ipg shape))) (long i)))
+          taken (#'disk/map-blocks shape (:file d) (fn [] (take-block! d)) (quot (+ (alength b) bs -1) bs))]
+      (#'disk/fill! shape (:file d) (:data taken) (alength b) (fn [emit] (emit b 0 (alength b))))
+      (write-inode! d ino (#'disk/inode-bytes {:node {:type :file :mode mode :uid 0 :gid 0 :mtime 0} :links 1 :roots (:roots taken) :size (alength b) :blocks (:blocks taken)}
+                                             shape 0))
+      (add-entry! d 2 name ino)
+      ino)))

@@ -1,0 +1,8 @@
+;; K0's boot record, tree mutant, boot 1 (bin/ref-k0 record): the VMM's run of the build ref/k0/build-mutant.edn.
+{:tree "mutant" :boot 1 :build "ref/k0/build-mutant.edn" :transcript "ref/k0/boot-mutant-1.txt"
+ :bzImage-sha256 "3b7dfb450ac650d55aa646ddb04a361367302e14c0b8f7ec74e18f640318e31c"
+ :vmm {:source "vmm/" :build "fc59f4ad26404626a86161297880faf519ccce78a286487568251ddf8bdf6c0f go1.27.1"}
+ :cmdline "console=ttyS0" :mem-mib 128
+ :stop "panic end marker" :elapsed-ns 350086791 :exits {2 12160}
+ :lines 129 :bytes 6346 :sha256 "a5896aa8c0d76c95322c5396bac6acca9cb583986426967158712d7966f481a3"
+ :host {:cpu "AMD EPYC 7763 64-Core Processor" :kernel "7.3.11-0-virt"}}

@@ -1,0 +1,150 @@
+;; A kernel linked at the prompt (plan/USER.md): K0's bzImage, made in this machine from the objects its build recorded, by the
+;; steps kbuild wrote down, each done by Arbace. (load-file "/src/klink.ae") (refer 'klink) (kernel) (sums)
+;; No shell, make, assembler, linker or objcopy is on the disk; the build's own small programs (modpost, mkpiggy, vdso2c, mkcpustr) are the kernel's C, run by
+;; Arbace's C interpreter. (kernel), (unit ...) and (units ...) each start /arbace anew and wait for it: that process loads the linker or the back end (init/relink.ae), and all
+;; it held is gone when it ends. The prompt holds neither; what it needs of a unit is its text.
+(ns klink (:require [arbace.string :as str]) (:import (java.io File)))
+(def ^:private src (or (System/getenv "KERNEL_SRC") "/src"))
+(def ^:private at "The record, where the new build goes, the kernel's sources, the id its link was given: init's /src/klink.edn." (delay (read-string (slurp (str src "/klink.edn")))))
+(def goal "arch/x86/boot/bzImage")
+
+(defn- write! [path ^bytes b] (with-open [o (java.io.FileOutputStream. ^String path)] (.write o b)))
+(defn- in-the-machine!
+  "Refuses anywhere but in the first program of a kernel that was started for /init.ae: what follows writes at places of the disk's own, which on a host are the host's, the kernel's
+  pinned sources among them."
+  []
+  (when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) (re-find #" -- /init\.ae( |$)" (str/trim (slurp "/proc/cmdline"))))
+    (throw (ex-info "this is not the first program of a kernel that was started for /init.ae: nothing is made or changed here" {}))))
+(def ^:private own-objects "Where the objects made at the prompt stand, each with its record beside it: they go in the place of gcc's." "/objects")
+
+(def ^:private refused "What our tools refused in this machine, copied instead: {FILE WHY}." (atom (sorted-map)))
+(defn not-ours "What our tools refused and the record gave: {FILE WHY}." [] @refused)
+(def made "What the last (kernel) did: {FILE WHO}." (atom {}))
+(def ^:private stale "Files that have changed since the last link." (atom #{}))
+
+;; ---- a process of its own
+(def ^:private at-work "Whether such a process runs: one at a time, for the machine has memory for one." (atom false))
+(defn- counted "The kernel's own count NM of /proc/vmstat." [nm] (or (some-> (re-find (re-pattern (str "(?m)^" nm " (\\d+)")) (slurp "/proc/vmstat")) second parse-long) 0))
+(defn- taken "How many processes the kernel has killed for want of memory." [] (counted "oom_kill"))
+(def ^:private crawl
+  "When memory is short, but not gone, the kernel kills nobody: it drops the pages of the programs that run and reads them from the disk again, for ever (seen in a machine of 1 GiB, half an hour). :pages of 4 KiB a
+  second so read again, :seconds on end, and the process is given up."
+  {:pages 2000 :seconds 20})
+
+(defn- ended
+  "Waits for the process P: its status, or :crawled when it was ended for the machine only read its programs again. Ctrl-C, an interrupt of this thread, ends P and what it started, and is thrown when they are gone, so that
+  nobody writes any more where the prompt goes on."
+  [^Process p]
+  (let [end! (fn [] (let [below (vec (iterator-seq (.iterator (.descendants p))))]
+                      (.destroyForcibly p)
+                      (doseq [^java.lang.ProcessHandle b below] (.destroyForcibly b))
+                      (while (try (.waitFor p) false (catch InterruptedException _ true)))))
+        again #(vector (System/nanoTime) (counted "workingset_refault_file"))]
+    (try (loop [[t n] (again) since nil]                    ; since: when it began to crawl
+           (if (.waitFor p 1 java.util.concurrent.TimeUnit/SECONDS) (.exitValue p)
+               (let [[t2 n2 :as now] (again), since (when (< (* (:pages crawl) (/ (- t2 t) 1e9)) (- n2 n)) (or since t))]
+                 (if (and since (< (* 1e9 (:seconds crawl)) (- t2 since))) (do (end!) :crawled) (recur now since)))))
+         (catch InterruptedException _ (end!) (throw (ex-info "stopped by Ctrl-C" {}))))))
+
+(defn- limit "What the heap of such a process may take: the prompt's own limit less what the prompt itself holds, or nothing said where none is." []
+  (when-let [[_ n] (re-matches #"(\d+)MiB" (or (System/getenv "GOMEMLIMIT") ""))] (str (max 512 (- (parse-long n) 256)) "MiB")))
+
+(defn- started
+  "ASK given to a process of its own (relink/child), and its answer; :killed in it says that the process didn't end by itself, and why."
+  [ask]
+  (when-not (compare-and-set! at-work false true) (throw (ex-info "another (kernel) or (unit ...) is at work" {})))
+  (try
+    (let [in "/tmp/klink.ask", answer (File. "/tmp/klink.answer"), before (taken)
+          p (do (.delete answer)
+                (spit in (binding [*print-length* nil *print-level* nil] (pr-str (assoc ask :answer (str answer)))))
+                (let [pb (.inheritIO (ProcessBuilder. ^java.util.List ["/arbace" "-e" (str "(do (load-file " (pr-str (str src "/relink.ae")) ") (relink/child " (pr-str in) "))")]))]
+                  (when-let [l (limit)] (.put (.environment pb) "GOMEMLIMIT" l))
+                  (.start pb)))
+          told #(if (.isFile answer) (read-string (slurp answer)) {})
+          st (try (ended p) (catch arbace.lang.ExceptionInfo e (throw (ex-info (ex-message e) (merge (ex-data e) (told))))))
+          a (told)]
+      (if (or (:end a) (:error a)) a
+          (assoc a :killed (if (or (= :crawled st) (< before (taken))) "the machine had no memory left for it, so its process was ended" (str "its process ended by itself, status " st)))))
+    (finally (reset! at-work false))))
+
+(defn kernel
+  "The bzImage, made anew: all of it the first time, then what depends on the units that were changed, here or by hand; how many files each made."
+  []
+  (in-the-machine!)
+  (let [unfinished (fn [a] (swap! stale into (:begun a)))  ; what a link that was broken off had begun isn't whole
+        a (try (started {:what :kernel :stale (vec @stale) :refused @refused}) (catch arbace.lang.ExceptionInfo e (unfinished (ex-data e)) (throw (ex-info (ex-message e) {}))))]
+    (when-let [why (or (:error a) (:killed a))] (unfinished a) (throw (ex-info why {})))
+    (reset! stale #{}) (reset! made (:made a)) (reset! refused (into (sorted-map) (:refused a)))
+    (doseq [[why fs] (group-by val (:now-refused a))] (println (str ";; refused by ours, copied from the record: " (str/join " " (sort (map key fs))) ": " why))) (flush)
+    (into (sorted-map) (:did a))))
+
+(defn- place "Where OLD stands in the text T, between FROM and TO: [START END]. Once, or it is refused." ([^String t old] (place t old 0 (count t)))
+  ([^String t old from to]
+   (let [m (re-matcher (if (string? old) (re-pattern (java.util.regex.Pattern/quote old)) old) (subs t from to)), at (loop [r []] (if (.find m) (recur (conj r [(+ from (.start m)) (+ from (.end m))])) r))]
+     (if (= 1 (count at)) (first at) (throw (ex-info (str "it stands there " (if (empty? at) "not at all" "more than once") ": " old) {}))))))
+(defn- body "Where the function F is defined in the text T: from its brace to the one that ends it, which stands at a line's beginning." [^String t f]
+  (let [[_ a] (place t (re-pattern (str "(?m)^\\w[^;{}()]*\\b" f "\\([^;{]*\\)\\s*\\{")))] [a (.indexOf t "\n}" (int a))]))
+(defn number "For unit: the number N in the function F, by whatever stands around it." [f n]
+  (fn [t] (let [[a b] (body t f)] (place t (re-pattern (str "(?<![\\w.])" n "(?![\\w.])")) a b))))
+(defn argument "For unit: the argument I, from 0, of the call of the function G in the function F." [f g i]
+  (fn [^String t]
+    (let [[a b] (body t f) [_ s] (place t (re-pattern (str "\\b" g "\\(")) a b)]
+      (loop [p (long s) from (long s) k 0 depth 0]
+        (let [c (.charAt t p)
+              end? (and (zero? depth) (or (= c \,) (= c \)))), n (inc p)]
+          (cond (>= p (long b)) (throw (ex-info (str "no end of the call of " g) {}))
+                (and end? (= k i)) (let [x (subs t from p), l (- (count x) (count (str/triml x)))] [(+ from l) (+ from l (count (str/trim x)))])
+                (and end? (= c \))) (throw (ex-info (str g " is called with " (inc k) " arguments") {}))
+                end? (recur n n (inc k) 0)
+                (= c \") (recur (long (loop [q n] (case (.charAt t q) \\ (recur (+ q 2)) \" (inc q) (recur (inc q))))) from k depth)
+                :else (recur n from k (long (case c (\( \[ \{) (inc depth) (\) \] \}) (dec depth) depth)))))))))
+
+(defn- compiled
+  "The units US compiled as they stand, in one process while it lives; the one it died of is refused, and a new one goes on with the rest. {UNIT WHY} of the refused ones."
+  [us]
+  (loop [us (vec (distinct us)) bad (sorted-map)]
+    (if (empty? us) bad
+        (let [note (fn [a] (swap! stale into (map #(str % ".o") (:ours a))))
+              a (try (started {:what :units :units us}) (catch arbace.lang.ExceptionInfo e (note (ex-data e)) (throw (ex-info (ex-message e) {})))), bad (into bad (:refused a))]
+          (note a)
+          (when (:error a) (throw (ex-info (:error a) {})))
+          (let [[u & more] (remove (into (set (:ours a)) (keys (:refused a))) us)]
+            (if (:killed a) (recur (vec more) (cond-> bad u (assoc u (:killed a)))) bad))))))
+
+(defn unit
+  "The C unit U (\"init/calibrate\"), its text with each OLD of CHANGES replaced by its NEW, compiled here by Arbace: its object takes the place of the one in the
+  kernel, from the next (kernel) on. Without changes: the same text by our compiler instead of gcc. An OLD is a text, or the place that
+  (number F N) or (argument F G I) names; it must stand there once."
+  [u & changes]
+  (in-the-machine!)
+  (let [path (File. (str (:linux @at) "/" u ".c")), was (slurp path :encoding "ISO-8859-1"), then (.lastModified path)
+        text (reduce (fn [^String t [old new]] (let [[a b] (if (fn? old) (old t) (place t old))] (str (subs t 0 a) new (subs t b)))) was (partition 2 changes))
+        ;; the changed text stands in the unit's own place while it is read, for its name is in what it says of itself; then the old one again with its own date, by which (kernel) tells a change
+        bad (try (when (seq changes) (spit path text :encoding "ISO-8859-1")) (compiled [u])
+                 (finally (when (seq changes) (spit path was :encoding "ISO-8859-1") (.setLastModified path then))))]
+    (when-let [why (bad u)] (throw (ex-info (str u ": " why) {})))
+    :ok))
+
+(defn undo "The recorded object of the unit U again." [u]
+  (in-the-machine!)
+  (let [o (str u ".o")] (doseq [e ["" ".by"]] (.delete (File. (str own-objects "/" o e)))) (swap! stale conj o) :ok))
+
+(defn copied "What was copied, by the kind of its file: {KIND NUMBER}." []
+  (into (sorted-map) (frequencies (for [[t who] @made :when (= who "copied")] (or (re-find #"\.[a-zA-Z]+$" t) t)))))
+
+(defn sum "A file's SHA-256." [path]
+  (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath (File. ^String path)))))))
+(defn sums "The kernel's files on the way to the bzImage, and it: {FILE SHA-256}." []
+  (into (sorted-map) (for [f ["vmlinux.unstripped" "vmlinux" "arch/x86/boot/setup.bin" "arch/x86/boot/vmlinux.bin" goal]] [f (sum (str (:to @at) "/" f))])))
+(defn keep-as "Writes the bzImage as it is now, and the vmlinux it was made of, to /kept on this machine's disk, for the machine that will start it, and says so. This kernel can't start another." [nm]
+  (in-the-machine!)
+  (.mkdirs (File. "/kept"))
+  (doseq [[f end] [[goal ""] ["vmlinux" ".vmlinux"]]] (write! (str "/kept/" nm end) (java.nio.file.Files/readAllBytes (.toPath (File. (str (:to @at) "/" f))))))
+  (println (str "written: /kept/" nm ", " (.length (File. (str "/kept/" nm))) " bytes, a kernel of its own; started by whoever has this disk")) (flush)
+  (sum (str "/kept/" nm)))
+
+(defn units "The C units US as they stand, one after another, compiled here by Arbace in the place of gcc: {:ours N :refused {UNIT WHY}}. A refused one stays gcc's." [& us]
+  (in-the-machine!)
+  (let [bad (compiled us)] {:ours (- (count (distinct us)) (count bad)) :refused bad}))
+
+(defn changed "Says that the file F of the build, which no source of the kernel's is, was changed by hand: the next (kernel) makes what depends on it, or names what it can't." [f] (swap! stale conj f) :ok)

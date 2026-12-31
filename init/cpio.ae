@@ -1,0 +1,60 @@
+;; The initramfs, in Arbace: an uncompressed newc archive (the kernel's Documentation/driver-api/early-userspace/buffer-format.rst), made from a tree of
+;; disk.ae's nodes. `tree` gives init/mktree.py's bytes for the same files (every entry root's, at time 0, in the order of a walk: a directory's names by
+;; their bytes, then the directories among them), `alone` init/mkcpio.py's (/init alone, padded to a sector).
+(ns cpio
+  (:import (java.io BufferedOutputStream File FileOutputStream OutputStream)))
+(when-not (find-ns 'disk) (load-file (str (or (.getParent (File. ^String *file*)) ".") "/disk.ae")))
+(in-ns 'cpio)
+(require '[disk])
+
+(defn- pad! "Zeros to the next multiple of TO after N bytes; how many." [^OutputStream out ^long n ^long to]
+  (let [k (mod (- n) to)] (.write out (byte-array k)) k))
+
+(defn- entry!
+  "One entry: its header of thirteen numbers, its name, its SIZE bytes as CONTENT hands them out; how many bytes it took."
+  [^OutputStream out ino name mode size content]
+  (let [nm (disk/utf8 name), k (inc (alength nm))
+        head (.getBytes (apply str "070701" (map #(format "%08X" (long %)) [ino mode 0 0 1 0 size 0 0 0 0 k 0])) "US-ASCII")]
+    (.write out head) (.write out nm) (.write out 0)
+    (let [h (+ 110 k), h (+ h (long (pad! out h 4))), done (volatile! 0)]
+      (when content (content (fn [b off len] (.write out ^bytes b (int off) (int len)) (vswap! done + len))))
+      (when-not (= (long size) (long @done)) (throw (ex-info (str "cpio: " name " is " size " bytes and handed out " @done) {})))
+      (+ h (long size) (long (pad! out size 4))))))
+
+(defn- kind-mode "The mode mktree.py gives: a directory's 0755, a link's 0777, of a file's bits those of 0755." [{:keys [type mode]} path]
+  (case type
+    :dir 040755
+    :link 0120777
+    :file (bit-or 0100000 (bit-and (long mode) 0755))
+    (throw (ex-info (str "cpio: " path " is no file, directory or link") {}))))
+
+(defn- walk
+  "[NAME NODE] of everything under the directory node D, in mktree.py's order: all of a directory's names, then each directory's own."
+  [d prefix]
+  (let [names (disk/by-bytes (keys (:entries d)))]
+    (concat (for [n names] [(str prefix n) (get (:entries d) n)])
+            (mapcat (fn [n] (let [c (get (:entries d) n)] (when (= :dir (:type c)) (walk c (str prefix n "/"))))) names))))
+
+(defn- open-out ^OutputStream [path] (BufferedOutputStream. (FileOutputStream. (str path)) 65536))
+
+(defn tree
+  "Writes to OUT the archive of everything under the directory node T (disk.ae's: disk/from-host for a host's directory); how many entries."
+  [t out]
+  (with-open [o (open-out out)]
+    (let [n (reduce (fn [ino [name node]]
+                      (let [target (when (= :link (:type node)) (disk/utf8 (:target node)))]
+                        (entry! o ino name (kind-mode node name) (cond target (alength target) (= :file (:type node)) (:size node) :else 0)
+                                (cond target (fn [emit] (emit target 0 (alength ^bytes target))) (= :file (:type node)) (:content node))))
+                      (inc (long ino)))
+                    1 (walk t ""))]
+      (entry! o n "TRAILER!!!" 0 0 nil)
+      (dec (long n)))))
+
+(defn alone
+  "Writes to OUT the archive that holds the host's file INIT as /init, 0755, alone."
+  [init out]
+  (with-open [o (open-out out)]
+    (let [size (.length (File. (str init)))
+          a (long (entry! o 1 "init" 0100755 size (fn [emit] (disk/copy-stream init size emit))))
+          b (long (entry! o 0 "TRAILER!!!" 0 0 nil))]
+      (pad! o (+ a b) 512))))

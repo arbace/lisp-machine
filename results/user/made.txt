@@ -1,0 +1,14 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (load-file "/src/kernel.ae")
+#'kernel/made
+user=> (refer 'kernel)
+nil
+user=> (made "lib/bcd")
+;; the native back end is loaded from its sources: some minutes, once
+{:unit "lib/bcd", :object "/tmp/lib__bcd.o", :bytes 1408, :sha256 "bab8f55c682e4f9ebe1bde73b4f789475b66ceaaa57991320ab1a396dc30706e", :functions [["_bcd2bin" 39 18] ["_bin2bcd" 63 21]], :there 2, :ours-alone [], :running-alone []}
+user=> (made "lib/clz_ctz")
+{:unit "lib/clz_ctz", :object "/tmp/lib__clz_ctz.o", :bytes 2120, :sha256 "8abda9adefd22edd852b6307dcfafbc2c83c77a84053f1857d04f73e1d6b7b3e", :functions [["__clzdi2" 25 17] ["__clzsi2" 33 16] ["__ctzdi2" 17 6] ["__ctzsi2" 23 9]], :there 4, :ours-alone ["__ffs64" "fls" "fls64" "variable__ffs"], :running-alone []}
+user=> (made "lib/bcd" "raw-params")
+{:unit ["lib/bcd" :mutant "raw-params"], :object "/tmp/lib__bcd.o", :bytes 1408, :sha256 "9026cac0ca6f0c94b0a4563d0ffb1e0b6f1133c9a2551955a0bd5d1ca67756a8", :functions [["_bcd2bin" 40 18] ["_bin2bcd" 61 21]], :there 2, :ours-alone [], :running-alone []}
+user=> (halt)
+init: the end

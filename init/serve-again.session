@@ -1,0 +1,5 @@
+# the same disk started once more: its table is on it, and the service runs before anything is typed (bin/boot-user serve)
+(loop [n 600] (or (seq (ports)) (when (pos? n) (Thread/sleep 100) (recur (dec n)))))
+(mapv (juxt :name :state :times) (services))
+(= (fetch "/init.ae") (slurp "/init.ae"))
+(halt)

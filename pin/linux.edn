@@ -1,0 +1,18 @@
+;; The pin of the subject: Linux 7.3.11 (kernel.org's stable release of 2026-12-23), the version of Alpine edge's kernel then,
+;; linux-virt 7.3.11-r0 (pin/alpine.edn). bin/fetch fetches it into the store's src/, refuses any byte that differs, and extracts it. Its SHA-256 is equal to the
+;; tarball's line in kernel.org's sha256sums.asc as fetched on 2026-12-25.
+{:name "linux"
+ :version "7.3.11"
+ :released "2026-12-23"
+ :license "GPL-2.0 WITH Linux-syscall-note"
+ :url "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz"
+ :file "linux-7.3.11.tar.xz"
+ :size 162726684
+ :sha256 "8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e"
+ :sums-url "https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc"
+ :top "linux-7.3.11"
+ ;; the extracted tree, for a quick check that it is whole: regular files
+ :tree {:files 96007}
+ :signature {:checked false
+             :url "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.sign"
+             :needs "a pinned keyring (gregkh's and torvalds's keys by fingerprint) and gpgv: not done"}}

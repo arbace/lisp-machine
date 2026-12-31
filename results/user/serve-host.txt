@@ -1,0 +1,91 @@
+> (s/services) 
+ []
+> (s/serve "sleeper" "sleep" "300") 
+ :runs
+> (look :times :again) 
+ [["sleeper" :runs 1 true]]
+> (s/start "sleeper") 
+ :runs
+---- killed by another, it runs again
+> (until (fn* [] (= 2 (:times (first (s/services)))))) 
+ true
+> (look :times :status) 
+ [["sleeper" :runs 2 137]]
+> (= was (:pid (first (s/services)))) 
+ false
+---- stopped, it stays stopped; and starts again
+> (w/stop "sleeper") 
+ :gone
+> (look :times :pid) 
+ [["sleeper" :stopped 2 nil]]
+> (w/stop "sleeper") 
+ :stopped
+> (s/start "sleeper") 
+ :runs
+> (look :times) 
+ [["sleeper" :runs 3]]
+---- one that always fails is given up; its lines are there
+> (s/serve "failing" "sh" "-c" "echo one; echo two >&2; exit 3") 
+ :runs
+> (until (fn* [] (= :gave-up (state "failing")))) 
+ true
+> (look :times :status) 
+ [["sleeper" :runs 3 143] ["failing" :gave-up 5 3]]
+two
+one
+two
+> (s/log "failing" 3) 
+ nil
+> (s/start "failing") 
+ :runs
+> (until (fn* [] (= :gave-up (state "failing")))) 
+ true
+---- one that heeds no request to end is ended; one that isn't there
+> (s/serve "stubborn" "sh" "-c" "trap '' TERM; echo up; while :; do sleep 1; done") 
+ :runs
+> (w/stop "stubborn") 
+ :killed
+> (s/serve "nothing" "/no/such/program") 
+ !! Cannot run program "/no/such/program": Exec failed, error: 2 (No such file or directory) 
+> (s/start "none") 
+ !! no service none; (services) lists them
+> (w/stop "none") 
+ !! no service none; (services) lists them
+> (s/log "none") 
+ !! no service none; (services) lists them
+---- the table on the disk
+> (s/serve "failing") 
+ :gone
+> (s/serve "nothing") 
+ :gone
+> (s/serve "stubborn") 
+ :gone
+;; what runs beside the prompt, from the top (plan/SERVE.md)
+[{:name "sleeper", :run ["sleep" "300"], :again true}]
+
+> (w/stop "sleeper") 
+ :gone
+init: bad: not started: WHY
+
+> (until (fn* [] (= :ended (state "once")))) 
+ true
+> (look :times :status) 
+ [["once" :ended 1 4] ["bad" :stopped 0 nil] ["last" :runs 1 nil]]
+[{:name "a" :run "sleep"}] ->  init: no service is started: TRIAL/services.ae - a: :run isn't the words of a program
+
+[{:name "a" :run ["b"]} {:name "a" :run ["c"]}] ->  init: no service is started: TRIAL/services.ae - one name twice
+
+(1 2 ->  init: no service is started: TRIAL/services.ae can't be read: Unmatched delimiter: ]
+
+[{:name "a" :run ["b"] :agin true}] ->  init: no service is started: TRIAL/services.ae - a: unknown: :agin
+
+ ->  
+{} ->  init: no service is started: TRIAL/services.ae isn't one vector of rows
+
+---- the machine ends: nothing is started again
+> (look :times) 
+ [["last" :waits 1]]
+> (s/start "last") 
+ !! the machine ends
+---- the network's lists, which the host's kernel answers
+true true true

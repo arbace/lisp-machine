@@ -1,0 +1,21 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (load-file "/src/kernel.ae")
+#'kernel/made
+user=> (refer 'kernel)
+nil
+user=> (count (units))
+771
+user=> (units "lib/h")
+["lib/hexdump"]
+user=> (unit "lib/hexdump")
+{:source "lib/hexdump.c", :compiled-by "gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1", :functions ["bin2hex" "hex2bin" "hex_dump_to_buffer" "hex_to_bin" "print_hex_dump" "print_hex_dump.cold"]}
+user=> (where "hex_to_bin")
+[["lib/hexdump" "ffffffff8123d800" 55]]
+user=> (where "modalias_show")
+[["drivers/base/platform" "ffffffff812b6650" 25] ["drivers/input/serio/serio" "ffffffff812c09a0" 42] ["drivers/hid/hid-core" "ffffffff812da060" 49] ["drivers/virtio/virtio" "ffffffff81272700" 33]]
+user=> (running)
+{:units 746, :functions 16488, :there 16488, :not-there []}
+user=> (running (assoc-in @index [:units "lib/hexdump" :functions 3 1] "ffffffff8123d801"))
+{:units 746, :functions 16488, :there 16487, :not-there [["hex_to_bin" "ffffffff8123d801"]]}
+user=> (halt)
+init: the end

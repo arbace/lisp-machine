@@ -1,0 +1,34 @@
+ok: the first start says where the disk lies and how to start fresh; after (halt) it is kept
+ok: the next start has the file that was written
+ok: a second machine on the same disk is refused by name, and none starts
+ok: KEPT=0 beside it: a fresh disk, which says so; the kept one untouched
+ok: the plug pulled: the disk is what it was, byte for byte, and that is said
+ok: kdvmm killed while the machine runs: the same
+ok: kdvmm and the script killed in the middle of the save, the file cut short: the next start has the last whole disk
+ok: the script alone killed: its machine still holds the disk, and what it left after (halt) is taken at the next start
+ok: the terminal closed: while the machine runs, the disk is what it was; after (halt), at five moments of the end, it is kept
+ok: (keep): when the prompt says so the host has the file, for all is killed at that moment; the next start has it
+ok: what was written after it, and not kept, is lost with the plug
+ok: a save in the editor is kept, and says so; then the plug, in the open editor: only what was typed since is lost, and nothing is asked
+ok: the terminal closed after a (keep): the disk is as that left it
+ok: killed in the middle of a (keep), twelve times, some with the file cut short: the disk is always the last one kept or the new one, whole
+ok: a (keep) that fails, on the host or for a removed file still open, says why, the disk is as before; the next one keeps
+ok: (keep) on a fresh disk says that nothing stays
+ok: a disk of an older form: refused by name, no machine starts, the file left as it is
+ok: a disk that is none of these: refused by name, no machine starts, the file left as it is
+ok: a disk cut short: refused by name, no machine starts, the file left as it is
+ok: a file that is no disk: refused by name, no machine starts, the file left as it is
+ok: a disk of a machine that did not halt: refused by name, no machine starts, the file left as it is
+ok: a disk with a fault: refused by name, no machine starts, the file left as it is
+ok: a disk of an older image: the demo's files made new, and said; the user's stay; it works
+ok: a disk of another kernel's machine (B4's, then B4c's, then B4's): it works
+ok: a file of the demo's that the user changed stays, and is named
+ok: kept-renew: the demo's in its place, the user's beside it
+ok: the recorded session passes beside a kept disk whose words don't load, and doesn't touch it
+ok: the control: that disk itself does not start; the way out is said
+ok: after kept-renew it starts, with all that was written
+ok: kept-reset forgets it
+ok: the control: without the question whether the machine halted, a pulled plug changes the disk
+ok: the control: a (keep) that is reported before the host has the bytes: at that moment the file is not there
+ok: the control: without the lock a second machine starts on the same disk
+ok: the control: without a look at its date, the user's change of a file of the demo's is lost

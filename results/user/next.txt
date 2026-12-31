@@ -1,0 +1,76 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (init/kernel)
+"Linux version 7.3.11-0-virt (kd@kd) (gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1) #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-23 12:06:21"
+user=> (load-file "/src/klink.ae")
+#'klink/changed
+user=> (refer 'klink)
+WARNING: kernel already refers to: #'init/kernel in namespace: user, being replaced by: #'klink/kernel
+nil
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at __switch_to_asm+0x11, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the frame pointer is changed at .text+0x70 and was never saved: the rows from there on give it as the caller's
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .text+0x79, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x8a, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x81b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x83b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x85b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x87b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x89b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x8bb, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x8db, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x8fb, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x919, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x949, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x979, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x9a9, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0x9d9, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xa0b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xa4a, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xa69, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xab4, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xb09, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xb49, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xb7b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xb9b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xbbb, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xbdb, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xbfb, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xc1b, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xccd, taken for a stack of the same depth
+repr-asm objtool: /out/arch/x86/entry/entry_64.o: the stack pointer gets a value that is not followed at .entry.text+0xe95, taken for a stack of the same depth
+vmlinux.unstripped: link .tmp_vmlinux1
+vmlinux.unstripped: names of .tmp_vmlinux1
+vmlinux.unstripped: link .tmp_vmlinux2
+vmlinux.unstripped: names of .tmp_vmlinux2
+vmlinux.unstripped: link vmlinux.unstripped
+vmlinux.unstripped: sort
+{"copied" 810, "given" 17, "ours" 548, "ours, run by ci" 6, "the kernel's program, run by ours" 4, "with another" 1}
+user=> (copied)
+{".o" 807, ".s" 3}
+user=> (not-ours)
+{}
+user=> (get (sums) "vmlinux")
+"6036f5d2af84bbeeced8b785a938456f6e360e1a13a67c5ac3628457fdb07d91"
+user=> (unit "fs/proc/version" (argument "version_proc_show" "seq_printf" 2) "\"Arbace\"")
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+;; the native back end is loaded from its sources: some minutes, once
+:ok
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+vmlinux.unstripped: link .tmp_vmlinux1
+vmlinux.unstripped: names of .tmp_vmlinux1
+vmlinux.unstripped: link .tmp_vmlinux2
+vmlinux.unstripped: names of .tmp_vmlinux2
+vmlinux.unstripped: link vmlinux.unstripped
+vmlinux.unstripped: sort
+{"copied" 2, "given" 0, "ours" 20, "the kernel's program, run by ours" 2, "with another" 1}
+user=> (load-file "/src/kexec.ae")
+#'kexec/kexec
+user=> (kexec/kexec (str "/out/" goal))
+init: /out/arch/x86/boot/bzImage takes over
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (kernel)
+"Arbace version 7.3.11 (kd@kd) (gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1) #1 PREEMPT 2026-12-23"
+user=> (halt)
+init: the end

@@ -1,0 +1,55 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (kernel)
+"Linux version 7.3.11-0-virt (kd@kd) (gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1) #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-23 12:06:21"
+user=> (load-file "/src/kernel.ae")
+#'kernel/made
+user=> (:there (kernel/running))
+0
+user=> (load-file "/src/kexec.ae")
+#'kexec/kexec
+user=> (refer 'kexec)
+nil
+user=> (spit "/note" "written under the first kernel\n")
+nil
+user=> (run "/arbace" "-e" "(println (try (load-file \"/src/kexload.ae\") (catch Throwable e (ex-message (or (ex-cause e) e)))))")
+this file is the guest's alone: here is no kernel that was started for /init.ae, or this isn't its first program
+0
+user=> (spit "/tmp/line" "console=tty0 root=/dev/sda2 ro quiet\n")
+nil
+user=> (go.syscall/Mount "/tmp/line" "/proc/cmdline" "" 4096 "")
+nil
+user=> (kexec "/boot/b4" "console=ttyS0")
+Execution error (ExceptionInfo) at user/eval (kexload.ae:6).
+this file is the guest's alone: here is no kernel that was started for /init.ae, or this isn't its first program
+user=> (go.syscall/Unmount "/proc/cmdline" 0)
+nil
+user=> (find-ns 'go.kex)
+nil
+user=> (kexec "/note")
+Execution error (ExceptionInfo) at kexec/image (kexec.ae:18).
+it is no bzImage
+user=> (kexec "/boot/none")
+Execution error (ExceptionInfo) at kexec/kexec (kexec.ae:54).
+no /boot/none
+user=> (kexec "/boot/b4")
+init: /boot/b4 takes over
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (kernel)
+"Linux version 7.3.11 (kd@kd) (gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1) #1 PREEMPT 2026-12-23"
+user=> (slurp "/note")
+"written under the first kernel\n"
+user=> (load-file "/src/kernel.ae")
+#'kernel/made
+user=> (refer 'kernel)
+nil
+user=> (running)
+{:units 746, :functions 16488, :there 16488, :not-there []}
+user=> (load-file "/src/kexec.ae")
+#'kexec/kexec
+user=> (kexec/kexec "/boot/b4")
+Execution error (ExceptionInfo) at kexec/kexec (kexec.ae:62).
+the running kernel refuses: it has no kexec
+user=> (slurp "/note")
+"written under the first kernel\n"
+user=> (halt)
+init: the end

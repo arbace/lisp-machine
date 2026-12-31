@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""test/own-kernel-test [NAME]: the kernel that bin/own-kernel made with nothing foreign on the way (NAME, b4-own): its committed record holds, and with one thing in it changed it doesn't.
+First on a record made up here, so that what must be told is told; then, when results/k3/NAME.own.edn is there, on that. Reads committed files alone."""
+import hashlib, os, re, subprocess, sys
+
+repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, repo + '/bin/lib')
+import own_kernel as K
+name = sys.argv[1] if len(sys.argv) > 1 else 'b4-own'
+bad = count = 0
+
+
+def row(what, ok):
+    global bad, count
+    count += 1; bad += not ok
+    print('%s: %s' % ('ok' if ok else 'WRONG', what))
+
+
+read = lambda p: open(repo + '/' + p, encoding='utf-8').read()
+units = []          # the C units of B4's reference, by their objects
+for l in read('ref/units-b4.tsv').splitlines():
+    if l.startswith('C'):         # (one of two position-independent ones is compiled under its plain name, then its names are prefixed)
+        k, s = l.split('\t')[:2]; units.append(re.sub(r'\.c$', '.o', s.replace('@out/', '')))
+
+
+def changed(text, name, units, what):
+    """One thing changed at a time in the record TEXT gives; each must be told by the words behind it."""
+    d = 'results/k3/' + name; tsv, edn = text(d + '.own.tsv'), text(d + '.own.edn'); unit = units[len(units) // 2]
+    line = lambda f: next(l for l in tsv.splitlines() if l.split('\t')[0] == f)
+    trap = next(f for f, o in K.asked(text('pin/b4-own.tsv')).items() if '--absent' in o)
+    turn = lambda p, a, b: lambda x: text(x).replace(a, b, 1) if x == p else text(x)
+    of = lambda f, a, b: turn(d + '.own.tsv', line(f), line(f).replace(a, b, 1))
+    image = K.field(edn, 'bzImage-sha256'); other = hashlib.sha256(b'another').hexdigest()
+    for w, t, words in [
+            ("a unit gcc made", of(unit, 'our compiler', 'gcc'), 'is made by'),
+            ('a unit copied from a build by gcc', of(unit, 'our compiler', "the record's, copied"), 'is made by'),
+            ('a file the shell made', of('include/generated/autoconf.h', 'ours', 'shell'), 'is made by'),
+            ('a unit left out', turn(d + '.own.tsv', line(unit) + '\n', ''), "is not Arbace's compiler's"),
+            ('a unit of the setup part left out', turn(d + '.own.tsv', line('arch/x86/boot/main.o') + '\n', ''), '19 units of the setup part'),
+            ('gcc started', turn(d + '.own.edn', '["cirun" ', '["gcc" '), "a program of another's was started"),
+            ('a trap more than was decided', of(trap, '--absent ', '--absent more,'), 'was asked'),
+            ('the traps of another list', turn('pin/b4-own.tsv', '--absent ', '--absent more,'), 'is not what was asked'),
+            ('--known-calls left out for a unit', of(unit, ' --known-calls', ''), 'was asked'),
+            ('a planted fault', of(unit, '--known-calls', '--known-calls --mutant branch:f:1'), 'planted fault'),
+            ('another configuration', turn(d + '.own.edn', K.field(edn, 'configuration-sha256'), other), "not B4's"),
+            ('another image booted', turn(d + '.edn', image, other), 'booted another image'),
+            ('another image booted at its setup part', turn(d + '-setup.edn', image, other), 'booted another image'),
+            ("the setup part's boot entered behind it", turn(d + '-setup.edn', ':entry "the setup part', ':entry "behind the setup part'), 'entered elsewhere')]:
+        r = K.held(t, name, units)
+        row('%s, with %s: %s' % (what, w, r[0] if r else 'NOT TOLD'), any(words in x for x in r))
+
+
+# a record of our own making: five files a unit's word away from B4's
+pin = '# made up\n*\t--regs body\na/two.o\t--absent gone --alone\n'.replace('--regs body', '--regs body --known-calls'); h = lambda s: hashlib.sha256(s.encode()).hexdigest()
+U = ['a/one.o', 'a/two.o', 'a/three.o']; S = ['arch/x86/boot/%s.o' % x for x in ['main'] + ['u%d' % i for i in range(19)]]
+cc = lambda f, more='': '%s\tour compiler%s\t%s\t--regs body --known-calls%s' % (f, ' + ours' if f in U else '', h(f), more)
+files = {'pin/b4-own.tsv': pin, 'ref/build-b4.edn': ':dotconfig-sha256 "%s"' % h('config'),
+         'results/k3/x.own.tsv': '\n'.join(['file\twho\tsha256\tasked'] + [cc(f, ' --absent gone' if f == 'a/two.o' else '') for f in U + S] + ['%s\t%s\t%s\t' % (f, w, h(f)) for f, w in
+                                  [('include/generated/autoconf.h', 'ours'), ('t/tool', 'ours, run by ci'), ('vmlinux', 'ours'), ('arch/x86/boot/bzImage', 'ours'), ('.vmlinux.export.c', '-')]]) + '\n',
+         'results/k3/x.own.edn': '{:arbace "1" :configuration-sha256 "%s"\n :asked-sha256 "%s"\n :started [\n  ["cirun" "%s" 5]\n  ["xz" "%s" 1]]\n :bytes {}\n :vmlinux-sha256 "%s"\n :bzImage-sha256 "%s"}\n'
+                                  % (h('config'), h(pin), h('c'), h('x'), h('vmlinux'), h('arch/x86/boot/bzImage')),
+         'results/k3/build-x.edn': '{:bzImage {:sha256 "%s"}}' % h('arch/x86/boot/bzImage'), 'results/k3/x.edn': '{:bzImage-sha256 "%s"}' % h('arch/x86/boot/bzImage'),
+         'results/k3/x-setup.edn': '{:bzImage-sha256 "%s" :entry "the setup part, in real mode"}' % h('arch/x86/boot/bzImage')}
+r = K.held(files.__getitem__, 'x', U)
+row('a record made up here: ' + (r[0] if r else 'nothing foreign'), not r)
+changed(files.__getitem__, 'x', U, 'made up')
+row("vmlinux of B4's reference has 773 units in C: %d" % len(units), len(units) == 773)
+
+d = 'results/k3/' + name
+if not os.path.exists(repo + '/%s.own.edn' % d): print('own-kernel-test: no record of %s yet' % name)
+else:
+    r = K.held(read, name, units)
+    for x in r[:12]: print('  ' + x[:300])
+    row('%s: every file by Arbace, every program started its own' % name, not r)
+    if not r: changed(read, name, units, name)
+    judge = lambda n: subprocess.run([repo + '/bin/judge-boot', repo + '/ref/boot-b4.txt', '%s/results/k3/%s.txt' % (repo, n)], capture_output=True, text=True)
+    for n, want, what in [(name, 0, 'entered behind its setup part'), (name + '-setup', 0, 'entered at its setup part, in real mode'), (name + '-fault', 1, 'with one branch of lib/sort.c turned')]:
+        p = judge(n); row("%s boots as gcc's does: %s" % (what, 'yes' if p.returncode == 0 else 'no' if p.returncode == 1 else p.stderr[-200:]), p.returncode == want)
+    row('its fault was planted by the same way: ' + (K.field(read(d + '-fault.own.edn'), 'lib/sort.o') or re.search(r':planted (.*)', read(d + '-fault.own.edn'))[1]), '"lib/sort.o" "branch:__sort_r:1"' in read(d + '-fault.own.edn') and K.field(read(d + '-fault.own.edn'), 'arbace') == K.field(read(d + '.own.edn'), 'arbace'))
+    if name == 'b4-own':
+        w = K.took(read(d + '.own.edn'))
+        for p in K.SAYS: row('%s says what the build took, as the record has it: %s' % (p, w), bool(w) and [m[0] for m in re.finditer(K.SAID, read(p))] == ['For b4-own that took %s.' % w])
+    right = lambda f: 'vdso: ended by signal 0, status 0' in read(f) and 'WRONG' not in read(f) and len(re.findall(r'(?m)^vdso: .*: right', read(f)))
+    for how, clock in ('', "the kernel's own clock"), ('-tsc', "the processor's clock"):
+        row("the vDSO called in that kernel, with %s: %s of 19 right, gcc's kernel %s, the trial without a table of ways out %s" % (clock, *(right('results/k3/%s-vdso%s.txt' % (n, how)) or 0 for n in (name, 'b4-gcc', 'b4-native-1'))),
+            [right('results/k3/%s-vdso%s.txt' % (n, how)) for n in (name, 'b4-gcc', 'b4-native-1')] == [19, 19, False])
+    w = [l.split('\t') for l in read(d + '-window.tsv').splitlines() if l[0] != '#']; causes = {}
+    for x in w: causes.setdefault(x[4], [0, 0])[0] += 1; causes[x[4]][1] += x[3].startswith('a call')
+    want = ['| %d | ' % c[1] for c in causes.values()] + ['| %d |' % c[0] for c in causes.values()]; kn = read('plan/OWN.md')
+    row("the window to a program's memory: a cause for each of objtool's warnings, and plan/OWN.md has the numbers: %s" % sorted(causes.values(), reverse=True),
+        ':warnings %d\n' % len(w) in read(d + '-window.edn') and len(causes) == 3 and all(x in kn for x in want))
+    c = subprocess.run(['bin/window-check', '--held', name], capture_output=True, text=True); row((c.stdout.strip().splitlines() or [c.stderr[-200:]])[-1], c.returncode in (0, 2))
+    c = subprocess.run(['bin/window-check', '--controls'], capture_output=True, text=True); row('its walk on small texts: ' + (c.stdout.splitlines() or [''])[-1], c.returncode == 0)
+    t = read(d + '-gcc.said'); row(t.strip(), 'refused before a file was made' in t)
+print('own-kernel-test: %d of %d as they must be' % (count - bad, count))
+sys.exit(1 if bad else 0)

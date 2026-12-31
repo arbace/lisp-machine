@@ -1,0 +1,29 @@
+# one kernel in the place of another, at the prompt (bin/boot-user kexec): Alpine's configuration first, then B4, on the same machine and the same disk
+(kernel)
+(load-file "/src/kernel.ae")
+# the index is of the kernel to come: of its functions none stands where it says
+(:there (kernel/running))
+(load-file "/src/kexec.ae")
+(refer 'kexec)
+(spit "/note" "written under the first kernel\n")
+# the file with the system call refuses by itself: in a program that isn't the first, and where the kernel was started with other words (a file laid over them); nothing of it is defined
+(run "/arbace" "-e" "(println (try (load-file \"/src/kexload.ae\") (catch Throwable e (ex-message (or (ex-cause e) e)))))")
+(spit "/tmp/line" "console=tty0 root=/dev/sda2 ro quiet\n")
+(go.syscall/Mount "/tmp/line" "/proc/cmdline" "" 4096 "")
+(kexec "/boot/b4" "console=ttyS0")
+(go.syscall/Unmount "/proc/cmdline" 0)
+(find-ns 'go.kex)
+# what is no kernel is refused, and nothing has ended
+(kexec "/note")
+(kexec "/boot/none")
+(kexec "/boot/b4")
+(kernel)
+(slurp "/note")
+(load-file "/src/kernel.ae")
+(refer 'kernel)
+(running)
+(load-file "/src/kexec.ae")
+# this one was built without it
+(kexec/kexec "/boot/b4")
+(slurp "/note")
+(halt)

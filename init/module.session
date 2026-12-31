@@ -1,0 +1,24 @@
+# code written at the prompt runs in the running kernel, alp's (bin/boot-user module): defined, asked, defined again; then what must be refused
+(load-file "/src/module.ae")
+(refer 'module)
+(quiet)
+(taint)
+(define "sq" "int sq(int n) { return n * n; }")
+[(ask "sq" 7) (ask "sq" -12)]
+[(modules) (taint)]
+(define "sq" "int sq(int n) { if (n > 10) return 1000; return n * n + 1; }")
+[(ask "sq" 7) (ask "sq" 12)]
+(define "cube" "int cube(int n) { return n * n * n; }")
+[(ask "cube" 3) (ask "sq" 3)]
+[(forget "cube") (said "cube")]
+(define "sq" "int sq(int n) { return 0; }" {:crcs {"_printk" "0x00000001"}})
+(define "sq" "int sq(int n) { return 0; }" {:magic "7.3.11-0-virt preempt mod_unload modversions "})
+[(ask "sq" 7) (ask "sq" 12)]
+(define "sq" "int sq(int n) { return n; }" {:magic "7.3.11-9-virt SMP preempt mod_unload modversions "})
+[(ask "sq" 7) (ask "sq" 12)]
+(define "sq" "int sq(int n) { if (n > 10) return 1000; return n * n + 1; }" {:mutant "branch:sq:0"})
+[(ask "sq" 7) (ask "sq" 12)]
+(forget "sq")
+(mapv first (modules))
+(run! println (said "sq"))
+(halt)

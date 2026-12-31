@@ -1,0 +1,131 @@
+;; What the prompt's (kernel), (unit ...) and (units ...) have done for them (init/klink.ae): the linker, the assembler, kbuild's steps, and the native back end, in a process of
+;; their own, whose memory is the machine's again when it ends. `child` is that process; `plan` is the host's too (bin/lib/userlink.ae), and only reads.
+;; What isn't made here is COPIED from the record and counted by name: gcc's objects of the C units, and what scripts wrote; and that only while all it was made of is byte for
+;; byte what the record holds, and no source of it was written since. arbace.asm.kbuild/-main is the same on a host.
+(load-file (str (or (System/getenv "KERNEL_SRC") "/src") "/kernel.ae"))
+
+(ns relink (:require [arbace.string :as str]) (:import (java.io File)))
+(def ^:private src @#'kernel/src)
+(def ^:private the @#'kernel/the)
+(def ^:private at "The record, where the new build goes, the kernel's sources, the id its link was given: init's /src/klink.edn." (delay (read-string (slurp (str src "/klink.edn")))))
+(def goal "arch/x86/boot/bzImage")
+(def ^:private tools
+  (delay (println ";; a process of its own loads the linker, the assembler and kbuild's steps from their sources") (flush)
+         (binding [*err* (java.io.StringWriter.)] (run! require '[arbace.asm.kbuild arbace.asm.recorded arbace.asm.linux arbace.asm.gccas arbace.repr.c.host]))))
+
+(defn- bytes-of ^bytes [& path] (java.nio.file.Files/readAllBytes (.toPath (File. ^String (apply str path)))))
+(defn- write! [path ^bytes b] (with-open [o (java.io.FileOutputStream. ^String path)] (.write o b)))
+(defn- in-the-machine!
+  "Refuses anywhere but in a kernel that was started for /init.ae, and there in any process that its first program didn't start: what follows writes at places of the disk's own,
+  which on a host are the host's, the kernel's pinned sources among them. A host's command line doesn't say it, nor does its namespace's, whose process 1 is another."
+  []
+  (when-not (and (re-find #" -- /init\.ae( |$)" (str/trim (slurp "/proc/cmdline"))) (re-find #"(?m)^PPid:\s+1$" (slurp "/proc/self/status")))
+    (throw (ex-info "here is no kernel that was started for /init.ae, or its first program didn't start this process: nothing is made or changed here" {}))))
+(def ^:private own-objects "Where the objects made at the prompt stand, each with its record beside it: they go in the place of gcc's." "/objects")
+
+(def ^:private refused "What our tools refused in this machine, copied instead: {FILE WHY}." (atom (sorted-map)))
+
+(defn- since
+  "The first source that FILE was made of by the command C and that was written after MADE was, as a path of the kernel's tree; or nil. The record says what the compiler read. The disk's own sources
+  and its record have one date, 1970's first second; what somebody writes has the machine's."
+  [{:keys [from linux]} file c ^File made]
+  ((the 'arbace.asm.recorded/touched) {:lists [from] :was [linux] :src linux :made made} file c))
+
+(defn plan
+  "What the build asks: {:needs {FILE #{FILE...}} :given #{...} :records :extra :not-needed? :env :own}, OWN who does a command and how. PLACE: @at's, or on the host the build itself (bin/lib/userlink.ae)."
+  [{:keys [from to linux] :as place}]
+  @tools
+  (let [env {"srctree" linux "objtree" "." "SRCARCH" "x86" "KCONFIG_CONFIG" ".config" "LC_ALL" "C"}
+        records ((the 'arbace.asm.recorded/read-build) from)
+        makes ((the 'arbace.asm.kbuild/makefiles) linux "x86"), extra (partial (the 'arbace.asm.kbuild/extra) makes
+                                                                                               ;; (what the last link takes is read from the build at Arbace's older commit, from the text of its auto.conf at the newer)
+                                                                                               ((the 'arbace.asm.kbuild/last-link) (if (resolve 'arbace.asm.kbuild/unit-command) (slurp (str from "/include/config/auto.conf")) from)))
+        ;; the options every unit of the kernel's own has, by its first of the kind K, S or c: the table of names is assembled with them
+        first-unit (fn [k] #(or (some (fn [[_ {c :command}]] (when (and (re-find (re-pattern (str "^\\S*gcc .* -D__KERNEL__ .* -c -o \\S+ \\S+\\." k "\\s*(;|$)")) (str c)) (not (re-find #" -m(16|32) " c)))
+                                                            (str/replace (first ((the 'arbace.asm.kbuild/pieces) c)) from to))) (sort-by key records))
+                                (throw (ex-info (str "no unit of ." k " in the record, for its options") {}))))
+        ;; a program that our interpreter runs needs none of its objects: those compiled for the host, not for the kernel
+        host-object? (memoize (fn [t] (and (str/ends-with? t ".o") (let [c (str (:command (records t)))] (and (re-find #"^\S*gcc .* -c " c) (not (str/includes? c "-D__KERNEL__")))))))
+        not-needed? #(or (re-find #"(^|/)tools/objtool/" %) (host-object? %))
+        {:keys [needs given]} ((the 'arbace.asm.recorded/graph) from records goal extra not-needed?)
+        xz (fn [a b] (let [t (str b ".tmp")] (or ((the 'arbace.asm.recorded/start) to env [(str src "/xz")] a t) (do (write! b (let [x (bytes-of t)] (byte-array (concat x (let [n (.length (File. ^String a))] (map #(unchecked-byte (bit-shift-right n (* 8 %))) (range 4))))))) (.delete (File. t)) nil))))
+        ours ((the 'arbace.asm.kbuild/doing) {:to to :env env :makes makes :src linux :xz xz :objects own-objects :assembler (first-unit "S") :compiler (first-unit "c") :programs [(str src "/programs") (str src "/cirun") nil]
+                                              :host @#'kernel/h} env (the 'arbace.asm.kbuild/who-else))
+        same? (fn [t] (let [[a b] (map #(File. (str % "/" t)) [from to])] (and (.isFile ^File a) (.isFile ^File b) (java.util.Arrays/equals (bytes-of a) (bytes-of b)))))]
+    {:needs needs :given given :records records :extra extra :not-needed? not-needed? :env env
+     :own (fn [t c]
+            (let [{:keys [who] :as s} (ours t c), who (or who ((the 'arbace.asm.kbuild/who-else) c))]
+              (cond (some-> (File. (str own-objects "/" t ".by")) (#(when (.isFile ^File %) (since place t c %))))
+                    {:who "ours" :do #(str "the object made here is older than " (since place t c (File. (str own-objects "/" t ".by"))) "; (unit \"" (str/replace t #"\.o$" "") "\") makes it again")}
+                    (str/starts-with? who "ours") ; what ours refuses is copied as gcc's objects are, under the same condition, and named by (kernel) and (not-ours)
+                    (assoc s :do (fn [] (swap! refused dissoc t)
+                                      (try ((:do s))
+                                           (catch arbace.lang.ExceptionInfo e
+                                             (if (and (.isFile (File. (str from "/" t))) (every? same? (needs t)) (nil? (since place t c (File. (str from "/" t))))) (do (swap! refused assoc t (ex-message e)) (write! (str to "/" t) (bytes-of from "/" t)) nil) (throw e))))))
+                    (= who "the build's program") {:who "the kernel's program, run by ours" :do (or (:do s) #((the 'arbace.asm.recorded/shell) to env c))}
+                    :else {:who "copied" :do #(if-let [d (or (some-> (first (remove same? (needs t))) (str " isn't the record's")) (some-> (since place t c (File. (str from "/" t))) (str " was changed since")))]
+                                                (str "it can't be copied, for " d "; only " who " makes it" (when-let [[_ u] (re-matches #"(.*)\.o" t)] (when (.isFile (File. (str linux "/" u ".c"))) (str ", or (unit \"" u "\") here")))) (do (write! (str to "/" t) (bytes-of from "/" t)) nil))})))}))
+
+(defn- users-of "The files of NEEDS that depend on one of TS, and TS." [needs ts]
+  (loop [all (set ts)] (let [more (into all (for [[t ds] needs :when (some all ds)] t))] (if (= more all) all (recur more)))))
+
+(defn- link
+  "The bzImage, made anew: all of it the first time, then what depends on the files STALE, and on those a source of which was written since they were made. {:did {WHO NUMBER} :made {FILE WHO} :refused {FILE WHY}}.
+  BEGUN is told what will be made, before any of it is."
+  [stale begun]
+  (let [{:keys [from to by-make]} @at, t0 (System/currentTimeMillis), who? (fn [[t w]] [t (if (@refused t) "copied" w)]), {:keys [needs records] :as p} (plan @at)
+        again (when (.isFile (File. (str to "/" goal)))
+                (users-of needs (into (set stale) (for [t (keys needs) :let [c (:command (records t)) f (File. (str to "/" t))] :when (and c (.isFile f) (since @at t c f))] t))))
+        ;; the first time everything; later the files that have nothing to do with a changed one stand
+        made? (when again (reduce disj (set (keys needs)) again))
+        _ (begun again)
+        r ((the 'arbace.asm.recorded/build) (assoc (select-keys p [:records :extra :not-needed? :env :own]) :from from :to to :made made? :goal goal :jobs 1 :as #(str/replace % from to)))]
+    (when (:failed r) (throw (ex-info (str (:failed r) ": " (:why r)) {})))
+    ;; what make's rules write must be made here: the record's own stand on this disk to be compared with
+    (when-let [no (seq (filter (:given r) by-make))] (throw (ex-info (str "taken as given, but make's rules write it: " (str/join " " no)) {})))
+    (println (str ";; " goal ": " (count (:done r)) " files in " (- (System/currentTimeMillis) t0) " ms")) (flush)
+    {:did (assoc (frequencies (map #(or (second (who? %)) "with another") (:done r))) "given" (count (:given r)))
+     :made (into {} (map who? (:done r))) :refused (into {} @refused) :now-refused (into {} (select-keys @refused (map first (:done r))))}))
+
+(defn- words-of "The words of the recorded command of the object O that ask something of its text or its code; the rest says how gcc lays out its own." [o]
+  (let [{:keys [from to linux]} @at, i (inc (.lastIndexOf ^String o "/")), c ((the 'arbace.asm.recorded/command) (slurp (str from "/" (subs o 0 i) "." (subs o i) ".cmd")))]
+    (loop [[w & more] (rest ((the 'arbace.asm.gccas/words) (first ((the 'arbace.asm.kbuild/pieces) c)))) opts []]
+      (cond (nil? w) opts
+            (= w "-o") (recur (rest more) opts)
+            (= w "-include") (recur (rest more) (conj opts w (first more)))
+            (re-find #"^-(c$|Wp,|W|O|falign-|fmin-function-alignment=16$|f(conserve-stack|no-(allow-store-data-races|asynchronous-unwind-tables|delete-null-pointer-checks|stack-clash-protection|strict-aliasing|jump-tables|function-sections|data-sections))$|f\S*omit-frame-pointer$|m64$|march=x86-64$|mtune=|mno-red-zone$|mskip-rax-setup$|mpreferred-stack-boundary=[34]$)|\.c$" w) (recur more opts)
+            :else (recur more (conj opts w))))))
+
+(defn- compile! "The C unit U as it stands on the disk, compiled by Arbace: its object and the record of it, in own-objects." [u]
+  @tools @@#'kernel/back-end
+  (let [{:keys [to linux]} @at, o (str u ".o"), nm (str/replace u "/" "_"), f (File. (str own-objects "/" o)), t0 (System/currentTimeMillis)
+        [i left] (@#'kernel/preprocess! {:path (str linux "/" u ".c") :opts (conj (words-of o) "-ffreestanding") :nm nm :dir to})
+        left (vec (remove #(str/starts-with? % "-fmacro-prefix-map=") left)), made (File. (str @#'kernel/out "/" nm ".o"))
+        b (with-bindings {#'*err* (java.io.StringWriter.) ; (the compiler's remarks, when a unit needs c2r and it is loaded; what goes wrong is in b)
+                          (resolve 'arbace.repr.c.pp/*stable*) true ; (else the reader keeps each unit's whole text)
+                          (resolve 'arbace.kernel.passes/*defs*) ((the 'arbace.kernel.passes/read-defs) src)
+                          (resolve 'arbace.kernel.native.obj/*opts*) (assoc (the 'arbace.kernel.native.obj/*opts*) :skip-rax-setup true)}
+            ((the 'arbace.kernel.native.obj/build-unit) @@#'kernel/h @#'kernel/out nm i left))]
+    (when-not (= "ok" (first b)) (throw (ex-info (str (last b)) {})))
+    (.mkdirs (.getParentFile f))
+    (let [bs (bytes-of (str made))]
+      (write! (str f) bs)
+      (spit (str f ".by") (str "native\tthis disk's\nunit\t" u ".c\nobject\t" (@#'kernel/sha256 bs) "\n")))
+    (.delete made) (.delete (File. ^String i))             ; (they lie in memory, not on the disk)
+    (println (str ";; " u ": compiled in " (- (System/currentTimeMillis) t0) " ms")) (flush)))
+
+(defn child
+  "What the process does that the prompt started, and its end. ASK: a file with {:what :kernel :stale [FILE...] :refused {FILE WHY} :answer FILE} or {:what :units :units [U...] :answer FILE}. The answer's file is
+  there whole or not at all, and is written anew with each unit: a process that is killed leaves what was done before."
+  [ask]
+  (in-the-machine!)
+  (spit "/proc/self/oom_score_adj" "1000")                 ; when the memory is gone, the kernel takes this one first
+  (let [{:keys [what units stale answer] was :refused} (read-string (slurp ask)), so-far (atom {})
+        say (fn [m] (let [m (swap! so-far merge m), part (File. (str answer ".part"))] (spit part (pr-str m)) (.renameTo part (File. ^String answer))))
+        why (fn [^Throwable e] (let [e (loop [e e] (if-let [c (.getCause e)] (recur c) e))] (or (first (str/split-lines (str (ex-message e)))) (str (class e)))))]
+    (try
+      (case what
+        :kernel (do (reset! refused (into (sorted-map) was)) (say (assoc (link stale #(say {:begun (vec %)})) :end true)))
+        :units (do (doseq [u units] (let [r (try (compile! u) nil (catch Throwable e (why e)))] (say (update @so-far (if r :refused :ours) (fnil conj (if r {} [])) (if r [u r] u))))) (say {:end true})))
+      (flush) (System/exit 0)
+      (catch Throwable e (say {:error (why e)}) (flush) (System/exit 1)))))

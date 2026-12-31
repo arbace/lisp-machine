@@ -1,0 +1,21 @@
+# K0's bzImage linked at the prompt, in the machine (bin/boot-user klink); one unit changed, the kernel written out, and the recorded object again
+(load-file "/src/klink.ae")
+(refer 'klink)
+(kernel)
+(copied)
+(sums)
+(unit "init/calibrate" (number "calibrate_delay" 500000) 1000000)
+(kernel)
+(copied)
+(keep-as "changed")
+(undo "init/calibrate")
+(kernel)
+(sums)
+# a source written by hand is told: gcc's object is no longer of it
+(spit (str (:linux @@#'klink/at) "/init/calibrate.c") "/* mine */\n" :append true)
+(kernel)
+# the control: a header the copied objects were made of is no longer the record's, so they may not be copied
+(spit "/out/include/generated/autoconf.h" "/* another */\n" :append true)
+(changed "include/generated/autoconf.h")
+(kernel)
+(halt)

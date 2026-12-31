@@ -1,0 +1,60 @@
+# the everyday words of the prompt and its editor, typed in the machine (bin/boot-user words); what they refuse is tried here and never on a host
+(help)
+(help "rm")
+(cd "/tmp")
+(mkdir "a/b")
+(spit "a/one" "first\nsecond\n")
+(cp "a" "copy")
+(mv "copy/one" "a/b/two")
+(map :name (ls))
+(map :name (ls "a"))
+(find-text "SEC" "a")
+(show "a/one" 2 2)
+(rm "copy" :all)
+(map (juxt :at :kind) (mounts))
+# the editor: a function written, evaluated, used, saved
+(edit "/twice.ae")
+#keys "\x1b[1;1H" "(defn twice [n]\r(* 2 n\x1b[C\x1b[C\x14\r\r(twice 21\x12\x13\x11"
+(twice 4)
+# a form that doesn't heed Ctrl-C, for four seconds: its editor is no more, the text is kept; when the form ends it touches neither the keys nor the screen of the next
+(edit "/kept.ae")
+#keys "\x1b[1;1H" "(let [e (+ 4000 (System/currentTimeMillis))] (.print System/out (str \"BE\" \"GUN\")) (.flush System/out) (while (< (System/currentTimeMillis) e)))\x14"
+#keys "BEGUN" "\x03"
+(ls "/kept.ae")
+(edit)
+#keys "\x1b[1;1H" "\x1b[F\r(Thread/sleep 5000)\x12\x13\x11"
+(show "/kept.ae")
+(edit)
+(show "/twice.ae")
+# a child, ended
+(def child (future (run "/arbace" "-e" "(Thread/sleep 600000)")))
+(do (Thread/sleep 1000) (map (juxt :name :parent) (ps)))
+(stop (:pid (last (ps))))
+@child
+(count (ps))
+# refused
+(rm "a")
+(rm "/")
+(rm "/" :all)
+(rm "/tmp/.." :all)
+(rm "/tmp" :all)
+(rm "/arbace")
+(rm "/proc/version")
+(cd "/proc")
+(rm "version")
+(cd "/tmp")
+(mv "/dev" "/x")
+(cp "/init.ae" "/proc/x")
+(cp "a" "a/b")
+(stop 1)
+(stop 0)
+(stop -1)
+(stop 2)
+(stop 99999)
+(map :name (ls "/"))
+(map :name (ls))
+# the control: without the refusal the same words do remove what they are given
+(with-redefs [words/may-change! (fn [f _] f)] (rm "/tmp/a" :all))
+(map :name (ls "/tmp"))
+(cd "/")
+(halt)

@@ -1,0 +1,6 @@
+# the prompt alone, no child started: what the least memory is measured with (bin/boot-user mem-prompt)
+(+ 1 2)
+(kernel)
+(defn hello [] "the first text")
+(hello)
+(halt)

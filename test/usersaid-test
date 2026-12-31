@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""test/usersaid-test: bin/lib/usersaid.py on a small kernel made up here: a session on another build of it becomes the record's, line by line; and the controls,
+an answer that isn't the image's own, a sum of our own object's or any other line changed, must each be told."""
+import hashlib, os, subprocess, sys, tempfile
+
+repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INDEX = '''{:by "cc 1"
+ :units {
+"lib/one" {:source "lib/one.c"%s :opts ["-O2" "-DN=\\"a b\\""] :functions [["one" "%s" %d] ["both" nil 7]%s]}
+"lib/two" {:source "lib/two.c" :opts [] :functions [["both" "%s" 9]]}
+"lib/none" {:source "lib/none.c" :opts [] :functions []}
+}
+ :own {"own" {:source "/src/own.c" :opts [] :functions []}}}
+'''
+SAID = '''init: process 1
+user=> (count (units))
+3
+user=> (unit "lib/one")
+{:source "lib/one.c", :compiled-by "%s", :functions [%s]}
+user=> (where "both")
+[%s]
+user=> (running)
+{:units 2, :functions %d, :there %d, :not-there []}
+user=> (running (assoc-in @index [:units "lib/one" :functions 0 1] "00ff"))
+{:units 2, :functions %d, :there %d, :not-there [["one" "00ff"]]}
+user=> (made "lib/one")
+;; made
+{:unit "lib/one", :bytes 100, :sha256 "ab", :functions [["both" 8 7] ["one" 20 %d]], :there %d, :ours-alone ["fls"], :running-alone [%s]}
+user=> (halt)
+init: the end
+'''
+C = INDEX % ('', '0010', 5, '', '0020'), SAID % ('cc 1', '"one" "both"', '["lib/one" nil 7] ["lib/two" "0020" 9]', 2, 2, 2, 1, 5, 1, '')
+R = (INDEX % (' :by "rc 2"', '0030', 6, ' ["more" "0038" 3]', '0040'),
+     SAID % ('rc 2', '"one" "both" "more"', '["lib/two" "0040" 9] ["lib/one" nil 7]', 3, 3, 3, 2, 6, 2, '"more"'))
+
+bad = 0
+with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as t:
+    def f(n, s=None):
+        if s is not None: open(t + '/' + n, 'w').write(s)
+        return t + '/' + n
+
+    def held(index, said):  # (every answer is the image's, what is left is the record)
+        r = subprocess.run([sys.executable, '-I', repo + '/bin/lib/usersaid.py', f('i', index), f('s', said), f('o', ''), f('r', C[1])], capture_output=True, text=True)
+        return r.returncode == 0, open(f('o')).read() == C[1]
+
+    def want(what, got, w):
+        global bad
+        if got != w: bad += 1; print('usersaid-test: %s: %s, not %s' % (what, got, w))
+
+    want('the record on its own kernel', held(*C), (True, True))
+    want('the session on the other build', held(*R), (True, True))
+    n = 0
+    for what, a, b, w in (
+            ('an address', '"0040" 9', '"0041" 9', False), ('a size', '"0040" 9', '"0040" 8', False), ('who compiled it', 'rc 2', 'cc 1', False),
+            ('a function left out', '"both" "more"]', '"both"]', False), ('one that is not there', ':there 3, :not-there []', ':there 2, :not-there [["one" "0030"]]', False),
+            ('the planted address not told', ':there 2, :not-there [["one" "00ff"]]', ':there 3, :not-there []', False), ('the size of the one that runs', '20 6]', '20 5]', False),
+            ('the size of ours', '20 6]', '21 6]', False), ('our sum', '"ab"', '"ac"', False), ('a line more', ';; made', ';; made\nExecution error', False),
+            ('another line', 'user=> (count (units))\n3', 'user=> (count (units))\n4', True), ('a line that no one typed', 'user=> (halt)', 'user=> (stop)', True)):
+        assert R[1].count(a) == 1, a
+        want(what + ', changed', held(R[0], R[1].replace(a, b)), (w, False)); n += 1
+    # a function of ours that the C kernel has not and this one has: its size is our own object's, the file of the record's sum, else the answer is refused
+    os.mkdir(f('made')); open(f('s.s'), 'w').write('.globl fls\n.type fls,@function\nfls: .skip 11\n.size fls,.-fls\n')
+    subprocess.run(['as', '-o', f('made') + '/lib__one.o', f('s.s')], check=True); os.environ['MADE'] = f('made')
+    sha = hashlib.sha256(open(f('made') + '/lib__one.o', 'rb').read()).hexdigest()
+    kept = C[1]; C = C[0], kept.replace('"ab"', '"%s"' % sha)
+    I = R[0].replace(' ["more" "0038" 3]', ' ["more" "0038" 3] ["fls" "0050" 4]')
+    S = R[1].replace('"ab"', '"%s"' % sha).replace('"one" "both" "more"', '"one" "both" "more" "fls"').replace(':functions 3, :there 3', ':functions 4, :there 4').replace(
+        ':functions 3, :there 2', ':functions 4, :there 3').replace('[["both" 8 7] ', '[["both" 8 7] ["fls" 11 4] ').replace(':there 2, :ours-alone ["fls"]', ':there 3, :ours-alone []')
+    want('a function of ours that this kernel has', held(I, S), (True, True))
+    want('its size, changed', held(I, S.replace('"fls" 11 4', '"fls" 12 4')), (False, False)); n += 1
+    os.environ['MADE'] = f('none')
+    want('without our object', held(I, S)[0], False); n += 1
+    want('the record against the other build', held(R[0], C[1]), (False, True))
+print('usersaid-test: %s: %d answers and lines changed one at a time and a session of another build, each told' % ('FAIL' if bad else 'ok', n)); sys.exit(bool(bad))

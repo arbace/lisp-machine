@@ -1,0 +1,32 @@
+;; The files the prompt needs to link a kernel again (init/klink.ae, init/relink.ae), copied out of a recorded build and the kernel's sources into a disk's tree, each at the
+;; path it has here, for the recorded commands name it so. KERNEL_SRC: the tree's /src, whose relink.ae makes the plan. USERLINK: "BUILD SOURCES TREE";
+;; Of the build: each file's command, what isn't made at the prompt, what that was made of, to be compared with,
+;; and what make wrote itself; NOT the objects, archives and links that are made there. Prints how many of each.
+(load-file (str (System/getenv "KERNEL_SRC") "/relink.ae"))
+(require '[arbace.string :as str])
+(let [[from linux tree] (str/split (System/getenv "USERLINK") #" ")
+      {:keys [needs given records own extra]} (relink/plan {:from from :to from :linux linux})
+      by-make (sort (for [t (keys needs) :when (and (nil? (records t)) (:made (extra t)))] t))
+      who (into {} (for [t (keys needs)] [t (if-let [c (:command (records t))] (:who (own t c)) (if (:made (extra t)) "ours" "with another"))]))
+      file (fn [^String p] (java.io.File. p))
+      put! (fn [^String p] (let [f (file p) o (file (str tree p))]
+                             (when (and (.isFile f) (not (.exists o))) (.mkdirs (.getParentFile o))
+                               (java.nio.file.Files/copy (.toPath f) (.toPath o) (make-array java.nio.file.CopyOption 0)))))
+      cmd (fn [^String t] (let [i (inc (.lastIndexOf t "/"))] (str from "/" (subs t 0 i) "." (subs t i) ".cmd")))
+      sources (fn [t] (when (.isFile (file (cmd t))) (re-seq (re-pattern (str linux "/[^\\s)\\\\;'\"]+")) (slurp (cmd t)))))
+      copied (for [[t w] who :when (= w "copied")] t)]
+  (doseq [t (keys needs)] (put! (cmd t)))
+  (doseq [t (concat given by-make [".config" "include/config/auto.conf"] copied (mapcat needs copied))] (put! (str from "/" t)))
+  ;; an object whose names objcopy prefixes is made there, or refused by ours (one with the unwinder's tables behind its own: another order of sections than it takes) and then copied and named;
+  ;; so with the archive of the first files, whose date is a day in words
+  (doseq [t (keys needs) :when (or (= t "usr/initramfs_data.cpio") (re-find #"^objcopy .*--prefix-symbols" (str (:command (records t)))))] (put! (str from "/" t)))
+  ;; the sources of what is made there and of gcc's units, each of which may be made there too, and the makefiles whose rules make's own files are written by
+  (doseq [t (concat (for [[t w] who :when (not= w "copied")] t) copied) p (sources t)] (put! p))
+  (doseq [d (distinct (map #(let [i (.lastIndexOf ^String % "/")] (if (neg? i) "." (subs % 0 i))) (keys needs))) f ["Makefile" "Kbuild"]] (put! (str linux "/" d "/" f)))
+  (doseq [f ["Kbuild" "scripts/Kbuild.include" "scripts/Makefile.lib" "scripts/Makefile.asm-headers" "scripts/mksysmap"]] (put! (str linux "/" f)))
+  ;; which of its headers an architecture takes from the general ones make decides by looking which there are
+  (doseq [d ["include/asm-generic" "include/uapi/asm-generic" "arch/x86/include/asm" "arch/x86/include/uapi/asm"] ^java.io.File f (.listFiles (file (str linux "/" d)))] (put! (str f)))
+  (spit (str tree "/src/klink.edn") (pr-str {:from from :to "/out" :linux linux :by-make by-make}))
+  (println "userlink:" (into (sorted-map) (frequencies (vals who))) "given" (count given) "written by make's rules" (count by-make))
+  (doseq [[w ts] (group-by #(second (re-find #"(\.[^./]+)?$" %)) (sort copied))] (println "copied" (or w "-") (count ts) (str/join " " (take 6 ts))))
+  (flush) (shutdown-agents) (System/exit 0))

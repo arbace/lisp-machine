@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Why objtool warns about the window in which the kernel may touch a program's memory.
+usage: bin/window-check NAME BUILD REFERENCE
+Reads objtool's warnings as the build gave them, which stay in the store (work/VERSION/said/NAME-window.said: a kernel tool's words are not published),
+and the objects of BUILD; writes results/k3/NAME-window.tsv: object, function, place, what is wrong in words of our own, its cause and, of a call, what is
+called; and results/k3/NAME-window.edn: the size and digest of both. The walk with every branch taken both ways must give what objtool gave.
+usage: bin/window-check --held NAME      the store's file, if it is here, and the table are those of the record (2: the file isn't here, the table is right)
+usage: bin/window-check --controls   small texts of our own: what the walk must find and must not"""
+import collections, hashlib, os, re, subprocess, sys, tempfile
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+WALK = REPO + '/bin/lib/window_walk.py'
+FROM = {'fs/select.o': 'do_sys_poll'}       # too many paths before its only window: begun just ahead of it, with nothing known
+CAUSES = ('a constant asked by the next thing done', 'a constant or an answer from further back asked again', 'so it is: a call in the open window')
+
+
+def store(name):
+    """The file of objtool's words, or what says where it would be."""
+    p = subprocess.run(['bash', '-c', 'set -eu; repo=$1; . "$repo/bin/lib/store.bash"; echo "$LISPM_WORK/said/$2-window.said"', '-', REPO, name], capture_output=True, text=True, check=True)
+    return p.stdout.strip().splitlines()[-1]
+
+
+def ours(what):
+    """A sentence of the tool's in our words: told by its first word."""
+    m = re.match(r'call to (.+?)\(\)', what)
+    return 'a call while open: ' + m[1] if m else {'recursive': 'opened when open', 'redundant': 'closed when closed', 'return': 'left open at a return'}[what.split()[0]]
+
+
+plain_name = lambda w: re.sub(r'\.constprop\.\d+', '', w)
+digest = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
+
+
+def held(name):
+    e = open(REPO + '/results/k3/%s-window.edn' % name).read(); f = store(name)
+    want = lambda k: re.search(r':%s \{[^}]*:sha256 "([0-9a-f]{64})"' % k, e)[1]
+    if digest(REPO + '/results/k3/%s-window.tsv' % name) != want('table'): print('window-check: results/k3/%s-window.tsv is not the recorded table' % name); return 1
+    if not os.path.exists(f): print('window-check: the table is the recorded one; not here, so not compared: ' + f); return 2
+    if digest(f) != want('said'): print('window-check: not the recorded warnings: ' + f); return 1
+    print('window-check: the table and the warnings in the store are the recorded ones'); return 0
+
+
+def walk(obj, name, kinds, start=''):
+    t = subprocess.run([sys.executable, '-I', WALK, obj, name], capture_output=True, text=True, env=dict(os.environ, KINDS=kinds, FROM=start), check=True).stdout
+    r = {'PLAIN': set(), 'FACTS': set()}
+    for l in t.splitlines():
+        m, _, fn, what, at = l.split('\t')[:5]
+        if m == 'NOTE' or 'TOO MANY' in what: sys.exit('window-check: %s: %s: %s' % (name, fn, what))
+        if m in r: r[m].add((fn, at, what))
+    return r
+
+
+def ahead(obj, fn):
+    """Where the one-turn loop round the first window of FN is entered: the last `movq $0` to the stack before mask_user_address."""
+    at = None
+    for l in subprocess.run(['objdump', '-d', '--no-show-raw-insn', '--disassemble=' + fn, obj], capture_output=True, text=True, check=True).stdout.splitlines():
+        m = re.match(r'\s*([0-9a-f]+):\t(\S+)\s*(.*)', l)
+        if m and m[2] == 'movq' and m[3].startswith('$0x0,-'): at = m[1]
+        if m and 'mask_user_address' in m[3]: return '%s:%s' % (fn, at)
+
+
+def check(name, build, ref):
+    said = collections.Counter()
+    if not os.path.exists(store(name)): sys.exit('window-check: not here: %s: objtool\'s warnings of that build' % store(name))
+    for l in open(store(name)):
+        f, _, _, p, what = l.rstrip('\n').split(': ', 4); said[f, p.rsplit('+', 1)[0] if p[0] != '.' else '', plain_name(ours(what))] += 1
+    theirs = {l.split()[-1] for l in subprocess.run(['nm', ref + '/vmlinux'], capture_output=True, text=True, check=True).stdout.splitlines()}
+    rows = []; mine = collections.Counter()
+    for f in sorted({k[0] for k in said}):
+        o = build + '/' + f; st = ahead(o, FROM[f]) if f in FROM else ''
+        plain = walk(o, f, 'none', st)['PLAIN']; near, more, all_ = (walk(o, f, k, st)['FACTS'] for k in ('thread', 'thread,sym', 'goto,const,sym'))
+        if not all_ <= plain: sys.exit('window-check: %s: the second walk finds what the first does not' % f)
+        for fn, at, what in sorted(plain, key=lambda x: (x[0], x[1].split('+')[0], int(x[1].split('+')[1], 16))):
+            x = (fn, at, what); c = plain_name(what); mine[f, '' if at.startswith('.alt') else fn, c] += 1
+            m = re.match(r'a call while open: (.+)', c); called = ''
+            if m: called = "our compiler's own" if m[1].startswith('rt.') else "a function of gcc's kernel too" if m[1] in theirs else 'a small function gcc writes in its caller'
+            rows.append((f, fn, at, what, CAUSES[2 if x in all_ else 1 if x in near else 0], called))
+    if mine != said: sys.exit('window-check: not what objtool gave: %s' % list(((mine - said) + (said - mine)).items())[:5])
+    with open(REPO + '/results/k3/%s-window.tsv' % name, 'w') as o:
+        o.write('# bin/window-check: what objtool warns of in the window to a program\'s memory, in our words, and the cause of each\n')
+        for r in rows: o.write('\t'.join(r) + '\n')
+    t = REPO + '/results/k3/%s-window.' % name; sizes = [(k, os.path.getsize(p), digest(p)) for k, p in (('said', store(name)), ('table', t + 'tsv'))]
+    with open(t + 'edn', 'w') as o:
+        o.write(';; bin/window-check: said: objtool\'s warnings, word for word, in the store (work/VERSION/said/%s-window.said); table: %s-window.tsv\n' % (name, name))
+        o.write('{:warnings %d' % len(rows) + ''.join('\n :%s {:bytes %d :sha256 "%s"}' % x for x in sizes) + '}\n')
+    kind = lambda w: 'a call' if w.startswith('a call') else w
+    t = collections.Counter((r[4], kind(r[3])) for r in rows); ks = sorted({k for _, k in t})
+    print('| cause | ' + ' | '.join(ks) + ' | all |')
+    for c in CAUSES: print('| %s | %s | %d |' % (c, ' | '.join(str(t[c, k]) for k in ks), sum(t[c, k] for k in ks)))
+    for (a, b), n in sorted(collections.Counter((r[4], r[5]) for r in rows if r[5]).items()): print('called: %s: %s: %d' % (a, b, n))
+    print('window-check: %s: %d warnings in %d functions, as objtool gave them' % (name, len(rows), len({r[:2] for r in rows})))
+
+
+def controls():
+    alt = '661: nop;nop;nop\n662:\n.pushsection .altinstructions,"a"\n.long 661b-.\n.long 663f-.\n.long 0\n.byte 3,3\n.popsection\n.pushsection .altinstr_replacement,"ax"\n663: %s\n.popsection\n'
+    ask = lambda reg, to: '%s test %s,%s; je %s\n' % ('mov -8(%rbp),' + reg + ';', reg, reg, to)
+    texts = {   # name: (text, what both walks say, what only the first says)
+        'one_turn': ('movq $0,-8(%rbp); jmp 2f\n1: <stac> movq $1,-8(%rbp)\n2: ' + ask('%r8', '1b') + '<clac>', 0, 1),
+        'same_question': ('mov %rdi,-8(%rbp)\n' + ask('%rax', '1f') + '<stac>1: ' + ask('%r9', '2f') + '<clac>2:', 0, 1),
+        'a_call': ('<stac> call other\n<clac>', 1, 1),
+        'another_question': ('test %rdi,%rdi; je 1f\n<stac>1: test %rsi,%rsi; je 2f\n<clac>2:', 1, 1),
+        'changed_between': ('mov %rdi,-8(%rbp)\n' + ask('%rax', '1f') + '<stac>1: mov %rsi,-8(%rbp)\n' + ask('%r9', '2f') + '<clac>2:', 1, 1),
+        'less_of_it': ('mov %rdi,-8(%rbp)\n' + ask('%rax', '1f') + '<stac>1: mov -8(%rbp),%r9; test %r9b,%r9b; je 2f\n<clac>2:', 1, 1),
+        'after_a_fault': ('<stac> xor %ecx,%ecx\n3: mov %rax,(%rdi)\n4: test %ecx,%ecx; jne 5f\n<clac>5:\n.pushsection __ex_table,"a"\n.long 3b-.\n.long 4b-.\n.long 0\n.popsection', 1, 1)}
+    s = '.text\n'
+    for n, (t, _, _) in texts.items(): s += '.type %s,@function\n%s: push %%rbp; mov %%rsp,%%rbp\n%s\nleave\nret\n.size %s,.-%s\n' % (n, n, re.sub('<(stac|clac)>', lambda m: '\n' + alt % m[1], t), n, n)
+    bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        open(d + '/c.s', 'w').write(s); subprocess.run(['as', '-o', d + '/c.o', d + '/c.s'], check=True); r = walk(d + '/c.o', 'c', 'goto,const,sym')
+    for n, (_, facts, plain) in texts.items():
+        got = [int(any(x[0] == n for x in r[k])) for k in ('FACTS', 'PLAIN')]; ok = got == [facts, plain]; bad += not ok
+        print('%s: %s: the walk with what is known %s, the plain one %s' % ('ok' if ok else 'WRONG', n, *('warns' if g else 'is silent' for g in got)))
+    print('window-check --controls: %d of %d as they must be' % (len(texts) - bad, len(texts))); return 1 if bad else 0
+
+
+if sys.argv[1:] == ['--controls']: sys.exit(controls())
+if sys.argv[1:2] == ['--held'] and len(sys.argv) == 3: sys.exit(held(sys.argv[2]))
+if len(sys.argv) != 4: sys.exit(__doc__)
+check(*sys.argv[1:])

@@ -1,0 +1,165 @@
+;; The first program's one file (plan/USER.md): Arbace as process 1. The kernel starts `/arbace /init.ae`; this mounts, reaps, and gives a prompt.
+;; `noreap` behind it leaves the reaping out, `nonet` the network inside (the controls); `own` says who built the kernel. No program but /arbace is on the disk. Its words for files, processes, the machine and the
+;; editor are in files of their own beside it, words.ae and editor.ae; so are the terminal with its two prompts (prompt.ae), the services (serve.ae) and the network inside (net.ae).
+(ns init
+  (:refer-clojure :exclude [keep])                       ; the word (keep) below; with arguments it is the language's
+  (:require [go.syscall :as sc] [arbace.string :as str] [arbace.main :as main])
+  (:import (java.io File)))
+(doseq [f ["words.ae" "editor.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
+
+(def first?
+  "Whether this is the first program of a kernel started for it; only then it mounts, reaps and ends the machine. A namespace of a host has a process 1 too, but the host's command line
+  (where there is a /proc; the machine has none yet)."
+  (and (= 1 (sc/Getpid)) (or (not (.exists (File. "/proc/cmdline"))) (some? (re-find #" -- /init\.ae( |$)" (str/trim (slurp "/proc/cmdline")))))))
+
+;; ---- what is mounted
+(def places [["proc" "/proc" "proc"] ["sysfs" "/sys" "sysfs"] ["devtmpfs" "/dev" "devtmpfs"] ["tmpfs" "/tmp" "tmpfs"]])
+
+(defn- mount! [[what at fs]]
+  (sc/Mount what at fs 0 ""))
+
+;; ---- processes
+(defn- stat
+  "A process as /proc tells it, or nil when it is gone: its number, name, state, parent and, of one that ended, its exit code."
+  [pid]
+  (try (let [s (slurp (str "/proc/" pid "/stat")), e (.lastIndexOf s ")"), f (str/split (str/trim (subs s (+ e 2))) #" ")]
+         {:pid pid :name (subs s (inc (.indexOf s "(")) e) :state (f 0) :parent (parse-long (f 1))
+          :status (bit-and (bit-shift-right (parse-long (f 49)) 8) 255)})
+       (catch java.io.IOException _ nil)))
+
+(defn- all "The processes, but for the kernel's own threads."
+  [] (->> (.list (File. "/proc")) (arbace.core/keep parse-long) sort (arbace.core/keep stat) (remove #(or (= 2 (:pid %)) (= 2 (:parent %)))) vec))
+
+(defn zombies "Children of process 1 that ended and that nobody has waited for."
+  [] (filterv #(and (= "Z" (:state %)) (= 1 (:parent %))) (all)))
+
+(def reaped "The orphans taken so far, each with its exit status." (atom []))
+
+(defn- reap-once
+  "Waits for each zombie that stood there at the look before too. A child that this program started is waited for at once by whoever started
+  it, so it doesn't stand there twice; one that does is an orphan. Gives the zombies of this look."
+  [before]
+  (let [now (zombies)]
+    (doseq [{:keys [pid] :as z} now :when (contains? before pid)]
+      (sc/Wait4 pid nil 1 nil)                          ; 1: WNOHANG
+      (swap! reaped conj (select-keys z [:name :status])))
+    (into #{} (comp (map :pid) (remove before)) now)))
+
+(ns go.child (:require [arbace.go :as go]))
+(go/file "child.go" :imports [[os "os"] [signal "os/signal"] [syscall "syscall"]])
+(go/var ^{:tag (chan os/Signal)} ended (make (chan os/Signal) 1))
+(go/func Watch "Watch has the kernel's word that a child ended (SIGCHLD) kept, one at the most: who looks after it sees all that ended before.\n" [] (signal/Notify ended syscall/SIGCHLD))
+(go/func Wait "Wait returns when a child has ended since it returned last.\n" [] (<! ended))
+(in-ns 'init)
+
+(def looks "How often the init has looked for orphans: only when a child ended." (atom 0))
+(defn- reaper "Looks for orphans when a child ended, and again after a quarter of a second while a zombie stands there; the first look is for those of before." []
+  (go.child/Watch)
+  (doto (Thread. (fn [] (loop []
+                          (loop [before #{}] (swap! looks inc) (let [left (try (reap-once before) (catch Throwable _ #{}))] (when (seq left) (Thread/sleep 250) (recur left))))
+                          (go.child/Wait) (recur))))
+    (.setDaemon true) (.start)))
+
+(defn run "Runs a program to its end, its lines on the console; its exit status."
+  [& words] (.waitFor (.start (.inheritIO (ProcessBuilder. ^java.util.List (vec words))))))
+
+(defn leave-orphan "A child that starts a child of its own and ends without waiting for it; the first one's status."
+  [] (run "/arbace" "-e" (pr-str '(do (.start (ProcessBuilder. ["/arbace" "-e" "(System/exit 7)"])) (System/exit 3)))))
+
+(defn kernel "The running kernel, in its own words." [] (str/trim (slurp "/proc/version")))
+
+;; ---- the end
+(def ending "Whether the machine is being halted." (atom false))
+(def at-end "What is to be done first at the end: the services aren't started again." (atom (fn [])))
+(defn- end! "Ends what runs, writes the disk, leaves it clean, and asks the kernel for HOW, a number of reboot(2). Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
+  [said how]
+  (when-not first? (println "init: not a machine's first program: this program alone ends") (flush) (.halt (Runtime/getRuntime) 0))
+  (reset! ending true) (@at-end) (println said) (flush)
+  (doseq [sig [15 9]]
+    (doseq [p (all) :when (not= 1 (:pid p))] (try (sc/Kill (:pid p) sig) (catch Throwable _)))
+    (Thread/sleep 200))
+  (sc/Sync)
+  (doseq [at ["/tmp" "/sys"]] (sc/Unmount at 0))
+  (when-let [e (sc/Mount "" "/" "" 33 "")]              ; MS_REMOUNT and MS_RDONLY
+    (println "init: the disk stays writable:" (str e)) (flush))
+  (sc/Sync)
+  (Thread/sleep 100)                                     ; the serial line's last bytes
+  (sc/Reboot how))
+(defn halt "Ends what runs, writes the disk, leaves it clean, and asks for the power off. Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
+  [] (end! "init: the end" 0x4321fedc))                    ; LINUX_REBOOT_CMD_POWER_OFF
+
+;; ---- the disk kept, and the network inside
+(ns go.disk (:require [arbace.go :as go]))
+(go/file "disk.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func Keep
+  "Keep holds the root's file system still, which leaves it whole and marked clean on the disk, and has the disk flushed: the monitor answers that when the host's file
+   has it. 0, -1 when the file system isn't whole, or the error's number.\n"
+  ^int []
+  (let [(values disk e0) (syscall/Open "/dev/vda" syscall/O_RDONLY 0)]
+    (when (!= e0 nil) (return 2))
+    (defer (syscall/Close disk))
+    (let [(values root e1) (syscall/Open "/" syscall/O_RDONLY 0)]
+      (when (!= e1 nil) (return 2))
+      (defer (syscall/Close root))
+      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045877 0)] ; FIFREEZE
+        (when (!= e2 0) (return (conv int e2)))
+        (let [state (make (slice byte) 2)
+              (values n _) (syscall/Pread disk state 1082)                 ; the superblock's s_state
+              r (conv syscall/Errno 0)]
+          (when (and (== n 2) (== (bit-and (aget state 0) 1) 1))
+            (let [(values _ _ e3) (syscall/Syscall (conv uintptr syscall/SYS_FSYNC) (conv uintptr disk) 0 0)] (set! r e3)))
+          (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045878 0) ; FITHAW
+          (when (or (!= n 2) (!= (bit-and (aget state 0) 1) 1)) (return -1))
+          (return (conv int r)))))))
+
+(go/func Loopback
+  "Loopback sets the device lo up, the kernel's own network inside the machine, to which it gives 127.0.0.1 by itself; 0, or the error's number.\n"
+  ^int []
+  (let [(values s e) (syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0)]
+    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
+    (defer (syscall/Close s))
+    (let [r (make (slice byte) 40)]                       ; struct ifreq: the name, then the flags
+      (copy r "lo")
+      (set! (aget r 16) syscall/IFF_UP)
+      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr s) (conv uintptr syscall/SIOCSIFFLAGS) (conv uintptr (conv unsafe/Pointer (addr (aget r 0)))))]
+        (return (conv int e2))))))
+
+(in-ns 'init)
+(load-file (str (or (.getParent (File. ^String *file*)) ".") "/prompt.ae"))
+(doseq [f ["serve.ae" "net.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
+(defn settle "Waits until process 1 has no running child but the services, then a second more."
+  [] (while (let [own (set (map :pid (serve/services)))] (some #(and (= 1 (:parent %)) (not= "Z" (:state %)) (not (own (:pid %)))) (all))) (Thread/sleep 100)) (Thread/sleep 1000))
+(words/add! "what runs" #'run #'reaped)
+(when (some #{"kept"} *command-line-args*)               ; the monitor has a disk file for this machine
+  (reset! words/keeper #(let [e (go.disk/Keep)] (case e 0 nil -1 "a file that was removed is still open in a program" 5 "the host could not write its file" (str "error " e)))))
+(defn keep "Has this machine's disk on the host's file now, whole, as (halt) does at the end: what is written stays, even if the machine is cut off right after. The editor does it
+  at each save. With a function it is the language's own keep."
+  ([] (if-let [f @words/keeper]
+        (if-let [why (f)] (throw (ex-info (str "not kept: " why) {})) :kept)
+        (throw (ex-info "this machine has a fresh disk: nothing on it stays when it ends" {}))))
+  ([f] (arbace.core/keep f))
+  ([f coll] (arbace.core/keep f coll)))
+(words/add! "the machine" #'kernel #'keep #'halt)
+
+;; ---- the start
+(when first?
+  (doseq [[_ at :as p] places]
+    (when-not (and (.exists (File. "/proc/mounts")) (some #(= at (:at %)) (words/mounts)))
+      (when-let [e (mount! p)] (println "init:" at (str e)))))
+  (when-not (some #{"noreap"} *command-line-args*) (reaper))
+  (when (and (.exists (File. "/proc/net/dev")) (not (some #{"nonet"} *command-line-args*)))
+    (let [e (go.disk/Loopback)] (when-not (zero? e) (println "init: lo stays down, error" e))))
+  (reset! at-end #(reset! serve/over true))
+  (serve/begin-all))
+(println (str "init: process " (sc/Getpid) " is Arbace " (:describe (read-string (str (System/getProperty "arbace.version")))) ", on Linux "
+              (str/trim (slurp "/proc/sys/kernel/osrelease"))))
+(when (some #{"own"} *command-line-args*) (println "init: Arbace's own tools built this kernel; the compiler that (kernel) names stands in its configuration")) (flush)
+(in-ns 'user)
+(ns-unmap 'user 'keep)
+(refer 'init)
+(refer 'serve :only '[services serve start log]) (refer 'net :only '[fetch net ports])
+(refer 'words :only (into '[help draw add!] (for [[_ vs] @words/words v vs :when (= "words" (str (:ns (meta v))))] (:name (meta v)))))
+(let [e (go.term/Raw)] (when-not (zero? e) (println "init: the terminal keeps its own ways, error" e)))
+(#'init/prompt-thread *ns*)
+(#'init/console)

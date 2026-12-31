@@ -1,0 +1,15 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (mapv (juxt :name :up) (net))
+[["lo" false]]
+user=> (serve "web" "/arbace" "/web.ae")
+:runs
+user=> (loop [n 600] (or (seq (ports)) (when (pos? n) (Thread/sleep 100) (recur (dec n)))))
+({:address "127.0.0.1", :port 8000})
+user=> (fetch "/init.ae")
+Execution error (SocketException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:56).
+Network unreachable
+user=> (ports)
+address    port
+127.0.0.1  8000
+user=> (halt)
+init: the end

@@ -1,0 +1,54 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (load-file "/src/klink.ae")
+#'klink/changed
+user=> (refer 'klink)
+WARNING: kernel already refers to: #'init/kernel in namespace: user, being replaced by: #'klink/kernel
+nil
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+vmlinux.unstripped: link vmlinux.unstripped
+vmlinux.unstripped: sort
+{"copied" 577, "given" 15, "ours" 526, "ours, run by ci" 5, "the kernel's program, run by ours" 4, "with another" 1}
+user=> (copied)
+{".o" 574, ".s" 3}
+user=> (sums)
+{"arch/x86/boot/bzImage" "4de783545681c9efa8c3f10533cc86ca9c19209e3b7984afc3a4c10ff328eec6", "arch/x86/boot/setup.bin" "a0b0ac313697f890921c0d7facda25618d01d1ac262613e868385498698487ad", "arch/x86/boot/vmlinux.bin" "03f5cd556d0533aa20129df91a5e85d4b3f914879209772d4b155815ea703de3", "vmlinux" "e2113e39985639c7953fab92316138e775ac22a69f559d9a92e3e7642d56a9cb", "vmlinux.unstripped" "68ec4da0edfb755a629c812f1d49aa9bde5a09e794330e7379970efd5b0a2728"}
+user=> (unit "init/calibrate" (number "calibrate_delay" 500000) 1000000)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+;; the native back end is loaded from its sources: some minutes, once
+:ok
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+vmlinux.unstripped: link vmlinux.unstripped
+vmlinux.unstripped: sort
+{"copied" 2, "given" 0, "ours" 19, "the kernel's program, run by ours" 2, "with another" 1}
+user=> (copied)
+{".o" 2}
+user=> (keep-as "changed")
+written: /kept/changed, 918528 bytes, a kernel of its own; started by whoever has this disk
+"4dc273dbbfadf05d0ca14c8bdf47fd96650b54ac457075328cd30a692a687821"
+user=> (undo "init/calibrate")
+:ok
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+vmlinux.unstripped: link vmlinux.unstripped
+vmlinux.unstripped: sort
+{"copied" 3, "given" 0, "ours" 18, "the kernel's program, run by ours" 2, "with another" 1}
+user=> (sums)
+{"arch/x86/boot/bzImage" "4de783545681c9efa8c3f10533cc86ca9c19209e3b7984afc3a4c10ff328eec6", "arch/x86/boot/setup.bin" "a0b0ac313697f890921c0d7facda25618d01d1ac262613e868385498698487ad", "arch/x86/boot/vmlinux.bin" "03f5cd556d0533aa20129df91a5e85d4b3f914879209772d4b155815ea703de3", "vmlinux" "e2113e39985639c7953fab92316138e775ac22a69f559d9a92e3e7642d56a9cb", "vmlinux.unstripped" "68ec4da0edfb755a629c812f1d49aa9bde5a09e794330e7379970efd5b0a2728"}
+user=> (spit (str (:linux @@#'klink/at) "/init/calibrate.c") "/* mine */\n" :append true)
+nil
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+Execution error (ExceptionInfo) at klink/kernel (klink.ae:76).
+init/calibrate.o: it can't be copied, for init/calibrate.c was changed since; only gcc + ours makes it, or (unit "init/calibrate") here
+user=> (spit "/out/include/generated/autoconf.h" "/* another */\n" :append true)
+nil
+user=> (changed "include/generated/autoconf.h")
+:ok
+user=> (kernel)
+;; a process of its own loads the linker, the assembler and kbuild's steps from their sources
+Execution error (ExceptionInfo) at klink/kernel (klink.ae:76).
+arch/x86/kernel/cpu/capflags.o: it can't be copied, for include/generated/autoconf.h isn't the record's; only gcc + ours makes it
+user=> (halt)
+init: the end

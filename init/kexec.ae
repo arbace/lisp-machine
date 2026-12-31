@@ -1,0 +1,63 @@
+;; Another kernel in the place of the running one, from the prompt (plan/USER.md): the kernel's own kexec_load puts it into memory, this machine's
+;; programs end and its disk is left clean, and the processor goes on in the new kernel. It mounts the same disk and starts the same first program, so there is a prompt again.
+;; The running kernel must have been built with KEXEC (alp has it, Alpine's configuration, and needs
+;; kexec_load_disabled=0 on its command line; B4 has not). (load-file "/src/kexec.ae") (refer 'kexec) (kexec "/boot/b4")
+(ns kexec (:require [arbace.string :as str]) (:import (java.io File)))
+(def ^:private src (or (System/getenv "KERNEL_SRC") "/src"))
+
+(defn- the [sym] (deref (resolve sym)))
+(defn- in [^bytes b at n] (reduce (fn [v i] (bit-or (bit-shift-left v 8) (bit-and 0xff (aget b (+ at i))))) 0 (range (dec n) -1 -1)))
+(defn- out! [^bytes b at n v] (dotimes [i n] (aset-byte b (+ at i) (unchecked-byte (bit-shift-right (long v) (* 8 i))))))
+(defn- bytes-of ^bytes [^String f] (java.nio.file.Files/readAllBytes (.toPath (File. f))))
+(defn- write! [^String f ^bytes b] (with-open [o (java.io.FileOutputStream. f)] (.write o b)) f)
+
+(defn image
+  "What a bzImage says of itself, by Linux's boot protocol (Documentation/arch/x86/boot.rst): where the part for the 64-bit entry begins in the file, where in memory
+  it wants to stand, how much room it needs there."
+  [^bytes b]
+  (when-not (and (< 0x268 (alength b)) (= 0x53726448 (in b 0x202 4))) (throw (ex-info "it is no bzImage" {})))
+  (when-not (odd? (in b 0x236 2)) (throw (ex-info "this kernel has no 64-bit entry" {})))
+  (let [sects (in b 0x1f1 1)]
+    {:from (* 512 (inc (if (zero? sects) 4 sects))) :at (in b 0x258 8) :room (in b 0x260 4) :header-end (+ 0x202 (in b 0x201 1)) :longest-line (in b 0x238 4)}))
+
+(defn command-line
+  "The next kernel's words: this one's, and where the root is and what the first program is, when they aren't said (this kernel may have had them in its initramfs)."
+  [now]
+  (let [[own init] (str/split now #" -- " 2), ws (remove str/blank? (str/split own #"\s+")), said (set (map #(first (str/split % #"=")) ws))]
+    (str (str/join " " (concat ws (for [w ["root=/dev/vda" "rootfstype=ext2" "rw" "init=/first"] :when (not (said (first (str/split w #"="))))] w)))
+         (when init (str " -- " (str/trim init))))))
+
+(def ^:private low "Three pages below 640 KiB: what the new kernel is told (struct boot_params), its command line, the first instructions." 0x10000)
+
+(defn pages
+  "Those pages for the kernel B, bytes of a bzImage. TOLD: what this kernel was told by who started it, 4,096 bytes; the memory's map stays, the header is the new
+  kernel's."
+  ^bytes [^bytes told ^bytes b line]
+  (let [{:keys [at header-end longest-line]} (image b), p (byte-array 0x3000), l (.getBytes ^String line "ISO-8859-1")]
+    (when (> (alength l) (min longest-line 4095)) (throw (ex-info (str "the command line is too long: " (alength l) " bytes") {})))
+    (System/arraycopy told 0 p 0 4096)
+    (doseq [[at n] [[0xc0 12] [0x1f1 (- 0x290 0x1f1)]]] (out! p at n 0) (dotimes [i n] (aset-byte p (+ at i) 0)))   ; an initial RAM disk's upper half; the old header
+    (System/arraycopy b 0x1f1 p 0x1f1 (- header-end 0x1f1))
+    (out! p 0x210 1 0xff) (out! p 0x214 4 at) (out! p 0x218 8 0) (out! p 0x228 4 (+ low 0x1000))    ; a loader without a number; where it stands; no RAM disk; the words
+    (System/arraycopy l 0 p 0x1000 (alength l))
+    ;; mov $boot_params, %rsi; mov $entry, %rax; jmp *%rax (the 64-bit entry stands 0x200 behind the beginning)
+    (doseq [[at n v] [[0x2000 2 0xbe48] [0x2002 8 low] [0x200a 2 0xb848] [0x200c 8 (+ at 0x200)] [0x2014 2 0xe0ff]]] (out! p at n v))
+    p))
+
+(defn kexec
+  "The bzImage FILE in the place of the running kernel, at once: what runs ends, the disk is written and left clean, and the new kernel starts on this machine, with
+  the words LINE or else this kernel's own. Nothing has ended yet when it is refused."
+  ([file] (kexec file (command-line (str/trim (slurp "/proc/cmdline")))))
+  ([^String file line]
+   (when-not (= 1 (.pid (java.lang.ProcessHandle/current))) (throw (ex-info "this is not the machine's process 1: no kernel is replaced here" {})))
+   (load-file (str src "/kexload.ae"))
+   (when-not (.isFile (File. file)) (throw (ex-info (str "no " file) {})))
+   (let [b (bytes-of file), {:keys [from at room]} (image b), up #(* 4096 (quot (+ % 4095) 4096))
+         whole (write! "/tmp/kexec.image" (java.util.Arrays/copyOfRange b (int from) (alength b))), begin (write! "/tmp/kexec.pages" (pages (bytes-of "/sys/kernel/boot_params/data") b line))]
+     ((the 'go.kex/Clear))
+     (doseq [[f m n] [[begin low 0x3000] [whole at (up room)]]]
+       (let [e ((the 'go.kex/Add) f m n)] (when-not (zero? e) (throw (ex-info (str f ": error " e) {})))))
+     (let [e ((the 'go.kex/Load) (+ low 0x2000))]
+       ((the 'go.kex/Clear))
+       (when-not (zero? e) (throw (ex-info (str "the running kernel refuses: " (case (long e) 38 "it has no kexec" 1 "it is shut (kexec_load_disabled=0 on its command line opens it)" 16 "it is busy with another" (str "error " e))) {}))))
+     (@#'init/end! (str "init: " file " takes over") 0x45584543))))                     ; LINUX_REBOOT_CMD_KEXEC

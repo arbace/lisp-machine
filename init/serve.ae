@@ -1,0 +1,84 @@
+;; Programs that run beside the prompt (plan/SERVE.md): started, watched, started again, stopped, by a table in forms on the disk, /services.ae. Loaded by the first program behind the words;
+;; bin/user-serve tries it on a host with programs of the test's own.
+;;   [{:name "web" :run ["/arbace" "/web.ae"] :again true}]
+(ns serve (:require [arbace.string :as str] [words]) (:import (java.io File)))
+
+(def at "The table's file." (atom "/services.ae"))
+(def over "Whether the machine ends: then nothing is started again." (atom false))
+(def ^:private kept-lines 500)
+(def ^:private quick "Five ends within a minute, and it is given up." {:ends 5 :ms 60000 :wait 1000})
+(def ^:private running "What the prompt knows of each, {NAME {:state :pid :process :times :status :began :ends :lines :wanted}}; the rows stand in the file." (atom {}))
+(def ^:private turn "Held while one is started or stopped." (Object.))
+
+(defn- refuse [& ws] (throw (ex-info (str/join " " ws) {})))
+(defn- fault "What is wrong with the row R, or nil." [r]
+  (cond (not (map? r)) "a row that is no map" (not (and (string? (:name r)) (not= "" (:name r)))) (str "a row without a :name: " (pr-str r))
+        (not (and (sequential? (:run r)) (seq (:run r)) (every? string? (:run r)))) (str (:name r) ": :run isn't the words of a program")
+        (seq (dissoc r :name :run :again)) (str (:name r) ": unknown: " (str/join " " (keys (dissoc r :name :run :again))))))
+(defn rows "The table as the file has it; one with a fault is refused by name." []
+  (let [f (File. ^String @at)]
+    (if-not (.exists f) []
+      (let [t (try (read-string (str "[" (slurp f) "\n]")) (catch Exception e (refuse @at "can't be read:" (ex-message e)))) rs (first t)]
+        (cond (empty? t) [] (or (next t) (not (vector? rs))) (refuse @at "isn't one vector of rows")
+              :else (do (when-let [w (some fault rs)] (refuse @at (str "- " w))) (when-not (or (empty? rs) (apply distinct? (map :name rs))) (refuse @at "- one name twice")) rs))))))
+(defn- rows! "The table made RS, on the disk." [rs]
+  (@#'words/may-change! (File. ^String @at) false)
+  (spit @at (str ";; what runs beside the prompt, from the top (plan/SERVE.md)\n[" (str/join "\n " (map pr-str rs)) "]\n")))
+(defn- row [nm] (or (first (filter #(= nm (:name %)) (rows))) (refuse "no service" (str nm ";") "(services) lists them")))
+
+(defn- note! [nm f & xs] (apply swap! running update nm f xs))
+(defn- said! "A line of the service NM, the newest of which are kept." [nm l] (note! nm update :lines #(let [v (conj (or % []) l)] (if (< (* 2 kept-lines) (count v)) (vec (take-last kept-lines v)) v))))
+
+(declare begin!)
+(defn- ended! "The process P of the service R has ended with ST: it is started again, unless it was asked to end, is none of that kind, or ends too often." [r p st]
+  (let [nm (:name r), now (System/currentTimeMillis)
+        next (locking turn
+               (let [{:keys [process wanted ends]} (@running nm), ends (conj (filterv #(< (- now (:ms quick)) %) ends) now)]
+                 (when (identical? p process)              ; (else another took its place already)
+                   (let [state (cond (not wanted) :stopped (not (:again r)) :ended (<= (:ends quick) (count ends)) :gave-up :else :waits)]
+                     (note! nm merge {:state state :status st :ends ends :pid nil :process nil}) state))))]
+    (when (= next :waits)
+      (Thread/sleep (:wait quick))
+      (locking turn (when (and (= :waits (:state (@running nm))) (not @over)) (try (begin! r) (catch Exception e (said! nm (str "not started: " (ex-message e))) (note! nm assoc :state :gave-up))))))))
+
+(defn- begin! "The program of the row R started, its lines read and its end waited for by threads of their own." [{:keys [name run] :as r}]
+  (when @over (refuse "the machine ends"))
+  (let [p (.start (.redirectErrorStream (ProcessBuilder. ^java.util.List (vec run)) true))
+        aside (fn [f] (doto (Thread. ^Runnable f (str "service " name)) (.setDaemon true) (.start)))]
+    (.close (.getOutputStream p))
+    (note! name merge {:state :runs :pid (.pid p) :process p :wanted true :began (words/now)}) (note! name update :times (fnil inc 0))
+    (aside #(let [in (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream p) "UTF-8"))] (try (loop [] (when-let [l (.readLine in)] (said! name l) (recur))) (catch java.io.IOException _ nil))))
+    (aside #(ended! r p (.waitFor p)))
+    :runs))
+
+(defn start "Starts the service NAME of the table; one that runs stays as it is. Its count of ends begins anew." [name]
+  (let [r (row name)] (locking turn (if (= :runs (:state (@running name))) :runs (do (note! name assoc :ends []) (begin! r))))))
+
+(defn halt-one "Asks the service NAME to end, and ends it after two seconds; it isn't started again until (start NAME). :gone, :killed, or :stopped when it didn't run." [name]
+  (when-not (@running name) (row name))
+  (let [pid (locking turn (note! name assoc :wanted false) (let [{:keys [state pid]} (@running name)] (when-not (= :runs state) (note! name assoc :state :stopped)) (when (= :runs state) pid)))]
+    (if-not pid :stopped
+      (let [how (try (words/stop pid) (catch arbace.lang.ExceptionInfo e (if (= pid (:pid (@running name))) (throw e) :gone)))] (loop [n 40] (when (and (pos? n) (:process (@running name))) (Thread/sleep 50) (recur (dec n)))) how))))
+
+(defn services "What runs beside the prompt, by the table on the disk: each one's state (runs, waits to be started again, stopped, ended, gave-up), process, how often it was started, its last status, since when." []
+  (with-meta (vec (for [{:keys [name run again]} (rows) :let [{:keys [state pid times status began]} (@running name)]]
+                    {:name name :state (or state :stopped) :pid pid :times (or times 0) :status status :since (when (= :runs state) began) :again (boolean again) :run (str/join " " run)}))
+             {:words/columns [:name :state :pid :times :status :since :run]}))
+
+(defn serve "Puts the program of these WORDS into the table on the disk under NAME, to be started now, again whenever it ends, and at each start of the machine. Without words it is stopped and taken out of the table."
+  [name & words]
+  (let [others (filterv #(not= name (:name %)) (rows)), r {:name name :run (vec words) :again true}]
+    (if (seq words)
+      (do (when-let [w (fault r)] (refuse w)) (when (= :runs (:state (@running name))) (halt-one name))
+          (rows! (conj others r)) (start name))
+      (do (row name) (halt-one name) (rows! others) (swap! running dissoc name) :gone))))
+
+(defn log "Writes the last lines of the service NAME, forty of them or N." ([name] (log name 40)) ([name n] (when-not (@running name) (row name)) (run! println (take-last n (:lines (@running name))))))
+
+(defn begin-all "At the start of the machine: every row of the table, from the top; what is wrong is said, and the prompt comes all the same." []
+  (try (doseq [r (rows)] (try (start (:name r)) (catch Exception e (println (str "init: " (:name r) ": not started: " (ex-message e))))))
+       (catch Exception e (println (str "init: no service is started: " (ex-message e)))))
+  (flush))
+
+(reset! words/stop-named halt-one)
+(words/add! "what runs" #'services #'serve #'start #'log)

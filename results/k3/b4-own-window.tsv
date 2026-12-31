@@ -1,0 +1,287 @@
+# bin/window-check: what objtool warns of in the window to a program's memory, in our words, and the cause of each
+arch/x86/kernel/signal_64.o	x64_setup_rt_frame	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+arch/x86/kernel/signal_64.o	x64_setup_rt_frame	.altinstr_replacement+0x9	closed when closed	a constant asked by the next thing done	
+arch/x86/kernel/signal_64.o	x64_setup_rt_frame	.text+0x1159	left open at a return	a constant asked by the next thing done	
+arch/x86/lib/csum-wrappers_64.o	csum_and_copy_from_user	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+arch/x86/lib/csum-wrappers_64.o	csum_and_copy_from_user	.text+0x85	left open at a return	a constant asked by the next thing done	
+arch/x86/lib/csum-wrappers_64.o	csum_and_copy_to_user	.altinstr_replacement+0xf	closed when closed	a constant asked by the next thing done	
+arch/x86/lib/csum-wrappers_64.o	csum_and_copy_to_user	.text+0x118	left open at a return	a constant asked by the next thing done	
+fs/eventpoll.o	epoll_put_uevent	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+fs/eventpoll.o	epoll_put_uevent	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+fs/eventpoll.o	epoll_put_uevent	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+fs/eventpoll.o	epoll_put_uevent	.altinstr_replacement+0x9	closed when closed	a constant asked by the next thing done	
+fs/eventpoll.o	epoll_put_uevent	.text+0x4bdc	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/eventpoll.o	epoll_put_uevent	.text+0x4d42	left open at a return	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x1e	opened when open	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x21	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x24	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x27	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x2a	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x2d	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x30	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x33	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x36	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x39	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.altinstr_replacement+0x3c	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir	.text+0x1513	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/readdir.o	filldir	.text+0x1ab4	left open at a return	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x3f	opened when open	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x42	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x45	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x48	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x4b	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x4e	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x51	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x54	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x57	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x5a	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.altinstr_replacement+0x5d	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	filldir64	.text+0x1c33	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/readdir.o	filldir64	.text+0x21c9	left open at a return	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x9	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0xc	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0xf	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x12	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x15	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x18	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.altinstr_replacement+0x1b	closed when closed	a constant asked by the next thing done	
+fs/readdir.o	fillonedir	.text+0xe7a	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/readdir.o	fillonedir	.text+0x1369	left open at a return	a constant asked by the next thing done	
+fs/select.o	do_sys_poll	.altinstr_replacement+0x17	opened when open	a constant asked by the next thing done	
+fs/select.o	do_sys_poll	.altinstr_replacement+0x1a	closed when closed	a constant asked by the next thing done	
+fs/select.o	do_sys_poll	.altinstr_replacement+0x1d	closed when closed	a constant asked by the next thing done	
+fs/select.o	do_sys_poll	.text+0x2605	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/select.o	do_sys_poll	.text+0x2798	a call while open: kfree	a constant asked by the next thing done	a function of gcc's kernel too
+fs/select.o	do_sys_poll	.text+0x27b3	left open at a return	a constant asked by the next thing done	
+fs/select.o	get_sigset_argpack	.altinstr_replacement+0xb	opened when open	a constant asked by the next thing done	
+fs/select.o	get_sigset_argpack	.altinstr_replacement+0xe	closed when closed	a constant asked by the next thing done	
+fs/select.o	get_sigset_argpack	.altinstr_replacement+0x11	closed when closed	a constant asked by the next thing done	
+fs/select.o	get_sigset_argpack	.altinstr_replacement+0x14	closed when closed	a constant asked by the next thing done	
+fs/select.o	get_sigset_argpack	.text+0x1fd2	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+fs/select.o	get_sigset_argpack	.text+0x2170	left open at a return	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x13	opened when open	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x16	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x19	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x1c	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x1f	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x22	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x25	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x28	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x2b	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x2e	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x31	opened when open	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x34	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x37	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x3a	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x3d	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x40	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x43	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x46	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x49	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x4c	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x4f	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x52	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x55	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x58	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x5b	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x68	opened when open	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x6b	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x6e	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x71	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x74	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x77	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x7a	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x7d	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x80	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.altinstr_replacement+0x83	closed when closed	a constant asked by the next thing done	
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x65	a call while open: schedule	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x80	a call while open: klp_update_patch_state	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x91	a call while open: futex_fixup_robust_unlock	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x99	a call while open: arch_do_signal_or_restart	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0xaa	a call while open: resume_user_mode_work	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0xb0	a call while open: tick_nohz_user_enter_prepare	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x139	a call while open: pagefault_disable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x196	a call while open: rt.memmove	a constant asked by the next thing done	our compiler's own
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x1f1	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x35e	a call while open: test_ti_thread_flag.constprop.4	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x3fe	a call while open: rseq_debug_update_user_cs	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x428	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x896	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x93d	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0xfe5	a call while open: rt.memmove	a constant asked by the next thing done	our compiler's own
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x10c3	a call while open: test_ti_thread_flag.constprop.4	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x1163	a call while open: rseq_debug_update_user_cs	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x1190	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x162f	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x163e	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x16bb	a call while open: set_tsk_thread_flag.constprop.6	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x16d9	a call while open: clear_ti_thread_flag.constprop.5	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/entry/common.o	exit_to_user_mode_loop	.text+0x1700	left open at a return	a constant asked by the next thing done	
+kernel/exit.o	__do_sys_waitid	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/exit.o	__do_sys_waitid	.altinstr_replacement+0x9	closed when closed	a constant asked by the next thing done	
+kernel/exit.o	__do_sys_waitid	.text+0x34a7	left open at a return	a constant asked by the next thing done	
+kernel/futex/core.o	futex_atomic_cmpxchg_inatomic	.altinstr_replacement+0x12	opened when open	a constant asked by the next thing done	
+kernel/futex/core.o	futex_atomic_cmpxchg_inatomic	.altinstr_replacement+0x15	closed when closed	a constant asked by the next thing done	
+kernel/futex/core.o	futex_atomic_cmpxchg_inatomic	.text+0x533c	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/core.o	futex_atomic_cmpxchg_inatomic	.text+0x542f	left open at a return	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0x9	opened when open	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0xc	closed when closed	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.altinstr_replacement+0xf	closed when closed	a constant asked by the next thing done	
+kernel/futex/core.o	get_futex_key	.text+0x5bc	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0x7d5	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0x90e	a call while open: get_user_pages_fast	a constant or an answer from further back asked again	a function of gcc's kernel too
+kernel/futex/core.o	get_futex_key	.text+0x938	a call while open: get_user_pages_fast	a constant or an answer from further back asked again	a function of gcc's kernel too
+kernel/futex/core.o	get_futex_key	.text+0x9b3	a call while open: folio_lock	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0x9be	a call while open: const_folio_flags	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0x9d5	a call while open: const_folio_flags	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xa2f	a call while open: folio_unlock	a constant or an answer from further back asked again	a function of gcc's kernel too
+kernel/futex/core.o	get_futex_key	.text+0xa38	a call while open: folio_put	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xaa9	a call while open: get_object_id	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xac5	a call while open: __rcu_read_lock	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xaf2	a call while open: rcu_read_unlock	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xafb	a call while open: folio_put	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xb26	a call while open: get_inode_sequence_number	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xb45	a call while open: page_pgoff	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xb51	a call while open: rcu_read_unlock	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xb5a	a call while open: folio_put	a constant or an answer from further back asked again	a small function gcc writes in its caller
+kernel/futex/core.o	get_futex_key	.text+0xb70	left open at a return	a constant or an answer from further back asked again	
+kernel/futex/pi.o	futex_atomic_cmpxchg_inatomic	.altinstr_replacement+0x9	opened when open	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_atomic_cmpxchg_inatomic	.altinstr_replacement+0xc	closed when closed	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_atomic_cmpxchg_inatomic	.text+0x35fc	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/pi.o	futex_atomic_cmpxchg_inatomic	.text+0x36ef	left open at a return	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_get_value_locked	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_get_value_locked	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_get_value_locked	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/futex/pi.o	futex_get_value_locked	.text+0x15b2	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/pi.o	futex_get_value_locked	.text+0x16bb	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/pi.o	futex_get_value_locked	.text+0x16cd	left open at a return	a constant asked by the next thing done	
+kernel/futex/requeue.o	futex_get_value_locked	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+kernel/futex/requeue.o	futex_get_value_locked	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+kernel/futex/requeue.o	futex_get_value_locked	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/futex/requeue.o	futex_get_value_locked	.text+0x1922	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/requeue.o	futex_get_value_locked	.text+0x1a2b	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/requeue.o	futex_get_value_locked	.text+0x1a3d	left open at a return	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x12	opened when open	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x15	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x18	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x1b	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x1e	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x21	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x24	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.altinstr_replacement+0x27	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.text+0x2acb	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/waitwake.o	arch_futex_atomic_op_inuser	.text+0x2ea6	left open at a return	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_get_value_locked	.altinstr_replacement+0x9	opened when open	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_get_value_locked	.altinstr_replacement+0xc	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_get_value_locked	.altinstr_replacement+0xf	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_get_value_locked	.text+0x2702	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/waitwake.o	futex_get_value_locked	.text+0x280b	a call while open: pagefault_enable	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/waitwake.o	futex_get_value_locked	.text+0x281d	left open at a return	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_robust_unlock	.altinstr_replacement+0x0	opened when open	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_robust_unlock	.altinstr_replacement+0x3	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_robust_unlock	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+kernel/futex/waitwake.o	futex_robust_unlock	.text+0x2040	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/futex/waitwake.o	futex_robust_unlock	.text+0x211c	a call while open: futex_robust_list_clear_pending	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/futex/waitwake.o	futex_robust_unlock	.text+0x2131	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0xa	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0xd	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x10	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x13	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x16	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x19	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x1c	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x1f	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x22	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x25	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x28	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x2b	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x2e	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x31	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x34	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.altinstr_replacement+0x37	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_debug_update_user_cs	.text+0xf0	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_debug_update_user_cs	.text+0x65c	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_handle_cs	.altinstr_replacement+0x44	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_handle_cs	.altinstr_replacement+0x47	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_handle_cs	.altinstr_replacement+0x4a	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_handle_cs	.text+0xb9e	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_handle_cs	.text+0xcb4	a call while open: rseq_update_user_cs	a constant asked by the next thing done	a function of gcc's kernel too
+kernel/rseq.o	rseq_handle_cs	.text+0xcc9	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xa2	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xa5	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xa8	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xab	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xae	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xb1	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xb4	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.altinstr_replacement+0xb7	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_register	.text+0x1d81	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_register	.text+0x2104	a call while open: rseq_force_update	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_register	.text+0x211d	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xba	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xbd	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xc0	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xc3	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xc6	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.altinstr_replacement+0xc9	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_reset_ids	.text+0x21c4	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_reset_ids	.text+0x2403	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x75	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x78	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x7b	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x7e	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x81	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x84	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x87	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x8a	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x8d	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x90	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x93	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x96	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x99	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x9c	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.altinstr_replacement+0x9f	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_set_ids_get_csaddr	.text+0x14ad	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_set_ids_get_csaddr	.text+0x1aab	a call while open: rt.memmove	a constant asked by the next thing done	our compiler's own
+kernel/rseq.o	rseq_set_ids_get_csaddr	.text+0x1ade	left open at a return	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x57	opened when open	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x5a	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x5d	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x60	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x63	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x66	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x69	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x6c	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x6f	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.altinstr_replacement+0x72	closed when closed	a constant asked by the next thing done	
+kernel/rseq.o	rseq_update_user_cs	.text+0xf2e	a call while open: mask_user_address	a constant asked by the next thing done	a small function gcc writes in its caller
+kernel/rseq.o	rseq_update_user_cs	.text+0x135b	left open at a return	a constant asked by the next thing done	
+lib/iov_iter.o	copy_compat_iovec_from_user	.altinstr_replacement+0x27	closed when closed	a constant asked by the next thing done	
+lib/iov_iter.o	copy_compat_iovec_from_user	.text+0x83c1	a call while open: compat_ptr	so it is: a call in the open window	a small function gcc writes in its caller
+lib/iov_iter.o	copy_compat_iovec_from_user	.text+0x8418	left open at a return	a constant asked by the next thing done	
+lib/iov_iter.o	copy_compat_iovec_from_user.constprop.2	.altinstr_replacement+0x3f	closed when closed	a constant asked by the next thing done	
+lib/iov_iter.o	copy_compat_iovec_from_user.constprop.2	.text+0xa13f	a call while open: compat_ptr	so it is: a call in the open window	a small function gcc writes in its caller
+lib/iov_iter.o	copy_compat_iovec_from_user.constprop.2	.text+0xa193	left open at a return	a constant asked by the next thing done	
+lib/iov_iter.o	copy_iovec_from_user	.altinstr_replacement+0x30	closed when closed	a constant asked by the next thing done	
+lib/iov_iter.o	copy_iovec_from_user	.text+0x85fb	left open at a return	a constant asked by the next thing done	
+lib/strncpy_from_user.o	strncpy_from_user	.text+0x154	a call while open: has_zero	so it is: a call in the open window	a small function gcc writes in its caller
+lib/strncpy_from_user.o	strncpy_from_user	.text+0x184	a call while open: prep_zero_mask	so it is: a call in the open window	a small function gcc writes in its caller
+lib/strncpy_from_user.o	strncpy_from_user	.text+0x1b1	a call while open: zero_bytemask	so it is: a call in the open window	a small function gcc writes in its caller
+lib/strnlen_user.o	strnlen_user	.text+0x183	a call while open: has_zero	so it is: a call in the open window	a small function gcc writes in its caller
+lib/strnlen_user.o	strnlen_user	.text+0x1b0	a call while open: prep_zero_mask	so it is: a call in the open window	a small function gcc writes in its caller
+lib/usercopy.o	check_zeroed_user	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+lib/usercopy.o	check_zeroed_user	.altinstr_replacement+0x9	closed when closed	a constant asked by the next thing done	
+lib/usercopy.o	check_zeroed_user	.text+0x288	left open at a return	a constant asked by the next thing done	
+mm/gup.o	fault_in_readable	.altinstr_replacement+0xf	closed when closed	a constant asked by the next thing done	
+mm/gup.o	fault_in_readable	.text+0x10ed	left open at a return	a constant asked by the next thing done	
+mm/gup.o	fault_in_writeable	.altinstr_replacement+0x6	closed when closed	a constant asked by the next thing done	
+mm/gup.o	fault_in_writeable	.text+0xe32	left open at a return	a constant asked by the next thing done	

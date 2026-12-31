@@ -1,0 +1,38 @@
+;; The system call that puts another kernel into the running one's memory (init/kexec.ae). It is in a file of its own, which only the guest's disk has, and the file refuses by
+;; itself, before a word of it is defined: anywhere but in the first program of a kernel that was started for /init.ae. "Process 1" alone is not enough, a namespace of a host has
+;; one too; the kernel's command line is the host's there. test/guest-only-test reads that this stands here; init/kexec.session has it refuse, in the guest.
+(require 'arbace.string)
+(when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) (re-find #" -- /init\.ae( |$)" (arbace.string/trim (slurp "/proc/cmdline"))))
+  (throw (ex-info "this file is the guest's alone: here is no kernel that was started for /init.ae, or this isn't its first program" {})))
+(ns go.kex (:require [arbace.go :as go]))
+(go/file "kex.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/type segment (struct ^{:tag (* byte)} buf ^uintptr bufsz ^uintptr mem ^uintptr memsz)) ; struct kexec_segment, by linux/kexec.h
+(go/var ^{:tag (slice segment)} segments)
+(go/var ^{:tag (slice (slice byte))} held) ; what the segments point at stays reachable
+
+(go/func Clear "Clear forgets the segments.\n" [] (set! segments nil) (set! held nil))
+
+(go/func Add "Add puts a file's bytes on the list, to stand at MEM in a room of SIZE bytes; 0, or the error's number.\n"
+  ^int [^string path ^int mem ^int size]
+  (let [(values fd e) (syscall/Open path syscall/O_RDONLY 0)]
+    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
+    (defer (syscall/Close fd))
+    (let [st (lit syscall/Stat_t)
+          e2 (syscall/Fstat fd (addr st))]
+      (when (!= e2 nil) (return (conv int (assert syscall/Errno e2))))
+      (when (or (== (.-Size st) 0) (> (.-Size st) (conv int64 size))) (return (conv int syscall/E2BIG)))
+      (let [b (make (slice byte) (.-Size st))]
+        (for [at 0] (< at (len b)) _
+          (let [(values n e3) (syscall/Read fd (subslice b at))]
+            (when (or (!= e3 nil) (<= n 0)) (return (conv int syscall/EIO)))
+            (set! at (+ at n))))
+        (set! held (append held b))
+        (set! segments (append segments (lit segment :buf (addr (aget b 0)) :bufsz (conv uintptr (len b)) :mem (conv uintptr mem) :memsz (conv uintptr size))))
+        (return 0)))))
+
+(go/func Load "Load gives the kernel the segments and the address at which the processor goes on (kexec_load); 0, or the error's number. Only process 1's.\n"
+  ^int [^int entry]
+  (when (!= (syscall/Getpid) 1) (return (conv int syscall/EPERM)))
+  (let [(values _ _ e) (syscall/Syscall6 246 (conv uintptr entry) (conv uintptr (len segments)) (conv uintptr (conv unsafe/Pointer (addr (aget segments 0)))) 0 0 0)]
+    (return (conv int e))))

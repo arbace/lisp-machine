@@ -1,0 +1,49 @@
+#!/bin/bash
+# bin/check: the machine's checks, light (a minute or two; no build of a kernel, no network, no guest): each reads what is committed, with controls that must be refused, then a table.
+# Exit 0 when nothing fails. A check that can't run here is said to be skipped, and why. The sessions themselves run in guests: bin/boot-user.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+# (the places alone: nothing here makes a store)
+LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash"
+export TMPDIR=${TMPDIR:-$repo/.tmp/check/tmp}; logs=$repo/.tmp/check; mkdir -p "$logs" "$TMPDIR"
+rows=() nfail=0 nrow=0 nskip=0
+skip() { nskip=$((nskip + 1)); rows+=("$1|skipped|$2"); echo "-- skipped: $1: $2"; } # WHAT WHY
+row() { # WHAT CMD...: one check, its output in N.log
+  local what=$1 st=0 log line; shift
+  nrow=$((nrow + 1)); log=$logs/$(printf %02d $nrow).log
+  LISPM_RESOLVE_ONLY=1 "$@" > "$log" 2>&1 || st=$?
+  line=$(grep -E '[0-9] of [0-9]' "$log" | tail -1 || true); [ -n "$line" ] || line=$(tail -1 "$log")
+  echo "-- $what"; sed 's/^/   /' "$log"
+  if [ "$st" = 0 ]; then rows+=("$what|pass|$line"); else rows+=("$what|FAIL (exit $st)|$line"); nfail=$((nfail + 1)); fi
+}
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
+
+row "the scripts' places: without the checkout's own path store.bash refuses in one line and makes nothing" env -u LISPM_RESOLVE_ONLY test/store-test
+row "no tool mounts anything on the host" test/no-mount-test
+row "what replaces a kernel, loads a module, mounts or reboots refuses by itself outside a guest; read, never run" test/guest-only-test
+row "what the prompt answers of its kernel is held to the image that runs" test/usersaid-test
+if [ -x "$exe" ]; then row "the version of Arbace in a session is held to the executable that runs, by both judges" test/userversion-test
+else skip "the version of Arbace in a session" "no Arbace built at $ARBACE (ARBACE_EXE names another)"; fi
+row "the bytes a module takes in the kernel follow from its file" test/usermods-test
+row "the monitor's forms are those of its Go files" test/forms-test
+row "the older init.ae of the kept disk's trials is the recorded one" test/older-user-test
+if [ -x "$exe" ]; then row "ACPI's tables made by Arbace (vmm/acpi.ae) are the monitor's" test/acpi-test
+else skip "ACPI's tables made by Arbace" "no Arbace built at $ARBACE (ARBACE_EXE names another)"; fi
+row "the smallest kernel by gcc: the pins and the records agree" bin/judge-boot --records
+row "the judge's controls: crossed, a mutant, a changed byte, wrong numbers, another path" bin/judge-boot --controls
+row "the machine's configuration by gcc: the pins, the first program and the records agree" bin/judge-boot --records b4
+row "the judge's controls there: a mutant, a byte of the disk, another disk, a result" bin/judge-boot --controls b4
+row "the machine's own kernel, nothing foreign on the way: each file's maker, each program started, its boots" test/own-kernel-test
+if (LISPM_RESOLVE_ONLY=; TMPDIR=$logs/tmp LISPM_STORE=$logs/store; . "$repo/bin/lib/store.bash"; lispm_disktools && lispm_cc) > "$logs/pins" 2>&1; then
+  row "the first program of those boots, its archive and its disk come out of these files" env -u LISPM_RESOLVE_ONLY test/first-program-test
+else skip "the first program of those boots made again" "$(tail -1 "$logs/pins")"; fi
+rm -rf "$logs/store"
+row "the numbers of README.md are the records'" bin/numbers --check
+row "a changed number of README.md is told" bin/numbers --controls
+
+echo; echo "| check | verdict | its own words |"; echo "|---|---|---|"
+for r in "${rows[@]}"; do IFS='|' read -r a b c <<< "$r"; echo "| $a | $b | $c |"; done
+echo; echo "check: $nrow checks, $nfail failing, $nskip skipped (logs in .tmp/check/)"
+[ "$nfail" = 0 ]

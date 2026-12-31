@@ -1,0 +1,4 @@
+;; bin/window-check: said: objtool's warnings, word for word, in the store (work/VERSION/said/b4-own-window.said); table: b4-own-window.tsv
+{:warnings 286
+ :said {:bytes 27453 :sha256 "f6f8b0423eea17eea2629bc7ff681beade3645a8d6a542ab5617fc217b8c76c1"}
+ :table {:bytes 38463 :sha256 "06eba5fb7843ba871103b281a1af527d4c550a3b90329ce678dad9a60dbf693d"}}

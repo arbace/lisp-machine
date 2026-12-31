@@ -1,0 +1,238 @@
+;; The everyday words of the prompt (plan/USER.md): files, processes and memory, time, the machine. Each is a function that returns data, a vector of maps
+;; for a list; the prompt draws such a list as a table (`draw`), a program takes the maps. (help) lists them, (help "ls") tells of one.
+;; All of it is read from what the kernel documents: /proc, /sys and the system calls.
+;; What changes something refuses, by name, where this isn't process 1 of a machine of its own; a test on a host (bin/user-words) says WORDS_TRIAL=DIRECTORY, and then
+;; files are changed below that directory alone, and only a child of the test's own process is stopped.
+(ns words
+  (:require [go.syscall :as sc] [arbace.string :as str])
+  (:import (java.io File)))
+
+(ns go.words (:require [arbace.go :as go]))
+(go/file "words.go" :imports [[syscall "syscall"]])
+
+(go/func Space
+  "Space gives of the file system at a place the block's size, its blocks, those free and those free for any user; nothing when there is none.\n"
+  ^{:tag (slice int64)} [^string at]
+  (let [s (lit syscall/Statfs_t)]
+    (when (!= (syscall/Statfs at (addr s)) nil) (return nil))
+    (return (lit (slice int64) (conv int64 (.-Bsize s)) (conv int64 (.-Blocks s)) (conv int64 (.-Bfree s)) (conv int64 (.-Bavail s))))))
+
+(go/func Log
+  "Log is what the kernel's log holds, the newest 256 KiB of it.\n"
+  ^string []
+  (let [b (make (slice byte) (<< 1 18))
+        (values n err) (syscall/Klogctl 3 b)]
+    (when (!= err nil) (return ""))
+    (return (conv string (subslice b _ n)))))
+
+(in-ns 'words)
+
+;; ---- a list drawn as a table: the value stays data
+(defn- table "The maps MS as a list to be drawn with the columns KS." [ks ms] (with-meta (vec ms) {::columns ks}))
+
+(defn size "N bytes as a person reads them: 1023, 1.5K, 20M." [n]
+  (if (< n 1024) (str n)
+    (loop [v (/ n 1024.0) [u & more] ["K" "M" "G" "T"]]
+      (if (and (>= v 1000) more) (recur (/ v 1024) more) (str (if (< v 9.95) (format "%.1f" v) (format "%.0f" v)) u)))))
+
+(defn- cell [k v] (cond (nil? v) "" (and (#{:size :memory :all :free :used} k) (number? v)) (size v) (keyword? v) (name v) (string? v) (str/replace v #"\p{Cntrl}" "?") :else (str v)))
+
+(defn draw "Writes the value V of an expression: a list of these words as a table, anything else as the reader takes it." [v]
+  (if-let [ks (and (vector? v) (seq v) (::columns (meta v)))]
+    (let [rows (cons (map name ks) (for [m v] (map #(cell % (get m %)) ks)))
+          right? (for [k ks] (every? #(or (nil? %) (number? %)) (map k v)))
+          wide (apply map (fn [& cs] (reduce max (map count cs))) rows)]
+      (doseq [r rows]
+        (println (str/trimr (str/join "  " (map (fn [c w r?] (let [gap (apply str (repeat (- w (count c)) " "))] (if r? (str gap c) (str c gap)))) r wide right?))))))
+    (prn v)))
+
+;; ---- names: the runtime keeps the directory it was started in for whole names (getAbsolutePath, getCanonicalPath, mkdirs), so a name is made whole here, by the
+;; directory the kernel has for this process, and what is judged is what is changed
+(defn- here ^String [] (str (java.nio.file.Files/readSymbolicLink (.toPath (File. "/proc/self/cwd")))))
+(defn- file "The place F, by its whole name." ^File [f]
+  (let [^File g (if (instance? File f) f (File. (str f)))] (cond (.isAbsolute g) g (#{"" "."} (str g)) (File. (here)) :else (File. (here) (str g)))))
+(defn- called "F as it is named from here." [f] (let [s (str (file f)) h (here)] (cond (= s h) "." (= h "/") s (str/starts-with? s (str h "/")) (subs s (inc (count h))) :else s)))
+
+;; ---- what may be changed
+(defn- first? [] (= 1 (sc/Getpid)))
+(defn- refuse [& ws] (throw (ex-info (str/join " " (remove nil? ws)) {::refused true})))
+(def ^:private trial "The directory a test may change things in, its true name; nil without one."
+  (delay (when-let [d (System/getenv "WORDS_TRIAL")] (let [f (File. ^String d) c (.getCanonicalPath f)] (when (and (.isAbsolute f) (.isDirectory f) (< 3 (count (str/split c #"/")))) c)))))
+(defn- mounted [] (mapv #(let [[what at fs] (str/split % #" ")] [what at fs]) (str/split-lines (slurp "/proc/mounts"))))
+(defn- within? "Whether the true name B is A or below it." [^String a ^String b] (or (= a b) (= a "/") (str/starts-with? b (str a "/"))))
+(defn- true-name "The name of the place F itself: that of its directory followed through links, F's own last part not." [^File f]
+  (let [a (file f) nm (.getName a) up (.getParentFile a)] (if (or (nil? up) (#{"" "." ".."} nm)) (.getCanonicalPath a) (let [u (.getCanonicalPath up)] (str (when-not (= "/" u) u) "/" nm)))))
+(defn- may-change! "F, a place that may be changed, made or, with TAKEN, removed; else a refusal that says why." ^File [^File f taken]
+  (let [c (true-name f) t @trial
+        [_ at fs] (when (first?) (last (sort-by #(count (second %)) (filter #(within? (second %) c) (mounted)))))]
+    (cond (= "/" c) (refuse "that is the whole disk")
+          (and (not (first?)) (nil? t)) (refuse (str (called f) ":") "this isn't a machine of its own (not process 1): nothing is changed")
+          (and (not (first?)) (or (= t c) (not (within? t c)))) (refuse (called f) "is not below the test's directory")
+          (#{"proc" "sysfs" "devtmpfs"} fs) (refuse (called f) "is the kernel's own")
+          (and taken (first?) (some #(within? c (second %)) (mounted))) (refuse (called f) "is a place where something is mounted, or holds one"))
+    f))
+
+;; ---- files
+(def ^:private no-links (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS]))
+(defn- link? [f] (java.nio.file.Files/isSymbolicLink (.toPath (file f))))
+(defn- dir? [f] (and (.isDirectory (file f)) (not (link? f))))
+(def ^:private day (java.time.format.DateTimeFormatter/ofPattern "yyyy-MM-dd HH:mm:ss"))
+(defn- stamp [^java.time.Instant t] (.format ^java.time.format.DateTimeFormatter day (.atZone t java.time.ZoneOffset/UTC)))
+(defn- need "The file F, or a refusal that names it." ^File [f] (let [f (file f)] (if (or (.exists f) (link? f)) f (throw (ex-info (str "there is no " (called f)) {})))))
+(defn- facts [^File f nm]
+  (let [link (link? f)]
+    {:name nm :kind (cond link :link (.isDirectory f) :dir (.isFile f) :file :else :device) :size (when (and (not link) (.isFile f)) (.length f))
+     :changed (try (stamp (.toInstant (java.nio.file.Files/getLastModifiedTime (.toPath f) no-links))) (catch java.io.IOException _ nil))
+     :to (when link (str (java.nio.file.Files/readSymbolicLink (.toPath f))))}))
+(defn- children [f] (sort-by #(.getName ^File %) (or (.listFiles (file f)) [])))
+
+(defn ls "The files in the directory AT, or here; of a file its own facts."
+  ([] (ls (here)))
+  ([at] (let [f (need at), ms (if (.isDirectory f) (mapv #(facts % (.getName ^File %)) (children f)) [(facts f (called f))])]
+          (table (cond-> [:name :kind :size :changed] (some :to ms) (conj :to)) ms))))
+
+(defn cd "Makes the directory AT the one that names begin from; its full name. Without AT: which it is. It moves these words, slurp, spit, the editor and the programs
+  started. As in Java it doesn't move java.io.File's whole names (getAbsolutePath, getCanonicalPath) and mkdirs: they go by the directory of the start."
+  ([] (here))
+  ([at] (let [f (need at)]
+          (when-not (.isDirectory f) (throw (ex-info (str (called f) " is no directory") {})))
+          (let [p (.getCanonicalPath f)]
+            (when-let [e (sc/Chdir p)] (throw (ex-info (str p ": " e) {}))) p))))
+
+(defn show "Writes the text of the file F: all of it, or the lines FROM to TO, numbered."
+  ([f] (let [s (slurp (need f))] (print s) (when-not (or (= "" s) (str/ends-with? s "\n")) (println))))
+  ([f from to] (doseq [[n l] (map vector (iterate inc 1) (str/split-lines (slurp (need f)))) :when (<= from n to)] (println (format "%5d  %s" n l)))))
+
+(defn- into-dir "TO, or the place in it when it is a directory." ^File [^File from to] (let [to (file to)] (if (.isDirectory to) (File. to (.getName from)) to)))
+(defn- inside? "Whether the place TO is FROM itself or within it." [^File from ^File to]
+  (let [a (.getCanonicalPath from) b (.getCanonicalPath to)] (or (= a b) (str/starts-with? b (if (str/ends-with? a "/") a (str a "/"))))))
+(def ^:private over (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING java.nio.file.StandardCopyOption/COPY_ATTRIBUTES java.nio.file.LinkOption/NOFOLLOW_LINKS]))
+(defn- copy-one! [^File a ^File b]
+  (cond (link? a) (do (when (.exists b) (.delete b)) (java.nio.file.Files/createSymbolicLink (.toPath b) (java.nio.file.Files/readSymbolicLink (.toPath a)) (make-array java.nio.file.attribute.FileAttribute 0)) 1)
+        (.isDirectory a) (do (.mkdir b) (reduce + 1 (mapv #(copy-one! % (File. b (.getName ^File %))) (children a))))
+        (.isFile a) (do (java.nio.file.Files/copy (.toPath a) (.toPath b) ^"[Ljava.nio.file.CopyOption;" over) 1)
+        :else (throw (ex-info (str (called a) " is a device: it isn't copied") {}))))
+
+(defn cp "Copies the file or the whole directory FROM to TO, or into TO when that is a directory; how many it copied. A file that is there is replaced." [from to]
+  (let [a (need from) b (into-dir a to)]
+    (may-change! b false)
+    (when (inside? a b) (refuse (called b) "is" (called a) "itself or within it"))
+    (copy-one! a b)))
+
+(declare rm)
+(defn mv "Moves FROM to TO, or into TO when that is a directory; the new name. A file that is there is replaced." [from to]
+  (let [a (need from) b (into-dir a to)]
+    (may-change! a true) (may-change! b false)
+    (when (inside? a b) (refuse (called b) "is" (called a) "itself or within it"))
+    (when-let [e (sc/Rename (str a) (str b))]
+      (if (= 18 (long e)) (do (copy-one! a b) (rm a :all)) ; EXDEV: another file system
+        (throw (ex-info (str (called a) " to " (called b) ": " e) {}))))
+    (called b)))
+
+(defn rm "Removes the file F, or a directory that is empty; with :all a directory and everything in it. How many it removed. A link goes, not what it leads to."
+  ([f] (rm f nil))
+  ([f all]
+   (let [f (may-change! (need f) true)]
+     (when (and (dir? f) (not= :all all) (seq (children f))) (throw (ex-info (str (called f) " isn't empty; (rm \"" (called f) "\" :all) removes everything in it") {})))
+     (letfn [(go [^File f] (let [n (if (dir? f) (reduce + 0 (mapv go (children f))) 0)]
+                             (when-not (.delete f) (throw (ex-info (str (called f) " can't be removed") {}))) (inc n)))]
+       (go f)))))
+
+(defn mkdir "Makes the directory AT, and those above it that aren't there; its name." [at]
+  (let [f (may-change! (file at) false)] (if (or (.mkdirs f) (.isDirectory f)) (called f) (throw (ex-info (str (called f) " can't be made") {})))))
+
+(defn df "The file systems that hold something: how large, how much used and free." []
+  (table [:at :kind :all :used :free]
+         (for [[_ at fs] (mounted) :let [[b all free may] (seq (go.words/Space at))] :when (and all (pos? all))] {:at at :kind fs :all (* b all) :used (* b (- all free)) :free (* b may)})))
+
+(defn- pattern [p] (if (string? p) (re-pattern (str "(?i)" (java.util.regex.Pattern/quote p))) p))
+(defn- below "The files below AT, without the kernel's own (/proc, /sys, /dev) unless AT is one of them, and no link followed." [at]
+  (let [top (need at)] (tree-seq #(and (dir? %) (or (identical? top %) (not (#{"/proc" "/sys" "/dev"} (.getCanonicalPath ^File %))))) children top)))
+
+(defn find-name "The files below AT, or here, whose name holds P, a text in either case or a #\"pattern\"."
+  ([p] (find-name p (here)))
+  ([p at] (table [:name :kind :size :changed] (for [^File f (let [b (below at)] (if (dir? (first b)) (rest b) b)) :when (re-find (pattern p) (.getName f))] (facts f (called f))))))
+
+(defn find-text "The lines that hold P, a text in either case or a #\"pattern\", in the files below AT, or here; files that are no text are left out."
+  ([p] (find-text p (here)))
+  ([p at] (let [re (pattern p)]
+            (table [:file :line :text]
+                   (for [^File f (below at) :when (and (.isFile f) (not (link? f)) (< (.length f) 0x1000000))
+                         :let [s (try (slurp f) (catch java.io.IOException _ ""))] :when (neg? (.indexOf ^String s "\u0000"))
+                         [n l] (map vector (iterate inc 1) (str/split-lines s)) :when (re-find re l)]
+                     {:file (called f) :line n :text l})))))
+
+;; ---- processes and memory
+(def ^:private states {"R" :runs "S" :waits "D" :waits-for-a-device "Z" :ended "T" :stopped "t" :traced "I" :idle})
+(defn- process "The process PID as /proc/PID/stat tells of it, or nil when it is gone. The clock ticks 100 times a second there (USER_HZ), a page has 4096 bytes." [pid]
+  (try (let [s (slurp (str "/proc/" pid "/stat")) e (.lastIndexOf s ")") f (str/split (str/trim (subs s (+ e 2))) #" ") n #(parse-long (f (- % 3)))]
+         {:pid pid :name (subs s (inc (.indexOf s "(")) e) :state (states (f 0) (keyword (f 0))) :parent (n 4) :threads (n 20) :seconds (quot (+ (n 14) (n 15)) 100) :memory (* 4096 (n 24))
+          :words (let [w (str/trim (str/replace (slurp (str "/proc/" pid "/cmdline")) "\u0000" " "))] (when (not= "" w) (if (> (count w) 60) (str (subs w 0 57) "...") w)))})
+       (catch java.io.IOException _ nil)))
+
+(defn ps "What runs: number, state, the processor's seconds, memory. With :kernel the kernel's own threads too."
+  ([] (ps nil))
+  ([all] (table [:pid :name :state :parent :threads :seconds :memory :words]
+                (->> (.list (File. "/proc")) (keep parse-long) sort (keep process) (remove #(and (not= :kernel all) (or (= 2 (:pid %)) (= 2 (:parent %)))))))))
+
+(def stop-named "How a service is stopped by its name; init/serve.ae gives it." (atom nil))
+(declare stop-pid)
+(defn stop "Asks the process PID, or the service of that name, to end; when it hasn't in two seconds, ends it. :gone, or :killed. Process 1 is this machine itself: (halt)." [pid]
+  (if-let [f (when (string? pid) @stop-named)] (f pid) (stop-pid pid)))
+(defn- stop-pid [pid]
+  (cond (= 1 pid) (refuse "process 1 is this machine itself: (halt) ends it")
+        (or (not (pos-int? pid)) (= pid (sc/Getpid))) (refuse (str pid) "is not one other process"))
+  (let [p (or (process pid) (refuse "there is no process" (str pid)))]
+    (when (or (= 2 pid) (= 2 (:parent p))) (refuse (str pid) "is a thread of the kernel's"))
+    (when-not (or (first?) (and @trial (= (sc/Getpid) (:parent p)))) (refuse (str pid ":") "this isn't a machine of its own (not process 1): nothing is stopped")))
+  (let [over? #(contains? #{nil :ended} (:state (process pid))) say! #(when-let [e (sc/Kill pid %)] (when-not (over?) (throw (ex-info (str pid ": " e) {}))))
+        in? (fn [ms] (loop [n (quot ms 50)] (cond (over?) true (zero? n) false :else (do (Thread/sleep 50) (recur (dec n))))))]
+    (say! 15) (if (in? 2000) :gone (do (say! 9) (in? 2000) :killed))))
+
+(defn mem "The machine's memory in bytes, and what this Arbace holds of it." []
+  (let [m (into {} (for [l (str/split-lines (slurp "/proc/meminfo")) :let [[_ k n] (re-matches #"(\w+):\s+(\d+) kB" l)] :when k] [k (* 1024 (parse-long n))]))
+        all (m "MemTotal") free (m "MemAvailable")]
+    (table [:what :all :used :free]
+           (cond-> [{:what "the machine" :all all :used (- all free) :free free} {:what "this Arbace" :used (:memory (process (sc/Getpid)))}]
+             (pos? (m "SwapTotal" 0)) (conj {:what "swap" :all (m "SwapTotal") :used (- (m "SwapTotal") (m "SwapFree")) :free (m "SwapFree")})))))
+
+;; ---- time and the machine
+(defn now "Date and time, UTC." [] (stamp (java.time.Instant/now)))
+
+(defn uptime "How long the machine has run." []
+  (let [s (long (Double/parseDouble (first (str/split (slurp "/proc/uptime") #" ")))) [d h m s] [(quot s 86400) (rem (quot s 3600) 24) (rem (quot s 60) 60) (rem s 60)]]
+    (str (when (pos? d) (str d (if (= 1 d) " day " " days "))) (format "%02d:%02d:%02d" h m s))))
+
+(defn machine "The machine in short: kernel, processors, memory, how long it has run and how busy it is." []
+  (let [cs (keep #(second (re-matches #"model name\s*: (.*)" %)) (str/split-lines (slurp "/proc/cpuinfo")))]
+    (table [:what :is]
+           [{:what "kernel" :is (str "Linux " (str/trim (slurp "/proc/sys/kernel/osrelease")))} {:what "processors" :is (str (count cs) (when (seq cs) (str ", " (first cs))))}
+            {:what "memory" :is (let [m (first (mem))] (str (size (:all m)) ", " (size (:free m)) " free"))} {:what "runs since" :is (uptime)}
+            {:what "busy" :is (str/join " " (take 3 (str/split (slurp "/proc/loadavg") #" ")))} {:what "time" :is (now)}])))
+
+(defn mounts "What is mounted where." [] (table [:at :kind :what] (for [[what at fs] (mounted)] {:at at :kind fs :what what})))
+
+(def ^:private levels [:panic :alert :critical :error :warning :notice :info :debug])
+(defn messages "The kernel's messages, the last N of them (40), or those that hold P, a text or a #\"pattern\"."
+  ([] (messages 40))
+  ([n-or-p] (let [ls (for [l (str/split-lines (go.words/Log)) :let [[_ p t s] (re-matches #"<(\d+)>(?:\[\s*([\d.]+)(?:@\d+)?\] ?)?(.*)" l)] :when p] {:at (some-> t Double/parseDouble) :level (levels (bit-and 7 (parse-long p))) :text s})]
+              (table [:at :level :text] (if (number? n-or-p) (take-last n-or-p ls) (filter #(re-find (pattern n-or-p) (:text %)) ls))))))
+
+;; ---- help
+(def keeper "What keeps the disk outside the machine, now: a function that says why it couldn't, or nil; none where the disk is a fresh one." (atom nil))
+(def words "The words of this prompt by what they are for; a first program adds its own." (atom [["files" [#'ls #'cd #'show #'cp #'mv #'rm #'mkdir #'find-name #'find-text #'df]]
+                                                                                                ["what runs" [#'ps #'stop #'mem]] ["the machine" [#'machine #'now #'uptime #'messages #'mounts]]]))
+(defn add! "Puts the words VS under the heading AT of (help)." [at & vs]
+  (swap! words (fn [ws] (if (some #(= at (first %)) ws) (mapv (fn [[a b :as w]] (if (= a at) [a (into b (remove (set b)) vs)] w)) ws) (conj ws [at (vec vs)])))) nil)
+
+(defn- calls [v] (str/join "  " (for [a (:arglists (meta v))] (str "(" (str/join " " (cons (:name (meta v)) a)) ")"))))
+(defn help "The words of this prompt; (help \"ls\") tells of one."
+  ([] (doseq [[at vs] @words]
+        (println at)
+        (doseq [v vs] (println (format "  %-12s %s" (str (:name (meta v))) (first (str/split (str (:doc (meta v))) #"(?<=[.]) |; "))))))
+      (println "Tab completes a name; (help \"ls\") tells all of one; a list is data: (map :name (ls))"))
+  ([w] (if-let [v (or (some #(when (= (str w) (str (:name (meta %)))) %) (mapcat second @words)) (when (symbol? w) (resolve w)))]
+         (do (println (calls v)) (println " " (str/replace (str (:doc (meta v))) #"\s+" " ")))
+         (println "no word of this prompt:" (str w)))))
+
+(defn tabled? "Whether the prompt draws V as a table." [v] (boolean (::columns (meta v))))

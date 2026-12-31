@@ -1,0 +1,21 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (load-file "/src/kernel.ae")
+#'kernel/made
+user=> (refer 'kernel)
+nil
+user=> (count (units))
+2225
+user=> (units "lib/h")
+["lib/hexdump"]
+user=> (unit "lib/hexdump")
+{:source "lib/hexdump.c", :compiled-by "gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1", :functions ["bin2hex" "hex2bin" "hex_dump_to_buffer" "hex_to_bin" "print_hex_dump" "print_hex_dump.cold"]}
+user=> (where "hex_to_bin")
+[["lib/hexdump" "ffffffff818c5950" 69]]
+user=> (where "modalias_show")
+[["drivers/nvdimm/bus" "ffffffff81b45340" 44] ["drivers/base/platform" "ffffffff81afd3d0" 79] ["drivers/input/serio/serio" "ffffffff81bbcc20" 76] ["drivers/acpi/device_sysfs" "ffffffff819db880" 94] ["drivers/dax/bus" "ffffffff81b56c70" 34] ["drivers/hv/vmbus_drv" "ffffffff81c204d0" 43] ["drivers/pci/pci-sysfs" "ffffffff819b97f0" 98] ["drivers/xen/xenbus/xenbus_probe" "ffffffff81a61f20" 48] ["drivers/misc/mei/bus" "ffffffff81b3b130" 66] ["drivers/virtio/virtio" "ffffffff81a420e0" 49]]
+user=> (running)
+{:units 2176, :functions 54278, :there 54278, :not-there []}
+user=> (running (assoc-in @index [:units "lib/hexdump" :functions 3 1] "ffffffff818c5951"))
+{:units 2176, :functions 54278, :there 54277, :not-there [["hex_to_bin" "ffffffff818c5951"]]}
+user=> (halt)
+init: the end

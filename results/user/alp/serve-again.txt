@@ -1,0 +1,9 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (loop [n 600] (or (seq (ports)) (when (pos? n) (Thread/sleep 100) (recur (dec n)))))
+({:address "127.0.0.1", :port 8000})
+user=> (mapv (juxt :name :state :times) (services))
+[["web" :runs 1]]
+user=> (= (fetch "/init.ae") (slurp "/init.ae"))
+true
+user=> (halt)
+init: the end

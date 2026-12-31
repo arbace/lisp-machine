@@ -1,0 +1,130 @@
+# Contemporary Lisp Machine
+
+**An Alpine Linux kernel, a userland that grows step by step, and Arbace's prompt and compiler: one stack from the ground up. The aim is to hold all of it in one homogeneous Lisp, in a machine that builds and maintains itself.**
+
+[Arbace](https://github.com/arbace/arbace) is a Lisp that reads programs of other languages into its own nested lists, called forms, and runs, compiles or prints them. This machine is its environment. In the end the kernel's C, the userland and the compiler are all to be
+forms of it, to be read, changed and compiled at the prompt.
+
+The Lisp is the form, not the content. The form helps to develop, understand and maintain; the content is what Alpine Linux does, its kernel, its services and what a person finds at the prompt, to be reproduced faithfully. The principles are decades old and once lost
+their ground to speed, so three things are to be measured side by side here: how much is held in forms, how faithful it is to Alpine, how fast it is against the original.
+
+**Today** a Linux kernel starts, compiled, assembled and linked by Arbace alone, and then there is a Lisp prompt and nothing else: no shell, no C library, no other program. The kernel is Alpine's version in a smaller configuration of ours. Of
+Alpine's own userland (musl, busybox, OpenRC, apk) nothing is there yet: the words at the prompt are our own.
+
+Of building itself it does a first step: at the prompt one C file of the kernel is changed and compiled, the kernel linked, and the machine goes on in it. In that step the kernel's other files are still gcc's, and Arbace's own
+executable is built outside, by Go's toolchain.
+
+## Try it
+
+You need Linux on an amd64 processor with `/dev/kvm` (all this was made on Alpine Linux edge; another Linux has not been tried), and a checkout of Arbace beside this one (`../arbace`, or `ARBACE=DIR`). Two commands in Arbace's directory first:
+
+    bin/seed --build                     # its stage 0, built from a pinned seed (network)
+    bin/repr-c gcc fetch                 # gcc 15.2.0 by its pin, unpacked beside the system's and not installed (network)
+
+The first build of Arbace is large: about 33 GB of free memory, 20 GB of free disk (10 GB of it stay, most of them Go's cache) and about 15 minutes on 64 threads. It needs Go 1.27.1 in the version of the TamaGo project, built from its sources (https://github.com/usbarmory/tamago-go); `ARBACE_GOROOT=DIR` says where it is. Arbace's README says more.
+
+Then, in this directory:
+
+    bin/fetch                            # the kernel's source and Alpine's patches, by their pins (network)
+    bin/gcc-kernel b4 config build       # the machine's kernel by gcc, some minutes; bin/own-kernel all then makes it by Arbace alone, many hours
+    bin/boot-user tty                    # the prompt, in 10 to 30 seconds; it says which kernel it runs on
+
+**It takes an Arbace of the commit that `bin/boot-user` names, or a later one**: the back end that compiles C, for the machine's first program and its own kernel, came with it (`AT=DIR` names another checkout that has it).
+
+Type `(help)`; `(halt)` ends it. What to type next: [plan/TRY.md](plan/TRY.md). `make check` holds the records to each other, light and without a guest; `make help` lists the rest.
+
+## The three measures
+
+| | today | how |
+|---|---|---|
+| **held in forms** | <!-- numbers:forms -->40.0 % of the 732,788 bytes<!-- /numbers --> of this repository's code; the rest is Python, shell, Go and a little C. The userland is all forms, the commands and checks hardly any. Not counted: the monitor's forms, which a program reads from its Go files; the kernel; Arbace itself | `bin/numbers` |
+| **faithful to Alpine** | the kernel: Alpine's version and patches, not its configuration. Alpine's own OpenRC, started on the kernel by our compiler, comes to the halt with the lines it has on gcc's, but for clock and sizes ([plan/OWN.md](plan/OWN.md)). Of busybox's 309 commands none has been compared: nine have a word of the same name here, which answers with data, by design | a comparison command by command is to come |
+| **speed against the original** | <!-- numbers:speed -->24 short lines at the prompt take 1.20 times as long on the machine's own kernel as on gcc's of the same source and configuration<!-- /numbers -->. Alpine's own programs: not measured | `bin/prompt-speed`; the first goal is below |
+
+### Decent speed, a first definition
+
+The same work takes at most twice as long as on Alpine, and the prompt always feels immediate.
+
+| | decent, as a first goal | today |
+|---|---|---|
+| **short lines at the prompt** | an answer within 0.1 s | <!-- numbers:prompt -->0.03 s on average, the slowest, `(ls "/")`, 0.11 s<!-- /numbers --> |
+| **the machine's own kernel** against gcc's of the same source and configuration | at most 1.5 times the time | met for the short lines (the table above). The weak spot is a program's start: 4.9 times the kernel's instructions, for our compiler doesn't put small functions in the place of their calls yet |
+| **everyday commands** (listing, searching, sorting) against Alpine's | half of them within 2 times, none above 5 | not measured |
+| **a recorded session of Claude Code**, without the waiting for the model | at most 1.5 times | not possible yet |
+| **the machine's kernel compiled by Arbace** | within an hour | 2 h 50 min on the host it was made on; gcc two and a half minutes there, with eight jobs |
+
+Until the rounds of optimization, which come once the essentials are in place, forms go before speed: up to ten times slower is written down and kept, more than that blocks the work and is cured first. The figures are a judgment and move with what is measured.
+
+## What is proven
+
+Written by `bin/numbers` from the records. A *session* is what was typed at the prompt and answered, compared byte for byte with the recorded one; only the version of Arbace in its first line is held to the Arbace that runs.
+
+<!-- numbers:today -->
+| | | record |
+|---|---|---|
+| C units of the machine's kernel compiled by Arbace | **774** in the kernel, 20 in the setup part, 13 in the wrapper and the vDSO; **none by anybody else** | `results/k3/b4-own.own.edn` |
+| files of that build, by who made them | 1,400 of 1,401 by Arbace's tools, the last a text that one of the kernel's own programs wrote, run by Arbace's interpreter of C; programs started: `arbace`, `cirun`, both Arbace's | `results/k3/b4-own.own.tsv` |
+| that kernel's boot against that of gcc's build | 124 of 130 lines byte for byte, the others checked number by number; begun at the setup part: 124 of 130 lines | `results/k3/b4-own.txt`, `-setup.txt` |
+| sessions passed on that kernel | 9: control, kept, kernel, kexec, klink, look-own, made, run, words | `results/user/own-b4-own.txt` |
+| sessions recorded, on kernels built by gcc | 16, 1,004 lines typed and answered | `results/user/` |
+<!-- /numbers -->
+
+Each judge has controls: things with one fault put in that it must refuse. `make check` runs them too.
+
+## What there is, and what is to come
+
+| | today | to come |
+|---|---|---|
+| **the kernel** | Linux 7.3.11 with the patches of Alpine edge's `linux-virt`, in a smaller configuration of ours. gcc's build of it is what the sessions were recorded on; the one by Arbace's compiler, assembler and linker passes nine of them and is what the prompt starts on, where it has been built | Alpine's whole configuration by our compiler: the machine settles on it. By gcc that kernel is there |
+| **its configuration file** | written from our list of options by the kernel's own program `conf`, which gcc compiled | Alpine's own file; `conf` run by Arbace |
+| **the userland** | a prompt, some thirty words, an editor, a second prompt, services, a network inside the machine, a disk that is kept. All of it Arbace | first Alpine's own programs (musl, busybox, OpenRC, apk) held in Arbace's forms and compiled by Arbace, as the measure; then words of our own, command by command, compared with them. Not there today: users, logins, a network to outside |
+| **a program from outside** | none | the machine is to run the Claude Code program beside Arbace, over a network to outside. That program is closed source: it is never shipped here and never counted as held in forms |
+| **a changed kernel** | one C file is changed and compiled in the machine, the kernel linked there, and the machine goes on in it. 807 of its compiled C units are gcc's, one is ours. It starts from Alpine's configuration by gcc, for ours can't start another kernel; so it goes one step, not two | every object ours; from our kernel into our next |
+| **the same bytes** | made in the machine as on the host: the smallest kernel's `bzImage`, and the machine's `vmlinux`. Its `bzImage` differs, for our gzip packs smaller | |
+| **the whole kernel compiled inside** | 14 of the smallest kernel's units, in 65 minutes | all of them |
+| **Arbace compiled inside** | functions at the prompt, as in any Lisp | its own executable. Today Go's toolchain builds that, on a host |
+| **a machine in the machine** | the smallest kernel, on Arbace's own x86-64 processor, a program at the prompt | by `/dev/kvm`, with a prompt of its own |
+| **processors** | amd64 with `/dev/kvm`; everything above ran in a machine that was itself a guest | real hardware; arm64 on macOS, by Apple's Hypervisor.framework. A machine inside the machine can't be tried there yet: that needs an M3 or newer |
+
+## What comes from others
+
+- **Linux and Alpine's patches**: fetched by their pins, never edited, never committed ([LICENSE.md](LICENSE.md)).
+- **Go**: its compiler and runtime are in Arbace's executable. The monitor, the program that is the machine's hardware (`vmm/`), is written in Go; Arbace runs it from its forms for most steps, Go's executable of it for the others.
+- **gcc and the host's binutils**: the kernel that ours is compared with, and `conf`. No byte of the kernel by Arbace's tools comes from them; it names gcc in its version line because its configuration file does.
+- **Shell and Python**: the commands and judges of this repository. They are to become Arbace.
+
+## Terms
+
+- **Arbace**: a language in the family of Lisp, derived from Clojure. It reads programs of other languages into its own data, nested lists called **forms**, and runs, compiles or prints them.
+- **Process 1**: the first program a kernel starts. Here it is Arbace, after 9 KB of our own C that finds it.
+- **The monitor**: the program on the host that gives the kernel its processor, memory, serial line and disks. **Guest**: what runs in it. **Host**: the computer you sit at.
+- **Record**: a file in `ref/` or `results/`, written by a script, never by hand. **Reference**: the record that others are judged against. A record of December 2026 may name the commit of Arbace or of kernel-demo that made it by an id that nobody can open: those were states of work before it was published, each branch as one commit.
+- **Unit**: one C file as the compiler sees it, all its headers included.
+- **The machine's kernel** is `b4` in the scripts, `b4-own` when Arbace's tools made it; **the kernel with sockets** `b4c`; **the smallest kernel** `k0`; **Alpine's configuration** `alp`.
+
+## Rules
+
+- The kernel is fetched, never edited and never committed: no source, no `.config`, no image, no form of it.
+- What mounts, loads into a kernel or replaces one refuses outside the guest, in its first form (`test/guest-only-test`).
+- Nothing leaves the guest, and nothing listens on the host.
+- Whatever is claimed has a record, and a record has a check with a control. What hasn't run is said to be to come.
+- Homogeneity goes before speed, unless that blocks the work: more than ten times slower than the original does.
+
+## Where things are
+
+| | |
+|---|---|
+| `init/` | the userland, Arbace's forms: `user.ae` (the start), `prompt.ae`, `words.ae`, `editor.ae`, `serve.ae`, `net.ae`, `web.ae`, `kernel.ae`, `module.ae`, `klink.ae`, `kexec.ae`, `inside.ae`, `disk.ae`, `diskfs.ae`; `*.session` is what is typed; the first program is `first.c` |
+| `bin/` | `boot-user` (the machine), `own-kernel`, `gcc-kernel`, `kdvmm` (the monitor), `fetch`, `judge-boot`, `prompt-speed`, `check`, `numbers`; each says at its head what it does |
+| `vmm/` | the monitor in Go, and its forms |
+| `pin/`, `ref/`, `results/`, `test/` | what is fetched, by digest; the references; the records; the checks |
+| `plan/` | [TRY](plan/TRY.md), [USER](plan/USER.md) (the machine in full), [SERVE](plan/SERVE.md) (prompts, services, network), [OWN](plan/OWN.md) (its own kernel), [EDGE](plan/EDGE.md) (the pins, and how they move) |
+
+What is built stays out of this directory: in the store, `LISPM_STORE`, by default Arbace's `.tmp/lisp-machine`.
+
+## Where it comes from
+
+The machine began in [kernel-demo](https://github.com/arbace/kernel-demo), where Linux is translated to Rust. Records, configurations and `pin/toolchain.edn` still name a few scripts and pages of kernel-demo: their digests are recorded, so they stay as they were. This repository depends on Arbace alone. The references in `ref/k0/` and `ref/b4/` that serve
+as the judge's controls (a build at another path, one with a planted fault) were made there and can't be made again by a script of this repository; `bin/gcc-kernel` makes the kernels and their boots.
+
+Licensed under the Eclipse Public License 1.0 ([LICENSE.md](LICENSE.md)).

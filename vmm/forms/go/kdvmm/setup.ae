@@ -1,0 +1,183 @@
+;; The setup part (-setup): the machine enters the kernel where a PC's loader does, in real mode at the image's own 16-bit code, not behind it. That code asks
+;; a BIOS what the machine is, writes the zero page itself, goes to protected mode and jumps to the kernel. Without -setup kdvmm does all this in its place.
+;;
+;; The BIOS here is of a PC without a display, a keyboard's keys or a BIOS disk: it says what memory there is (int 15h, by the list the zero page has without
+;; -setup, and by the two older ways), the shift keys (none), the clock's ticks, a text mode's numbers; to the rest it answers "not supported" with the
+;; carry, as a BIOS does. Each vector's code is two instructions in the BIOS area, `out %al, $0xb1; iret`; the output ends the processor's run and the
+;; answer is written here. Where a PC has the display's memory (0xa0000 to 0xbffff) this one has nothing: what is read there is ones.
+(in-ns 'go.kdvmm) (go/file "setup.go" :doc "The setup part (-setup): the machine enters the kernel where a PC's loader does, in real mode at the image's own 16-bit code, not behind it. That code asks\na BIOS what the machine is, writes the zero page itself, goes to protected mode and jumps to the kernel. Without -setup kdvmm does all this in its place.\n\nThe BIOS here is of a PC without a display, a keyboard's keys or a BIOS disk: it says what memory there is (int 15h, by the list the zero page has without\n-setup, and by the two older ways), the shift keys (none), the clock's ticks, a text mode's numbers; to the rest it answers \"not supported\" with the\ncarry, as a BIOS does. Each vector's code is two instructions in the BIOS area, `out %al, $0xb1; iret`; the output ends the processor's run and the\nanswer is written here. Where a PC has the display's memory (0xa0000 to 0xbffff) this one has nothing: what is read there is ones.\n" :imports [
+
+
+    ^{:line 11} [binary "encoding/binary"]
+    ^{:line 12} [fmt "fmt"]
+    ^{:line 13} [sort "sort"]
+    ^{:line 14} [strings "strings"]
+    ^{:line 15} [syscall "syscall"]
+    ^{:line 16} [unsafe "unsafe"]])
+
+
+(go/const
+  ^{:line 20} [^{:val 589824} setupAddr 0x90000] ; where the image's setup sectors are, segment 0x9000
+  ^{:line 21} [^{:val 57344} setupStack 0xe000] ; its stack's top there; the heap ends 512 bytes below
+  ^{:line 22} [^{:val 177} biosPort 0xb1]
+  ^{:line 23} [^{:val 1040384} biosAddr 0xfe000] ; the vectors' code, 4 bytes each, behind ACPI's tables
+  ^{:line 24} [^{:val 655360} holeAddr 0xa0000]
+  ^{:line 25} [^{:val 786432} holeEnd 0xc0000])
+
+
+(go/type e820Entry (struct
+    ^{:line 29 :tag uint64} addr ^uint64 size
+    ^{:line 30 :tag uint32} typ))
+
+
+(go/type bios (struct
+    ^{:line 34 :tag (slice byte)} mem
+    ^{:line 35 :tag (slice e820Entry)} e820
+    ^{:line 36 :tag uintptr} vcpu
+    ^{:line 37 :tag (slice byte)} run
+    ^{:line 38 :tag (map string int)} asked)) ; each call, by its interrupt and AH (AX, for 15h), how often
+
+
+
+
+^{:go/end 66} (go/func newBIOS "newBIOS puts the setup of the image IMG and the vectors into MEM, and the loader's fields into the setup's header: the zero page's, which\nthe setup copies from there. LINE and DISK are where the command line and the RAM disk are (at, size).\n" [^{:tag (slice byte)} mem ^{:tag (slice byte)} img ^int sects ^{:tag (slice e820Entry)} e820 ^uint32 line ^{:tag (array 2 uint32)} disk] :results [(* bios) error]
+  (let [le binary/LittleEndian
+      ^{:line 45} n (* (+ sects 1) 512)]
+    (when (or (> n (- setupStack 0x1000)) (> n (len img)))
+      (return nil (fmt/Errorf "a setup part of %d bytes" n)))
+
+    (copy (subslice mem setupAddr) (subslice img _ n))
+    (let [h (subslice mem setupAddr)]
+      (.PutUint16 le (subslice h 0x1fa) 0xffff) ; vid_mode: normal
+      (aset h 0x210 0xff) ; type_of_loader: undefined
+      (set! (aget h 0x211) bit-or 0x80) ; loadflags: CAN_USE_HEAP
+      (when (== (bit-and (aget h 0x211) 1) 0)
+        (return nil (fmt/Errorf "a kernel that is not loaded high")))
+
+      (.PutUint16 le (subslice h 0x224) (- setupStack 0x200)) ; heap_end_ptr
+      (.PutUint32 le (subslice h 0x228) line)
+      (.PutUint32 le (subslice h 0x218) (aget disk 0))
+      (.PutUint32 le (subslice h 0x21c) (aget disk 1))
+      (range [i 256]
+        (copy (subslice mem (+ biosAddr (* 4 i))) (lit (slice byte) 0xe6 biosPort 0xcf 0xf4))
+        (.PutUint32 le (subslice mem (* 4 i)) (bit-or (<< 0xf000 16) (conv uint32 (+ (- biosAddr 0xf0000) (* 4 i))))))
+
+      (return (addr (lit bios :mem mem :e820 e820 :asked (lit (map string int)))) nil))))
+
+
+
+^{:go/end 80} (go/method start "start sets the processor at the setup's entry, 512 bytes into it.\n" [^{:tag (* bios)} b ^uintptr vcpu ^{:tag (slice byte)} run]
+  (set! (values (.-vcpu b) (.-run b)) (values vcpu run))
+  (let [^sregs s (zero sregs)]
+    (must vcpu kvmGetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_GET_SREGS")
+    (set! (values (.-Selector (.-CS s)) (.-Base (.-CS s))) (values (+ (>> setupAddr 4) 0x20) (+ setupAddr 0x200)))
+    (range [_ d (lit (slice (* segment)) (addr (.-DS s)) (addr (.-ES s)) (addr (.-FS s)) (addr (.-GS s)) (addr (.-SS s)))]
+      (set! (values (.-Selector d) (.-Base d)) (values (>> setupAddr 4) setupAddr)))
+
+    (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_SET_SREGS")
+    (let [r (lit regs :RSP setupStack :RFLAGS 2)]
+      (must vcpu kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS"))))
+
+
+
+^{:go/end 104} (go/method answer "answer is called at an output to biosPort: the call the processor stands in is answered. false: it stands in no vector's code.\n" [^{:tag (* bios)} b] :results [bool error]
+  ;; the output is ended first: until KVM is entered again the registers are those of its middle
+  (aset (.-run b) 1 1) ; immediate_exit
+  (let [(values _ err) (ioctl (.-vcpu b) kvmRun 0)]
+    (aset (.-run b) 1 0)
+    (when (!= err syscall/EINTR)
+      (return false (fmt/Errorf "the output's end: %v" err)))
+
+    (let [^sregs s (zero sregs)
+        ^{:line 92 :tag regs} r (zero regs)]
+      (must (.-vcpu b) kvmGetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_GET_SREGS")
+      (must (.-vcpu b) kvmGetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_GET_REGS")
+      (let [at (+ (.-Base (.-CS s)) (.-RIP r))]
+        (when (or (!= (bit-and (.-CR0 s) 1) 0) (< at biosAddr) (>= at (+ biosAddr (* 4 256))) (!= (% at 4) 2))
+          (return false nil))
+
+        (let [carry (.call b (/ (conv int (- at biosAddr)) 4) (addr r) (.-Base (.-ES s)))
+            ^{:line 100} flags (subslice (.-mem b) (+ (.-Base (.-SS s)) (bit-and (+ (.-RSP r) 4) 0xffff)))] ; the caller's, on its stack
+          (aset flags 0 (bit-or (bit-and-not (aget flags 0) 1) carry))
+          (must (.-vcpu b) kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS")
+          (return true nil))))))
+
+
+^{:go/end 106} (go/func low [^{:tag (* uint64)} x ^uint64 v] (set! @x (bit-or (bit-and-not @x 0xffff) (bit-and v 0xffff))))
+
+
+^{:go/end 174} (go/method call "call answers the interrupt N with the registers R, ES the base of that segment; the carry it returns is the caller's.\n" ^byte [^{:tag (* bios)} b ^int n ^{:tag (* regs)} r ^uint64 es]
+  (let [ax (bit-and (.-RAX r) 0xffff)
+      ^{:line 111} ah (>> ax 8)
+      ^{:line 112} name (fmt/Sprintf "%02x/%02x" n ah)]
+    (when (== n 0x15)
+      (set! name (fmt/Sprintf "%02x/%04x" n ax)))
+
+    (inc! (aget (.-asked b) name))
+    ^{:go/breaks [5]} (let [le binary/LittleEndian
+        ^{:line 118} above (conv uint64 0)] ; KiB from 1 MiB on
+      (range [_ e (.-e820 b)]
+        (when (and (== (.-addr e) 0x100000) (== (.-typ e) 1))
+          (set! above (>> (.-size e) 10))))
+
+
+      (switch
+        (case [(and (== n 0x10) (== ah 0x0f))] ; the mode: text, 80 columns, page 0
+          (low (addr (.-RAX r)) 0x5003)
+          (low (addr (.-RBX r)) (bit-and (.-RBX r) 0xff))
+          (return 0))
+        (case [(and (== n 0x10) (== ah 0x03))] ; the cursor
+          (low (addr (.-RCX r)) 0x0607)
+          (low (addr (.-RDX r)) 0)
+          (return 0))
+        (case [(== n 0x10)] ; no display: nothing is done, and what a call would change says that it isn't known
+          (return 0))
+        (case [(and (== n 0x15) (== ax 0xe820) (== (bit-and (.-RDX r) 0xffffffff) 0x534d4150))]
+          (let [i (conv int (bit-and (.-RBX r) 0xffffffff))]
+            (when (or (>= i (len (.-e820 b))) (< (bit-and (.-RCX r) 0xffffffff) 20))
+              (break))
+
+            (let [p (subslice (.-mem b) (+ es (bit-and (.-RDI r) 0xffff)))]
+              (.PutUint64 le p (.-addr (aget (.-e820 b) i)))
+              (.PutUint64 le (subslice p 8) (.-size (aget (.-e820 b) i)))
+              (.PutUint32 le (subslice p 16) (.-typ (aget (.-e820 b) i)))
+              (set! (values (.-RAX r) (.-RCX r) (.-RBX r)) (values 0x534d4150 20 (conv uint64 (+ i 1))))
+              (when (== (+ i 1) (len (.-e820 b)))
+                (set! (.-RBX r) 0))
+
+              (return 0))))
+        (case [(and (== n 0x15) (== ax 0xe801))] ; KiB to 16 MiB, then blocks of 64 KiB
+          (let [(values lo hi) (values (min above (<< 15 10)) (conv uint64 0))]
+            (when (> above (<< 15 10))
+              (set! hi (min (>> (- above (<< 15 10)) 6) 0xffff)))
+
+            (low (addr (.-RAX r)) lo)
+            (low (addr (.-RCX r)) lo)
+            (low (addr (.-RBX r)) hi)
+            (low (addr (.-RDX r)) hi)
+            (return 0)))
+        (case [(and (== n 0x15) (== ah 0x88))]
+          (low (addr (.-RAX r)) (min above 0xffff))
+          (return 0))
+        (case [(and (== n 0x16) (== ah 0x02))] ; no shift key is down
+          (low (addr (.-RAX r)) (<< ah 8))
+          (return 0))
+        (case [(and (== n 0x16) (== ah 0x03))]
+          (return 0))
+        (case [(and (== n 0x1a) (== ah 0))] ; the ticks since midnight
+          (set! (values (.-RCX r) (.-RDX r)) (values (bit-and-not (.-RCX r) 0xffff) (bit-and-not (.-RDX r) 0xffff)))
+          (low (addr (.-RAX r)) 0)
+          (return 0)))
+
+      (low (addr (.-RAX r)) (bit-or 0x8600 (bit-and ax 0xff)))
+      1)))
+
+
+
+^{:go/end 184} (go/method about "about says what was asked, for the report.\n" ^string [^{:tag (* bios)} b]
+  (let [^{:tag (slice string)} ks (zero (slice string))]
+    (range [k n (.-asked b)]
+      (set! ks (append ks (fmt/Sprintf "%s:%d" k n))))
+
+    (sort/Strings ks)
+    (strings/Join ks " ")))

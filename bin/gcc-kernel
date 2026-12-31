@@ -1,0 +1,132 @@
+#!/bin/bash
+# bin/gcc-kernel NAME STEP...: a kernel by gcc, what the machine's sessions and its own kernel are held against: the pinned kernel with Alpine's patches (bin/fetch), configured, built by
+# gcc at Arbace's pin (lispm_cc) and the host's binutils, both checked against pin/toolchain.edn. In the store's work/VERSION/NAME/a/. NAMEs:
+#   k0     the smallest, plan/k0.config: klink links it at the prompt
+#   b4     the machine's configuration, plan/b4.config: it mounts a disk and runs a first program (bin/diskimage)
+#   b4c    that with sockets, plan/b4c.config: serve
+#   alp    Alpine's whole configuration, by the recipe's own file with the lines of plan/alp.config, and the three modules its disk needs: module, kexec, next. A signing key of its own,
+#          made once and kept in the store. Needs pin/toolchain-alp.edn too; 8 GiB, a long build
+# STEPs:
+#   config   the kernel's tinyconfig with the lines of plan/NAME.config, every line checked to hold in the result (alp: Alpine's file, the lines, the key)
+#   build    bzImage (and alp's modules) under Arbace's bin/heavy-lock (HEAVY_MEM_GIB=4), the names and the time in it said, so that the same bytes come out at each run
+#   units    b4: ref/units-b4.tsv, the C and assembler units of vmlinux with the SHA-256 of each C unit's text after the preprocessor
+#   boot     k0 and b4: BOOTS boots (1) by bin/kdvmm with their records, in the store's work/VERSION/NAME/a/judged/, judged against the first and against the committed
+#            reference; RECORD=1: they take its place, ref/build-NAME.edn and ref/boot-NAME.{txt,edn}
+# The records of ref/k0/ and ref/b4/, the judge's controls, are not made here: another path, one line crossed, one mutant, a changed disk (see README.md, "Where it comes from").
+# Environment: LISPM_STORE (bin/lib/store.bash), ARBACE, JOBS (8), BOOTS, HEAVY (Arbace's bin/heavy-lock).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+usage() { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+say() { echo "gcc-kernel: $name: $*"; }
+die() { echo "gcc-kernel: $name: $*" >&2; exit 1; }
+name=${1:-}; [ $# -gt 1 ] || usage; shift
+case $name in k0 | b4 | b4c | alp) ;; *) usage ;; esac
+src=$LISPM_TREE lines=$repo/plan/$name.config work=$LISPM_WORK/$name/a out=$LISPM_WORK/$name/a/out image=$LISPM_WORK/$name/a/out/arch/x86/boot/bzImage
+modules="fs/mbcache.ko fs/ext2/ext2.ko drivers/block/virtio_blk.ko"
+stamp=$LISPM_STAMP version=1
+[ $name != alp ] || stamp="2026-12-23 12:06:21" version=1-Alpine # Alpine's own build's, by /proc/version of its kernel
+
+toolchain() { # the host's packages and banners are the pins', else refused
+  local p inst bad=0
+  inst=$(apk list --installed 2>/dev/null | cut -d' ' -f1)
+  for p in $(sed -n '/:apk \[/,/\]/p' "$repo/pin/toolchain.edn" $([ $name != alp ] || echo "$repo/pin/toolchain-alp.edn") | grep -o '"[^"]*"' | tr -d '"'); do
+    grep -qxF "$p" <<< "$inst" || { echo "gcc-kernel: toolchain: $p is not installed" >&2; bad=1; }
+  done
+  lispm_cc || die "no gcc at the pin"
+  [ "$("$LISPM_CC" --version | head -1)" = "$(edn_str "$repo/pin/toolchain.edn" gcc)" ] && [ "$(ld --version | head -1)" = "$(edn_str "$repo/pin/toolchain.edn" ld)" ] || bad=1
+  [ $bad = 0 ] || die "the host's toolchain is not pin/toolchain.edn's: refused"
+}
+kmake() { # (alp's make asks pahole, for the types' table)
+  local vars=$LISPM_MAKEVARS; [ $name != alp ] || vars="CC=$LISPM_CC RUSTC=no-rustc AWK=awk"
+  KBUILD_BUILD_TIMESTAMP=$stamp KBUILD_BUILD_USER=kd KBUILD_BUILD_HOST=kd KBUILD_BUILD_VERSION=$version make -C "$src" O="$out" ARCH=x86_64 $vars "$@"
+}
+
+config() {
+  [ -d "$src" ] || die "no $src (bin/fetch)"
+  toolchain; rm -rf "${out:?}"; mkdir -p "$out"
+  local l n
+  if [ $name = alp ]; then
+    local recipe key=$LISPM_WORK/alp/signing_key.pem; recipe=$LISPM_STORE/src/alpine-$(edn_str "$repo/pin/alpine.edn" version)/virt.x86_64.config
+    [ "$(sha256sum < "$recipe" | cut -d' ' -f1)" = "$(sed -n 's/.*"virt.x86_64.config" "\([0-9a-f]*\)".*/\1/p' "$repo/pin/alpine.edn")" ] || die "$recipe is not pin/alpine.edn's"
+    echo -0-virt > "$out/localversion-alpine"
+    if [ ! -f "$key" ]; then
+      sed 's/#O = Unspecified company/O = alpinelinux.org/' "$src/certs/default_x509.genkey" > "${key%.pem}.genkey"
+      (umask 077; openssl req -new -nodes -utf8 -sha256 -days 36500 -batch -x509 -config "${key%.pem}.genkey" -outform PEM -out "$key.new" -keyout "$key.new" 2> "${key%.pem}.log")
+      mv "$key.new" "$key"
+    fi
+    { cat "$recipe"; grep '^# CONFIG_.* is not set$' "$lines"; echo "CONFIG_MODULE_SIG_KEY=\"$key\""; } > "$out/.config"
+  else
+    kmake -s tinyconfig
+    (cd "$out" && "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$lines") > "$work/merge.log" 2>&1
+  fi
+  kmake -s olddefconfig > "$work/config.log" 2>&1 || { tail -5 "$work/config.log" >&2; die "olddefconfig"; }
+  while IFS= read -r l; do
+    case $l in
+      CONFIG_*) grep -qxF "$l" "$out/.config" || die "not taken: $l" ;;
+      "# CONFIG_"*" is not set") n=${l#\# }; n=${n%% *}; ! grep -q "^$n=" "$out/.config" || die "not taken: $l" ;;
+    esac
+  done < "$lines"
+  say "config: $(grep -c '=y$' "$out/.config") options =y, $(grep -c '=m$' "$out/.config" || true) =m, sha256 $(sha256sum "$out/.config" | cut -c1-16)..."
+}
+
+build() {
+  [ -f "$out/.config" ] || die "no $out/.config (config first)"
+  toolchain
+  export -f kmake; export name src out stamp version modules work JOBS=${JOBS:-8}
+  HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-4} "${HEAVY:-$ARBACE/bin/heavy-lock}" bash -c 'kmake -j$JOBS bzImage && { [ $name != alp ] || kmake -j$JOBS $modules; }' > "$work/build.log" 2>&1 \
+    || { tail -20 "$work/build.log" >&2; die "the build failed ($work/build.log)"; }
+  say "build: bzImage $(stat -c %s "$image") bytes, sha256 $(sha256sum "$image" | cut -c1-16)..."
+}
+
+# the symbols that bin/judge-boot holds the numbers of a boot against
+symbols="_text _stext _etext _sinittext _einittext __start_rodata __end_rodata __end_rodata_hpage_align _sdata _edata __init_begin __init_end __bss_start __bss_stop _brk_end kvm_guest_apic_eoi_write"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+build_record() {
+  local v=$out/vmlinux n a
+  echo ";; ${name^^}'s build record (bin/gcc-kernel $name boot): the facts of one build of the pinned kernel, none of its products."
+  echo "{:tree \"a\" :kernel {:pin \"pin/linux.edn\" :version \"$LISPM_VERSION\" :sha256 \"$(edn_str "$repo/pin/linux.edn" sha256)\""
+  echo "          :patches \"pin/alpine.edn\" :tree-sha256 \"$(sed -n 's/.*:tree {:files [0-9]* :sha256 "\([0-9a-f]*\)"}.*/\1/p' "$repo/pin/alpine.edn")\"}"
+  echo " :config {:fragment \"plan/$name.config\" :fragment-sha256 \"$(sha "$lines")\" :dotconfig-sha256 \"$(sha "$out/.config")\"}"
+  echo " :toolchain {:gcc \"$("$LISPM_CC" --version | head -1)\" :ld \"$(ld --version | head -1)\" :pin \"pin/toolchain.edn\" :pin-sha256 \"$(sha "$repo/pin/toolchain.edn")\"}"
+  echo " :knobs {:KBUILD_BUILD_TIMESTAMP \"$stamp\" :KBUILD_BUILD_USER \"kd\" :KBUILD_BUILD_HOST \"kd\" :KBUILD_BUILD_VERSION \"$version\"}"
+  echo " :banner \"$(strings -a "$v" | grep '^Linux version ' | sed -n 1p | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+  echo " :vmlinux {:bytes $(stat -c %s "$v") :sha256 \"$(sha "$v")\"}"
+  echo " :bzImage {:bytes $(stat -c %s "$image") :sha256 \"$(sha "$image")\"}"
+  echo " :symbols {$(for n in $symbols; do a=$(awk -v n="$n" '$3 == n { print $1; exit }' "$out/System.map"); [ -n "$a" ] || die "no symbol $n"; printf '"%s" "%s" ' "$n" "$a"; done | sed 's/ $//')}}"
+}
+boot_record() { # boot_record TXT EDN TRANSCRIPT'S-NAME N
+  local e=$work/boot.err
+  echo ";; ${name^^}'s boot record, boot $4 (bin/gcc-kernel $name boot): the monitor's run of the build ref/build-$name.edn."
+  echo "{:tree \"a\" :boot $4 :build \"ref/build-$name.edn\" :transcript \"$3\""
+  echo " :bzImage-sha256 \"$(sha "$image")\" :vmm {:source \"vmm/\" :build \"$("$repo/bin/kdvmm" --build | cut -d' ' -f2-)\"}"
+  echo " :cmdline \"$cmdline\" :mem-mib 128"
+  [ $name = k0 ] || echo " :irq true :initrd {:source \"init/\" :source-sha256 \"$(edn_str "$repo/pin/first-program.edn" recorded)\"
+          :archive-sha256 \"$(sha "$first/initramfs.cpio")\"
+          :program-sha256 \"$(sha "$first/init")\"}
+ :disk {:image-sha256 \"$(sha "$first/disk.img")\" :after \"clean, by e2fsck -fn\"}"
+  echo " :stop \"$(sed -n 's/^kdvmm: \([^;]*\);.*/\1/p' "$e")\" :elapsed-ns $(sed -n 's/.*; elapsed_ns \([0-9]*\);.*/\1/p' "$e") :exits {$(sed -n 's/.*; exits map\[\(.*\)\]$/\1/p' "$e" | sed 's/\([0-9]*\):\([0-9]*\)/\1 \2/g')}"
+  echo " :lines $(grep -c '' "$1") :bytes $(stat -c %s "$1") :sha256 \"$(sha "$1")\""
+  echo " :host {:cpu \"$(grep -m1 '^model name' /proc/cpuinfo | sed 's/.*: //')\" :kernel \"$(uname -r)\"}}"
+}
+boot() {
+  local i t=$work/boot stopped='panic end marker' machine=() j=$work/judged; first=$LISPM_WORK/$name/init cmdline=console=ttyS0
+  case $name in k0) ;; b4) stopped='system halted' cmdline+=" rdinit=/init initramfs_async=0"; "$repo/bin/diskimage" "$first" > "$work/first.sha256"
+      machine=(-irq -initrd "$first/initramfs.cpio" -disk "$first/disk.img" -disk-out "$first/after.img") ;; *) die "no reference boot of it: the sessions of bin/boot-user are" ;; esac
+  [ -f "$image" ] || die "no $image (build first)"
+  lispm_cc
+  # a new reference goes beside the old: into the store, and into ref/ when all of it is there
+  rm -rf "$j"; mkdir -p "$j/ref"; cp -r "$repo/pin" "$j/"; build_record > "$j/ref/build-$name.edn"
+  for i in $(seq "${BOOTS:-1}"); do
+    "$repo/bin/kdvmm" -mem 128 -cmdline "$cmdline" "${machine[@]}" "$image" > "$t.txt" 2> "$t.err" && grep -q "^kdvmm: $stopped;" "$t.err" || { cat "$t.err" >&2; die "boot $i did not come to its end"; }
+    [ $name = k0 ] || e2fsck -fn "$first/after.img" > "$t.fsck" 2>&1 || die "boot $i: e2fsck finds faults on the disk after it ($t.fsck)"
+    local n=ref/boot-$name$([ "$i" = 1 ] || echo "-$i"); cp "$t.txt" "$j/$n.txt"; boot_record "$t.txt" "$j/$n.edn" "$n.txt" "$i" > "$j/$n.edn"
+    say "boot $i: $(cat "$t.err")"
+    [ "$i" = 1 ] || "$repo/bin/judge-boot" "$j/ref/boot-$name.txt" "$j/$n.txt" || die "boot $i is not the first"
+  done
+  "$repo/bin/judge-boot" "$repo/ref/boot-$name.txt" "$j/ref/boot-$name.txt" || say "the committed reference is another (after a move of the pins it must be)"
+  [ -z "${RECORD:-}" ] || { cp "$j/ref/build-$name.edn" "$j/ref/boot-$name.txt" "$j/ref/boot-$name.edn" "$repo/ref/"; say "ref/ has it now"; }
+}
+
+for s in "$@"; do case $s in config | build | boot) $s ;; units) [ $name = b4 ] || die "units: b4's"; lispm_cc; python3 -I "$repo/bin/lib/units.py" "$out" "$src" "$repo/ref/units-b4.tsv" ;; *) usage ;; esac; done

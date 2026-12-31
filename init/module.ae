@@ -1,0 +1,117 @@
+;; Code written at the prompt runs in the running kernel (plan/USER.md, step 2.4). (load-file "/src/module.ae") (refer 'module), then
+;;   (define "sq" "int sq(int n) { return n * n; }")  (ask "sq" 7)  (define "sq" "... another text ...")  (forget "sq")
+;; The function's text is compiled here by Arbace's native back end, its frame init/frame.c with it, the versions of what they use are taken from the
+;; kernel's Module.symvers, our ld -r joins the four, and finit_module loads them: no compiler, assembler or linker but Arbace's is on the disk.
+(load-file (str (or (System/getenv "KERNEL_SRC") "/src") "/kernel.ae"))
+
+(ns module (:require [arbace.string :as str]) (:import (java.io File)))
+(def ^:private src @#'kernel/src)
+(def ^:private out @#'kernel/out)
+(def ^:private the @#'kernel/the)
+(def ^:private errors {1 "EPERM" 2 "ENOENT" 8 "ENOEXEC" 11 "EAGAIN" 12 "ENOMEM" 14 "EFAULT" 16 "EBUSY" 17 "EEXIST" 22 "EINVAL"})
+(defn- call [e] (if (zero? (long e)) :ok (errors e e)))
+
+(def ^:private tools
+  (delay @@#'kernel/back-end (binding [*err* (java.io.StringWriter.)] (run! require '[arbace.kernel.c2r arbace.kernel.c2r.reach arbace.asm.gldr]))))
+(def ^:private options "What alp's modules are compiled with, the directories as they stand on this disk." (delay (mapv #(str/replace % "/src/linux" (str src "/linux")) (read-string (slurp (str src "/module.edn"))))))
+(def ^:private versions "What the kernel gives to modules, each with its CRC."
+  (delay (into {} (map #(let [[crc nm] (str/split % #"\t")] [nm crc])) (str/split-lines (slurp (str src "/Module.symvers"))))))
+
+(defn- compiled "PATH's object, OUT/NM.o, read back; its text reduced to what the object can hold." [nm path opts mutant]
+  (let [t0 (System/currentTimeMillis), at (str out "/" nm)
+        [i left] (@#'kernel/preprocess! {:path path :opts opts :nm nm :dir (str src "/build")})
+        r ((the 'arbace.kernel.c2r.reach/reduce-text) (slurp i :encoding "ISO-8859-1")), t1 (System/currentTimeMillis)
+        _ (when (:text r) (spit i (:text r) :encoding "ISO-8859-1"))
+        b (with-bindings {(resolve 'arbace.kernel.passes/*defs*) ((the 'arbace.kernel.passes/read-defs) src)
+                          (resolve 'arbace.kernel.native.obj/*opts*) (cond-> (assoc (the 'arbace.kernel.native.obj/*opts*) :skip-rax-setup true) mutant (assoc :mutant mutant))}
+            ((the 'arbace.kernel.native.obj/build-unit) @@#'kernel/h out nm i left))]
+    (when-not (= "ok" (first b)) (throw (ex-info (str nm ": " (last b)) {})))
+    (println (str ";; " nm ": read in " (- t1 t0) " ms, compiled in " (- (System/currentTimeMillis) t1) " ms")) (flush)
+    {:object (str at ".o") :uses (into #{} (for [s (:symbols ((the 'arbace.asm.elf/read-file) (str at ".o"))) :when (and (zero? (:shndx s)) (not= "" (:name s)))] (:name s)))}))
+
+(def ^:private placeholder "The name in the frame's object, of which each module gets its own." "the_name_of_the_module_is_written_here")
+(def ^:private frame
+  "The frame's object, one for every module: the kernel's headers are read for it, minutes, once a session. It is begun when this file is loaded, beside the prompt."
+  (let [t0 (System/currentTimeMillis)]
+    {:begun t0 :made (future (binding [*out* (java.io.StringWriter.)]
+                               @tools
+                               (assoc (compiled "Frame" (str src "/frame.c") (into @options [(str "-DKBUILD_MODNAME=\"" placeholder "\"") "-DKBUILD_BASENAME=\"frame\""]) nil)
+                                      :ms (- (System/currentTimeMillis) t0))))}))
+(def ^:private frame-of-session
+  (delay (when-not (realized? (:made frame))
+           (println (str ";; the back end and the kernel's headers are read once a session, some minutes; begun before " (- (System/currentTimeMillis) (:begun frame)) " ms")) (flush))
+         (let [f @(:made frame)] (println (str ";; the back end and the frame with the kernel's headers: made in " (:ms f) " ms")) (flush) f)))
+(defn- named "The frame's object for the module NM: its name in the place of the placeholder, wherever that stands (our back end keeps the literal beside the structure)." ^bytes [object nm]
+  (let [^String b (slurp object :encoding "ISO-8859-1")]
+    (when-not (.contains b placeholder) (throw (ex-info "the frame's object doesn't hold the placeholder" {})))
+    (.getBytes (.replace b ^String placeholder ^String (apply str nm (repeat (- (count placeholder) (count nm)) (char 0)))) "ISO-8859-1")))
+
+(defn- table
+  "The two small objects of the module's own: the frame's `work`, which calls the function, and the section __versions, whose bytes are written here: for each name that the module
+  uses 64 of them, its CRC in 8, the lowest byte first, and the name in 56, filled up with zeros. CRCS, names with other CRCs (a control)." [nm used crcs]
+  (let [p (str out "/" nm "_own.c"), names (sort (conj used "module_layout")), missing (remove @versions used), long-ones (filter #(> (count %) 55) names)]
+    (when (seq missing) (throw (ex-info (str "the kernel gives modules no " (str/join ", " (sort missing))) {})))
+    (when (seq long-ones) (throw (ex-info (str "longer than a version's name may be: " (str/join ", " long-ones)) {})))
+    (spit p (str "int " nm "(int n);\nint work(int n) { return " nm "(n); }\n"))
+    (let [crc #(Long/decode ^String (or (get crcs %) (@versions %)))
+          row (fn [u] (concat (for [i (range 8)] (bit-and (bit-shift-right (long (crc u)) (* 8 i)) 0xff)) (map int u) (repeat (- 56 (count u)) 0)))
+          section {:name "__versions" :type 1 :flags 2 :align 32 :data (byte-array (map unchecked-byte (mapcat row names)))}]
+      [[(compiled (str nm "_own") p ["-std=gnu11" "-ffreestanding"] nil)]
+       [{:object (str nm "_versions.o")} ((the 'arbace.asm.elf/write-object) {:sections [section] :symbols [] :files []})]])))
+
+(def defined "What was defined at this prompt and is in the kernel: {NAME TEXT}." (atom {}))
+
+(defn- guest! "One of init/load.ae's calls; the file is on the guest's disk alone." [f & xs]
+  (when-not (find-ns 'go.mod) (load-file (str src "/load.ae")))
+  (apply @(resolve (symbol "go.mod" f)) xs))
+(defn- kernel! [f x] (call (guest! f x)))
+
+(defn forget "The module out of the kernel." [nm] (let [r (kernel! "Unload" nm)] (when (= :ok r) (swap! defined dissoc nm)) r))
+
+(defn make
+  "The module of the C function NM, int NM(int): its file, OUT/NM.ko. Nothing is loaded. OPTS, the controls: :mutant, a planted fault of the back end; :crcs, {NAME CRC};
+  :magic, the kernel the module says it is for, its options behind its release."
+  ([nm text] (make nm text nil))
+  ([nm text {:keys [mutant crcs magic]}]
+   (when-not (re-matches #"[a-z_][a-z0-9_]{0,31}" nm) (throw (ex-info "a name of small letters, digits and _, at most 32" {})))
+   (when (#{"work" "init_module" "cleanup_module"} nm) (throw (ex-info (str nm " is a name of the frame's own") {})))
+   (let [f @frame-of-session, c (str out "/" nm ".c"), kernel? (str/includes? text "#include"), ko (str out "/" nm ".ko")
+         _ (spit c (str text "\n"))
+         w (compiled nm c (if kernel? (into @options [(str "-DKBUILD_MODNAME=\"" nm "\"") (str "-DKBUILD_BASENAME=\"" nm "\"")]) (vec (remove #(re-find #"^-(D|I|include$)|\.h$" %) @options))) mutant)
+         vs (table nm (disj (into (:uses f) (:uses w)) nm "work") crcs), t0 (System/currentTimeMillis)]
+     (with-open [o (java.io.FileOutputStream. ko)]
+       (.write o ^bytes ((the 'arbace.asm.gldr/link) (mapv (fn [[x b]] {:input [(:object x) (or b (java.nio.file.Files/readAllBytes (.toPath (File. ^String (:object x)))))]})
+                                                        (into [[w] [f (named (:object f) nm)]] vs)))))
+     (when magic                          ; written over the one the headers gave, what is left of that one zeros
+       (let [b (slurp ko :encoding "ISO-8859-1") was (re-find #"vermagic=[^\u0000]*" b) new (str "vermagic=" magic)]
+         (when (> (count new) (count was)) (throw (ex-info "a longer version than the one that is there" {})))
+         (spit ko (str/replace b was (apply str new (repeat (- (count was) (count new)) (char 0)))) :encoding "ISO-8859-1")))
+     (println (str ";; " nm ".ko: joined in " (- (System/currentTimeMillis) t0) " ms, " (.length (File. ko)) " bytes")) (flush)
+     ko)))
+
+(defn define
+  "The C function NM, int NM(int), into the running kernel, in the place of the one of this name that is there; when the kernel refuses it, the old one is put back. The
+  kernel's answer: :ok or an error's name. OPTS as make's."
+  ([nm text] (define nm text nil))
+  ([nm text opts]
+   (let [ko (File. ^String (make nm text opts)), kept (File. (str out "/" nm ".in.ko")), old (@defined nm)]
+     (when old (forget nm))
+     (let [r (kernel! "Load" (str ko))]
+       (if (= :ok r) (do (.renameTo ko kept) (swap! defined assoc nm text))
+           (when old (when (= :ok (kernel! "Load" (str kept))) (swap! defined assoc nm old))))
+       r))))
+
+(defn- in-the-machine! "Refuses where this isn't process 1: what follows writes into the running kernel, on a host the host's." []
+  (when-not (= 1 (.pid (java.lang.ProcessHandle/current))) (throw (ex-info "this is not the machine's process 1: its kernel is left as it is" {}))))
+(defn ask "What the kernel computes: NM's function of N." [nm n]
+  (in-the-machine!)
+  (let [at (str "/sys/module/" nm "/parameters/")] (spit (str at "n") (str n)) (parse-long (str/trim (slurp (str at "answer"))))))
+
+(defn quiet "The kernel writes no more on the console, only into its log: its lines come from a thread of its own and fall between ours." [] (in-the-machine!) (spit "/proc/sys/kernel/printk" "1"))
+(defn said "The kernel's lines about the module NM, from its log, without their times; with a load's line on Spectre, which names no module and stands before one that does." [nm]
+  (let [ls (map #(str/replace % #"^<\d+>\[ *[\d.]+\] " "") (str/split-lines (guest! "Log"))) its? #(str/starts-with? (or % "") (str nm ": "))]
+    (vec (for [[l after] (map vector ls (concat (rest ls) [nil])) :when (or (its? l) (and (str/starts-with? l "Spectre V2 : System") (its? after)))] l))))
+
+(defn modules "The kernel's list: each module's name, size, state and taint." []
+  (mapv (fn [l] (let [[nm size _ _ state _ taint] (str/split l #" ")] (cond-> [nm (parse-long size) state] taint (conj taint)))) (str/split-lines (slurp "/proc/modules"))))
+(defn taint "The kernel's word on itself: 4096 a module from outside its tree, 8192 one without a signature." [] (parse-long (str/trim (slurp "/proc/sys/kernel/tainted"))))

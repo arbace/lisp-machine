@@ -1,0 +1,7 @@
+# the control: lo is left down; the server listens all the same, and nobody reaches it (bin/boot-user serve)
+(mapv (juxt :name :up) (net))
+(serve "web" "/arbace" "/web.ae")
+(loop [n 600] (or (seq (ports)) (when (pos? n) (Thread/sleep 100) (recur (dec n)))))
+(fetch "/init.ae")
+(ports)
+(halt)

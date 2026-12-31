@@ -1,0 +1,50 @@
+;; A kernel booted inside this machine (plan/USER.md): the one made at the prompt, or any vmlinux on the disk, on Arbace's own x86-64
+;; processor, which is a program here (Arbace's go/arbace/x86m); no /dev/kvm. The kernel that runs this prompt goes on and learns nothing of it.
+;; (load-file "/src/klink.ae") (refer 'klink) (load-file "/src/inside.ae") (refer 'inside); after a (kernel): (boot-inside), a change, (kernel), (boot-inside), (differing)
+(ns inside (:require [arbace.string :as str]) (:import (java.io File BufferedReader InputStreamReader)))
+(def ^:private src (or (System/getenv "KERNEL_SRC") "/src"))
+(def ^:private out (or (System/getenv "KERNEL_OUT") "/tmp"))
+(def ^:private end "What the kernel's last line has, K0's: it has no program to start, and a panic stops it for good." "---[ end Kernel panic")
+
+(def boots "The boots of this session, in order: {:image FILE :lines [LINE...]}." (atom []))
+
+(defn- made-here "The vmlinux of the last (kernel)." []
+  (if-let [at (resolve 'klink/at)] (str (:to @@at) "/vmlinux") (throw (ex-info "say which vmlinux: klink.ae isn't loaded" {}))))
+
+(defn- sha256 [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn boot-inside
+  "Boots the vmlinux of the last (kernel), or FILE, and shows its lines as they come, each behind a bar: they are the other kernel's, not this one's. The answer:
+  the lines, their SHA-256, the instructions, why it stopped. Time there is the count of instructions, so the same image says the same each time. With a
+  second argument, a function of a line, only those that it holds for are shown."
+  ([] (boot-inside (made-here)))
+  ([file] (boot-inside file (constantly true)))
+  ([^String file show?]
+   (when-not (.isFile (File. file)) (throw (ex-info (str "no " file (when (resolve 'klink/at) "; (kernel) makes one")) {})))
+   (let [err (File. (str out "/inside.err"))
+         p (.start (.redirectError (ProcessBuilder. ^java.util.List [(str src "/x86m") "run" "--cpuid" (str src "/cpuid.txt") "--mem" "128" "--until" end file]) err))]
+     (try
+       (.close (.getOutputStream p))
+       (let [r (BufferedReader. (InputStreamReader. (.getInputStream p) "ISO-8859-1"))
+             lines (loop [ls []] (if-let [l (.readLine r)] (let [l (str/replace l "\r" "")] (when (show? l) (println (str "  | " l)) (flush)) (recur (conj ls l))) ls))
+             st (.waitFor p), said (or (last (str/split-lines (slurp err))) "")]
+         (when-not (zero? st) (throw (ex-info (str "the machine stopped, status " st ": " said) {})))
+         (swap! boots conj {:image file :lines lines})
+         {:lines (count lines) :sha256 (sha256 (.getBytes (str (str/join "\n" lines) "\n") "ISO-8859-1"))
+          :instructions (some-> (re-find #"(\d+) instructions" said) second parse-long) :ended (boolean (some #(str/includes? % end) lines))})
+       (finally (.destroyForcibly p))))))
+
+(defn- unstamped "A line without the time before it: a count of instructions, which any change of the code moves." [l] (str/replace l #"^\[ *\d+\.\d+\] " ""))
+
+(defn differing
+  "The lines in which two boots of this session differ, the times before them apart: [NUMBER, the one's, the other's]. Without arguments the last two; A and B are places in @boots."
+  ([] (differing (- (count @boots) 2) (dec (count @boots))))
+  ([a b]
+   (when-not (every? #(contains? @boots %) [a b]) (throw (ex-info (str "there are " (count @boots) " boots") {})))
+   (let [[x y] (map #(mapv unstamped (:lines (@boots %))) [a b])]
+     (vec (for [i (range (max (count x) (count y))) :let [p (get x i) q (get y i)] :when (not= p q)] [(inc i) p q])))))
+
+(defn keep-boots "Writes the lines of this session's boots to /kept on this machine's disk: boot-1.txt and so on." []
+  (when-not (= 1 (.pid (java.lang.ProcessHandle/current))) (throw (ex-info "this is not the machine's process 1: nothing is written here" {})))
+  (.mkdirs (File. "/kept"))
+  (vec (map-indexed (fn [i {:keys [lines]}] (let [f (str "/kept/boot-" (inc i) ".txt")] (spit f (str (str/join "\n" lines) "\n") :encoding "ISO-8859-1") f)) @boots)))

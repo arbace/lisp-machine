@@ -1,0 +1,18 @@
+#!/bin/bash
+# test/forms-test: the monitor's forms, vmm/forms/, are those that bin/kdvmm --forms-record read from the Go files as they stand, and nobody has changed them since: by the digests in
+# vmm/forms/KEY. The controls: a Go file changed, a form changed, a form more. Nothing is read anew here; bin/kdvmm --forms-check does that (a minute).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+held() { # DIR: 0 when its vmm/forms/KEY says what is there
+  local f files=(); for f in "$1"/*.go; do case $f in *_test.go) ;; *) files+=("${f##*/}") ;; esac; done
+  [ "$(cd "$1" && sha256sum go.mod "${files[@]}" | sha256sum | cut -c1-16)" = "$(head -1 "$1/forms/KEY")" ] &&
+    [ "$(cd "$1/forms" && find go -type f | sort | xargs sha256sum)" = "$(sed 1d "$1/forms/KEY")" ]
+}
+held "$repo/vmm" || { echo "FAIL: forms-test: vmm/forms/ is not of the Go files as they stand: bin/kdvmm --forms-record"; exit 1; }
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/forms-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+control() { rm -rf "$t/vmm"; cp -r "$repo/vmm" "$t/vmm"; (cd "$t/vmm" && eval "$2"); ! held "$t/vmm" || { echo "FAIL: forms-test: the control passes: $1"; exit 1; }; }
+control "a Go file changed" 'echo "// x" >> disk.go'
+control "a form changed" 'echo ";" >> forms/go/kdvmm.ae'
+control "a form more" 'echo "(ns more)" > forms/go/more.ae'
+echo "forms-test: ok: $(($(wc -l < "$repo/vmm/forms/KEY") - 1)) files of forms, of the Go files as they stand; 3 of 3 controls told"

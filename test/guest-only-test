@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""test/guest-only-test: the programs of init/ that change a running system can't do it on a host. Read as text, nothing of them is loaded: the system calls that replace a
+kernel or load a module stand in init/kexload.ae and init/load.ae alone; each of the two refuses in its first form, before anything is defined, unless it is the first
+program of a kernel started for /init.ae; mounts, reboots, the root held still and the network's lo stand in init/user.ae alone, behind the same question; the server (init/web.ae) refuses first too; and no script here does more with the two files than
+lay them on a guest's disk. And the words that make a kernel at the prompt write only where a kernel was started for /init.ae: init/klink.ae in its first program, init/relink.ae
+in a process which that program started; the two questions stand there word for word, and each word that writes asks first. No script loads a module into the kernel it runs on. The controls: the same faults planted in copies, each of which must be told."""
+import glob, os, re, shutil, sys, tempfile
+
+repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GUARD = '''(when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) (re-find #" -- /init\\.ae( |$)" (arbace.string/trim (slurp "/proc/cmdline"))))
+  (throw (ex-info '''
+ALONE = 'kexload.ae', 'load.ae'
+# by number, amd64's: kexec_load, kexec_file_load, init_module, finit_module, delete_module, reboot, settimeofday, clock_settime, mount, umount2, pivot_root, swapon, swapoff
+NUMBERS = 246, 320, 175, 313, 176, 169, 164, 227, 165, 166, 155, 167, 168
+NAMES = r'SYS_(?:KEXEC\w*|INIT_MODULE|FINIT_MODULE|DELETE_MODULE|REBOOT|MOUNT|UMOUNT2|SETTIMEOFDAY|CLOCK_SETTIME)|(?:sc|syscall|go\.syscall)/(?:Reboot|Mount|Unmount|Settimeofday|PivotRoot)\b'
+
+# the questions of the two files that make a kernel, and the functions of each that write and are asked for by none but those that asked
+CMDLINE = '(re-find #" -- /init\\.ae( |$)" (str/trim (slurp "/proc/cmdline")))'
+MAKERS = (('klink.ae', '(when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) %s)\n    (throw ' % CMDLINE, {'write!', 'started', 'ended', 'compiled'}),
+          ('relink.ae', '(when-not (and %s (re-find #"(?m)^PPid:\\s+1$" (slurp "/proc/self/status")))\n    (throw ' % CMDLINE, {'write!', 'compile!', 'link', 'plan'}))
+WRITES = r'\((?:spit|write!|started|ended|compiled|compile!|link|ProcessBuilder\.|\.(?:delete|setLastModified|mkdirs|renameTo|start pb|destroyForcibly)|java\.nio\.file\.Files/write)[ )]'
+
+
+def makers(at):
+    out = []
+    for n, guard, inner in MAKERS:
+        t = open(at + '/init/' + n, encoding='utf-8').read()
+        forms = re.split(r'\n(?=\()', t)
+        asks = [f for f in forms if f.startswith('(defn- in-the-machine!')]
+        if len(asks) != 1 or asks[0].count('[]\n  ' + guard) != 1: out.append('%s does not ask for a kernel started for /init.ae and its first program' % n)
+        for f in forms:
+            m = re.match(r'\((defn-?|def) (?:\^:private |\^bytes )*([^\s]+)', f)
+            if not m or not re.search(WRITES, f) or m[2] == 'in-the-machine!': continue
+            if m[2] in inner:
+                if m[1] == 'defn' and m[2] != 'plan': out.append('%s: %s writes, and anybody may call it' % (n, m[2]))
+            elif not re.search(r'\n  \[[^\n]*\]\n  \(in-the-machine!\)\n|^\(defn \S+ "[^\n]*" \[[^\n]*\]\n  \(in-the-machine!\)\n', f): out.append('%s: %s writes and does not ask first' % (n, m[2]))
+    return out
+
+
+def faults(at):
+    out = makers(at)
+    code = lambda f: '\n'.join(re.sub(r'^\s*;.*|\s;+ .*$', '', l) for l in open(f, encoding='utf-8').read().split('\n'))
+    for f in sorted(glob.glob(at + '/init/**/*.ae', recursive=True) + glob.glob(at + '/vmm/**/*.ae', recursive=True)):
+        n, t = os.path.basename(f), code(f)
+        by_number = [m[1] for m in re.finditer(r'Raw?Syscall6? (?:\(conv uintptr )?(\d+)|Syscall6? (?:\(conv uintptr )?(\d+)', t) for m in [(None, m[1] or m[2])] if int(m[1]) in NUMBERS]
+        if n in ALONE:
+            forms = t.lstrip()
+            if not forms.startswith("(require 'arbace.string)\n" + GUARD): out.append('%s does not refuse in its first form' % n)
+            if not by_number: out.append('%s: no system call found: this test reads it wrongly' % n)
+        elif by_number: out.append('%s makes system call %s' % (n, ', '.join(by_number)))
+        if n != 'user.ae' and re.search(NAMES, t): out.append('%s: %s' % (n, re.search(NAMES, t)[0]))
+        # what holds a file system still, and what sets a network device's flags
+        if n != 'user.ae' and re.search(r'(?i)0xc004587[78]|\bFIFREEZE|SIOCS\w+|0x8914', t): out.append('%s: %s' % (n, re.search(r'(?i)0xc004587[78]|\bFIFREEZE|SIOCS\w+|0x8914', t)[0]))
+        # a server: it refuses first where no machine was started for /init.ae
+        if 'ServerSocket.' in t:
+            i = t.find('(when-not (re-find #" -- /init\\.ae( |$)" (str/trim (slurp "/proc/cmdline")))'); j = t.find('(System/exit 2))')
+            if not 0 <= i < j < t.find('(ServerSocket.') or not re.fullmatch(r'\s*\(ns web .*\)\s*', t[:i], re.S): out.append('%s listens and does not refuse first' % n)
+    user = code(at + '/init/user.ae')
+    if len(re.findall(r'\(go\.disk/Loopback\)', user)) != 1 or not re.search(r'\n\(when first\?\n(?:  .*\n)*?    \(let \[e \(go\.disk/Loopback\)\]', user): out.append('user.ae: it sets lo up without asking first?')
+    if not re.search(r'\(def first\?.*?\(and \(= 1 \(sc/Getpid\)\) \(or \(not \(\.exists \(File\. "/proc/cmdline"\)\)\) \(some\? \(re-find #" -- /init', user, re.S): out.append('user.ae: first? asks no longer for the kernel\'s command line')
+    if not re.search(r'\(defn- end!.*?\n  \[said how\]\n  \(when-not first\? .*?\(\.halt ', user, re.S): out.append('user.ae: end! does not ask first?')
+    if not re.search(r'\n\(when first\?\n  \(doseq \[\[_ at :as p\] places\]', user): out.append('user.ae: it mounts without asking first?')
+    for f in sorted(glob.glob(at + '/bin/*') + glob.glob(at + '/bin/lib/*') + glob.glob(at + '/test/*') + [at + '/Makefile']):
+        if not os.path.isfile(f) or os.path.basename(f) == 'guest-only-test': continue
+        for l in open(f, encoding='utf-8', errors='replace'):
+            if re.search(r'init/(?:kex)?load\.ae|/kexload\.ae|relink/child', re.sub(r'#.*', '', l)) and not re.search(r'\bcp "\$repo/init/[^;]*"\$t/src/"', l): out.append('%s: %s' % (os.path.basename(f), l.strip()[:120]))
+            if re.search(r'(?:^|[\s;&|(\'"/])(?:insmod|modprobe|kmod|finit_module|init_module)(?:$|[\s;\'")])', re.sub(r'^\s*#.*|\s# .*', '', l)): out.append('%s loads a module: %s' % (os.path.basename(f), l.strip()[:120]))
+    return out
+
+
+bad = 0
+for x in faults(repo): bad += 1; print('guest-only-test: ' + x)
+with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as t:
+    n = 0
+    for what, f, a, b in (('a link on any host', 'init/relink.ae', '(when-not (and (re-find #" -- /init', '(when-not (and (or true (re-find #" -- /init'),
+                          ('a link in any process', 'init/relink.ae', '(re-find #"(?m)^PPid:\\s+1$" (slurp "/proc/self/status"))', 'true'), ('a word on any host', 'init/klink.ae', '(when-not (and (= 1 (.pid', '(when-not (or (= 1 (.pid'),
+                          ('a word that does not ask', 'init/klink.ae', '[u]\n  (in-the-machine!)\n', '[u]\n'), ('a child that does not ask', 'init/relink.ae', '[ask]\n  (in-the-machine!)\n', '[ask]\n'),
+                          ('a writer open to all', 'init/relink.ae', '(defn- compile! ', '(defn compile! '), ('a script that links here', 'bin/check', 'rows=()', 'arbace -e "(relink/child 1)"\nrows=()'),
+                          ('a server that does not ask', 'init/web.ae', '(when-not (re-find #" -- /init', '(when-not (or true (re-find #" -- /init'), ('a server elsewhere', 'init/net.ae', '(defn- no-net ', '(defn listen [] (ServerSocket. 1))\n(defn- no-net '),
+                          ('the file system held still elsewhere', 'init/prompt.ae', '(go/func Raw', '(go/var x 0xC0045877)\n(go/func Raw'),
+                          ('no guard', 'init/kexload.ae', GUARD, '(when false (throw (ex-info '), ('the process alone asked', 'init/load.ae', ' (re-find #" -- /init', ' (or true (re-find #" -- /init'),
+                          ('the guard behind the call', 'init/kexload.ae', "(require 'arbace.string)\n", '(ns early)\n'), ('the call elsewhere', 'init/kexec.ae', '(ns kexec ', '(go/func K [] (syscall/Syscall6 246 0 0 0 0 0 0))\n(ns kexec '),
+                          ('a mount elsewhere', 'init/words.ae', '(ns ', "(sc/Mount \"\" \"/\" \"\" 33 \"\")\n(ns "), ('a reboot unasked', 'init/user.ae', '(when-not first? ', '(when-not true '),
+                          ('process 1 enough for user.ae', 'init/user.ae', '(= 1 (sc/Getpid)) (or', '(= 1 (sc/Getpid)) #_(or'), ('mounts unasked', 'init/user.ae', '\n(when first?\n', '\n(when true\n'),
+                          ('a script that loads a module', 'bin/check', 'rows=()', 'insmod "$t/x.ko"\nrows=()'),
+                          ('a script that loads it', 'bin/check', 'rows=()', 'arbace "$repo/init/kexload.ae"\nrows=()')):
+        shutil.rmtree(t + '/c', ignore_errors=True)
+        for d in 'init', 'vmm', 'bin', 'test': shutil.copytree(repo + '/' + d, t + '/c/' + d, ignore=shutil.ignore_patterns('__pycache__', '*.txt', '*.tsv'))
+        shutil.copy(repo + '/Makefile', t + '/c/')
+        s = open(t + '/c/' + f).read(); assert a in s, (what, a)
+        if 'first?' in a or 'Getpid' in a or a.startswith('\n'): s = s.replace(a, b)
+        else: s = s.replace(a, b, 1)
+        open(t + '/c/' + f, 'w').write(s); n += 1
+        if not faults(t + '/c'): bad += 1; print('guest-only-test: the control "%s" is not told' % what)
+print('guest-only-test: %s: read, not run: the calls stand where they belong and each file refuses first; %d planted faults told' % ('FAIL' if bad else 'ok', n)); sys.exit(bool(bad))

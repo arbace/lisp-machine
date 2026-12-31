@@ -1,0 +1,241 @@
+;; The editor of the prompt (plan/USER.md): (edit "FILE") takes the whole screen. It knows Arbace's forms: brackets come and go in pairs, the partner of the one at
+;; the cursor is marked, a new line stands where the form wants it, Ctrl-R evaluates the form at the cursor and Ctrl-T the whole one about it.
+;; What is edited is a value, `press` gives the next one for a key and `screen` what is seen of it; only `edit` touches a terminal, the functions in `terminal`.
+(in-ns 'words)
+
+;; ---- the text's brackets
+(def ^:private mate {\( \) \[ \] \{ \}})
+(def ^:private closing (set (vals mate)))
+
+(defn- lex
+  "The brackets of the text T as the reader sees them, not those in strings, comments and characters, by their places: {:pairs {OPEN CLOSE, CLOSE OPEN}, :open those
+  that wait for a partner, the last first, :stray closing ones without one, :state what T ends in: :code, :string, :comment or :char}."
+  [^String t]
+  (let [n (.length t)]
+    (loop [i 0 open () pairs {} stray []]
+      (if (>= i n) {:pairs pairs :open open :stray stray :state :code}
+        (let [c (.charAt t i)]
+          (cond (= c \;) (let [e (.indexOf t "\n" i)] (if (neg? e) {:pairs pairs :open open :stray stray :state :comment} (recur (inc e) open pairs stray)))
+                (= c \\) (if (>= (inc i) n) {:pairs pairs :open open :stray stray :state :char} (recur (+ i 2) open pairs stray))
+                (= c \") (let [e (loop [j (inc i)] (cond (>= j n) nil (= \\ (.charAt t j)) (recur (+ j 2)) (= \" (.charAt t j)) j :else (recur (inc j))))]
+                           (if e (recur (inc e) open pairs stray) {:pairs pairs :open open :stray stray :state :string :from i}))
+                (mate c) (recur (inc i) (conj open i) pairs stray)
+                (closing c) (if (and (seq open) (= c (mate (.charAt t (first open))))) (recur (inc i) (rest open) (assoc pairs (first open) i i (first open)) stray)
+                              (recur (inc i) open pairs (conj stray i)))
+                :else (recur (inc i) open pairs stray)))))))
+
+(defn- top-line? [l] (str/starts-with? l "("))
+(defn- about "The lines that hold the whole form about line Y: from one that begins with a bracket to the next such; {:from FIRST :text TEXT}." [lines y]
+  (let [n (count lines) from (loop [i y] (if (or (zero? i) (top-line? (lines i))) i (recur (dec i)))) to (loop [i (inc y)] (if (or (>= i n) (top-line? (lines i))) i (recur (inc i))))]
+    {:from from :text (str/join "\n" (subvec lines from to))}))
+(defn- place "Where line Y, column X stands in the text of `about`." [lines from y x] (reduce + x (map #(inc (count %)) (subvec lines from y))))
+(defn- spot "The line and column of the place I in the text of `about`." [lines from i] (loop [y from i i] (let [n (count (lines y))] (if (or (<= i n) (= (inc y) (count lines))) [y i] (recur (inc y) (- i n 1))))))
+
+(defn- form-at "The form at the place P of the text T with its brackets L: that whose bracket is there or just before, else the innermost about it; [FROM TO), or nil." [^String t l p]
+  (let [pairs (:pairs l) has #(and (<= 0 % (dec (count t))) (pairs %) %)
+        o (or (when-let [a (has p)] (min a (pairs a))) (when-let [a (has (dec p))] (min a (pairs a)))
+              (first (sort > (for [[a b] pairs :when (< a p (inc b))] a))))]
+    (when o [(loop [i o] (if (and (pos? i) (#{\' \` \@ \# \~} (.charAt t (dec i)))) (recur (dec i)) i)) (inc (pairs o))])))
+
+(def ^:private bodies "Forms whose lines stand two columns in, whatever follows their name."
+  #{"let" "when" "fn" "loop" "do" "if" "for" "doseq" "dotimes" "try" "catch" "finally" "binding" "ns" "cond" "case" "when-let" "if-let" "when-not" "if-not" "letfn" "proxy" "comment" "with-open" "->" "->>"})
+(defn- indent "The column where a line behind the text T belongs, T without partner for the brackets about it." [^String t l]
+  (if-let [o (first (:open l))]
+    (let [col (- o (inc (.lastIndexOf t "\n" (int o)))) [_ head arg] (re-find #"^\(([^\s()\[\]{}\"]+)([ ]+)?(?=[^\n ]|)" (subs t o)) at (+ o 1 (count head) (count arg))]
+      (cond (or (not= \( (.charAt t o)) (nil? head)) (inc col)
+            (or (bodies head) (str/starts-with? head "def") (nil? arg) (>= at (count t)) (#{\newline \;} (.charAt t at))) (+ col 2)
+            :else (+ col 1 (count head) (count arg))))
+    0))
+
+;; ---- the text as a value
+(defn- lisp-text? [f lines] (boolean (or (re-find #"\.(ae|clj[cs]?|edn|session)$" (str f)) (re-find #"^[(;]" (or (first (remove str/blank? lines)) "")))))
+(defn opened "The text S of the file F as it is edited on a screen of ROWS and COLS." [f s rows cols]
+  (let [lines (vec (.split ^String s "\n" -1))]
+    {:file (called f) :path (str (file f)) :lines lines :saved lines :lisp (lisp-text? f lines) :y 0 :x 0 :top 0 :left 0 :rows rows :cols cols :undo () :cut "" :find "" :say "Ctrl-S saves, Ctrl-Q leaves, Ctrl-O shows all keys"}))
+(defn text "What stands there, as it would be saved." [s] (str/join "\n" (:lines s)))
+(defn changed? [s] (not= (:lines s) (:saved s)))
+
+(defn- line [s] ((:lines s) (:y s)))
+(defn- at [s y x] (let [y (max 0 (min y (dec (count (:lines s)))))] (assoc s :y y :x (max 0 (min x (count ((:lines s) y)))))))
+(defn- put "The text between Y1 X1 and Y2 X2 replaced by T, the cursor behind it; KIND joins the like of one after another into one step back." [s [y1 x1] [y2 x2] ^String t kind]
+  (let [ls (:lines s) new (vec (.split (str (subs (ls y1) 0 x1) t) "\n" -1)), last-line (peek new)
+        lines (-> (subvec ls 0 y1) (into (conj (pop new) (str last-line (subs (ls y2) x2)))) (into (subvec ls (inc y2))))]
+    (-> (if (and kind (= kind (:kind s))) s (update s :undo #(take 500 (conj % [ls (:y s) (:x s)]))))
+        (assoc :lines lines :y (+ y1 (dec (count new))) :x (count last-line) :kind kind))))
+(defn- insert [s t kind] (put s [(:y s) (:x s)] [(:y s) (:x s)] t kind))
+
+(defn- step [s d] (let [{:keys [y x lines]} s] (cond (and (neg? d) (zero? x)) (if (zero? y) s (at s (dec y) (count (lines (dec y))))) (and (pos? d) (= x (count (lines y)))) (if (= (inc y) (count lines)) s (at s (inc y) 0)) :else (at s y (+ x d)))))
+(defn- over-word [s d]
+  (let [ch #(let [{:keys [y x lines]} % l (lines y) i (if (neg? d) (dec x) x)] (when (< -1 i (count l)) (.charAt ^String l i))) word? #(and % (not (re-matches #"[\s()\[\]{}\",;]" (str %))))
+        go (fn [s ok] (loop [s s] (let [s2 (step s d)] (if (and (ok (ch s)) (not= s s2)) (recur s2) s))))]
+    (go (go s (complement word?)) word?)))
+
+(defn- before "What the reader is in at the cursor." [s] (let [{:keys [from text]} (about (:lines s) (:y s))] (lex (subs text 0 (place (:lines s) from (:y s) (:x s))))))
+(defn- next-char [s] (let [l (line s)] (when (< (:x s) (count l)) (.charAt ^String l (:x s)))))
+
+(defn- type! "The character C as typed: in Arbace's text a bracket or quote comes with its partner, and a closing one that is there is stepped over." [s c]
+  (let [n (next-char s) free? (or (nil? n) (Character/isWhitespace ^char n) (closing n))]
+    (if-not (and (:lisp s) (or (mate c) (closing c) (= c \"))) (insert s (str c) (if (= c \space) nil :type))
+      (let [in (:state (before s))]
+        (cond (and (= in :code) (mate c) free?) (step (insert s (str c (mate c)) nil) -1)
+              (and (= in :code) (closing c) (= c n)) (step s 1)
+              (and (= in :code) (= c \") free?) (step (insert s "\"\"" nil) -1)
+              (and (= in :string) (= c \" n)) (step s 1)
+              :else (insert s (str c) nil))))))
+
+(defn- rub "The character before the cursor gone, with its partner when nothing is between them." [s]
+  (let [a (step s -1) pc (next-char a) n (next-char s)]
+    (cond (= a s) s
+          (and (:lisp s) (= (:y a) (:y s)) n (or (and pc (= n (mate pc))) (= \" pc n)) (= :code (:state (before a)))) (put s [(:y a) (:x a)] [(:y s) (inc (:x s))] "" nil)
+          :else (put s [(:y a) (:x a)] [(:y s) (:x s)] "" (when (= (:y a) (:y s)) :rub)))))
+(defn- rub-next [s] (let [b (step s 1)] (if (= b s) s (rub b))))
+
+(defn- cut "To the end of the line, or the line's end itself; in Arbace's text no further than the brackets allow: a form that begins here goes whole." [s]
+  (let [{:keys [y x lines lisp]} s l (line s) end [y (count l)]
+        to (cond (= x (count l)) (if (= (inc y) (count lines)) end [(inc y) 0])
+                 (and lisp (= :code (:state (before s))))
+                 (let [{:keys [from text]} (about lines y) p (place lines from y x) here (lex (subs l x)) open (last (:open here)) stray (first (:stray here))]
+                   (cond stray [y (+ x (if (and open (< open stray)) open stray))]
+                         open (if (str/blank? (subs l x (+ x open))) (if-let [e ((:pairs (lex text)) (+ p open))] (spot lines from (inc e)) end) [y (+ x open)])
+                         :else end))
+                 :else end)]
+    (if (= to [y x]) (assoc s :say "a closing bracket stays")
+      (let [t (let [[y2 x2] to] (if (= y y2) (subs l x x2) (str/join "\n" (concat [(subs l x)] (subvec lines (inc y) y2) [(subs (lines y2) 0 x2)]))))] (assoc (put s [y x] to "" nil) :cut t :y y :x x)))))
+
+(defn- new-line [s]
+  (if (and (:lisp s) (not= :string (:state (before s))))
+    (let [{:keys [from text]} (about (:lines s) (:y s)) t (subs text 0 (place (:lines s) from (:y s) (:x s))) rest-of (subs (line s) (:x s)) gap (- (count rest-of) (count (str/triml rest-of)))]
+      (put s [(:y s) (:x s)] [(:y s) (+ gap (:x s))] (str "\n" (apply str (repeat (indent t (lex t)) " "))) nil))
+    (insert s (str "\n" (if (:lisp s) "" (re-find #"^[ \t]*" (subs (line s) 0 (:x s))))) nil)))
+
+(defn- find-next [s]
+  (let [{:keys [lines y x find]} s n (count lines) low (str/lower-case find)]
+    (if (= "" find) (assoc s :say "nothing to look for")
+      (or (first (for [i (range (inc n)) :let [yy (mod (+ y i) n) k (.indexOf (str/lower-case (lines yy)) ^String low (int (if (zero? i) (inc x) 0)))] :when (not (neg? k))]
+                   (assoc (at s yy k) :say (when (< yy y) "from the top again"))))
+          (assoc s :say (str "not there: " find))))))
+
+;; ---- evaluation
+(defn- named-ns "The namespace the text says it is of, when it is there; else the prompt's." [s]
+  (or (some #(when-let [[_ n] (re-find #"^\((?:in-)?ns '?(?:\^\S+ )?([\w.*+!?<>=-]+)" %)] (find-ns (symbol n))) (:lines s)) (find-ns 'user) *ns*))
+(def around "Called with the function that evaluates; a first program has Ctrl-C interrupt it there." (atom (fn [f] (f))))
+(defn- evaluated "What the text T of the edited S gives, and what it wrote, as lines." [s t]
+  (let [w (java.io.StringWriter.)
+        v (try (@around #(binding [*ns* (named-ns s) *out* w *print-length* 100 *print-level* 12] (str "=> " (pr-str (load-string t)))))
+               (catch ThreadDeath e (throw e))                 ; left behind by a Ctrl-C it didn't heed: this is no editor any more
+               (catch Throwable e (let [e (loop [e e] (if-let [c (.getCause ^Throwable e)] (recur c) e))] (str "!! " (.getSimpleName (class e)) (when-let [m (ex-message e)] (str ": " m))))))]
+    (vec (str/split-lines (str w (when-not (or (= "" (str w)) (str/ends-with? (str w) "\n")) "\n") v)))))
+(defn- evaluate [s whole]
+  (if-not (:lisp s) (assoc s :say "this is no text of Arbace's")
+    (let [{:keys [from text]} (about (:lines s) (:y s)) l (lex text) p (place (:lines s) from (:y s) (:x s))
+          [a b] (if whole (let [o (when (seq (:pairs l)) (apply min (keys (:pairs l))))] (when o [o (inc ((:pairs l) o))])) (form-at text l p))]
+      (cond (or (seq (:stray l)) (seq (:open l)) (not= :code (if (= :comment (:state l)) :code (:state l)))) (assoc s :say "the brackets or quotes of this form don't match")
+            (nil? a) (assoc s :say "no form here")
+            :else (let [ls (into [] (mapcat #(if (= "" %) [""] (map str/join (partition-all (:cols s) %)))) (evaluated s (subs text a b))) s (assoc s :again true)] ; what ran may have written on the screen
+                    (if (next ls) (assoc s :note ls) (assoc s :say (first ls))))))))
+
+;; ---- keys
+(def keys-of "The editor's keys: [WHAT IS PRESSED, WHAT IT DOES]."
+  [["arrows, Home, End, PgUp, PgDn" "move; Ctrl or Alt with left and right: a word"] ["Ctrl-A, Ctrl-E" "the line's begin, its end"] ["Ctrl-K, Ctrl-Y" "cut to the line's end or the form that begins here; put it back"] ["Ctrl-Z" "one step back"]
+   ["Ctrl-F, Ctrl-G" "find a text; find it again"] ["Ctrl-R" "evaluate the form at the cursor"] ["Ctrl-T" "evaluate the whole form about it, as a definition"] ["Tab" "this line where its form wants it"]
+   ["Ctrl-S" "save"] ["Ctrl-Q" "leave; twice when something isn't saved"] ["Ctrl-L" "draw the screen again, as large as the window is now"]])
+(defn- save! [s] (try (may-change! (file (:path s)) false) (spit (:path s) (text s)) (assoc s :saved (:lines s) :say (str "saved" (when-let [f @keeper] (if-let [why (f)] (str " in the machine, but not kept, " why) " and kept")) ": " (:file s) ", " (count (:lines s)) " lines"))
+                      (catch java.io.IOException e (assoc s :say (str "not saved: " (ex-message e)))) (catch arbace.lang.ExceptionInfo e (assoc s :say (str "not saved: " (ex-message e))))))
+(defn- reindent [s]
+  (let [{:keys [lines y]} s {:keys [from text]} (about lines y) t (subs text 0 (place lines from y 0)) old (count (re-find #"^\s*" (line s))) l (lex t) n (indent t l)]
+    (if (or (= from y) (= :string (:state l))) s (assoc (put s [y 0] [y old] (apply str (repeat n " ")) nil) :y y :x (max 0 (+ n (- (:x s) old)))))))
+(defn- page [s] (max 1 (- (:rows s) 3)))
+
+(defn press "The edited S after the key K: a character, [:paste TEXT], or a name as :up, :ctrl-s." [s0 k]
+  (let [s (assoc (dissoc s0 :note :asked) :say nil), move #(dissoc % :kind), up-down (fn [d] (let [w (or (:want s0) (:x s))] (assoc (move (at s (+ (:y s) d) w)) :want w)))]
+    (if (:asking s0)
+      (cond (char? k) (update s :find str k) (= k :rub) (update s :find #(subs % 0 (max 0 (dec (count %))))) (= k :enter) (find-next (dissoc s :asking)) (vector? k) (update s :find str (second k)) :else (dissoc s :asking))
+      (if (#{:up :down :page-up :page-down} k) (up-down (case k :up -1 :down 1 :page-up (- (page s)) :page-down (page s)))
+        (let [s (dissoc s :want)]
+          (if (char? k) (type! s k)
+            (if (vector? k) (insert s (str/replace (second k) #"\r\n?" "\n") nil)
+              (case k
+                :left (move (step s -1)) :right (move (step s 1)) :word-left (move (over-word s -1)) :word-right (move (over-word s 1))
+                (:home :ctrl-a) (move (at s (:y s) (let [i (count (re-find #"^\s*" (line s)))] (if (= i (:x s)) 0 i)))) (:end :ctrl-e) (move (at s (:y s) (count (line s))))
+                :rub (rub s) (:delete :ctrl-d) (rub-next s) :enter (new-line s) :tab (if (:lisp s) (reindent s) (insert s "\t" nil))
+                :ctrl-k (cut s) :ctrl-y (insert s (:cut s) nil)
+                :ctrl-z (if-let [[ls y x] (first (:undo s))] (at (assoc (move s) :lines ls :undo (rest (:undo s))) y x) (assoc s :say "nothing more to take back"))
+                :ctrl-f (assoc s :asking true :find "") :ctrl-g (move (find-next s)) :ctrl-r (evaluate s false) :ctrl-t (evaluate s true)
+                :ctrl-s (save! s) :ctrl-l (assoc s :again true :measure true) :ctrl-o (assoc s :note (mapv (fn [[a b]] (format "%-32s %s" a b)) keys-of))
+                :ctrl-q (if (or (not (changed? s)) (:asked s0)) (assoc s :done true) (assoc s :asked true :say "not saved: Ctrl-S saves, Ctrl-Q once more leaves without"))
+                (assoc s :say "Ctrl-O shows all keys")))))))))
+
+;; ---- the screen
+(defn- wide "The line L with its tabs as blanks and what can't be shown as ?, and where each of its characters stands: [TEXT PLACES]." [^String l]
+  (if (re-matches #"[^\p{Cntrl}]*" l) [l nil]
+    (let [[out places] (reduce (fn [[^StringBuilder b ps] c] (let [at (.length b)] (if (= c \tab) (dotimes [_ (- 8 (rem at 8))] (.append b " ")) (.append b (if (Character/isISOControl ^char c) "?" (str c)))) [b (conj ps at)])) [(StringBuilder.) []] l)]
+      [(str out) (conj places (.length ^StringBuilder out))])))
+(defn- seen-at [[_ places] x] (if places (places x) x))
+
+(defn scrolled "S with the cursor on its screen." [s]
+  (let [h (- (:rows s) 2) {:keys [y top left cols]} s c (seen-at (wide (line s)) (:x s))]
+    (assoc s :top (cond (< y top) y (>= y (+ top h)) (inc (- y h)) :else top) :left (cond (< c left) (max 0 (- c (quot cols 2))) (>= c (+ left cols)) (inc (- c (quot cols 2))) :else left))))
+
+(defn- marks "The brackets to mark, [LINE COLUMN]: that at the cursor or just before it, and its partner; one that has none." [s]
+  (when (:lisp s)
+    (let [{:keys [from text]} (about (:lines s) (:y s)) l (lex text) p (place (:lines s) from (:y s) (:x s)) q (some #(when ((:pairs l) %) %) [p (dec p)])]
+      (into #{} (map #(spot (:lines s) from %)) (concat (when q [q ((:pairs l) q)]) (:stray l) (:open l))))))
+
+(defn screen "What is seen of the edited S: {:rows a string for each row, marked places between ESC[7m and ESC[0m, :at [ROW COLUMN] of the cursor, from 0}." [s]
+  (let [{:keys [lines y x top left rows cols note]} s h (- rows 2) ms (group-by first (marks s)) fit #(subs % 0 (min cols (count %)))
+        body (for [i (range top (+ top h))]
+               (if (>= i (count lines)) "~"
+                 (let [w (wide (lines i)) t (first w) from (min left (count t)) to (min (+ left cols) (count t)) ps (sort (for [[_ px] (ms i) :let [c (seen-at w px)] :when (and (<= from c) (< c to))] c))]
+                   (loop [at from ps ps out ""] (if-let [p (first ps)] (recur (inc p) (next ps) (str out (subs t at p) "\u001b[7m" (subs t p (inc p)) "\u001b[0m")) (str out (subs t at to)))))))
+        body (if note (let [n (min (count note) (max 1 (quot h 2)))] (concat (take (- h n 1) body) [(fit (apply str (repeat cols "-")))] (map #(fit (first (wide %))) (concat (take (dec n) note) [(if (> (count note) n) "..." (last note))])))) body)
+        where (str (inc y) ":" (inc x)) nm (str " " (:file s) (when (changed? s) " *")) gap (- cols (count nm) (count where) 1)
+        status (if (neg? gap) (fit (str where nm)) (str nm (apply str (repeat gap " ")) where " "))]
+    {:rows (vec (concat body [(str "\u001b[7m" status "\u001b[0m") (fit (first (wide (if (:asking s) (str "find: " (:find s)) (or (:say s) "")))))]))
+     :at (if (:asking s) [(dec rows) (min (dec cols) (+ 6 (count (:find s))))] [(- y top) (- (seen-at (wide (line s)) x) left)])}))
+
+(defn shown "What to write to a terminal that shows the screen OLD, or anything when nil, so that it shows NEW." [old new]
+  (str (when-not old "\u001b[0m\u001b[2J")
+       (str/join (for [[i a b] (map vector (range) (:rows new) (concat (:rows old) (repeat nil))) :when (not= a b)] (str "\u001b[" (inc i) ";1H" a "\u001b[K")))
+       "\u001b[" (inc (first (:at new))) ";" (inc (second (:at new))) "H"))
+
+;; ---- the terminal
+(def terminal "Of the first program: {:key (fn [MS]) the next character, or nil when none comes in MS (nil: waits); :write (fn [TEXT]); :size (fn []) [ROWS COLS]; :with (fn [F]) calls F while the keys are the editor's}." (atom nil))
+
+(defn read-key "The next key by NEXT, terminal's :key." [next]
+  (let [c (next nil) k (int c)]
+    (cond (= k 27) (let [c (next 50)]
+                     (cond (nil? c) :escape
+                           (#{\[ \O} c) (let [q (loop [q ""] (let [c (next 200)] (cond (nil? c) q (or (Character/isLetter ^char c) (= c \~)) (str q c) :else (recur (str q c)))))]
+                                          (case q "A" :up "B" :down "C" :right "D" :left ("H" "1~" "7~") :home ("F" "4~" "8~") :end "3~" :delete "5~" :page-up "6~" :page-down
+                                            ("1;5C" "1;3C") :word-right ("1;5D" "1;3D") :word-left
+                                            "200~" [:paste (loop [t ""] (if (str/ends-with? t "\u001b[201~") (subs t 0 (- (count t) 6)) (if-let [c (next 2000)] (recur (str t c)) t)))]
+                                            :none))
+                           :else (case c \b :word-left \f :word-right :none)))
+          (#{127 8} k) :rub (#{13 10} k) :enter (= k 9) :tab (< k 27) (keyword (str "ctrl-" (char (+ k 96)))) (< k 32) :none :else c)))
+
+(def unsaved "What isn't saved of the texts edited, {WHOLE NAME LINES}: written before each key is waited for, so it is there when an editor ends otherwise than by Ctrl-Q." (atom {}))
+(defn- keep! [s] (swap! unsaved (if (changed? s) #(assoc % (:path s) (:lines s)) #(dissoc % (:path s)))) s)
+(defn- taken-up "S with the text of its file that wasn't saved, if there is one." [s]
+  (let [ls (@unsaved (:path s))]
+    (if (or (nil? ls) (= ls (:lines s))) s (assoc s :lines ls :undo (list [(:lines s) 0 0]) :say "text not saved before; Ctrl-S saves it, Ctrl-Z has the file's"))))
+
+(defn edit "Opens the file F in the editor, a new one when it isn't there; text of it that an editor left unsaved is there again. Without F: the file with such text.
+  Ctrl-S saves, Ctrl-Q leaves, Ctrl-R evaluates the form at the cursor, Ctrl-O shows all keys."
+  ([] (let [ps (sort (keys @unsaved))] (if (= 1 (count ps)) (edit (first ps)) (refuse (if (seq ps) (str "which? " (str/join " " ps)) "no text is left unsaved: say which file")))))
+  ([f]
+   (let [{:keys [key write size with] :or {with #(%)}} (or @terminal (throw (ex-info "no terminal to edit on" {}))), f (file f)
+         _ (when (.isDirectory f) (throw (ex-info (str (called f) " is a directory") {})))
+         s (if (.exists f) (slurp f) "")]
+     (when-not (and (neg? (.indexOf ^String s "\u0000")) (or (not (.exists f)) (= (.length f) (count (.getBytes ^String s "UTF-8"))))) (throw (ex-info (str (called f) " is no text") {})))
+     (with #(let [[rows cols] (size) off "\u001b[?2004l\u001b[?1049l"]
+              (write "\u001b[?1049h\u001b[?2004h")
+              (let [v (try (loop [s (taken-up (opened f s rows cols)) old nil]
+                             (let [s (keep! (scrolled (if (:measure s) (let [[rows cols] (size)] (assoc s :rows rows :cols cols)) s))) new (screen s)]
+                               (write (shown (when-not (:again s) old) new))
+                               (let [s (press (dissoc s :again :measure) (read-key key))]
+                                 (if (:done s) (do (swap! unsaved dissoc (:path s)) (str (:file s))) (recur s new)))))
+                           (catch ThreadDeath e (throw e))     ; the screen is another's by now
+                           (catch Throwable e (write off) (throw e)))]
+                (write off) v))))))
+
+(swap! words (fn [ws] (vec (cons (first ws) (cons ["editing" [#'edit]] (rest ws))))))

@@ -1,0 +1,45 @@
+#!/bin/bash
+# test/userversion-test: the judges of a typed session, bin/lib/userjudge.bash (bin/boot-user's) and init/machine.ae's, take a session that names the executable's own
+# version of Arbace, whatever the record names, and nothing else that differs. The controls, sessions that both must refuse: another version, the recorded one, a word
+# more behind it, another process, another kernel, another line changed, another version behind a kexec. No guest; needs Arbace's stage 0 (ARBACE_EXE).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
+[ -x "$exe" ] || { echo "userversion-test: no Arbace at $exe (ARBACE_EXE)" >&2; exit 1; }
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/userversion-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+export TMPDIR=$t
+own() { ARBACE_EXE=$exe "$exe" "$repo/init/machine.ae" "$@"; }
+. "$repo/bin/lib/userjudge.bash"
+v=$("$exe" -e '(print (arbace-version))'); [ -n "$v" ] || { echo "FAIL: userversion-test: no version"; exit 1; }
+# a record of two starts (kexec's), by an Arbace that nobody has
+sed -E 's/(is Arbace )[^ ]+(, on Linux )/\1arbace-recorded-7-gabc\2/' "$repo/results/user/kexec.txt" > "$t/record"
+[ "$(grep -c 'is Arbace arbace-recorded-7-gabc, on Linux ' "$t/record")" = 2 ] || { echo "FAIL: userversion-test: the record hasn't two starts"; exit 1; }
+sed "s/arbace-recorded-7-gabc/$v/" "$t/record" > "$t/0"
+last=$(grep -n 'is Arbace' "$t/0" | tail -1 | cut -d: -f1)
+said=("the executable's own version") bad=0
+plant() { said+=("$1"); sed -E "$2" "$t/0" > "$t/$((${#said[@]} - 1))"; }
+plant "another version" "1s/$v/arbace-other-1-g123/"
+cp "$t/record" "$t/2"; said+=("the recorded version, not the executable's")
+plant "a word more behind the version" "1s/$v/$v more/"
+plant "another process" '1s/process 1/process 2/'
+plant "another kernel" '1s/on Linux [0-9]/on Linux 9/'
+plant "another line changed" '2s/$/ /'
+plant "another version behind the kexec" "${last}s/$v/arbace-other-1-g123/"
+cat > "$t/both.ae" <<'A'
+(load-file (System/getenv "MACHINE"))
+(let [t (System/getenv "TMPDIR")]
+  (dotimes [i (parse-long (System/getenv "N"))]
+    (println i (try (with-out-str (#'machine/judge "s" (str t "/" i) (str t "/record"))) "passes" (catch Exception e (if (re-find #"the session differs" (.getMessage e)) "refused" (.getMessage e)))))))
+A
+MACHINE=$repo/init/machine.ae N=${#said[@]} "$exe" "$t/both.ae" > "$t/machine" || { echo "FAIL: userversion-test: init/machine.ae's judge"; cat "$t/machine"; exit 1; }
+for i in "${!said[@]}"; do
+  want=refused; [ "$i" != 0 ] || want=passes
+  cmp -s "$t/0" "$t/$i" && [ "$i" != 0 ] && { echo "FAIL: the control changes nothing: ${said[i]}"; bad=1; }
+  judged s "$t/record" "$t/$i" "$t/diff" > "$t/out" && got=passes || got=refused
+  [ $got != refused ] || grep -q 'the session differs' "$t/out" || got="refused for another reason"
+  other=$(sed -n "s/^$i //p" "$t/machine")
+  if [ "$got" = "$want" ] && [ "$other" = "$want" ]; then echo "ok: ${said[i]}: $want by both"; else echo "FAIL: ${said[i]}: boot-user's judge: $got; machine.ae's: $other"; bad=1; fi
+done
+[ $bad = 0 ] && echo "userversion-test: ok: a session of $v against a record of another passes; $((${#said[@]} - 1)) of $((${#said[@]} - 1)) others refused by both judges"

@@ -1,0 +1,32 @@
+;; The two system calls that change the running kernel (init/module.ae), and its log. They are in a file of their own and refuse to be anything but process 1's: only the
+;; guest's disk has this file, so that no trial of init/module.ae on a host can reach the host's kernel.
+;; The file itself refuses first, as init/kexload.ae does.
+(require 'arbace.string)
+(when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) (re-find #" -- /init\.ae( |$)" (arbace.string/trim (slurp "/proc/cmdline"))))
+  (throw (ex-info "this file is the guest's alone: here is no kernel that was started for /init.ae, or this isn't its first program" {})))
+(ns go.mod (:require [arbace.go :as go]))
+(go/file "mod.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func Load "Load gives the kernel the module of a file (finit_module); 0, or the error's number.\n"
+  ^int [^string path]
+  (when (!= (syscall/Getpid) 1) (return (conv int syscall/EPERM)))
+  (let [(values fd e) (syscall/Open path syscall/O_RDONLY 0)]
+    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
+    (let [(values none _) (syscall/BytePtrFromString "")
+          (values _ _ e2) (syscall/Syscall 313 (conv uintptr fd) (conv uintptr (conv unsafe/Pointer none)) 0)]
+      (syscall/Close fd)
+      (return (conv int e2)))))
+
+(go/func Unload "Unload has the kernel give a module up (delete_module); 0, or the error's number.\n"
+  ^int [^string name]
+  (when (!= (syscall/Getpid) 1) (return (conv int syscall/EPERM)))
+  (let [(values p _) (syscall/BytePtrFromString name)
+        (values _ _ e) (syscall/Syscall 176 (conv uintptr (conv unsafe/Pointer p)) (conv uintptr syscall/O_NONBLOCK) 0)]
+    (return (conv int e))))
+
+(go/func Log "Log is what the kernel has said, the newest 256 KiB of it.\n"
+  ^string []
+  (let [b (make (slice byte) 262144)
+        (values n e) (syscall/Klogctl 3 b)]
+    (when (!= e nil) (return ""))
+    (return (conv string (subslice b _ n)))))

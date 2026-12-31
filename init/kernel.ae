@@ -1,0 +1,121 @@
+;; The prompt's own kernel (plan/USER.md): of the kernel that runs, every C unit, its functions and where they stand in memory, and any function
+;; as Arbace's forms, as C and as the Rust of Arbace's c2r, read at this prompt from the sources the kernel was built of (the disk's /src, made by
+;; bin/lib/userkernel.py; none of it is in this repository). (load-file "/src/kernel.ae"), then for one:
+;;   (units "lib/h")  (unit "lib/hexdump")  (where "hex_to_bin")  (running)  (look "hex_to_bin")  (made "lib/bcd")
+(ns kernel (:require [arbace.string :as str]) (:import (java.io File)))
+
+(def src (or (System/getenv "KERNEL_SRC") "/src"))
+(def out (or (System/getenv "KERNEL_OUT") "/tmp"))
+(def index "The units, by name: the source, the options that say what its text means, the functions of its object." (delay (read-string (slurp (str src "/index.edn")))))
+
+(defn units "The units whose names begin with PREFIX." ([] (units "")) ([prefix] (vec (sort (filter #(str/starts-with? % prefix) (keys (:units @index)))))))
+
+(def ^:private homes (delay (reduce-kv (fn [m u {:keys [functions]}] (reduce (fn [m [f at size]] (update m f (fnil conj []) [u at size])) m functions)) {} (:units @index))))
+
+(defn where "The units that have a function of this name, each with the function's address and its size in bytes." [nm] (get @homes nm []))
+
+(defn unit "A unit: its source, whose machine code runs, its functions." [id]
+  (when-let [u (get-in @index [:units id])]
+    {:source (:source u) :compiled-by (or (:by u) (:by @index)) :functions (mapv first (:functions u))}))
+
+(defn- symbols "The names and addresses the running kernel tells of itself." []
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. "/proc/kallsyms"))]
+    (into #{} (keep #(let [[at _ nm] (str/split % #"\s+")] [nm at])) (line-seq r))))
+
+(defn running
+  "The index held to the kernel that runs: how many of its functions stand there under their name and address, and those that don't."
+  ([] (running @index))
+  ([index]
+  (let [there (symbols), fs (for [[u {:keys [functions]}] (:units index) [f at] functions :when at] [f at]), no (remove there fs)]
+    {:units (count (filter (comp seq :functions val) (:units index))) :functions (count fs) :there (- (count fs) (count no)) :not-there (vec (take 10 no))})))
+
+;; ---- a function in three languages. The C's reader, c2r and the Rust's printer are loaded from their sources at the first look: Arbace's own
+;; executable of today doesn't hold c2r
+(def ^:private tools
+  (delay (binding [*err* (java.io.StringWriter.)]        ; the compiler's remarks on speed, some hundred lines
+           (println ";; c2r is loaded from its sources: two minutes, once") (flush)
+           (run! require '[arbace.kernel.c2r arbace.kernel.cstruct arbace.c.run arbace.repr.c.host arbace.repr.c.print arbace.pprint]))))
+(defn- the [sym] (deref (or (resolve sym) (throw (ex-info (str "no " sym) {})))))
+(def ^:private h (delay ((the 'arbace.repr.c.host/load-host) (str src "/test/c/host"))))
+
+(defn- text-of "Where a unit's text stands on this disk: the directory it is read from, its path, its options, its name as a file's." [id]
+  (let [{:keys [source opts]} (or (get-in @index [:units id]) (get-in @index [:own id]) (throw (ex-info (str "no unit " id) {})))]
+    {:dir (str src "/build") :nm (str/replace id "/" "__") :opts (mapv #(str/replace % "/src/linux" (str src "/linux")) opts)
+     :path (if (str/starts-with? source "/") (str src (subs source 4)) (let [f (str src "/linux/" source)] (if (.exists (File. ^String f)) f source)))}))
+
+(def ^:private read-unit
+  "A unit read, what its object can hold and no more: [the read, its forms, its Rust or why not]; kept once made."
+  (memoize
+    (fn [id]
+      @tools
+      (let [{:keys [dir path opts nm]} (text-of id), f (File. ^String path)]
+        (with-bindings {(resolve 'arbace.c.run/*zero-init*) true (resolve 'arbace.c.run/*tracer*) true (resolve 'arbace.c.check/*rec-order*) (java.util.ArrayList.)}
+          (let [tu (or ((the 'arbace.kernel.c2r/read-reached) @h out nm f ((the 'arbace.kernel.c2r/unit-text) @h path opts dir) (fn [_] nil))
+                       ((the 'arbace.kernel.cstruct/read-tu) @h opts dir path))]
+            (when-not (= :ok (:status tu)) (throw (ex-info (str id ": " (:message tu)) {})))
+            {:forms (vec (concat (mapcat (comp :forms val) (:units (:read tu))) (:forms (:read tu))))
+             :rust (delay (let [u (with-bindings {(resolve 'arbace.kernel.cstruct/*asm-plan*) (when (the 'arbace.kernel.c2r/asm-print?) (the 'arbace.kernel.c2r/asm-plan))}
+                                    ((the 'arbace.kernel.cstruct/raise) [tu] "prog"))
+                                row ((the 'arbace.kernel.c2r/object-unit*) tu u src out nm (str nm "/" (.getName f)) opts), rs (File. (str out "/" nm ".rs"))]
+                            (if (.exists rs) (slurp rs) (str "not printed: " (pr-str row)))))}))))))
+
+(defn- defn-name [f]
+  (when (and (seq? f) (= 'c/defn (first f))) (let [n (second f)] (if (seq? n) (str (second n)) (name n)))))
+
+(defn- rust-fn "One function's text, from its attributes to its closing brace." [text nm]
+  (let [ls (vec (str/split-lines text)), re (re-pattern (str "^\\S.*\\bfn " nm "[(<].*|^fn " nm "[(<].*"))
+        at (first (keep-indexed #(when (re-matches re %2) %1) ls))]
+    (when at
+      (let [from (loop [i at] (if (and (pos? i) (str/starts-with? (nth ls (dec i)) "#[")) (recur (dec i)) i))
+            to (first (filter #(= "}" (nth ls %)) (range at (count ls))))]
+        (str/join "\n" (subvec ls from (inc to)))))))
+
+(defn look
+  "A function as forms, as C and as Rust; of a name that several units have, say the unit."
+  ([nm] (let [us (distinct (map first (where nm)))]
+          (if (= 1 (count us)) (look (first us) nm) (do (println (if (seq us) (str "in " (str/join ", " us) ": say which") "no unit has it")) nil))))
+  ([id nm]
+   (let [r (read-unit id), f (last (filter #(= nm (defn-name %)) (:forms r)))]
+     (when-not f (throw (ex-info (str id " has no function " nm " that its object holds") {})))
+     (println ";; the forms") (with-bindings {(resolve 'arbace.pprint/*print-right-margin*) 120} ((the 'arbace.pprint/pprint) f))
+     (println "/* the C, printed from the forms */") (println (str/trim ((the 'arbace.repr.c.print/print-unit) [f])))
+     (println "// the Rust, printed by c2r from the same C") (println (or (rust-fn @(:rust r) nm) (str "(no function of its own there" (when (str/starts-with? @(:rust r) "not") (str "; " @(:rust r))) ")"))))))
+
+;; ---- a unit's object, made here by Arbace's own native back end (arbace.kernel.native.obj): no other compiler, assembler or linker is on the disk
+(def ^:private back-end
+  (delay (binding [*err* (java.io.StringWriter.)]
+           (println ";; the native back end is loaded from its sources: some minutes, once") (flush)
+           (run! require '[arbace.kernel.native.obj arbace.kernel.passes arbace.repr.c.host arbace.repr.c.pp arbace.repr.c.ppcheck arbace.asm.elf]))))
+
+(defn- preprocess! "The unit's text without a directive, made by our own preprocessor: OUT/NAME.i; the options that are left to say of it." [{:keys [path opts nm dir]}]
+  (let [cfg ((the 'arbace.repr.c.host/config) @h ((the 'arbace.repr.c.host/file-config) opts "gnu23") dir)
+        r (with-bindings {(resolve 'arbace.repr.c.pp/*stable*) true} ((the 'arbace.repr.c.pp/preprocess) (assoc cfg :pragma-marks :all) path)), f (str out "/" nm ".i")]
+    (when (or (seq (:errors r)) (:panic r)) (throw (ex-info (str "the preprocessor: " (or (first (:errors r)) "stopped")) {})))
+    (spit f ((the 'arbace.repr.c.ppcheck/token-lines) r) :encoding "ISO-8859-1")
+    [f (loop [[o & more] opts left []] (cond (nil? o) left (= "-include" o) (recur (rest more) left) (re-find #"^-[DUI]" o) (recur more left) :else (recur more (conj left o))))]))
+
+(defn- sha256 [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn- held "An object's functions: {NAME BYTES}." [o]
+  (into {} (for [s (:symbols o) :when (= 2 (:type s))] [(:name s) (:size s)])))
+
+(defn made
+  "The unit's object made in this machine from its source on the disk, OUT/NAME.o, held to the unit that runs: each function's size in the object and
+  in the kernel, those one side alone has, and the object's SHA-256, which the host's object of the same Arbace has too. MUTANT: a planted fault."
+  ([id] (made id nil))
+  ([id mutant]
+   @back-end
+   (let [{:keys [nm] :as u} (text-of id), t0 (System/currentTimeMillis)
+         b (with-bindings {(resolve 'arbace.repr.c.pp/*stable*) true ; (else the reader keeps each unit's whole text)
+                           (resolve 'arbace.kernel.passes/*defs*) ((the 'arbace.kernel.passes/read-defs) src)
+                           (resolve 'arbace.kernel.native.obj/*opts*) (cond-> (assoc (the 'arbace.kernel.native.obj/*opts*) :skip-rax-setup true) mutant (assoc :mutant mutant))}
+             (let [[text opts] (preprocess! u)] ((the 'arbace.kernel.native.obj/build-unit) @h out nm text opts)))]
+     (println (str ";; " id ": " (- (System/currentTimeMillis) t0) " ms; the most this process has held: "
+                   (quot (parse-long (second (re-find #"VmHWM:\s+(\d+)" (slurp "/proc/self/status")))) 1024) " MiB"))
+     (if-not (= "ok" (first b))
+       {:unit id :refused (last b)}
+       (let [f (str out "/" nm ".o"), o (held ((the 'arbace.asm.elf/read-file) f)), fs (get-in @index [:units id :functions]), k (into {} (map (fn [[n _ z]] [n z])) fs)]
+         {:unit (if mutant [id :mutant mutant] id) :object f :bytes (.length (File. f)) :sha256 (sha256 (java.nio.file.Files/readAllBytes (.toPath (File. f))))
+          :functions (vec (for [n (sort (keys o)) :when (k n)] [n (o n) (k n)]))      ; [NAME, bytes of ours, bytes of the one that runs]
+          :there (count (filter (symbols) (map (fn [[n at]] [n at]) fs)))            ; how many of the unit's stand in the kernel that runs
+          :ours-alone (vec (sort (remove k (keys o)))) :running-alone (vec (sort (remove o (keys k))))})))))

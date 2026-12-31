@@ -1,0 +1,61 @@
+#!/bin/bash
+# bin/kdvmm [--build | --forms | --forms-dir | --forms-record | --forms-check] [KDVMM-ARGS... bzImage]: the monitor (vmm/), built when its sources changed, then run.
+# Built by TamaGo's go1.27.1 (LISPM_GO, bin/lib/store.bash; never the host's go) with CGO_ENABLED=0, -trimpath and no
+# build ID, into the store's vmm-bin/kdvmm-KEY, KEY the digest of vmm/'s files and the toolchain's version.
+# --build: build only and print the executable's path and SHA-256. Otherwise runs it with the arguments (vmm/main.go's header:
+# -mem MiB, -cmdline S, -timeout D, then the bzImage): the transcript on stdout, its one-line report on stderr. Needs /dev/kvm.
+# --forms: the same program from the same files, but run by Arbace's interpreter of Go forms (its doc/go/GOI-SPEC.md): nothing is compiled and no program of
+# Go's runs. The forms are vmm/forms/, read from vmm/*.go by Arbace's bin/repr-go; vmm/forms/KEY says from which. Where the Go files have changed since, they are read
+# again, about a minute, into the store's vmm-forms/KEY (that needs Go's source tree, beside LISPM_GO's bin/, for the types of what they import). ARBACE_EXE runs them
+# (default: Arbace's stage 0): 1.1 GB more of memory, 9 s more to the prompt (plan/USER.md). bin/boot-user takes them where a step has passed with them. No record of a
+# boot is made with them: --build names Go's executable.
+# --forms-dir: made if need be, and only their directory said. --forms-record: vmm/forms/ written anew. --forms-check: read anew and compared with vmm/forms/ (each a minute)
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+if [[ ${1:-} = --forms* ]]; then
+  how=$1; shift
+  goroot=$(dirname "$(dirname "$LISPM_GO")") arb=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
+  [ -x "$arb" ] || { echo "kdvmm --forms: no Arbace at $arb (ARBACE_EXE)" >&2; exit 1; }
+  files=(); for f in "$repo"/vmm/*.go; do case $f in *_test.go) ;; *) files+=("${f##*/}") ;; esac; done
+  key=$( (cd "$repo/vmm" && sha256sum go.mod "${files[@]}") | sha256sum | cut -c1-16)
+  # read_forms TO: vmm/ into forms at TO, which is not there yet
+  read_forms() {
+    [ -f "$goroot/VERSION" ] || { echo "kdvmm $how: no Go source tree at $goroot (LISPM_GO)" >&2; exit 1; }
+    echo "kdvmm: vmm/ is read into forms, about a minute" >&2
+    t=$LISPM_STORE/vmm-forms/.$key.$$; mkdir -p "$t"; trap 'rm -rf "$t"' EXIT
+    (cd "$repo/vmm" && ARBACE_GOROOT=$goroot ARBACE_HOST_EXE=$arb "$ARBACE/bin/repr-go" read --reader native --goos linux --goarch amd64 --out "$t/forms" .) > "$t/log" 2>&1 \
+      && [ -s "$t/forms/go/kdvmm.ae" ] || { tail -5 "$t/log" >&2; echo "kdvmm $how: vmm/ could not be read into forms" >&2; exit 1; }
+    # (another start may have made them meanwhile: then its are the same)
+    mv -T "$t/forms" "$1" 2>/dev/null || [ -s "$1/go/kdvmm.ae" ]
+    rm -rf "$t"; trap - EXIT
+  }
+  forms=$repo/vmm/forms
+  case $how in
+    --forms-record) rm -rf "$forms.new"; read_forms "$forms.new"; echo "$key" > "$forms.new/KEY"; (cd "$forms.new" && find go -type f | sort | xargs sha256sum) >> "$forms.new/KEY"
+      rm -rf "$forms"; mv "$forms.new" "$forms"; echo "recorded: vmm/forms/, $(($(wc -l < "$forms/KEY") - 1)) files of $key"; exit 0 ;;
+    --forms-check) t2=$LISPM_STORE/vmm-forms/.check.$$; read_forms "$t2"; st=0; diff -r -x KEY "$t2" "$forms" || st=1; rm -rf "$t2"
+      [ $st = 0 ] && echo "ok: vmm/forms/ is what vmm/*.go read as now" || echo "FAIL: vmm/forms/ is not what vmm/*.go read as: bin/kdvmm --forms-record"; exit $st ;;
+    --forms | --forms-dir) ;; *) echo "kdvmm: $how: no such word" >&2; exit 2 ;;
+  esac
+  if [ "$(head -1 "$forms/KEY" 2>/dev/null)" != "$key" ]; then forms=$LISPM_STORE/vmm-forms/$key; [ -d "$forms" ] || read_forms "$forms"; fi
+  [ "$how" = --forms ] || { echo "$forms"; exit 0; }
+  exec env -u ARBACE_PATH "$arb" -m arbace.go.run "$forms" go.kdvmm "$@"
+fi
+[ -x "$LISPM_GO" ] || { echo "kdvmm: no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)" >&2; exit 1; }
+out=$LISPM_STORE/vmm-bin
+mkdir -p "$out"
+gov=$("$LISPM_GO" env GOVERSION)
+key=$( (cd "$repo/vmm" && sha256sum go.mod *.go; echo "$gov") | sha256sum | cut -d' ' -f1)
+# one executable a key: checkouts at different vmm/ share the store without rebuilding each other's
+exe=$out/kdvmm-${key:0:16}
+if [ ! -x "$exe" ]; then
+  (cd "$repo/vmm" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS= GOCACHE=$LISPM_STORE/gocache GOTOOLCHAIN=local \
+    "$LISPM_GO" build -trimpath -ldflags=-buildid= -o "$exe.$$" .) >&2
+  mv "$exe.$$" "$exe"
+fi
+if [ "${1:-}" = --build ]; then
+  echo "$exe $(sha256sum "$exe" | cut -d' ' -f1) $gov"
+  exit 0
+fi
+exec "$exe" "$@"

@@ -1,0 +1,12 @@
+# What Arbace's compiler is asked of each unit of B4's kernel (kernel-build --cc-with): FILE TAB OPTIONS, `*` for every unit. The user's decisions of 2026-12-28, for kernel objects alone:
+# the register allocator and each always_inline function written into its callers (10:43 UTC); --known-calls (20:30 UTC), with which these four units still call what no object
+# defines: each such call is a trap, by the name of what is called, and no other. --alone: not compiled beside another such unit, for its memory.
+*	--regs body --place-always --known-calls
+arch/x86/kernel/fpu/signal.o	--absent convert_from_fxsr
+fs/proc/array.o	--absent __scoped_seqlock_bug,__scoped_seqlock_invalid_target
+kernel/sched/build_policy.o	--absent __scoped_seqlock_bug,__scoped_seqlock_invalid_target --alone
+mm/swap_state.o	--absent __compiletime_assert_476
+kernel/events/core.o	--alone
+mm/memory.o	--alone
+mm/slub.o	--alone
+kernel/sched/build_utility.o	--alone

@@ -1,0 +1,30 @@
+;; A small server inside the machine (plan/SERVE.md), a program of its own: (serve "web" "/arbace" "/web.ae"). It gives the files of this disk, to be read only, by HTTP on 127.0.0.1, port 8000: the machine has no
+;; other network than the one inside it. A directory gives the names in it. It refuses to be anything but a program of a machine started for /init.ae: on a host nothing listens.
+(ns web (:require [arbace.string :as str]) (:import (java.io File BufferedReader InputStreamReader) (java.net InetAddress ServerSocket Socket)))
+(when-not (re-find #" -- /init\.ae( |$)" (str/trim (slurp "/proc/cmdline")))
+  (println "web: here is no machine that was started for /init.ae: nothing listens here") (flush) (System/exit 2))
+(def port (or (some-> (first *command-line-args*) parse-long) 8000))
+
+(defn answer "The status and the bytes for the request's first line L: [CODE WORD BYTES]." [l]
+  (let [[_ how at] (re-matches #"([A-Z]+) (/\S*)(?: HTTP/1\.[01])?" (or l "")), text #(.getBytes ^String % "UTF-8")
+        f (when at (File. ^String (java.net.URLDecoder/decode ^String at "UTF-8"))), true-name (when f (.getCanonicalPath f))]
+    (cond (nil? how) [400 "Bad Request" (text "no request\n")]
+          (not= "GET" how) [405 "Method Not Allowed" (text "only GET\n")]
+          (or (not (.exists f)) (re-find #"^/(proc|sys|dev)(/|$)" true-name)) [404 "Not Found" (text (str "there is no " at "\n"))]
+          (.isDirectory f) [200 "OK" (text (str/join (for [^File c (sort (.listFiles f))] (str (.getName c) (when (.isDirectory c) "/") "\n"))))]
+          :else [200 "OK" (java.nio.file.Files/readAllBytes (.toPath f))])))
+
+(defn- one "A connection, from its request to its end." [^Socket c]
+  (try
+    (with-open [c c]
+      (.setSoTimeout c 10000)
+      (let [in (BufferedReader. (InputStreamReader. (.getInputStream c) "ISO-8859-1")), l (.readLine in)]
+        (loop [] (when-not (str/blank? (.readLine in)) (recur)))
+        (let [[code word ^bytes b] (try (answer l) (catch Exception e [500 "Internal Server Error" (.getBytes (str (ex-message e) "\n") "UTF-8")])), out (.getOutputStream c)]
+          (.write out (.getBytes (str "HTTP/1.0 " code " " word "\r\nContent-Length: " (alength b) "\r\n\r\n") "ISO-8859-1")) (.write out b) (.flush out)
+          (println l "->" code (alength b)) (flush))))
+    (catch java.io.IOException e (println "a connection ended:" (ex-message e)) (flush))))
+
+(with-open [s (ServerSocket. port 16 (InetAddress/getByName "127.0.0.1"))]
+  (println (str "web: this disk's files at http://127.0.0.1:" port "/")) (flush)
+  (loop [] (let [c (.accept s)] (.start (Thread. #(one c)))) (recur)))

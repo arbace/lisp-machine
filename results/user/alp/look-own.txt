@@ -1,0 +1,94 @@
+user=> (look "own" "ranked")
+;; c2r is loaded from its sources: two minutes, once
+;; the forms
+(c/defn
+ ranked
+ [numbers count room]
+ (let
+  [first 0 sum 0 place 1]
+  (for
+   [i 0]
+   (< i count)
+   (inc! i)
+   (set! (.-value (aget room i)) (aget numbers i))
+   (insert (addr first) (addr (aget room i))))
+  (for [n first] n (set! n (-> n next)) (set! sum + (* (-> n value) (inc! place))))
+  (return sum)))
+/* the C, printed from the forms */
+long
+ranked(const long *numbers, int count, struct node *room)
+{
+    struct node *first = 0;
+    long sum = 0;
+    long place = 1;
+    for (int i = 0; i < count; i++)
+    {
+        room[i].value = numbers[i];
+        insert(&first, &room[i]);
+    }
+    for (struct node *n = first; n; n = n->next)
+        sum += n->value * place++;
+    return sum;
+}
+// the Rust, printed by c2r from the same C
+c2r: own: ok, whole
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ranked(numbers: *mut i64, count: i32, room: *mut node) -> i64 {
+    let mut first: *mut node = core::ptr::null_mut();
+    let mut sum: i64 = 0;
+    let mut place: i64 = 1;
+    let mut i: i32 = 0;
+    while i < count {
+        unsafe {
+            (*room.wrapping_add(i as usize)).value = *numbers.wrapping_add(i as usize)
+        }
+        unsafe {
+            insert(&raw mut first, &raw mut *room.wrapping_add(i as usize))
+        }
+        i = i.wrapping_add(1)
+    }
+    let mut n: *mut node = first;
+    while !n.is_null() {
+        {
+            let c2r_v2 = unsafe {
+                (*n).value
+            }.wrapping_mul({
+                let c2r_t1 = place;
+                place = place.wrapping_add(1);
+                c2r_t1
+            });
+            sum = sum.wrapping_add(c2r_v2)
+        }
+        n = unsafe {
+            (*n).next
+        }
+    }
+    sum
+}
+nil
+user=> (look "own" "ones")
+;; the forms
+(c/defn
+ ones
+ [number]
+ (let [count 0] (for [] (> number 0) (set! number / 2) (set! count + (% number 2))) (return count)))
+/* the C, printed from the forms */
+int
+ones(unsigned long number)
+{
+    int count = 0;
+    for (; number > 0; number /= 2)
+        count += number % 2;
+    return count;
+}
+// the Rust, printed by c2r from the same C
+#[unsafe(no_mangle)]
+pub extern "C" fn ones(mut number: u64) -> i32 {
+    let mut count: i32 = 0;
+    while number > 0 {
+        count = (count as u64).wrapping_add(number % 2) as i32;
+        number = number / 2
+    }
+    count
+}
+nil

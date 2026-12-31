@@ -1,0 +1,15 @@
+#!/bin/bash
+# test/first-program-test: B4's first program, its archive and its disk, made here by bin/diskimage, are those that the reference's boots were given (their digests in ref/boot-b4.edn),
+# whatever names have changed in the files they are made of (pin/first-program.edn). The control: another word in the program is another archive. Seconds; needs gcc and mke2fs at their pins.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/first-program-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+export LISPM_STORE=$t/store TMPDIR=$t
+want=$(for k in program archive image; do sed -n "s/.*:$k-sha256 \"\([0-9a-f]*\)\".*/\1/p" "$repo/ref/boot-b4.edn"; done)
+got=$("$repo/bin/diskimage" "$t/made" | cut -d' ' -f1)
+[ "$got" = "$want" ] || { echo "FAIL: first-program-test: made $(paste -sd' ' <<< "$got"), recorded $(paste -sd' ' <<< "$want")"; exit 1; }
+mkdir "$t/other"; cp -r "$repo/bin" "$repo/init" "$repo/pin" "$t/other/"; sed -i 's/put("what is there:")/put("what was there:")/' "$t/other/init/init4.c"
+! cmp -s "$repo/init/init4.c" "$t/other/init/init4.c" || { echo "FAIL: first-program-test: the control changes nothing"; exit 1; }
+[ "$("$t/other/bin/diskimage" "$t/changed" | sed -n '2s/ .*//p')" != "$(sed -n 2p <<< "$want")" ] || { echo "FAIL: first-program-test: the control passes"; exit 1; }
+echo "first-program-test: 3 of 3, the program, its archive and its disk, are what the reference's boots were given; another word in it is told"

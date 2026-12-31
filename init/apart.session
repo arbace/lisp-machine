@@ -1,0 +1,20 @@
+# what a process of its own leaves when it doesn't end by itself (bin/boot-user apart): the machine has too little memory for it, or Ctrl-C ends it
+(load-file "/src/klink.ae")
+(refer 'klink)
+(kernel)
+(map (juxt :pid :parent) (ps))
+(def text (str (:linux @@#'klink/at) "/init/calibrate.c"))
+(def was (sum text))
+(unit "init/calibrate" (number "calibrate_delay" 500000) 1000000)
+#keys "from their sources\r\n" "\x03"
+(= was (sum text))
+(.lastModified (java.io.File. text))
+(map (juxt :pid :parent) (ps))
+# the control: while it is read the text is the changed one
+(def child (future (try (unit "init/calibrate" (number "calibrate_delay" 500000) 1000000) (catch Exception e (ex-message e)))))
+[(do (Thread/sleep 1500) (= was (sum text))) @child]
+(= was (sum text))
+(units "init/calibrate" "lib/ctype")
+(count (ps))
+(+ 1 2)
+(halt)

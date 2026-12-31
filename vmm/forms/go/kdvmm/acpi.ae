@@ -1,0 +1,359 @@
+;; ACPI (-acpi full|reduced): the least set of tables that Linux takes, and the registers they name. In the BIOS area, 0xf0000, which e820 reserves and
+;; the kernel searches: the RSDP, the XSDT, the FADT (ACPI 6.5, 5.2.9), the MADT with the one processor and KVM's I/O APIC, and a DSDT of our own,
+;; written by the few functions below in ACPI's machine language (AML, chapter 20): the state S5, the processor, the serial port, the CMOS clock's
+;; place with -rtc, and a device that is no device (amlTest): its methods compute, and the kernel shows what came out as the device's number. `full` is the hardware of a PC: the event, control and general-purpose registers, the timer of 3.579545 MHz and the interrupt 9;
+;; the machine is in ACPI's mode from the start (no SMI command). `reduced` has the sleep registers alone (HW_REDUCED_ACPI).
+;;
+;; A write that asks for S5 is the machine's power switch: the run ends, exit 0, "powered off".
+(in-ns 'go.kdvmm) (go/file "acpi.go" :doc "ACPI (-acpi full|reduced): the least set of tables that Linux takes, and the registers they name. In the BIOS area, 0xf0000, which e820 reserves and\nthe kernel searches: the RSDP, the XSDT, the FADT (ACPI 6.5, 5.2.9), the MADT with the one processor and KVM's I/O APIC, and a DSDT of our own,\nwritten by the few functions below in ACPI's machine language (AML, chapter 20): the state S5, the processor, the serial port, the CMOS clock's\nplace with -rtc, and a device that is no device (amlTest): its methods compute, and the kernel shows what came out as the device's number. `full` is the hardware of a PC: the event, control and general-purpose registers, the timer of 3.579545 MHz and the interrupt 9;\nthe machine is in ACPI's mode from the start (no SMI command). `reduced` has the sleep registers alone (HW_REDUCED_ACPI).\n\nA write that asks for S5 is the machine's power switch: the run ends, exit 0, \"powered off\".\n" :imports [
+
+
+    ^{:line 11} [binary "encoding/binary"]
+    ^{:line 12} [fmt "fmt"]
+    ^{:line 13} [time "time"]])
+
+
+(go/const
+  ^{:line 17} [^{:val 983040} acpiAddr 0xf0000]
+  ^{:line 18} [^{:val 9} acpiIRQ 9]
+
+  ^{:line 20} [^{:val 1536} pmEvent 0x600] ; PM1a: 2 bytes of status, 2 of enable
+  ^{:line 21} [^{:val 1540} pmCntl 0x604]
+  ^{:line 22} [^{:val 1544} pmTimer 0x608]
+  ^{:line 23} [^{:val 1552} pmSleep 0x610] ; reduced: the sleep control register, and the status register behind it
+  ^{:line 24} [^{:val 1568} pmGPE 0x620] ; 16 general-purpose events: 2 bytes of status, 2 of enable
+  ^{:line 25} [^{:val 1582} pmBell 0x62e] ; no PC's: what is written there raises those of the 16 events (amlTest's method rings the event 1)
+  ^{:line 26} [^{:val 1584} pmEnd 0x630]
+
+  ^{:line 28} [^{:val 987136} scratch 0xf1000] ; 64 bytes of the BIOS area, amlTest's
+
+  ^{:line 30} [^{:val 5} sleepS5 5]) ; what \_S5 names
+
+
+(go/type acpi (struct
+    ^{:line 34 :tag bool} reduced
+    ^{:line 35 :tag uint16} status ^uint16 enable ^uint16 cntl ^uint16 gsts ^uint16 ge
+    ^{:line 36 :tag time/Time} began
+    ^{:line 37 :tag (func [^bool level])} line
+    ^{:line 38 :tag bool} level))
+
+
+;; ---- AML
+
+^{:go/end 52} (go/func amlLen ^{:tag (slice byte)} [^{:tag (slice byte)} body] ; a package's length, which counts itself, and the body
+  (switch [n (len body)]
+    (case [(< (+ n 1) 0x40)]
+      (return (append (lit (slice byte) (conv byte (+ n 1))) (spread body))))
+    (case [(< (+ n 2) 0x1000)]
+      (return (append (lit (slice byte) (bit-or 0x40 (conv byte (bit-and (+ n 2) 15))) (conv byte (>> (+ n 2) 4))) (spread body))))
+    (default
+      (return (append (lit (slice byte) (bit-or 0x80 (conv byte (bit-and (+ n 3) 15))) (conv byte (>> (+ n 3) 4)) (conv byte (>> (+ n 3) 12))) (spread body))))))
+
+
+
+^{:go/end 59} (go/func join [& ^{:tag (slice (slice byte))} parts] :results [^{:tag (slice byte)} b]
+  (range [_ p parts]
+    (set! b (append b (spread p))))
+
+  ^{:line 58} b)
+
+
+^{:go/end 71} (go/func amlInt ^{:tag (slice byte)} [^uint32 v]
+  (switch
+    (case [(< v 2)]
+      (return (lit (slice byte) (conv byte v))))
+    (case [(< v (<< 1 8))]
+      (return (lit (slice byte) 0x0a (conv byte v))))
+    (case [(< v (<< 1 16))]
+      (return (lit (slice byte) 0x0b (conv byte v) (conv byte (>> v 8))))))
+
+  (.AppendUint32 binary/LittleEndian (lit (slice byte) 0x0c) v))
+
+
+^{:go/end 73} (go/func amlName ^{:tag (slice byte)} [^string name ^{:tag (slice byte)} v] (join (lit (slice byte) 0x08) (conv (slice byte) name) v))
+^{:go/end 74} (go/func amlString ^{:tag (slice byte)} [^string s] (join (lit (slice byte) 0x0d) (conv (slice byte) s) (lit (slice byte) 0)))
+^{:go/end 77} (go/func amlBuffer ^{:tag (slice byte)} [^{:tag (slice byte)} b]
+  (join (lit (slice byte) 0x11) (amlLen (join (amlInt (conv uint32 (len b))) b))))
+
+^{:go/end 80} (go/func amlPackage ^{:tag (slice byte)} [& ^{:tag (slice (slice byte))} v]
+  (join (lit (slice byte) 0x12) (amlLen (join (lit (slice byte) (conv byte (len v))) (join (spread v))))))
+
+^{:go/end 83} (go/func amlScope ^{:tag (slice byte)} [^string name & ^{:tag (slice (slice byte))} body]
+  (join (lit (slice byte) 0x10) (amlLen (join (conv (slice byte) name) (join (spread body))))))
+
+^{:go/end 86} (go/func amlDevice ^{:tag (slice byte)} [^string name & ^{:tag (slice (slice byte))} body]
+  (join (lit (slice byte) 0x5b 0x82) (amlLen (join (conv (slice byte) name) (join (spread body))))))
+
+
+
+^{:go/end 94} (go/func eisa "eisa is a device's number as EISA packs it: three letters of 5 bits, four hexadecimal digits.\n" ^{:tag (slice byte)} [^string id]
+  (let [^uint32 d (zero uint32)]
+    (fmt/Sscanf (subslice id 3) "%x" (addr d))
+    (let [v (bit-or (<< (conv uint32 (- (aget id 0) 0x40)) 26) (<< (conv uint32 (- (aget id 1) 0x40)) 21) (<< (conv uint32 (- (aget id 2) 0x40)) 16) d)]
+      (amlInt (bit-or (>> v 24) (bit-and (>> v 8) 0xff00) (bit-and (<< v 8) 0xff0000) (<< v 24))))))
+
+
+
+^{:go/end 100} (go/func ports "ports are a device's resources: N ports at BASE, and an interrupt.\n" ^{:tag (slice byte)} [^uint16 base ^byte n ^uint irq]
+  (let [(values b m) (values (conv byte base) (<< (conv uint16 1) irq))]
+    (amlBuffer (lit (slice byte) 0x47 1 b (conv byte (>> base 8)) b (conv byte (>> base 8)) 1 n 0x23 (conv byte m) (conv byte (>> m 8)) 1 0x79 0))))
+
+
+
+^{:go/end 115} (go/func aml "aml joins opcodes (ints, a byte each), names (strings) and parts.\n" [& ^{:tag (slice any)} parts] :results [^{:tag (slice byte)} b]
+  (range [_ p parts]
+    (type-switch [p p]
+      (case [int]
+        (set! b (append b (conv byte p))))
+      (case [string]
+        (set! b (append b (spread p))))
+      (case [(slice byte)]
+        (set! b (append b (spread p))))))
+
+
+  ^{:line 114} b)
+
+
+^{:go/end 119} (go/func amlMethod ^{:tag (slice byte)} [^string name ^int args & ^{:tag (slice any)} body]
+  (aml 0x14 (amlLen (aml name args (aml (spread body))))))
+
+^{:go/end 120} (go/func amlBlock ^{:tag (slice byte)} [^int op & ^{:tag (slice any)} body] (aml op (amlLen (aml (spread body))))) ; If, Else, While
+^{:go/end 123} (go/func amlField ^{:tag (slice byte)} [^string region & ^{:tag (slice any)} parts] ; of 32-bit accesses at most, the rest of a write kept; NAME, bits
+  (aml 0x5b 0x81 (amlLen (aml region 0 (aml (spread parts))))))
+
+
+
+
+^{:go/end 167} (go/func amlTest "amlTest is the device KDEM0001. Its _INI computes with each kind of operation and stores the results in memory and names; its _UID, which the kernel\nshows in sysfs, is their text, so that the interpreter's answers stand in the transcript. It rings the event 1, whose method notifies the device.\n" ^{:tag (slice byte)} []
+  (let [n amlInt
+      (values l0 l1 l2 l3 l4) (values 0x60 0x61 0x62 0x63 0x64)
+      ^{:line 130} more ^{:go/end 132} (fn ^{:tag (slice byte)} [& ^{:tag (slice any)} v]
+        (aml 0x73 "TXT_" (aml (spread v)) "TXT_" 0x73 "TXT_" (amlString " ") "TXT_"))
+      ;; the text, V and a blank
+      ^{:line 133} ini ^{:go/breaks [3 [6 136] 19 26 47 60 [70 142] [80 146] 94 133 [143 151] 172 [178 154] 197 [204 157] 232]} (amlMethod "_INI" 0
+        0x70 (amlString "") "TXT_"
+        ;; numbers: (7 + 5) * 6 - 2 = 70; 70 / 9 = 7, 7 over; shifts, bits
+        0x72 (n 7) (n 5) l0 0x77 l0 (n 6) l0 0x74 l0 (n 2) l0 (more 0x97 l0 0)
+        0x78 l0 (n 9) l1 l2 (more 0x97 l1 0) (more 0x97 l2 0)
+        0x79 (n 1) (n 9) l0 0x7a l0 (n 3) l0 0x7d l0 (n 3) l0 0x7b l0 (n 0x42) l0 0x7f l0 (n 0xff) l0 (more 0x98 l0 0) ; (64 | 3) & 0x42 ^ 0xff = 0xbd
+        0x81 (n 0x50) l1 (more 0x97 l1 0) 0x82 (n 0x50) l1 (more 0x97 l1 0) 0x85 (n 23) (n 7) l1 (more 0x97 l1 0)
+        0x5b 0x29 (n 42) l1 0x5b 0x28 l1 l2 (more 0x98 l1 0) (more 0x97 l2 0) ; BCD and back
+        ;; a loop: 1 + ... + 10, the 5 left out
+        0x70 (n 0) l0 0x70 (n 0) l1
+        (amlBlock 0xa2 0x95 l0 (n 10) 0x75 l0 (amlBlock 0xa0 0x93 l0 (n 5) 0x9f) 0x72 l1 l0 l1) (more 0x97 l1 0)
+        (amlBlock 0xa0 0x90 0x94 l1 (n 9) 0x92 0x93 l1 (n 10) (more (amlString "yes"))) (amlBlock 0xa1 (more (amlString "no")))
+        ;; strings and buffers
+        0x9e (amlString "a longer text") (n 2) (n 6) l2 (more l2) 0x99 (amlString "0x1F") l2 (more 0x97 l2 0) 0x70 (amlString "four") l2 (more 0x97 0x87 l2 0)
+        0x70 (amlBuffer (lit (slice byte) 1 2 3 4 0x35 0x36 0 0)) l3 0x8a l3 (n 0) "BFD_" 0x8b l3 (n 4) "BFW_" 0x8c l3 (n 1) "BFB_" 0x8d l3 (n 0) "BFT_" 0x5b 0x13 l3 (n 4) (n 12) "BFX_"
+        (more 0x98 "BFD_" 0) (more 0x98 "BFX_" 0) 0x70 (n 0x41) "BFB_" 0x73 l3 (amlBuffer (lit (slice byte) 9)) l4 (more 0x97 0x87 l4 0) 0x96 (amlString "ab") l4 (more 0x97 0x87 l4 0)
+        0x9c (amlBuffer (conv (slice byte) "made of bytes")) (n 4) l4 (more l4) 0x84 "RES_" "RES_" l4 (more 0x97 0x87 l4 0)
+        ;; a package, a reference
+        0x70 0x83 0x88 "PKG_" (n 1) 0 l2 (more 0x97 l2 0) 0x70 0x89 "PKG_" 1 (n 22) 0 (n 0) (n 0) l2 (more 0x97 l2 0) 0x70 (n 77) 0x88 "PKG_" (n 0) 0 (more 0x97 0x83 0x88 "PKG_" (n 0) 0 0) 0x9d (amlString "copied") "ANY_" (more "ANY_")
+        0x70 0x71 l2 l4 (more 0x97 0x8e "PKG_" 0) (amlBlock 0xa0 0x5b 0x12 "NONE" l4 (more (amlString "there"))) ; CondRefOf of what is not
+        ;; the regions: memory, ports, fields across their borders
+        0x70 (n 0x12345678) "MEM0" 0x70 (n 5) "MEM1" 0x70 (n 0x1ff) "MEM2" (more 0x98 "MEM0" 0) (more 0x97 "MEM1" 0) (more 0x98 "MEM2" 0) 0x70 (n 1) "IDX_" 0x70 (n 0x5a) "THRU" (more 0x98 "THRU" 0)
+        0x70 (amlBuffer (lit (slice byte) 1 2 3 4 5 6 7 8 9 10 11 12)) "WIDE" 0x70 "WIDE" l4 (more 0x97 0x87 l4 0)
+        ;; waiting
+        0x5b 0x23 "MTX_" 0xff 0xff 0x5b 0x21 (n 10) 0x5b 0x22 (n 1) 0x5b 0x27 "MTX_" 0x5b 0x24 "EVT_" 0x5b 0x25 "EVT_" (n 100) 0x5b 0x26 "EVT_" 0x70 0x5b 0x33 l4
+        0x70 (amlString "a word for the debugger") 0x5b 0x31 0x70 (n 2) "BELL")]
+    (amlDevice "TST0" (amlName "_HID" (amlString "KDEM0001")) (amlName "TXT_" (amlString "")) (amlName "ANY_" (n 0)) (amlName "PKG_" (amlPackage (n 11) (n 22) (amlString "three")))
+      (amlName "RES_" (amlBuffer (lit (slice byte) 0x47 1 0x80 0 0x80 0 1 1 0x79 0)))
+      (amlName "_CRS" (amlBuffer (aml 0x87 0x17 0 0 0x0c 1 (make (slice byte) 4) 0 0 0 0xd1 0xff 0x0f 0 0xd1 (make (slice byte) 4) 0 0x10 0 0 0x79 0))) ; 4 KiB at 0xd1000000
+      (aml 0x5b 0x01 "MTX_" 0 0x5b 0x02 "EVT_")
+      (aml 0x5b 0x80 "RAM_" 0 (n scratch) (n 64)) (amlField "RAM_" "MEM0" 32 "MEM1" 3 "MEM2" 9 0 20 "IDX_" 8 "DAT_" 8 0 48 "WIDE" (bit-or 0x40 0) 6) ; WIDE: 96 bits
+      (aml 0x5b 0x86 (amlLen (aml "IDX_" "DAT_" 1 0 8 "THRU" 8)))
+      (aml 0x5b 0x80 "IO__" 1 (n pmBell) (n 2)) (aml 0x5b 0x81 (amlLen (aml "IO__" 2 "BELL" 16)))
+      ^{:line 166} ini (amlMethod "_UID" 0 0xa4 "TXT_") (amlName "_STR" (amlBuffer (lit (slice byte) \k 0 \d 0 0 0))) (amlMethod "_STA" 0 0xa4 (n 15)))))
+
+
+^{:go/end 179} (go/func dsdt ^{:tag (slice byte)} [^bool rtc]
+  (let [devices (lit (slice (slice byte))
+        (amlDevice "CPU0" (amlName "_HID" (amlString "ACPI0007")) (amlName "_UID" (amlInt 0)))
+        (amlDevice "COM1" (amlName "_HID" (eisa "PNP0501")) (amlName "_UID" (amlInt 1)) (amlName "_CRS" (ports uartBase 8 4))))]
+
+    (when rtc
+      (set! devices (append devices (amlDevice "RTC0" (amlName "_HID" (eisa "PNP0B00")) (amlName "_CRS" (ports 0x70 2 8))))))
+
+    (join (amlName "\\_S5_" (amlPackage (amlInt sleepS5) (amlInt sleepS5) (amlInt 0) (amlInt 0))) (amlScope "\\_SB_" (spread (append devices (amlTest))))
+      (amlScope "\\_GPE" (amlMethod "_L01" 0 0x86 "\\._SB_TST0" (amlInt 0x80))))))
+
+
+;; ---- the tables
+
+^{:go/end 188} (go/func checksum [^{:tag (slice byte)} b] :results [^byte c]
+  (range [_ v b]
+    (set! c - v))
+
+  ^{:line 187} c)
+
+
+
+^{:go/end 203} (go/func table "table is a table with its head: the signature, the length, the revision, the sum, whose it is.\n" ^{:tag (slice byte)} [^string sig ^byte rev ^{:tag (slice byte)} body]
+  (let [b (make (slice byte) 36 (+ 36 (len body)))]
+    (copy b sig)
+    (aset b 8 rev)
+    (copy (subslice b 10) "KDEMO KDVMM   ")
+    (.PutUint32 binary/LittleEndian (subslice b 24) 1)
+    (copy (subslice b 28) "KDVM")
+    (.PutUint32 binary/LittleEndian (subslice b 32) 1)
+    (set! b (append b (spread body)))
+    (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 (len b)))
+    (aset b 9 (checksum b))
+    ^{:line 202} b))
+
+
+
+^{:go/end 287} (go/func newACPI "newACPI writes the tables into the guest's memory.\n" [^{:tag (slice byte)} mem ^string mode ^bool rtc ^{:tag (func [bool])} line] :results [(* acpi) error]
+  (when (and (!= mode "full") (!= mode "reduced"))
+    (return nil (fmt/Errorf "-acpi %q: full or reduced" mode)))
+
+  (let [a (addr (lit acpi :reduced (== mode "reduced") :began (time/Now) :line line))
+      ^{:line 211} le binary/LittleEndian
+      ^{:line 212} at (conv uint32 (+ acpiAddr 64)) ; behind the RSDP
+      ^{:line 213} put ^{:go/end 218} (fn ^uint32 [^{:tag (slice byte)} b]
+        (let [p at]
+          (copy (subslice mem p) b)
+          (set! at (bit-and-not (+ p (conv uint32 (len b)) 63) 63))
+          ^{:line 217} p))
+
+
+      ^{:line 220} facs (make (slice byte) 64)]
+    (copy facs "FACS")
+    (.PutUint32 le (subslice facs 4) 64)
+    (aset facs 32 2)
+    (let [(values facsAt dsdtAt) (values (put facs) (put (table "DSDT" 2 (dsdt rtc))))
+
+        ^{:line 226} f (make (slice byte) (- 276 36)) ; the FADT; offsets are the specification's, from the table's start
+        ^{:line 227} w ^{:go/end 227} (fn [^int off ^uint32 v] (.PutUint32 le (subslice f (- off 36)) v))
+        ^{:line 228} gas ^{:go/end 231} (fn [^int off ^uint64 port ^byte bits ^byte access]
+          (copy (subslice f (- off 36)) (lit (slice byte) 1 bits 0 access))
+          (.PutUint64 le (subslice f (+ (- off 36) 4)) port))]
+
+      (w 40 dsdtAt)
+      (.PutUint64 le (subslice f (- 140 36)) (conv uint64 dsdtAt))
+      (let [flags (conv uint32 (bit-or 1 (<< 1 2) (<< 1 5))) ; WBINVD, C1 on each processor, no sleep button
+          ^{:line 235} boot (conv uint16 (bit-or 1 (<< 1 2)))] ; legacy devices, no VGA
+        (when (not rtc)
+          (set! boot bit-or (<< 1 5)))
+
+        (.PutUint16 le (subslice f (- 109 36)) boot)
+        (aset f (- 131 36) 5) ; the minor revision
+        (if (.-reduced a) (do
+            (set! flags bit-or (<< 1 20))
+            (gas 244 pmSleep 8 1)
+            (gas 256 (+ pmSleep 1) 8 1))
+          (do
+            (set! flags bit-or (<< 1 8)) ; the timer has 32 bits
+            (w 36 facsAt)
+            (.PutUint16 le (subslice f (- 46 36)) acpiIRQ)
+            (w 56 pmEvent)
+            (w 64 pmCntl)
+            (w 76 pmTimer)
+            (w 80 pmGPE)
+            (set! (values (aget f (- 88 36)) (aget f (- 89 36)) (aget f (- 91 36)) (aget f (- 92 36))) (values 4 2 4 4))
+            (.PutUint16 le (subslice f (- 96 36)) 0xffff) ; no C2, no C3
+            (.PutUint16 le (subslice f (- 98 36)) 0xffff)))
+
+        (w 112 flags)
+        (let [fadtAt (put (table "FACP" 6 f))
+
+            ^{:line 260} m (.AppendUint32 le nil 0xfee00000)]
+          (set! m (.AppendUint32 le m 1)) ; the two 8259s are there
+          (set! m (append m 0 8 0 0 1 0 0 0)) ; the processor 0, enabled
+          (set! m (append m 1 12 1 0)) ; the I/O APIC 1
+          (set! m (.AppendUint32 le m 0xfec00000)) ;
+          (set! m (.AppendUint32 le m 0)) ; its first interrupt
+          (set! m (append m 2 10 0 acpiIRQ)) ; ACPI's interrupt:
+          (set! m (.AppendUint32 le m acpiIRQ)) ;
+          (set! m (append m 0x0d 0 4 6 0xff 0 0 1)) ; high, by its level; the NMI at LINT1 of every processor
+          (let [madtAt (put (table "APIC" 5 m))
+
+              ^{:line 271} x (.AppendUint64 le nil (conv uint64 fadtAt))
+              ^{:line 272} xsdtAt (put (table "XSDT" 1 (.AppendUint64 le x (conv uint64 madtAt))))]
+            (when (> at kernelAddr)
+              (return nil (fmt/Errorf "the tables do not fit: %#x" at)))
+
+
+            (let [p (make (slice byte) 36)] ; the RSDP
+              (copy p "RSD PTR ")
+              (copy (subslice p 9) "KDEMO ")
+              (aset p 15 2)
+              (.PutUint32 le (subslice p 20) 36)
+              (.PutUint64 le (subslice p 24) (conv uint64 xsdtAt))
+              (aset p 8 (checksum (subslice p _ 20)))
+              (aset p 32 (checksum p))
+              (copy (subslice mem acpiAddr) p)
+              (return a nil))))))))
+
+
+;; ---- the registers
+
+^{:go/end 291} (go/method has ^bool [^{:tag (* acpi)} a ^uint16 port] (and (>= port pmEvent) (< port pmEnd)))
+
+^{:go/breaks [[5 309]] :go/end 310} (go/method word ^uint16 [^{:tag (* acpi)} a ^uint16 port] ; the 16 bits at an even port
+  (when (.-reduced a)
+    (return 0))
+
+  (switch port
+    (case [pmEvent]
+      (return (.-status a)))
+    (case [(+ pmEvent 2)]
+      (return (.-enable a)))
+    (case [pmCntl]
+      (return (bit-or (.-cntl a) 1))) ; SCI_EN: ACPI's mode
+    (case [pmGPE]
+      (return (.-gsts a)))
+    (case [(+ pmGPE 2)]
+      (return (.-ge a))))
+
+  0)
+
+
+^{:go/end 324} (go/method read [^{:tag (* acpi)} a ^uint16 port ^{:tag (slice byte)} b]
+  (when (and (== port pmTimer) (not (.-reduced a)))
+    (let [t ^{:go/atext {2 "1e9"}} (/ (* (conv uint64 (time/Since (.-began a))) 3579545) 1.0E9)]
+      (range [i b]
+        (aset b i (conv byte (>> t (* 8 i)))))
+
+      (return)))
+
+  (range [i b]
+    (let [p (+ port (conv uint16 i))]
+      (aset b i (conv byte (>> (.word a (bit-and-not p 1)) (* 8 (bit-and p 1))))))))
+
+
+
+
+^{:go/end 360} (go/method write "write does what the guest writes; off is true when it asks for S5.\n" [^{:tag (* acpi)} a ^uint16 port ^{:tag (slice byte)} b] :results [^bool off]
+  (range [i c b]
+    (let [p (+ port (conv uint16 i))]
+      (when (.-reduced a)
+        (set! off (or off (and (== p pmSleep) (== c (bit-or (<< sleepS5 2) (<< 1 5))))))
+        (continue))
+
+      (let [(values v keep) (values (conv uint16 c) (conv uint16 0xff00))]
+        (when (!= (bit-and p 1) 0)
+          (set! (values v keep) (values (<< v 8) 0xff)))
+
+        (switch (bit-and-not p 1)
+          (case [pmEvent] ; a status is cleared by writing a 1
+            (set! (.-status a) bit-and-not v))
+          (case [(+ pmEvent 2)]
+            (set! (.-enable a) (bit-or (bit-and (.-enable a) keep) v)))
+          (case [pmCntl]
+            (set! (.-cntl a) (bit-or (bit-and (.-cntl a) keep) v))
+            (set! off (or off (and (!= (bit-and p 1) 0) (!= (bit-and v (<< 1 13)) 0) (== (bit-and (>> (.-cntl a) 10) 7) sleepS5))))
+            (set! (.-cntl a) bit-and-not (<< 1 13))) ; SLP_EN reads as 0
+          (case [pmGPE]
+            (set! (.-gsts a) bit-and-not v))
+          (case [(+ pmGPE 2)]
+            (set! (.-ge a) (bit-or (bit-and (.-ge a) keep) v)))
+          (case [pmBell]
+            (set! (.-gsts a) bit-or v))))))
+
+
+  (when [l (or (!= (bit-and (.-status a) (.-enable a)) 0) (!= (bit-and (.-gsts a) (.-ge a)) 0))] (!= l (.-level a))
+    (set! (.-level a) l)
+    ((.-line a) l))
+
+  ^{:line 359} off)

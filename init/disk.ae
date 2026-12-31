@@ -1,0 +1,360 @@
+;; ext2 made from a tree, in Arbace: what the machine's disks are made of (bin/boot-user, init/machine.ae), with nobody else's program. Written from the
+;; description of the format (the kernel's Documentation/filesystems/ext4, which tells ext2's and ext3's parts too); the fields and their places are those.
+;; The same tree and options give the same bytes: every time, identifier and number comes from them, the order of names is that of their bytes.
+;;
+;; A node is a map: {:type :dir :entries {NAME NODE}} or {:type :file :size N :content F}, where (F EMIT) calls (EMIT bytes offset length) with all N bytes
+;; in order, or {:type :link :target TEXT}, {:type :chr|:blk :rdev [MAJOR MINOR]}, {:type :fifo|:sock}; each with :mode (the permissions), :uid, :gid,
+;; :mtime (seconds; atime and ctime are the same). Nodes with the same :id are one inode (a hard link).
+;;
+;; What the disk holds, in the order written here: superblock and group descriptors (with their copies where sparse_super has them), a block and an
+;; inode bitmap and an inode table a group, inodes of 256 bytes, directories as lists (no index), files by 12 direct pointers and single, double and
+;; triple indirect blocks, links of under 60 bytes in the inode. Features: filetype, sparse_super, large_file. No journal, no reserved blocks.
+(ns disk
+  (:import (java.io File FileInputStream RandomAccessFile)
+           (java.nio ByteBuffer ByteOrder)
+           (java.nio.file Files LinkOption)
+           (java.util Arrays)))
+
+;; ---------------------------------------------------------------- bytes
+(defn le "The bytes B as little-endian numbers." ^ByteBuffer [^bytes b] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN))
+(defn- u32! [^ByteBuffer b at v] (.putInt b (int at) (unchecked-int v)))
+(defn- u16! [^ByteBuffer b at v] (.putShort b (int at) (unchecked-short v)))
+(defn- u8! [^ByteBuffer b at v] (.put b (int at) (unchecked-byte v)))
+(defn- put! [^ByteBuffer b at ^bytes s] (System/arraycopy s 0 (.array b) at (alength s)))
+(defn utf8 ^bytes [^String s] (.getBytes s "UTF-8"))
+(defn uuid-bytes "The 16 bytes of a UUID's text." ^bytes [^String s]
+  (let [h (.replace s "-" "")]
+    (when-not (re-matches #"[0-9a-fA-F]{32}" h) (throw (ex-info (str "disk: no UUID: " s) {})))
+    (byte-array (map #(unchecked-byte (Integer/parseInt (subs h (* 2 %) (+ 2 (* 2 %))) 16)) (range 16)))))
+(defn by-bytes "The names NS in the order of their bytes." [ns]
+  (sort (fn [a b] (Arrays/compareUnsigned (utf8 a) (utf8 b))) ns))
+
+;; ---------------------------------------------------------------- the tree
+(def type-bits {:sock 0140000 :link 0120000 :file 0100000 :blk 060000 :dir 040000 :chr 020000 :fifo 010000})
+(def entry-types {:file 1 :dir 2 :chr 3 :blk 4 :fifo 5 :sock 6 :link 7})
+
+(defn dir "A directory of the entries ENTRIES, a map of names." [entries & {:as more}]
+  (merge {:type :dir :mode 0755 :uid 0 :gid 0 :mtime 0 :entries entries} more))
+(defn bytes-file "A file that holds the bytes B." [^bytes b & {:as more}]
+  (merge {:type :file :mode 0644 :uid 0 :gid 0 :mtime 0 :size (alength b) :content (fn [emit] (emit b 0 (alength b)))} more))
+(defn link-to "A symbolic link to TARGET." [target & {:as more}]
+  (merge {:type :link :mode 0777 :uid 0 :gid 0 :mtime 0 :target target} more))
+
+(defn copy-stream "Hands the N bytes of the host's file PATH to EMIT, a MiB at a time." [path n emit]
+  (with-open [in (FileInputStream. (str path))]
+    (let [b (byte-array 1048576)]
+      (loop [left (long n)]
+        (when (pos? left)
+          (let [r (.read in b 0 (int (min left (alength b))))]
+            (when (neg? r) (throw (ex-info (str "disk: " path " is shorter than it was: " left " bytes less") {})))
+            (emit b 0 r)
+            (recur (- left r))))))))
+
+(defn host-file "A file that holds what the host's file PATH holds; its mode, owner and time only where MORE says them." [path & {:as more}]
+  (let [f (File. (str path))]
+    (when-not (.isFile f) (throw (ex-info (str "disk: no file " path) {})))
+    (let [n (.length f)]
+      (merge {:type :file :mode 0644 :uid 0 :gid 0 :mtime 0 :size n :content (fn [emit] (copy-stream path n emit))} more))))
+
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(defn attrs "What the host says of PATH itself, not of what a link leads to." [path]
+  (Files/readAttributes (.toPath (File. (str path))) "unix:*" ^"[Ljava.nio.file.LinkOption;" no-follow))
+(defn- seconds [t] (.getEpochSecond (.toInstant ^java.nio.file.attribute.FileTime t)))
+
+(defn from-host
+  "The tree of the host's directory PATH, as it stands: modes, times, symbolic and hard links, devices. With :owner [UID GID] every node's owner is that,
+  else the host's; with :mtime SECONDS every node's time."
+  [path & {:keys [owner mtime] :as opts}]
+  (let [a (attrs path)
+        mode (long (get a "mode"))
+        kind (bit-and mode 0170000)
+        type (or (some (fn [[t m]] (when (= m kind) t)) type-bits) (throw (ex-info (str "disk: " path ": a mode of no kind: " mode) {})))
+        base {:type type :mode (bit-and mode 07777) :uid (if owner (first owner) (get a "uid")) :gid (if owner (second owner) (get a "gid"))
+              :mtime (or mtime (seconds (get a "lastModifiedTime")))}
+        id (when (and (not= :dir type) (< 1 (long (get a "nlink")))) [(get a "dev") (get a "ino")])
+        base (cond-> base id (assoc :id id))]
+    (case type
+      :dir (assoc base :entries (into {} (for [^String n (.list (File. (str path)))] [n (apply from-host (str path "/" n) (mapcat identity opts))])))
+      :file (assoc base :size (get a "size") :content (let [n (get a "size")] (fn [emit] (copy-stream path n emit))))
+      :link (assoc base :target (str (Files/readSymbolicLink (.toPath (File. (str path))))))
+      (:chr :blk) (let [r (long (get a "rdev"))]                             ; Linux's dev_t
+                    (assoc base :rdev [(bit-or (bit-and (unsigned-bit-shift-right r 8) 0xfff) (bit-and (unsigned-bit-shift-right r 32) 0xfffff000))
+                                       (bit-or (bit-and r 0xff) (bit-and (unsigned-bit-shift-right r 12) 0xffffff00))]))
+      base)))
+
+;; ---------------------------------------------------------------- the shape
+(defn- ceil ^long [^long a ^long b] (quot (+ a b -1) b))
+(defn backup? "Whether the group G holds a superblock: the first two and the powers of 3, 5 and 7 (sparse_super)." [^long g]
+  (or (< g 2) (some (fn [b] (loop [p (long b)] (cond (= p g) true (< p g) (recur (* p (long b))) :else false))) [3 5 7])))
+
+(defn shape
+  "Where everything lies on a disk of :size bytes with blocks of :block-size bytes and at least :inodes inodes: the block count (less a last group too
+  small for its tables), the groups, the inodes a group."
+  [{:keys [size block-size inodes]}]
+  (let [bs (long block-size)
+        _ (when-not (#{1024 2048 4096} bs) (throw (ex-info (str "disk: no block size " bs) {})))
+        first-block (if (= bs 1024) 1 0)
+        bpg (* 8 bs)
+        per-block (quot bs 256)]
+    (loop [blocks (long (quot (long size) bs))]
+      (let [groups (ceil (- blocks first-block) bpg)
+            _ (when (< groups 1) (throw (ex-info (str "disk: " size " bytes are too few for a disk") {})))
+            gdt (ceil (* 32 groups) bs)
+            table (ceil (max 11 (ceil (long inodes) groups)) per-block)
+            ipg (bit-and (* table per-block) -8)
+            rem (mod (- blocks first-block) bpg)]
+        (when (> ipg bpg) (throw (ex-info (str "disk: " inodes " inodes are too many for " blocks " blocks") {})))
+        (if (and (pos? rem) (< rem (+ table 2 (if (backup? (dec groups)) (inc gdt) 0) 50)))
+          (if (= groups 1)
+            (if (< rem (+ table 2 1 gdt)) (throw (ex-info (str "disk: " size " bytes are too few for " inodes " inodes") {}))
+              {:bs bs :blocks blocks :groups groups :first first-block :bpg bpg :ipg ipg :table (quot ipg per-block) :gdt gdt})
+            (recur (long (- blocks rem))))
+          {:bs bs :blocks blocks :groups groups :first first-block :bpg bpg :ipg ipg :table (quot ipg per-block) :gdt gdt})))))
+
+(defn group-start ^long [{:keys [first bpg]} ^long g] (+ (long first) (* g (long bpg))))
+(defn group-size ^long [{:keys [blocks bpg] :as s} ^long g] (min (long bpg) (- (long blocks) (group-start s g))))
+(defn group-places
+  "The blocks of the group G's own: its copy of superblock and descriptors (nil without), bitmaps, inode table, and how many they are."
+  [{:keys [gdt table] :as s} ^long g]
+  (let [start (group-start s g), super (when (backup? g) start), bbm (+ start (if super (inc (long gdt)) 0))]
+    {:start start :super super :block-bitmap bbm :inode-bitmap (inc bbm) :inode-table (+ bbm 2) :overhead (+ (- (+ bbm 2) start) (long table))}))
+
+;; ---------------------------------------------------------------- the blocks
+(defn- write-at [^RandomAccessFile f ^long at ^bytes b] (.seek f at) (.write f b))
+
+(defn- allocator
+  "Gives the next free block, in order, the groups' own left out. USED is marked."
+  [s ^booleans used]
+  (let [next (volatile! (long (:first s)))]
+    (fn []
+      (loop [n (long @next)]
+        (when (>= n (long (:blocks s))) (throw (ex-info (str "disk: full: all " (:blocks s) " blocks are taken") {::full true})))
+        (if (aget used n) (recur (inc n))
+          (do (aset used n true) (vreset! next (inc n)) n))))))
+
+(defn- map-blocks
+  "Takes N data blocks and the indirect blocks that lead to them, each indirect block before what it leads to, and writes those. The inode's 15
+  pointers, the data blocks in order, and how many blocks in all."
+  [s ^RandomAccessFile f take! ^long n]
+  (let [bs (long (:bs s)), p (quot bs 4)
+        data (int-array n), done (volatile! 0), count (volatile! 0)
+        taken! (fn [] (vswap! count inc) (long (take!)))
+        data! (fn [] (let [b (taken!), i (long @done)] (aset data i (int b)) (vreset! done (inc i)) b))
+        indirect (fn indirect [level]
+                   (let [at (taken!), b (byte-array bs), bb (le b)]
+                     (loop [i 0]
+                       (when (and (< i p) (< (long @done) n))
+                         (u32! bb (* 4 i) (if (= 1 level) (data!) (indirect (dec (long level)))))
+                         (recur (inc i))))
+                     (write-at f (* at bs) b)
+                     at))
+        roots (int-array 15)]
+    (dotimes [i 12] (when (< (long @done) n) (aset roots i (int (data!)))))
+    (doseq [[i level] [[12 1] [13 2] [14 3]]] (when (< (long @done) n) (aset roots (int i) (int (long (indirect level))))))
+    (when (< (long @done) n) (throw (ex-info (str "disk: a file of " n " blocks is past three indirections") {})))
+    {:roots roots :data data :blocks @count}))
+
+(defn- fill!
+  "Writes the SIZE bytes that CONTENT hands out into the data blocks DATA; runs of blocks that follow each other are written at once."
+  [s ^RandomAccessFile f ^ints data ^long size content]
+  (let [bs (long (:bs s)), n (alength data), ends (int-array n), at (volatile! 0)]
+    (loop [i (dec n)]
+      (when (>= i 0)
+        (aset ends (int i) (int (if (and (< (inc i) n) (= (aget data (inc i)) (inc (aget data i)))) (aget ends (inc i)) (inc i))))
+        (recur (dec i))))
+    (content (fn [^bytes b off len]
+               (loop [off (long off), len (long len)]
+                 (when (pos? len)
+                   (let [pos (long @at), i (quot pos bs), in (rem pos bs)
+                         _ (when (> (+ pos len) size) (throw (ex-info "disk: a file grew while it was copied" {})))
+                         room (- (* (- (long (aget ends i)) i) bs) in)
+                         k (min room len)]
+                     (.seek f (+ (* (long (aget data i)) bs) in))
+                     (.write f b (int off) (int k))
+                     (vreset! at (+ pos k))
+                     (recur (+ off k) (- len k)))))))
+    (when-not (= size (long @at)) (throw (ex-info (str "disk: a file of " size " bytes handed out " @at) {})))))
+
+;; ---------------------------------------------------------------- directories
+(defn- dir-blocks
+  "The blocks of a directory that holds ENTRIES ([name inode type]), and at least MOST-LEAST of them."
+  [bs entries least]
+  (let [bs (long bs)
+        need (fn [^String n] (* 4 (quot (+ 8 (alength (utf8 n)) 3) 4)))
+        blocks (loop [out [] block [] used 0 [e & more :as es] (seq entries)]
+                 (cond (nil? es) (conj out block)
+                       (> (+ used (long (need (first e)))) bs) (recur (conj out block) [] 0 es)
+                       :else (recur out (conj block e) (+ used (long (need (first e)))) more)))
+        blocks (into blocks (repeat (max 0 (- (long least) (count blocks))) []))]
+    (vec (for [es blocks]
+           (let [b (byte-array bs), bb (le b), k (count es)]
+             (if (zero? k)
+               (u16! bb 4 bs)                                                ; one entry of no inode over the whole block
+               (loop [at 0, [[^String name ino type] & more] (seq es), i 0]
+                 (let [nm (utf8 name), len (if (= (inc i) k) (- bs at) (need name))]
+                   (when (> (alength nm) 255) (throw (ex-info (str "disk: a name of more than 255 bytes: " name) {})))
+                   (u32! bb at ino) (u16! bb (+ at 4) len) (u8! bb (+ at 6) (alength nm)) (u8! bb (+ at 7) (entry-types type))
+                   (put! bb (+ at 8) nm)
+                   (when more (recur (+ at (long len)) more (inc i))))))
+             b)))))
+
+;; ---------------------------------------------------------------- the numbers
+(defn- number
+  "Gives every node an inode's number: the root 2, /lost+found 11, the others from 12 as a walk meets them, a directory's entries by their names and each
+  one's own before the next. A node is {:ino :node :parent :entries [[name ino]]}; :links counts the entries that name it, and a directory's subdirectories."
+  [tree]
+  (let [table (atom (sorted-map)), ids (atom {}), next (atom 12)
+        walk (fn walk [node ino parent path]
+               (swap! table assoc ino {:ino ino :node node :parent parent :path path :links (if (= :dir (:type node)) 2 1) :entries []})
+               (when (= :dir (:type node))
+                 (let [names (by-bytes (keys (:entries node)))
+                       names (if (= 2 ino) (cons "lost+found" (remove #{"lost+found"} names)) names)]
+                   (doseq [^String n names]
+                     (when (or (= "" n) (= "." n) (= ".." n) (.contains n "/") (.contains n "\u0000"))
+                       (throw (ex-info (str "disk: no name: " (pr-str n) " in " path) {})))
+                     (let [child (get (:entries node) n), sub (str path "/" n)
+                           seen (when (:id child) (@ids (:id child)))
+                           at (cond seen seen
+                                    (and (= 2 ino) (= n "lost+found")) 11
+                                    :else (let [i @next] (swap! next inc) i))]
+                       (when-not (type-bits (:type child)) (throw (ex-info (str "disk: " sub " is no node: " (:type child)) {})))
+                       (swap! table update-in [ino :entries] conj [n at (:type child)])
+                       (when (= :dir (:type child)) (swap! table update-in [ino :links] inc))
+                       (if seen
+                         (swap! table update-in [at :links] inc)
+                         (do (when (:id child) (swap! ids assoc (:id child) at))
+                             (walk child at ino sub))))))))]
+    (walk tree 2 2 "")
+    {:table @table :count (dec (long @next))}))
+
+;; ---------------------------------------------------------------- an inode
+(defn- inode-bytes [{:keys [node links roots size blocks fast rdev]} {:keys [bs]} time]
+  (let [b (byte-array 256), bb (le b), {:keys [type mode uid gid mtime]} node, t (or mtime 0)]
+    (u16! bb 0 (bit-or (long (type-bits type)) (long mode))) (u16! bb 2 (or uid 0)) (u32! bb 4 size)
+    (u32! bb 8 t) (u32! bb 12 t) (u32! bb 16 t)
+    (u16! bb 24 (or gid 0)) (u16! bb 26 links)
+    (u32! bb 28 (* (long (or blocks 0)) (quot (long bs) 512)))
+    (cond fast (put! bb 40 fast)
+          rdev (let [[maj min] rdev]
+                 (if (and (< (long maj) 256) (< (long min) 256))
+                   (u32! bb 40 (bit-or (bit-shift-left (long maj) 8) (long min)))
+                   (u32! bb 44 (bit-or (bit-and (long min) 0xff) (bit-shift-left (long maj) 8) (bit-shift-left (bit-and-not (long min) 0xff) 12)))))
+          roots (dotimes [i 15] (u32! bb (+ 40 (* 4 i)) (aget ^ints roots i))))
+    (when (= :file type) (u32! bb 108 (unsigned-bit-shift-right (long size) 32)))
+    (u16! bb 120 (unsigned-bit-shift-right (long (or uid 0)) 16)) (u16! bb 122 (unsigned-bit-shift-right (long (or gid 0)) 16))
+    (u16! bb 128 32)                                                         ; the inode's part past 128 bytes
+    (u32! bb 144 time)                                                       ; when it was made
+    b))
+
+;; ---------------------------------------------------------------- the disk
+(defn- bitmap
+  "A block of bits: those of 0 to N-1 as SET? says, all past N set."
+  [bs ^long n set?]
+  (let [b (byte-array bs)]
+    (dotimes [i (* 8 (long bs))]
+      (when (or (>= i n) (set? i))
+        (let [j (quot i 8)] (aset b j (unchecked-byte (bit-or (aget b j) (bit-shift-left 1 (rem i 8))))))))
+    b))
+
+(defn- super-bytes [s {:keys [uuid hash-seed label time] :or {time 0 label ""}} free-blocks free-inodes group]
+  (let [b (byte-array 1024), bb (le b), {:keys [bs blocks groups first bpg ipg]} s, name (utf8 label)]
+    (when (> (alength name) 16) (throw (ex-info (str "disk: a label of more than 16 bytes: " label) {})))
+    (u32! bb 0 (* (long ipg) (long groups))) (u32! bb 4 blocks) (u32! bb 12 free-blocks) (u32! bb 16 free-inodes)
+    (u32! bb 20 first) (u32! bb 24 ({1024 0 2048 1 4096 2} bs)) (u32! bb 28 ({1024 0 2048 1 4096 2} bs))
+    (u32! bb 32 bpg) (u32! bb 36 bpg) (u32! bb 40 ipg)
+    (u32! bb 48 time)                                                        ; written
+    (u16! bb 54 0xffff) (u16! bb 56 0xef53) (u16! bb 58 1) (u16! bb 60 1)    ; no count of mounts; clean; go on after an error
+    (u32! bb 64 time)                                                        ; checked
+    (u32! bb 76 1) (u32! bb 84 11) (u16! bb 88 256) (u16! bb 90 group)
+    (u32! bb 96 0x2) (u32! bb 100 0x3)                                       ; filetype; sparse_super, large_file
+    (when uuid (put! bb 104 (uuid-bytes uuid)))
+    (put! bb 120 name)
+    (when hash-seed (put! bb 236 (uuid-bytes hash-seed)))
+    (u8! bb 252 1)                                                           ; names would be hashed by half_md4
+    (u32! bb 264 time)                                                       ; made
+    (u16! bb 348 32) (u16! bb 350 32)
+    b))
+
+(defn make
+  "Makes PATH a disk that holds TREE, a directory. Options: :size bytes, :block-size 1024, 2048 or 4096, :inodes at least so many, :label, :uuid,
+  :hash-seed, :time (of the disk itself; the files have their nodes'). /lost+found is made where the tree has none. The file is written sparse.
+  :mutant, for the checkers' controls alone: :free-count, :indirect or :link-count. What it made: {:blocks :free-blocks :inodes :free-inodes}."
+  [path tree {:keys [block-size time mutant] :or {block-size 4096 time 0} :as opts}]
+  (when-not (= :dir (:type tree)) (throw (ex-info "disk: the tree's root is no directory" {})))
+  (let [s (shape (assoc opts :block-size block-size))
+        {:keys [bs blocks groups ipg table gdt]} s
+        bs (long bs), blocks (long blocks), groups (long groups), ipg (long ipg)
+        tree (if (get (:entries tree) "lost+found") tree
+               (assoc-in tree [:entries "lost+found"] (dir {} :mode 0700 :mtime time)))
+        numbered (number tree)
+        inodes (* ipg groups)
+        _ (when (> (long (:count numbered)) inodes) (throw (ex-info (str "disk: " (:count numbered) " inodes wanted, " inodes " are there") {::full true})))
+        used (boolean-array blocks)
+        _ (dotimes [i (:first s)] (aset used i true))
+        _ (dotimes [g groups]
+            (let [{:keys [start overhead]} (group-places s g)]
+              (dotimes [i overhead] (aset used (+ (long start) i) true))))
+        take! (allocator s used)
+        ;; a new file, not the old one cut to nothing: ext4 writes such a one out at its close, many seconds for a large disk
+        out (File. (str path))
+        _ (when (and (.exists out) (not (.delete out))) (throw (ex-info (str "disk: " path " can't be replaced") {})))
+        f (RandomAccessFile. out "rw")]
+    (try
+      (.setLength f (* blocks bs))
+      (let [made
+            (vec (for [[ino {:keys [node entries parent] :as n}] (:table numbered)]
+                   (case (:type node)
+                     :dir (let [es (concat [["." ino :dir] [".." parent :dir]] entries)
+                                bl (dir-blocks bs es (if (= 11 ino) (quot (min 16384 (* 12 bs)) bs) 1))
+                                m (map-blocks s f take! (count bl))]
+                            (dotimes [i (count bl)] (write-at f (* (long (aget ^ints (:data m) i)) bs) (nth bl i)))
+                            (assoc n :size (* bs (count bl)) :roots (:roots m) :blocks (:blocks m)))
+                     :file (let [size (long (:size node)), m (map-blocks s f take! (ceil size bs))]
+                             (fill! s f (:data m) size (:content node))
+                             (assoc n :size size :roots (:roots m) :blocks (:blocks m) :data (:data m)))
+                     :link (let [t (utf8 (:target node))]
+                             (cond (zero? (alength t)) (throw (ex-info (str "disk: " (:path n) ": a link to nothing") {}))
+                                   (< (alength t) 60) (assoc n :size (alength t) :fast t)
+                                   (< (alength t) bs) (let [m (map-blocks s f take! 1)]
+                                                        (write-at f (* (long (aget ^ints (:data m) 0)) bs) t)
+                                                        (assoc n :size (alength t) :roots (:roots m) :blocks 1))
+                                   :else (throw (ex-info (str "disk: " (:path n) ": a link's target of " (alength t) " bytes") {}))))
+                     (:chr :blk) (assoc n :size 0 :rdev (:rdev node))
+                     (:fifo :sock) (assoc n :size 0))))
+            by-group (group-by (fn [n] (quot (dec (long (:ino n))) ipg)) made)
+            inode-used (fn [g i] (let [ino (inc (+ (* (long g) ipg) (long i)))] (or (< ino 11) (contains? (:table numbered) ino))))
+            free-of (vec (for [g (range groups)]
+                           (let [start (group-start s g), n (group-size s g)]
+                             (loop [i 0, free 0] (if (< i n) (recur (inc i) (if (aget used (+ start i)) free (inc free))) free)))))
+            free-inodes-of (vec (for [g (range groups)] (count (remove #(inode-used g %) (range ipg)))))
+            free-blocks (reduce + free-of), free-inodes (reduce + free-inodes-of)
+            descriptors (byte-array (* (long gdt) bs)), gb (le descriptors)
+            spoiled (:ino (first (filter #(= :file (:type (:node %))) made)))]
+        ;; the inode tables: what is not written stays a hole, all zeros
+        (dotimes [g groups]
+          (let [{:keys [inode-table]} (group-places s g)]
+            (doseq [n (by-group g)]
+              (let [n (if (and (= mutant :link-count) (= (:ino n) spoiled)) (update n :links inc) n)]
+                (write-at f (+ (* (long inode-table) bs) (* 256 (rem (dec (long (:ino n))) ipg))) (inode-bytes n s time))))))
+        (dotimes [g groups]
+          (let [{:keys [start block-bitmap inode-bitmap inode-table]} (group-places s g), at (* 32 g)]
+            (write-at f (* (long block-bitmap) bs) (bitmap bs (group-size s g) (fn [i] (aget used (+ (long start) (long i))))))
+            (write-at f (* (long inode-bitmap) bs) (bitmap bs ipg (fn [i] (inode-used g i))))
+            (u32! gb at block-bitmap) (u32! gb (+ at 4) inode-bitmap) (u32! gb (+ at 8) inode-table)
+            (u16! gb (+ at 12) (nth free-of g)) (u16! gb (+ at 14) (nth free-inodes-of g))
+            (u16! gb (+ at 16) (count (filter #(= :dir (:type (:node %))) (by-group g))))))
+        (dotimes [g groups]
+          (when (backup? g)
+            (let [start (group-start s g)
+                  sb (super-bytes s opts (cond-> (long free-blocks) (= mutant :free-count) inc) free-inodes g)]
+              (write-at f (if (zero? g) 1024 (* start bs)) sb)
+              (write-at f (* (inc start) bs) descriptors))))
+        (when (= mutant :indirect)                                          ; a single indirect block of the largest file that has one points elsewhere
+          (let [n (or (last (sort-by :size (filter #(and (:data %) (< 12 (alength ^ints (:data %)))) made)))
+                      (throw (ex-info "disk: :indirect: no file here is large enough to have an indirect block" {})))
+                at (* (long (aget ^ints (:roots n) 12)) bs)
+                b (byte-array 4)]
+            (u32! (le b) 0 (aget ^ints (:data n) 0))
+            (write-at f at b)))
+        {:blocks blocks :free-blocks free-blocks :inodes inodes :free-inodes free-inodes})
+      (finally (.close f)))))
