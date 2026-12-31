@@ -413,6 +413,6 @@ The machine's kernel has no KEXEC, so from it the prompt can't replace its own k
 
 ## What it does not do
 
-- Users and logins, a network that leaves the machine: none, but for one trial (`bin/boot-user internet`, `plan/SERVE.md`). A program started from the prompt gets no keys. (A second prompt, services and a network inside: `plan/SERVE.md`.)
+- Users and logins, a network that leaves the machine: none, but for one trial (`bin/boot-user internet`, `plan/SERVE.md`) and the machine for Claude Code (`plan/CLAUDE.md`). A program started from the prompt gets no keys. (A second prompt, services and a network inside: `plan/SERVE.md`.)
 - The init waited for orphans by looking at `/proc` four times a second; since 2026-12-28 it looks when the kernel says that a child ended: over ten idle seconds not once.
 - The runtime writes a small cache at the root (`/.cache/arbace`), `HOME` being `/`.

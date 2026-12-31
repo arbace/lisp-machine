@@ -1,0 +1,12 @@
+# Claude Code's program in the machine, as an ordinary user, without a network (bin/boot-claude session)
+id; uname -r; tty; stty size; ls /sys/class/net
+awk '/MemTotal|MemAvail/' /proc/meminfo; grep -c ^processor /proc/cpuinfo; df -h / | tail -1; date -u +%Y
+sha256sum .local/share/claude/versions/* | cut -c1-64
+time claude --version; echo "status $?"
+claude --help > help.txt 2>&1; echo "status $?"; wc -l help.txt; head -5 help.txt
+timeout 60 claude doctor < /dev/null > doctor.txt 2>&1; echo "status $?"; cat doctor.txt
+timeout 60 claude -p hello < /dev/null 2>&1 | head -20; echo "status ${PIPESTATUS[0]}"
+find . -newer .profile -not -path './.local/share/claude/versions*' | sort | head -40
+git --version; /arbace -e '(+ 1 2)'
+dmesg 2>&1 | tail -3
+exit

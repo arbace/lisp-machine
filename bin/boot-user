@@ -21,7 +21,8 @@
 #   outside     a network card, eth0, and behind it a network that is the monitor's own, with an outside that is invented in the monitor (`-net inside`, vmm/go/kdvmm/inside.ae): names, 64 MiB, a cut body, resets,
 #               refusals (init/outside.session). On alp's kernel, with the card's modules (bin/gcc-kernel alp net-modules). Judged against results/user/outside.txt; bin/net-watch looks from the
 #               host meanwhile: the machine must have no socket at all. outside-record. Nothing leaves this host
-#   internet    THE ONLY STEP THAT CONNECTS TO THE INTERNET: the same card, and behind it the real outside for the five names of vmm/outside.names, port 443, and nothing else. init/internet.session fetches one
+#   claude      a machine for the Claude Code program WITH THE INTERNET, you at its console, on a disk that stays; claude-reset deletes the disk (bin/boot-claude, plan/CLAUDE.md)
+#   internet    THE ONLY OTHER STEP THAT CONNECTS TO THE INTERNET: the same card, and behind it the real outside for the five names of vmm/outside.names, port 443, and nothing else. init/internet.session fetches one
 #               small public file, the manifest of a release of Claude Code, and tries what must be refused. On our own build of alp's kernel by gcc, by a monitor that is built for that list alone
 #               (bin/kdvmm --outside; every other one is closed); strace has each of its calls that touch a network, and bin/lib/net-calls.ae and bin/net-watch hold them to the list. It asks the
 #               servers of this host's resolv.conf. Judged against results/user/internet.txt; internet-record. In no check
@@ -77,6 +78,7 @@ set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
+case ${1:-} in claude) exec "$repo/bin/boot-claude" person ;; claude-reset) exec "$repo/bin/boot-claude" reset ;; esac
 [[ ${1:-} != serve* || -n ${KERNEL:-} ]] || KERNEL=b4c exec "$0" "$@"
 [[ ${1:-} != outside* && ${1:-} != internet* && ${1:-} != lasting* && ${1:-} != plug && ${1:-} != dhcp || -n ${KERNEL:-} ]] || KERNEL=alp exec "$0" "$@"
 exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} own_at=${OWN:-$LISPM_STORE/own/b4-own}

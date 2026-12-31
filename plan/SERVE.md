@@ -1,6 +1,6 @@
 # More than one thing at a time: a second prompt, services, orphans, a network inside
 
-Design of 2026-12-28 for the machine whose first program is Arbace (`plan/USER.md`); a choice made while working and not yet decided is marked (o). No users, no logins. Nothing listens on the host, and nothing leaves the guest but in the one step at the end of the page that is about it.
+Design of 2026-12-28 for the machine whose first program is Arbace (`plan/USER.md`); a choice made while working and not yet decided is marked (o). No users, no logins. Nothing listens on the host, and nothing leaves the guest but in the step at the end of the page that is about it, and in the machine of `plan/CLAUDE.md`, by the same list.
 Judged in the machine on 2026-12-29: `bin/boot-user serve`, three boots each on the kernel with sockets (`b4c`) and on Alpine's configuration, both by gcc; the sessions are the same line for line.
 
 ## A second prompt
@@ -65,7 +65,7 @@ to the monitor's trust, VIRTIO_NET_F_GUEST_CSUM, and larger frames).
 
 ## The real outside, for one step and five names
 
-`bin/boot-user internet` is the only step that connects to the internet. **It ran once, on 2026-12-31**, and passed. It is a first trial: one small public file, the manifest of a release of Claude Code, some kilobytes, fetched by TLS with Mozilla's roots. No sign-in,
+`bin/boot-user internet` was the first step that connects to the internet; `bin/boot-claude` (`plan/CLAUDE.md`) is the only other script that may, by the same monitor and the same five names. **It ran once, on 2026-12-31**, and passed. It is a first trial: one small public file, the manifest of a release of Claude Code, some kilobytes, fetched by TLS with Mozilla's roots. No sign-in,
 nothing installed; what is sent is the request alone, `GET`, `Host` and `User-Agent: fetch/1.0`.
 
 - **Where to**: `vmm/outside.names`, five names, each by port 443: `downloads.claude.ai`, `api.anthropic.com`, `claude.ai`, `claude.com`, `platform.claude.com`. All else is refused, as above: another name, another port, a private address behind an allowed name.

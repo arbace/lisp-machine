@@ -1,0 +1,16 @@
+#!/bin/sh
+# what a start needs, once: the kernel's file systems, a name, the network where there is a card (bin/boot-claude gives one only with leave)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sys /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs -o nosuid,nodev,mode=1777 shm /dev/shm
+mount -t tmpfs -o nosuid,nodev,mode=755 run /run
+mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+mount -t ext2 -o ro /dev/vdb /exe 2> /dev/null
+hostname -F /etc/hostname
+ifconfig lo 127.0.0.1 up
+[ ! -e /sys/class/net/eth0 ] || { ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up && route add default gw 10.0.2.2; }
+dmesg -n 3

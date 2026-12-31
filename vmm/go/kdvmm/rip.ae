@@ -13,16 +13,30 @@ its RIP then says nothing (0xfff0), and -trace's order of first runs is what is 
   "kicker holds the vCPU's thread and what the timeout asks of it.\n"
   (struct
     ^int tid
+    ^{:tag (slice byte)} run ; its struct kvm_run
     ^atomic/Bool asked))
 
-(go/func newKicker ^{:tag (* kicker)} []
+(go/func newKicker ^{:tag (* kicker)} [^{:tag (slice byte)} run]
   (runtime/LockOSThread)
-  (addr (lit kicker :tid (syscall/Gettid))))
+  (addr (lit kicker :tid (syscall/Gettid) :run run)))
+
+(go/method atOnce
+  "atOnce sets kvm_run's immediate_exit, the second byte (the first, request_interrupt_window, is 0 always): with it KVM_RUN comes back with EINTR before
+the guest's next instruction. Once the stop is asked for it stays set, whoever clears it: a kick that comes between is not lost.\n"
+  [^{:tag (* kicker)} k ^bool on]
+  (let [word (conv (* uint32) (conv unsafe/Pointer (addr (aget (.-run k) 0))))]
+    (if on
+      (atomic/StoreUint32 word 0x100)
+      (atomic/StoreUint32 word 0))
+    (when (.Load (.-asked k))
+      (atomic/StoreUint32 word 0x100))))
 
 (go/method kick
-  "kick asks for the stop; the signal is Go's own preemption signal, whose handler ignores one it did not ask for.\n"
+  "kick asks for the stop. The signal ends a KVM_RUN that is under way, and does nothing just before one: that one immediate_exit ends. The signal is Go's
+own preemption signal, whose handler ignores one it did not ask for.\n"
   [^{:tag (* kicker)} k]
   (.Store (.-asked k) true)
+  (.atOnce k true)
   (syscall/Tgkill (syscall/Getpid) (.-tid k) syscall/SIGURG))
 
 (go/func where

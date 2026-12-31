@@ -548,7 +548,7 @@ unpacks itself; the zero page names the place. It returns the place and the size
   (let [(values u clock firm) (values (.-u m) (.-clock m) (.-firm m))]
     (switch
       (case [(and (== port biosPort) out (!= firmware nil))]
-        (when [(values ok err) (.answer firmware)] (or (!= err nil) (not ok))
+        (when [(values ok err) (.answer firmware (.-kick m))] (or (!= err nil) (not ok))
           (.end m 4 (fmt/Sprintf "a BIOS's port written from outside it (%v)%s" err (where (.-vcpu m) (.-mem m))))))
       (case [(and (>= port uartBase) (< port (+ uartBase 8)))]
         (if out
@@ -686,7 +686,7 @@ that reads as all ones, and a write is ignored.\n"
             (when [(set! (values firmware err) (newBIOS mem img sects e820 cmdlineAddr ramdisk))] (!= err nil)
               (fail "%v" err))
             (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr reset))) "KVM_SET_SREGS")
-            (.start firmware vcpu run))
+            (.start firmware vcpu))
           (when (!= @list "")
             (set! trace (newTracer @list @hits vcpu mem)))
 
@@ -724,7 +724,7 @@ that reads as all ones, and a write is ignored.\n"
           (when @live
             (go (typist u)))
 
-          (let [k (newKicker)]
+          (let [k (newKicker run)]
             (set! (values (.-kick m) (.-ends m)) (values k (newEnder)))
             (go ((fn []
                   (time/Sleep @timeout)

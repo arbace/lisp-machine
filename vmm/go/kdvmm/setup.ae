@@ -26,7 +26,6 @@
     ^{:tag (slice byte)} mem
     ^{:tag (slice e820Entry)} e820
     ^uintptr vcpu
-    ^{:tag (slice byte)} run
     ^{:tag (map string int)} asked)) ; each call, by its interrupt and AH (AX, for 15h), how often
 
 (go/func newBIOS
@@ -56,8 +55,8 @@ the setup copies from there. LINE and DISK are where the command line and the RA
 
 (go/method start
   "start sets the processor at the setup's entry, 512 bytes into it.\n"
-  [^{:tag (* bios)} b ^uintptr vcpu ^{:tag (slice byte)} run]
-  (set! (values (.-vcpu b) (.-run b)) (values vcpu run))
+  [^{:tag (* bios)} b ^uintptr vcpu]
+  (set! (.-vcpu b) vcpu)
   (let [^sregs s (zero sregs)]
     (must vcpu kvmGetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_GET_SREGS")
     (set! (values (.-Selector (.-CS s)) (.-Base (.-CS s))) (values (+ (>> setupAddr 4) 0x20) (+ setupAddr 0x200)))
@@ -69,11 +68,11 @@ the setup copies from there. LINE and DISK are where the command line and the RA
 
 (go/method answer
   "answer is called at an output to biosPort: the call the processor stands in is answered. false: it stands in no vector's code.\n"
-  [^{:tag (* bios)} b] :results [bool error]
+  [^{:tag (* bios)} b ^{:tag (* kicker)} k] :results [bool error]
   ;; the output is ended first: until KVM is entered again the registers are those of its middle
-  (aset (.-run b) 1 1) ; immediate_exit
+  (.atOnce k true)
   (let [(values _ err) (ioctl (.-vcpu b) kvmRun 0)]
-    (aset (.-run b) 1 0)
+    (.atOnce k false)
     (when (!= err syscall/EINTR)
       (return false (fmt/Errorf "the output's end: %v" err)))
     (let [^sregs s (zero sregs)

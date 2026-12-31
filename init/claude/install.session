@@ -1,0 +1,4 @@
+# the installer fetched and read before is run, once, as the ordinary user (bin/boot-claude online)
+sha256sum install.sh; id -un; export -p | grep -oE '(DISABLE|CLAUDE)[A-Z_]*="1"'
+time bash install.sh; echo "status $?"
+exit

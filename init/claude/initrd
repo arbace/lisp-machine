@@ -1,0 +1,9 @@
+#!/bin/sh
+# /init of the first root in memory (bin/boot-claude): the disk's modules, the network card's where they are there, then the disk in this root's place and Alpine's init on it.
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t devtmpfs dev /dev
+for m in /m/*.ko; do /bin/busybox insmod "$m" || echo "initrd: $m did not go in"; done
+/bin/busybox mount -t ext4 /dev/vda /new || exec /bin/busybox sh
+/bin/busybox mount --move /dev /new/dev
+/bin/busybox umount /proc
+exec /bin/busybox switch_root /new /sbin/init

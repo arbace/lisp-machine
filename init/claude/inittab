@@ -1,0 +1,6 @@
+# the machine for Claude Code (bin/boot-claude): busybox's init, no services; one person at the console, and when they leave the machine is off
+::sysinit:/etc/start
+ttyS0::wait:/etc/console
+::wait:/sbin/poweroff
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

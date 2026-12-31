@@ -1,0 +1,51 @@
+;; alpine-root.ae DEST PACKAGE...: a tree of the named Alpine packages and all they need, as this host has them installed, for a disk in the store and never for a repository.
+;; A file is taken only when its SHA-1 is the one that apk's database has for it: so it is the package's, and nothing that was changed on this host. One that differs is left out and
+;; named. DEST.tsv lists what was taken: the package and its version, the mode, the owner, the path, the digest. Run as root, for the owners.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns alpine-root (:require [arbace.string :as str] [host]) (:import (java.nio.file Files LinkOption Path) (java.nio.file.attribute FileAttribute)))
+
+(def database (first (filter #(.exists (host/file %)) ["/lib/apk/db/installed" "/usr/lib/apk/db/installed"])))
+(def packages "{NAME {:lines [[LETTER VALUE]...] :version :needs :gives}} of all that is installed."
+  (into {} (for [block (str/split (host/text database) #"\n\n") :let [ls (for [l (str/split-lines block) :when (str/includes? l ":")] (str/split l #":" 2)), all (into {} (filter #(#{"P" "V" "D" "p"} (first %)) ls))] :when (all "P")]
+             [(all "P") {:lines ls :version (all "V") :needs (remove str/blank? (str/split (all "D" "") #" ")) :gives (remove str/blank? (str/split (all "p" "") #" "))}])))
+(defn- bare "A dependency's name without the version it asks for." [s] (first (str/split s #"[<>=~]" 2)))
+(def giver "{NAME PACKAGE}: who gives a library, a command or a name." (into {} (concat (for [[p {:keys [gives]}] (sort packages) g gives] [(bare g) p]) (for [p (keys packages)] [p p]))))
+(defn- all-of "The packages named and what they need, and what those need." [names]
+  (loop [[n & more] names, have #{}]
+    (cond (nil? n) (sort have) (have n) (recur more have)
+          :else (let [{:keys [needs]} (packages n)]
+                  (recur (concat more (for [d needs :when (not (str/starts-with? d "!")) :let [d (bare d)] :when (not (str/starts-with? d "/"))] (or (giver d) (host/die (str "alpine-root: " n " needs " d ", which is not installed"))))) (conj have n))))))
+
+(def no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(defn- at ^Path [& path] (.toPath (apply host/file path)))
+(defn- digest [^bytes b] (str "Q1" (.encodeToString (java.util.Base64/getEncoder) (.digest (java.security.MessageDigest/getInstance "SHA-1") b))))
+(defn- entries "What a package has: [:dir PATH MODE OWNER] and [:file PATH MODE OWNER DIGEST], MODE nil where the database says nothing." [{:keys [lines]}]
+  (loop [[[k v] & more] lines, dir "", now nil, out []]
+    (case k
+      nil (if now (conj out now) out)
+      "F" (recur more v [:dir v "755" "0:0"] (if now (conj out now) out))
+      "R" (recur more dir [:file (if (= dir "") v (str dir "/" v)) nil "0:0"] (if now (conj out now) out))
+      ("M" "a") (let [[u g m] (str/split v #":")] (recur more dir (assoc now 2 m 3 (str u ":" g)) out))
+      "Z" (recur more dir (assoc now 4 v) out)
+      (recur more dir now out))))
+(defn- take! "Puts one entry under DEST; :left with the reason, or its line's cells." [dest name [kind path mode owner sum]]
+  (let [to (at dest "/" path), from (at "/" path)]
+    (cond (= kind :dir) (do (Files/createDirectories to (make-array FileAttribute 0)) [path mode owner])
+          (not (Files/exists from no-follow)) {:left (str name " " path " not here")}
+          :else (let [link (Files/isSymbolicLink from), data (if link (host/latin-bytes (str (Files/readSymbolicLink from))) (Files/readAllBytes from))]
+                  (cond (not= sum (digest data)) {:left (str name " " path " not the package's")}
+                        link (do (Files/deleteIfExists to) (Files/createSymbolicLink to (Files/readSymbolicLink from) (make-array FileAttribute 0)) [path nil owner sum])
+                        :else (do (Files/write to data (make-array java.nio.file.OpenOption 0)) [path (or mode (if (Files/isExecutable from) "755" "644")) owner sum]))))))
+
+(let [[dest & names] *command-line-args*]
+  (when-not (seq names) (host/warn "usage: alpine-root.ae DEST PACKAGE...") (host/end 2))
+  (when-let [none (seq (remove packages names))] (host/die (str "alpine-root: not installed: " (str/join " " none))))
+  (let [all (all-of names)
+        done (vec (for [p all e (entries (packages p)) :let [name (str p "-" (:version (packages p)))]] (let [r (take! dest name e)] (if (map? r) r (into [name] r)))))
+        taken (remove map? done), change (fn [program value cells] (doseq [part (partition-all 500 cells)] (apply host/out-of {} program value (map #(str dest "/" (second %)) part))))]
+    (doseq [[owner cells] (group-by #(nth % 3) taken) :when (not= owner "0:0")] (change "chown" owner cells))
+    (doseq [[mode cells] (group-by #(nth % 2) taken) :when mode] (change "chmod" mode cells))   ; (after the owners: a change of owner takes a set-user bit away)
+    (host/write! (str dest ".tsv") (str/join (for [[name path mode owner sum] taken :when sum] (str (str/join "\t" [name (or mode "link") owner path sum]) "\n"))))
+    (doseq [{:keys [left]} (filter map? done)] (host/say "left out:" left))
+    (host/say (str "alpine-root: " (count (filter #(nth % 4 nil) taken)) " files of " (count all) " packages, " (count (filter map? done)) " left out: " (str/join " " all)))))
+(host/end 0)

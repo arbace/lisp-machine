@@ -1,0 +1,6 @@
+# the installer as Claude Code's page gives it, fetched and read, not run (bin/boot-claude online)
+date -u +%Y; ls /sys/class/net
+curl -fsSL -o install.sh -w '%{http_code} %{num_redirects} redirects %{url_effective} %{size_download} bytes\n' https://claude.ai/install.sh; echo "status $?"
+sha256sum install.sh; wc -l install.sh
+cat install.sh
+exit

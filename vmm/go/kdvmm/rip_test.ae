@@ -1,0 +1,45 @@
+(in-ns 'go.kdvmm)
+
+(go/file "rip_test.go"
+  :imports [[binary "encoding/binary"] [syscall "syscall"] [testing "testing"] [unsafe "unsafe"]])
+
+(go/func TestKick
+  "A kick that comes just before KVM_RUN is not lost. The guest is one `hlt`, and no interrupt controller is there: where it is entered it says so by an
+exit of its own, so the test never waits. The window is planted: the kick, from the vCPU's own thread, is over before KVM_RUN is called.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values fd err) (syscall/Open "/dev/kvm" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (!= err nil)
+      (.Skip t err))
+    (let [kvm (conv uintptr fd)
+        vm (must kvm kvmCreateVM 0 "KVM_CREATE_VM")
+        (values mem err) (syscall/Mmap -1 0 4096 (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_SHARED syscall/MAP_ANON))]
+      (when (!= err nil)
+        (.Fatal t err))
+      (aset mem 0 0xf4) ; hlt
+      (let [slot (lit memRegion :Size 4096 :UserAddr (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget mem 0))))))]
+        (must vm kvmSetTSSAddr tssAddr "KVM_SET_TSS_ADDR")
+        (must vm kvmSetUserMemoryRegion (conv uintptr (conv unsafe/Pointer (addr slot))) "KVM_SET_USER_MEMORY_REGION"))
+      (let [vcpu (must vm kvmCreateVCPU 0 "KVM_CREATE_VCPU")
+          run (mapRun kvm vcpu)
+          enter (fn ^{:tag error} []
+                  (let [^sregs s (zero sregs)
+                      r (lit regs :RFLAGS 2)]
+                    (must vcpu kvmGetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_GET_SREGS")
+                    (set! (values (.-Selector (.-CS s)) (.-Base (.-CS s))) (values 0 0))
+                    (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_SET_SREGS")
+                    (must vcpu kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS")
+                    (let [(values _ err) (ioctl vcpu kvmRun 0)]
+                      (return err))))
+          k (newKicker run)]
+        (.atOnce k true)
+        (when [err (enter)] (!= err syscall/EINTR)
+          (.Errorf t "with immediate_exit: %v, not EINTR" err))
+        (.atOnce k false)
+        (when [err (enter)] (or (!= err nil) (!= (.Uint32 binary/LittleEndian (subslice run 8)) exitHLT))
+          (.Errorf t "the guest itself: %v, exit %d, not its hlt" err (.Uint32 binary/LittleEndian (subslice run 8))))
+        (.kick k)
+        (when [err (enter)] (!= err syscall/EINTR)
+          (.Errorf t "a kick just before KVM_RUN is lost: %v" err))
+        (.atOnce k false) ; as the BIOS's answer does after its own
+        (when [err (enter)] (!= err syscall/EINTR)
+          (.Errorf t "a kick before immediate_exit is cleared is lost: %v" err))))))

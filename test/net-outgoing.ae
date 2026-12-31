@@ -22,6 +22,9 @@
 (def opening "bin/kdvmm's one line that links the list's digest in."
   "name=kdvmm ld=-buildid=; if [ \"$how\" = --outside ]; then ld=\"-buildid= -X main.outsideList=$(sha256sum < \"$repo/vmm/outside.names\" | cut -c1-64)\" name=kdvmm-outside key=$(echo \"$key $ld\" | sha256sum); fi")
 
+(def claude "bin/boot-claude's two lines that make and take that monitor, each once, both in its function `online`."
+  ["open=$(\"$repo/bin/kdvmm\" --outside) || return 1; outside=${open%% *}" "net=(-net outside -net-names \"$repo/vmm/outside.names\" -net-log \"$log\")"])
+
 (defn faults [texts scripts]
   (concat
    (mapcat
@@ -49,8 +52,14 @@
          :let [code (str/replace l #"^\s*#.*|\s# .*" ""), step (last (keep #(second (re-matches #"    ([a-z][a-z |-]*)\)" %)) (take n (str/split-lines text))))]
          :when (and (re-find #"-net[= \"']+outside|outsideList|kdvmm\"? +--outside" code)
                     (not (and (= file "bin/boot-user") (= step "internet | internet-record")))
-                    (not (and (= file "bin/kdvmm") (= code opening))))]
+                    (not (and (= file "bin/kdvmm") (= code opening)))
+                    (not (and (= file "bin/boot-claude") (some #{(str/trim code)} claude))))]
      (str file " asks for the real outside: " (str/trim l)))
+   ;; and there three steps by name, each started by hand: `online` stands nowhere else, and in no script that checks
+   (let [text (get scripts "bin/boot-claude" ""), ls (map #(str/replace % #"^\s*#.*" "") (str/split-lines text)), steps (fn [re] (for [[n l] (map-indexed vector ls) :when (re-find re l)] (last (keep #(second (re-matches #"  ([a-z]+)\).*" %)) (take (inc n) ls)))))]
+     (concat (when-not (every? #(= 1 (count (filter (fn [l] (= % (str/trim l))) ls))) claude) ["bin/boot-claude: its two lines for the real outside are not there once each"])
+             (when-not (= ["online" "person"] (steps #"^    .*\bonline \"\$log\"")) ["bin/boot-claude: another step than online and person takes the real outside"])))
+   (for [[file text] scripts :when (and (not (#{"bin/boot-claude" "bin/boot-user"} file)) (re-find #"boot-claude" (str/replace text #"(?m)^\s*(#|;;).*$" "")))] (str file " starts bin/boot-claude"))
    (when-not (= five (sort (remove str/blank? (map #(str/trim (str/replace % #"#.*" "")) (str/split-lines (get scripts "vmm/outside.names" "")))))) ["vmm/outside.names: not the five names, by port 443"])))
 
 ;; the program's files: the tests beside them, *_test.ae, are neither loaded nor built into it (test/forms-test holds that)
@@ -77,11 +86,13 @@
    ["the outside opened in the source" (update texts "outside" str/replace "outsideList \"\"" "outsideList \"ab\"")] ["the outside opened as it runs" (planted "main" "(go/func x [] (set! outsideList \"ab\"))")]
    ["a sixth name" texts (update scripts "vmm/outside.names" str "example.com 443\n")] ["port 80" texts (update scripts "vmm/outside.names" str/replace "\nclaude.ai 443" "\nclaude.ai 80")]
    ["another step that opens it" texts (update scripts "bin/boot-user" str/replace "net=(-net inside -net-log" "net=(-net outside -net-log")]
+   ["another step of boot-claude that takes it" texts (update scripts "bin/boot-claude" str/replace "    ram=${disk%/*}/claude.cpio; initrd \"$ram\"\n" "    ram=${disk%/*}/claude.cpio; initrd \"$ram\"; online \"$log\"\n")]
+   ["boot-claude with other names" texts (update scripts "bin/boot-claude" str/replace "$repo/vmm/outside.names\" -net-log" "$NAMES\" -net-log")] ["a check that starts boot-claude" texts (update scripts "bin/check" str "\n\"$repo/bin/boot-claude\" online x y z\n")]
    ["another script that takes that monitor" texts (assoc scripts "bin/x" "\"$repo/bin/kdvmm\" --outside")] ["the digest of another list" texts (update scripts "bin/kdvmm" str/replace "< \"$repo/vmm/outside.names\"" "< \"$NAMES\"")]
    ["a script that opens it" texts (assoc scripts "bin/x" "kdvmm -net outside -net-names f")] ["the same in quotes" texts (assoc scripts "bin/x" "args=(-net \"outside\")")]])
 (def untold (vec (for [[what t s] controls :when (empty? (faults t (or s scripts)))] what)))
 (doseq [u untold] (println "net-outgoing-test: the control" (pr-str u) "is not told"))
-(println (str "net-outgoing-test: " (if (and (empty? bad) (empty? untold)) "ok" "FAIL") ": " (count texts) " files of the monitor's forms, read as data: nothing listens, one dialer behind the last question, closed but for one step of bin/boot-user and five names; "
+(println (str "net-outgoing-test: " (if (and (empty? bad) (empty? untold)) "ok" "FAIL") ": " (count texts) " files of the monitor's forms, read as data: nothing listens, one dialer behind the last question, closed but for one step of bin/boot-user, two of bin/boot-claude, and five names; "
               (- (count controls) (count untold)) " of " (count controls) " planted faults told"))
 (flush)
 (System/exit (if (and (empty? bad) (empty? untold)) 0 1))

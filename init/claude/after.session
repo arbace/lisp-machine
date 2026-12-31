@@ -1,0 +1,8 @@
+# what the installer left, looked at without a network (bin/boot-claude session)
+id -un; ls -l .local/bin; sha256sum .local/share/claude/versions/* | cut -c1-64
+claude --version; echo "status $?"
+find . -newer install.sh -not -path './.local/share/claude/versions/*' | sort
+find / -xdev -newer install.sh -not -path '/home/lisp*' -not -path '/proc*' 2>/dev/null | sort | head
+timeout 60 claude doctor < /dev/null 2>&1 | sed -n 1,12p
+df -h / | tail -1
+exit

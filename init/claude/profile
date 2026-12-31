@@ -1,0 +1,8 @@
+# ~/.profile of the user lisp
+export PATH=$HOME/.local/bin:/usr/bin:/bin LANG=C.UTF-8 EDITOR=vi
+# Claude Code: no telemetry, no reports of errors, no updates by itself, nothing sent that isn't needed for the work, no plugins' marketplace put in by itself.
+# Yours to undo: take a word away here and log in again.
+export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
+PS1='\u:\w\$ '
+# a window that has changed: size
+size() { eval "$(resize)"; }

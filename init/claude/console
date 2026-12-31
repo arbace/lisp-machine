@@ -1,0 +1,7 @@
+#!/bin/sh
+# the console: the window's size and kind as the kernel's command line has them from the host's terminal, and an ordinary user, lisp, without a password
+word() { sed -n "s/.*\\blispm\\.$1=\\([A-Za-z0-9._-]*\\).*/\\1/p" /proc/cmdline; }
+rows=$(word rows) cols=$(word cols); stty sane rows "${rows:-24}" cols "${cols:-80}" iutf8
+export TERM="$(word term)" COLORTERM="$(word color)"; [ -n "$TERM" ] || TERM=dumb
+[ -n "$COLORTERM" ] || unset COLORTERM
+login -p -f lisp

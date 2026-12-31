@@ -1,0 +1,10 @@
+# what the switches of ~/.profile do, without a network: the program's own word on updates with all, without any, and with each alone
+d() { env -u DISABLE_TELEMETRY -u DISABLE_ERROR_REPORTING -u DISABLE_AUTOUPDATER -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC "$@" timeout 60 claude doctor < /dev/null 2>&1 | grep -iE '^auto-update|telemetry|traffic|disabled'; }
+timeout 60 claude doctor < /dev/null 2>&1 | grep -iE '^auto-update|telemetry|traffic|disabled'
+echo none; d A=1
+echo updater; d DISABLE_AUTOUPDATER=1
+echo traffic; d CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+echo telemetry; d DISABLE_TELEMETRY=1
+strings() { tr -c '[:print:]' '\n' < "$1" | grep -E "$2"; }; which curl wget sha256sum ldd uname mktemp jq zstd; getconf PAGE_SIZE 2>&1 | tail -1
+grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -cE '^(avx|avx2|bmi1|bmi2|fma|sse4_2|popcnt)$'
+exit
