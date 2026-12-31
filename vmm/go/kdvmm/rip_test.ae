@@ -31,6 +31,7 @@ exit of its own, so the test never waits. The window is planted: the kick, from 
                     (let [(values _ err) (ioctl vcpu kvmRun 0)]
                       (return err))))
           k (newKicker run)]
+        (.hold k)
         (.atOnce k true)
         (when [err (enter)] (!= err syscall/EINTR)
           (.Errorf t "with immediate_exit: %v, not EINTR" err))

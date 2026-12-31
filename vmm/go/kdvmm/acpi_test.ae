@@ -7,7 +7,7 @@
   (let [le binary/LittleEndian]
     (range [_ mode (lit (slice string) "full" "reduced")]
       (let [mem (make (slice byte) kernelAddr)]
-        (when [(values _ err) (newACPI mem mode true (fn [bool]))] (!= err nil)
+        (when [(values _ err) (newACPI mem mode 1 true (fn [bool]))] (!= err nil)
           (.Fatal t err))
         (let [p (subslice mem acpiAddr)]
           (when (or (!= (conv string (subslice p _ 8)) "RSD PTR ") (!= (checksum (subslice p _ 20)) 0) (!= (checksum (subslice p _ 36)) 0))
@@ -24,7 +24,7 @@
             (at (.Uint64 le (subslice f 140)) "DSDT")
             (when [r (== (bit-and (>> (.Uint32 le (subslice f 112)) 20) 1) 1)] (or (!= r (== mode "reduced")) (!= (len f) 276))
               (.Errorf t "%s: the FADT's flags %#x, %d bytes" mode (.Uint32 le (subslice f 112)) (len f)))))))
-    (when [(values _ err) (newACPI nil "some" false nil)] (== err nil)
+    (when [(values _ err) (newACPI nil "some" 1 false nil)] (== err nil)
       (.Error t "a mode that is none is taken"))))
 
 (go/func TestAML [^{:tag (* testing/T)} t]
@@ -70,7 +70,7 @@
     (when [(.write a pmGPE (lit (slice byte) 2 0))] level
       (.Error t "the event stays"))
     (let [mem (make (slice byte) kernelAddr)]
-      (when [(values _ err) (newACPI mem "full" true nil)] (!= err nil)
+      (when [(values _ err) (newACPI mem "full" 1 true nil)] (!= err nil)
         (.Fatal t err))
       (range [i b (subslice mem scratch (+ scratch 64))]
         (when (!= b 0)

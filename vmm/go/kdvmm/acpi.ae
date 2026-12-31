@@ -1,6 +1,6 @@
 ;; ACPI (-acpi full|reduced): the least set of tables that Linux takes, and the registers they name. In the BIOS area, 0xf0000, which e820 reserves and
-;; the kernel searches: the RSDP, the XSDT, the FADT (ACPI 6.5, 5.2.9), the MADT with the one processor and KVM's I/O APIC, and a DSDT of our own,
-;; written by the few functions below in ACPI's machine language (AML, chapter 20): the state S5, the processor, the serial port, the CMOS clock's
+;; the kernel searches: the RSDP, the XSDT, the FADT (ACPI 6.5, 5.2.9), the MADT with the processors and KVM's I/O APIC, and a DSDT of our own,
+;; written by the few functions below in ACPI's machine language (AML, chapter 20): the state S5, the processors, the serial port, the CMOS clock's
 ;; place with -rtc, and a device that is no device (amlTest): its methods compute, and the kernel shows what came out as the device's number.
 ;; `full` is the hardware of a PC: the event, control and general-purpose registers, the timer of 3.579545 MHz and the interrupt 9;
 ;; the machine is in ACPI's mode from the start (no SMI command). `reduced` has the sleep registers alone (HW_REDUCED_ACPI).
@@ -157,10 +157,12 @@ shows in sysfs, is their text, so that the interpreter's answers stand in the tr
       (aml 0x5b 0x80 "IO__" 1 (n pmBell) (n 2)) (aml 0x5b 0x81 (amlLen (aml "IO__" 2 "BELL" 16)))
       ini (amlMethod "_UID" 0 0xa4 "TXT_") (amlName "_STR" (amlBuffer (lit (slice byte) \k 0 \d 0 0 0))) (amlMethod "_STA" 0 0xa4 (n 15)))))
 
-(go/func dsdt ^{:tag (slice byte)} [^bool rtc]
-  (let [devices (lit (slice (slice byte))
-        (amlDevice "CPU0" (amlName "_HID" (amlString "ACPI0007")) (amlName "_UID" (amlInt 0)))
-        (amlDevice "COM1" (amlName "_HID" (eisa "PNP0501")) (amlName "_UID" (amlInt 1)) (amlName "_CRS" (ports uartBase 8 4))))]
+(go/func dsdt ^{:tag (slice byte)} [^int cpus ^bool rtc]
+  (let [^{:tag (slice (slice byte))} devices (zero (slice (slice byte)))]
+    (range [i cpus]
+      (set! devices (append devices (amlDevice (fmt/Sprintf "CPU%d" i) (amlName "_HID" (amlString "ACPI0007")) (amlName "_UID" (amlInt (conv uint32 i)))))))
+    (set! devices (append devices
+        (amlDevice "COM1" (amlName "_HID" (eisa "PNP0501")) (amlName "_UID" (amlInt 1)) (amlName "_CRS" (ports uartBase 8 4)))))
     (when rtc
       (set! devices (append devices (amlDevice "RTC0" (amlName "_HID" (eisa "PNP0B00")) (amlName "_CRS" (ports 0x70 2 8))))))
     (join (amlName "\\_S5_" (amlPackage (amlInt sleepS5) (amlInt sleepS5) (amlInt 0) (amlInt 0))) (amlScope "\\_SB_" (spread (append devices (amlTest))))
@@ -190,7 +192,7 @@ shows in sysfs, is their text, so that the interpreter's answers stand in the tr
 
 (go/func newACPI
   "newACPI writes the tables into the guest's memory.\n"
-  [^{:tag (slice byte)} mem ^string mode ^bool rtc ^{:tag (func [bool])} line] :results [(* acpi) error]
+  [^{:tag (slice byte)} mem ^string mode ^int cpus ^bool rtc ^{:tag (func [bool])} line] :results [(* acpi) error]
   (when (and (!= mode "full") (!= mode "reduced"))
     (return nil (fmt/Errorf "-acpi %q: full or reduced" mode)))
   (let [a (addr (lit acpi :reduced (== mode "reduced") :began (time/Now) :line line))
@@ -206,7 +208,7 @@ shows in sysfs, is their text, so that the interpreter's answers stand in the tr
     (copy facs "FACS")
     (.PutUint32 le (subslice facs 4) 64)
     (aset facs 32 2)
-    (let [(values facsAt dsdtAt) (values (put facs) (put (table "DSDT" 2 (dsdt rtc))))
+    (let [(values facsAt dsdtAt) (values (put facs) (put (table "DSDT" 2 (dsdt cpus rtc))))
 
         f (make (slice byte) (- 276 36)) ; the FADT; offsets are the specification's, from the table's start
         w (fn [^int off ^uint32 v] (.PutUint32 le (subslice f (- off 36)) v))
@@ -241,8 +243,9 @@ shows in sysfs, is their text, so that the interpreter's answers stand in the tr
 
             m (.AppendUint32 le nil 0xfee00000)]
           (set! m (.AppendUint32 le m 1)) ; the two 8259s are there
-          (set! m (append m 0 8 0 0 1 0 0 0)) ; the processor 0, enabled
-          (set! m (append m 1 12 1 0)) ; the I/O APIC 1
+          (range [i cpus]
+            (set! m (append m 0 8 (conv byte i) (conv byte i) 1 0 0 0))) ; the processor I, enabled
+          (set! m (append m 1 12 (conv byte cpus) 0)) ; the I/O APIC, by the first number that no processor has
           (set! m (.AppendUint32 le m 0xfec00000)) ;
           (set! m (.AppendUint32 le m 0)) ; its first interrupt
           (set! m (append m 2 10 0 acpiIRQ)) ; ACPI's interrupt:

@@ -3,6 +3,23 @@
 The monitor (`kdvmm`) is what the kernel sees as its machine: processor, memory, serial line, disks, network card, clock. It is a Go program written as Arbace's forms, in
 `vmm/go/kdvmm/`, 25 files that each say at their head what they are, and their tests. Begin with `main.ae`'s head; `virtio.ae`, `disk.ae` and `store.ae` show how a device is made.
 
+## Processors
+
+`newMachine` opens KVM and gives a `machine`, which has the memory; the machine gives a `processor` by number; a processor has `run` and `kick`. Each belongs to one thread of the host, and its exits are served one processor's at a
+time, so a device needs no lock of its own. How one processor starts another and what they send each other is KVM's.
+
+`-cpus N`, 1 to 4, needs `-acpi`; 1 is the default. Measured on 2026-12-31 with Alpine's kernel, on a busy host that is itself a guest, without the hardware's help for messages between processors:
+
+| | one | two |
+|---|---|---|
+| two loops of the shell at once (one alone: 9 to 10 s) | 22.4 s | 11.1 s |
+| a byte there and back between two threads, by pipes, median | 8 us | 48 us across the two; 8 us when Linux may choose |
+| `claude --help`, medians of 30 | 0.05 to 0.06 s | 0.05 to 0.06 s |
+| to the prompt | 4.1 to 4.6 s | 4.3 to 4.8 s |
+
+So two are worth it for work that runs side by side, and not for one program. Another cost is larger, with either: memory that the guest touches for the first time comes at some 60 MB/s on this host, which is most of a program's first
+start. Asking Linux for big pages (`MADV_HUGEPAGE`) made it slower in the one trial there was.
+
 ## The cycle
 
     edit vmm/go/kdvmm/disk.ae

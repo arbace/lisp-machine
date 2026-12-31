@@ -10,7 +10,7 @@ The program is closed source. Neither it, its installer's text nor Alpine's pack
 
 ## The machine
 
-- **The kernel**: Alpine's configuration by gcc. Memory 4 GiB, one processor: the monitor has no second one yet.
+- **The kernel**: Alpine's configuration by gcc. Memory 4 GiB, one processor; `CPUS=2` gives two, up to 4.
 - **The disk**: an ext4 of 8 GiB, sparse, read and written in place (`plan/LASTING.md`). On it 27 packages as this host has them installed: busybox, musl, bash, curl, git, the certificates, and what they need. `bin/lib/alpine-root.ae` takes a file only when its digest
   is the one in apk's database; nine files of `/etc` that differ on this host stay out, and the ones needed are written anew.
 - **The start** (`init/claude/`): busybox's init, no services. At the console the user `lisp`, not root and without a password; root is locked. When that user leaves, the machine is off. Arbace is there as `/arbace`, and does not start anything here yet.
@@ -34,6 +34,6 @@ undo there.
 ## What is known to be missing
 
 - A window made larger or smaller is not noticed, for a serial line has no word for it: Ctrl-Z, then `size`, then `fg`.
-- A second processor. Nothing failed for want of it so far.
+- What a second processor is worth for a whole session with it: not known. For a start of the program nothing (`plan/MONITOR.md`).
 - Pages of other sites: the machine can't reach them.
 - To come: the program started from Arbace's prompt; a working session with a repository in the machine.

@@ -1,0 +1,59 @@
+(in-ns 'go.kdvmm)
+
+(go/file "main_test.go"
+  :imports [[binary "encoding/binary"] [strings "strings"] [testing "testing"]])
+
+(go/func TestProcessors
+  "How many there may be, and that the kernel is told of each once, by a number that no other one and not the I/O APIC has.\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct
+            ^int n
+            ^string tables
+            ^bool alone
+            ^string why))
+          (lit _ 1 "" true "") (lit _ 2 "full" false "") (lit _ 4 "reduced" false "") (lit _ 0 "full" false "1 to 4") (lit _ 5 "full" false "1 to 4")
+          (lit _ 2 "" false "without -acpi") (lit _ 2 "full" true "they know one processor"))]
+    (when [why (cpusRefusal (.-n c) (.-tables c) (.-alone c))] (or (!= (== why "") (== (.-why c) "")) (not (strings/Contains why (.-why c))))
+      (.Errorf t "%d processors: %q, not %q" (.-n c) why (.-why c))))
+  (for [n 1] (<= n 4) (inc! n)
+    (let [(values mem le) (values (make (slice byte) kernelAddr) binary/LittleEndian)]
+      (when [(values _ err) (newACPI mem "full" n false nil)] (!= err nil)
+        (.Fatal t err))
+      (let [at (fn ^{:tag (slice byte)} [^uint64 a] (subslice mem a (+ a (conv uint64 (.Uint32 le (subslice mem (+ a 4)))))))
+          x (at (.Uint64 le (subslice mem (+ acpiAddr 24))))
+          b (subslice (at (.Uint64 le (subslice x 44))) 44)
+          seen (lit (map byte bool))
+          count 0]
+        (while (> (len b) 0)
+          (when (or (< (len b) 2) (< (aget b 1) 2) (> (conv int (aget b 1)) (len b)))
+            (.Fatalf t "%d processors: an entry of the MADT: % x" n b))
+          (switch (aget b 0)
+            (case [0] ; a processor: its number, its APIC's, enabled
+              (when (or (!= (aget b 2) (aget b 3)) (!= (aget b 4) 1) (aget seen (aget b 3)))
+                (.Errorf t "%d processors: % x" n (subslice b _ 8)))
+              (aset seen (aget b 3) true)
+              (inc! count))
+            (case [1]
+              (when (aget seen (aget b 2))
+                (.Errorf t "%d processors: the I/O APIC has a processor's number, %d" n (aget b 2)))))
+          (set! b (subslice b (aget b 1))))
+        (when (or (!= count n) (!= (len seen) n))
+          (.Errorf t "%d processors, %d told of" n count))
+        (when [d (at (.Uint64 le (subslice (at (.Uint64 le (subslice x 36))) 140)))] (!= (strings/Count (conv string d) "ACPI0007") n)
+          (.Errorf t "%d processors, %d devices" n (strings/Count (conv string d) "ACPI0007")))))))
+
+(go/func TestStanding
+  "The timeout's word: nothing before every processor has stopped, then where each stands; of one alone without a number.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values a b) (values (addr (lit processor :stands " at rip 0x1")) (addr (lit processor)))
+      m (addr (lit machine :processors (lit (slice (* processor)) a b)))]
+    (range [_ c (lit (slice (struct
+              ^bool a ^bool b
+              ^string where))
+            (lit _ false false "") (lit _ true false "") (lit _ false true "") (lit _ true true "; processor 0 at rip 0x1; processor 1"))]
+      (set! (values (.-stopped a) (.-stopped b)) (values (.-a c) (.-b c)))
+      (when [(values where all) (.standing m)] (or (!= all (and (.-a c) (.-b c))) (!= where (.-where c)))
+        (.Errorf t "stopped %v %v: %q, %v" (.-a c) (.-b c) where all)))
+    (set! (.-processors m) (subslice (.-processors m) _ 1))
+    (when [(values where all) (.standing m)] (or (not all) (!= where " at rip 0x1"))
+      (.Errorf t "one alone: %q, %v" where all))))

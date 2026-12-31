@@ -9,7 +9,7 @@
 #   person [FILE]            you at the console WITH THE INTERNET, the same five names; FILE is the store's kept/claude.img, which stays. bin/net-watch looks on; nothing that you type or see is
 #                            written down here. bin/boot-user claude is this
 #   reset [FILE]             that disk deleted, and with it a sign-in, the settings and all work on it
-# USER_MEM: 4096 MiB. TERM and the window go in as they are on this terminal. Alpine's configuration of the kernel by gcc (bin/gcc-kernel alp config build disk-modules).
+# USER_MEM: 4096 MiB. CPUS: 1 processor, up to 4. TERM and the window go in as they are on this terminal. Alpine's configuration of the kernel by gcc (bin/gcc-kernel alp config build disk-modules).
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -58,7 +58,7 @@ second=(); [ ! -f "$exe_img" ] || second=(-disk2 "$exe_img")
 monitor=("$repo/bin/kdvmm")
 machine() { # machine WORDS OPTION...: the kernel's words of ours, the monitor's options
   local words=$1; shift
-  "${monitor[@]}" -mem "$mem" -disk-file "$disk" "${second[@]}" -acpi full -initrd "$ram" -cmdline "console=ttyS0 quiet $words" "$@" "$img"
+  "${monitor[@]}" -mem "$mem" -cpus "${CPUS:-1}" -disk-file "$disk" "${second[@]}" -acpi full -initrd "$ram" -cmdline "console=ttyS0 quiet $words" "$@" "$img"
 }
 
 cards=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)

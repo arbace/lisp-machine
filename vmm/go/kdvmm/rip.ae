@@ -10,21 +10,25 @@ a signal, for its registers can be read by that thread alone while it runs. Afte
 its RIP then says nothing (0xfff0), and -trace's order of first runs is what is left.\n"} kvmTranslate 0xC018AE85)
 
 (go/type kicker
-  "kicker holds the vCPU's thread and what the timeout asks of it.\n"
+  "kicker holds a processor's thread and what the timeout asks of it.\n"
   (struct
     ^int tid
-    ^{:tag (slice byte)} run ; its struct kvm_run
+    ^{:tag (slice byte)} page ; the processor's struct kvm_run
     ^atomic/Bool asked))
 
-(go/func newKicker ^{:tag (* kicker)} [^{:tag (slice byte)} run]
+(go/func newKicker ^{:tag (* kicker)} [^{:tag (slice byte)} page] (addr (lit kicker :page page)))
+
+(go/method hold
+  "hold makes the calling goroutine's thread the processor's: before its first run, and before a kick.\n"
+  [^{:tag (* kicker)} k]
   (runtime/LockOSThread)
-  (addr (lit kicker :tid (syscall/Gettid) :run run)))
+  (set! (.-tid k) (syscall/Gettid)))
 
 (go/method atOnce
   "atOnce sets kvm_run's immediate_exit, the second byte (the first, request_interrupt_window, is 0 always): with it KVM_RUN comes back with EINTR before
 the guest's next instruction. Once the stop is asked for it stays set, whoever clears it: a kick that comes between is not lost.\n"
   [^{:tag (* kicker)} k ^bool on]
-  (let [word (conv (* uint32) (conv unsafe/Pointer (addr (aget (.-run k) 0))))]
+  (let [word (conv (* uint32) (conv unsafe/Pointer (addr (aget (.-page k) 0))))]
     (if on
       (atomic/StoreUint32 word 0x100)
       (atomic/StoreUint32 word 0))

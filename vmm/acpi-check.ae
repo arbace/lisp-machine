@@ -9,9 +9,9 @@
 
 (in-ns 'go.kdvmm)
 (go/func TablesHex "TablesHex is what newACPI writes into a guest's memory, from acpiAddr to the kernel's place, in hexadecimal; or why it does not.\n"
-  ^string [^string mode ^bool rtc]
+  ^string [^string mode ^int cpus ^bool rtc]
   (let [mem (make (slice byte) kernelAddr)
-        (values _ err) (newACPI mem mode rtc (fn [^bool level]))]
+        (values _ err) (newACPI mem mode cpus rtc (fn [^bool level]))]
     (when (!= err nil) (return (.Error err)))
     (range [_ b (subslice mem 0 acpiAddr)]
       (when (!= b 0) (return "written below the tables")))
@@ -31,13 +31,14 @@
 (def wrong (atom 0))
 (defn- say [ok & ws] (when-not ok (swap! wrong inc)) (println (str (if ok "ok: " "WRONG: ") (apply str ws))))
 
-(doseq [mode [:full :reduced] rtc [true false]]
-  (let [ours (acpi/image {:mode mode :rtc rtc}) theirs (go.kdvmm/TablesHex (name mode) rtc) at (differs (whole ours) theirs)]
-    (say (nil? at) "-acpi " (name mode) (when rtc " -rtc") ": " (alength ours) " bytes" (when at (str "; the first difference: " at)))
+(doseq [mode [:full :reduced] cpus [1 2 4] rtc (if (= cpus 1) [true false] [false])]
+  (let [ours (acpi/image {:mode mode :rtc rtc :cpus cpus}) theirs (go.kdvmm/TablesHex (name mode) cpus rtc) at (differs (whole ours) theirs)]
+    (say (nil? at) "-acpi " (name mode) (when rtc " -rtc") (when (> cpus 1) (str " -cpus " cpus)) ": " (alength ours) " bytes" (when at (str "; the first difference: " at)))
     (let [turned (aclone ours) i (quot (alength ours) 2)]
       (aset turned i (unchecked-byte (bit-xor 1 (aget turned i))))
       (say (= i (differs (whole turned) theirs)) "  a bit turned at " i " is found"))
-    (say (some? (differs (whole (acpi/image {:mode mode :rtc (not rtc)})) theirs)) "  the tables of a machine " (if rtc "without" "with") " the clock are found")))
-(let [why (go.kdvmm/TablesHex "some" false)]
+    (say (some? (differs (whole (acpi/image {:mode mode :rtc (not rtc) :cpus cpus})) theirs)) "  the tables of a machine " (if rtc "without" "with") " the clock are found")
+    (say (some? (differs (whole (acpi/image {:mode mode :rtc rtc :cpus (inc cpus)})) theirs)) "  the tables of a machine with one processor more are found")))
+(let [why (go.kdvmm/TablesHex "some" 1 false)]
   (say (and (str/includes? why "full or reduced") (= :refused (try (acpi/image {:mode :some}) (catch Exception _ :refused)))) "a mode that is none is refused by both"))
 (System/exit (if (zero? @wrong) 0 1))
