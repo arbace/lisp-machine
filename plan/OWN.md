@@ -6,6 +6,10 @@ sed, and no script of the kernel's. All 1,401 files come from one commit of Arba
 its own. `results/k3/b4-own.own.tsv` says of each file who made it, its digest and what the compiler was asked; `results/k3/b4-own.own.edn` whose bytes the image has. For b4-own that took 37 job-hours: 2.8 hours in 3 slices, 8 to 14 jobs at a time.
 The host had other work at the time.
 
+**A fault of that compiler, found on 2026-12-31:** the Arbace that compiled this kernel could take a variable for unchanged though something else had written it in between, and leave out a test that rests on it (`g = 0; f (); if (g) ...`, with a `g` that `f` sets). A search of
+the kernel's 773 units for the shapes known by then named 52 places to look at; 50 were tried with the compiler telling where its old answer and the right one part, two were read, and none of them was wrong. That is no proof for the rest: the kernel is to be made
+again with a compiler that has the cure, and its objects compared with these. The numbers below are of the kernel as it was made.
+
 **The switches**, decided for kernel objects on 2026-12-28 (`pin/b4-own.tsv`): the register allocator, each `always_inline` function written into its callers, and `--known-calls`,
 which follows a constant into a call where gcc would have put the function in place. With these, four units still call something that no object defines, because gcc never keeps the call. Each such call is a
 trap, by name, in `arch/x86/kernel/fpu/signal`, `fs/proc/array`, `kernel/sched/build_policy` and `mm/swap_state`. No boot below met one.
