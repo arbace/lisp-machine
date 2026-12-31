@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "wire_test.go"
-  :imports [[binary "encoding/binary"] [fmt "fmt"] [rand "math/rand"] [netip "net/netip"] [slices "slices"] [strings "strings"] [sync "sync"]
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [rand "math/rand"] [netip "net/netip"] [runtime "runtime"] [slices "slices"] [strings "strings"] [sync "sync"]
             [testing "testing"] [time "time"]])
 
 (go/type timer
@@ -441,6 +441,7 @@ with the wire's: well formed, for the guest, and never without something the gue
               (inc! (aget good (.-to at))))
             (.Unlock (.-mu b))
             (.give b f)
+            (runtime/Gosched) ; who asks the outside gets a turn, on one processor too
             (range [_ g (.take b)]
               (when (and (== (aget g 12) 8) (== (aget g 13) 0) (== (aget g 23) 6)) ; so that some acknowledge what was sent
                 (aset last (lit pair (.Uint16 binary/BigEndian (subslice g 36))

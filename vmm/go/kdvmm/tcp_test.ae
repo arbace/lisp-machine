@@ -85,10 +85,12 @@
                   (and (>= want 0) (or (!= (aget f 23) 1) (!= (conv int (aget f 35)) want)
                                        (!= (conv string (subslice f 62 66)) (conv string (subslice (syn at) 34 38))))))
           (.Errorf t "%v: %x" how f))))
-    (for [i 0] (< i (* 2 mostLive)) (inc! i) ; begun and given up at once, again and again
-      (.give b (syn at))
-      (.give b (tcpOf at 101 0 4 0 nil nil)))
-    (.until b "the outside is asked" (fn ^bool [] (>= (len (.-dials b)) mostLive)))
+    (.until b "the last of those is over" (fn ^bool [] (== (.-live (.-w b)) 0))) ; it would count among mostLive
+    (let [before (len (.-dials b))]
+      (for [i 0] (< i (* 2 mostLive)) (inc! i) ; begun and given up at once, again and again
+        (.give b (syn at))
+        (.give b (tcpOf at 101 0 4 0 nil nil)))
+      (.until b "the outside is asked" (fn ^bool [] (>= (len (.-dials b)) (+ before mostLive))))) ; by all that live, or some would still come below
     (.take b)
     (let [n (len (.-dials b))]
       (.Lock (.-mu b))

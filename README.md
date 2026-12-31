@@ -37,7 +37,7 @@ Type `(help)`; `(halt)` ends it. What to type next: [plan/TRY.md](plan/TRY.md). 
 
 | | today | how |
 |---|---|---|
-| **held in forms** | <!-- numbers:forms -->82.5 % of the 1,215,976 bytes<!-- /numbers --> of this repository's code; the rest is shell and a little C. The userland, the monitor, the judges and most of the tests are forms; the commands themselves, the largest of them `bin/boot-user`, are shell. Not counted: the kernel; Arbace itself | `bin/numbers` |
+| **held in forms** | <!-- numbers:forms -->82.5 % of the 1,216,303 bytes<!-- /numbers --> of this repository's code; the rest is shell and a little C. The userland, the monitor, the judges and most of the tests are forms; the commands themselves, the largest of them `bin/boot-user`, are shell. Not counted: the kernel; Arbace itself | `bin/numbers` |
 | **faithful to Alpine** | the kernel: Alpine's version and patches, not its configuration. Alpine's own OpenRC, started on the kernel by our compiler, comes to the halt with the lines it has on gcc's, but for clock and sizes ([plan/OWN.md](plan/OWN.md)). Of busybox's 309 commands none has been compared: nine have a word of the same name here, which answers with data, by design | a comparison command by command is to come |
 | **speed against the original** | <!-- numbers:speed -->24 short lines at the prompt take 1.20 times as long on the machine's own kernel as on gcc's of the same source and configuration<!-- /numbers -->. Alpine's own programs: not measured | `bin/prompt-speed`; the first goal is below |
 
