@@ -1,0 +1,131 @@
+;; judge-boot.ae REF.txt RESULT.txt | --controls [b4] | --records [b4]: bin/judge-boot, which says what each does. The judgement itself is boot-judge.ae's.
+(doseq [f ["host" "boot-judge"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns judge-boot (:require [arbace.string :as str] [host] [boot-judge :as judge]))
+
+(defn- here "A file of this repository." [path] (str host/repo "/" path))
+(defn- data "A record, read." [path] (read-string (host/text (here path))))
+(defn- digest [path] (host/sha256 (host/bytes-of (here path))))
+(defn- start-of [sha] (if sha (subs sha 0 16) "none"))
+
+;; ---- --records: the committed records against the pins and each other
+(def program "What B4's first program, its archive and its disk are made of." ["init/init.c" "init/init4.c" "init/cpio.ae" "bin/diskimage"])
+(defn- program-digest [] (host/sha256 (host/latin-bytes (str/join (map #(host/text (here %)) program)))))
+
+(defn- records-of "The records KIND, build or boot, of the kernel WHICH: the reference's own and those beside it." [which kind]
+  (cons (str "ref/" kind "-" which ".edn")
+        (sort (for [f (.list (host/file (here "ref/") which)) :when (re-matches (re-pattern (str kind "-.*\\.edn")) f)] (str "ref/" which "/" f)))))
+
+(defn- wrong-build "What a build record names that isn't what the pins say now: the kernel, the patched tree, the kernel's options, the toolchain." [which path]
+  (let [{:keys [kernel config toolchain]} (data path)]
+    (for [[what now recorded] [["the kernel pin" (:sha256 (data "pin/linux.edn")) (:sha256 kernel)] ["the patched tree" (:sha256 (:tree (data "pin/alpine.edn"))) (:tree-sha256 kernel)]
+                               ["the fragment" (digest (str "plan/" which ".config")) (:fragment-sha256 config)] ["the toolchain pin" (digest "pin/toolchain.edn") (:pin-sha256 toolchain)]]
+          :when (not= now recorded)]
+      (str path ": " what " digest " (start-of recorded) ", now " (start-of now)))))
+
+(defn- wrong-boot
+  "What of a boot record isn't so: its transcript is the committed file (lines, bytes, SHA-256), its bzImage its build's, it stopped where this kernel stops; and B4's
+  was given a program made of the files that pin/first-program.edn says are these."
+  [which path]
+  (let [{:keys [transcript build lines bytes sha256 bzImage-sha256 stop initrd]} (data path), text (host/text (here transcript))]
+    (remove nil?
+      [(when-not (= [sha256 bytes lines] [(digest transcript) (count text) (count (filter #{\newline} text))]) (str path ": " transcript " is not the transcript it records"))
+       (when-not (= bzImage-sha256 (:sha256 (:bzImage (data build)))) (str path ": its bzImage is not " build "'s"))
+       (when-not (or (= which "k0") (= (:source-sha256 initrd) (:recorded (data "pin/first-program.edn")))) (str path ": its first program is made of other files"))
+       (when-not (= stop (if (= which "k0") "panic end marker" "system halted")) (str path ": stopped at " (if stop (host/shown stop) "no place said")))])))
+
+(defn- records [which]
+  (let [builds (records-of which "build"), boots (records-of which "boot")
+        faults (concat (mapcat #(wrong-build which %) builds)
+                       (when-not (or (= which "k0") (= (:now (data "pin/first-program.edn")) (program-digest)))
+                         [(str "pin/first-program.edn: " (str/join " " program) " are not the files it names")])
+                       (mapcat #(wrong-boot which %) boots))
+        n (+ (count builds) (count boots))]
+    (run! #(host/say (str "  " %)) faults)
+    (host/say (str "judge-boot --records: " (- n (count (distinct (map #(first (str/split % #":")) faults)))) " of " n " records agree with the pins and their transcripts ("
+                   (count builds) " builds, " (count boots) " boots)"))
+    (empty? faults)))
+
+;; ---- --controls: what must pass and what must be refused
+(defn- row
+  "One judgement that must come out as MUST says, :passes or :fails, and where IN is given with that text in the first line at fault: says how it came out, gives whether so."
+  ([ref what must res] (row ref what must res nil))
+  ([ref what must res in]
+   (let [{:keys [ok summary] [at line] :first} (judge/judge ref res), good (and (= ok (= must :passes)) (or (nil? in) (str/includes? (or line "") in)))]
+     (host/say (str (if good "ok" "WRONG") ": " what ": " (if ok "passes" "fails") " (must " (if (= must :passes) "pass" "fail") ")"
+                    (when at (str "; first difference at line " at ": " (host/shown (subs line 0 (min 120 (count line)))))) ": " summary))
+     good)))
+
+(defn- changed "The transcript at PATH with OLD, which stands in it once, made NEW, under the name LABEL." [path label old new]
+  (let [text (host/text path), n (dec (count (str/split text (re-pattern (java.util.regex.Pattern/quote old)) -1)))]
+    (when-not (= 1 n) (host/die (str "controls: " (host/shown old) " occurs " n " times in " path)))
+    (judge/side path {:text (str/replace text old new) :label label})))
+
+(defn- same-images "The kernel of tree b, built at another path, is tree a's, byte for byte." [which]
+  (let [[a b] (map data [(str "ref/build-" which ".edn") (str "ref/" which "/build-b.edn")])]
+    (for [k [:vmlinux :bzImage] :let [[x y] (map #(:sha256 (k %)) [a b])]]
+      (do (host/say (str (if (= x y) "ok" "WRONG") ": " (name k) " of tree b (another path) equal to tree a's: " (start-of y))) (= x y)))))
+
+(defn- memory-rows
+  "The memory's numbers, on an image larger than the reference's: the kernel by Arbace's own tools as it is, and what a loss of memory would print."
+  []
+  (let [path (here "results/k3/b4-own.txt"), ref (judge/side (here "ref/boot-b4.txt")), text (host/text path)
+        [av rs] (map parse-long (rest (re-find #"Memory: (\d+)K/.* (\d+)K reserved" text)))]
+    (cons (row ref "the kernel made by Arbace's own tools, a larger image" :passes (judge/side path))
+          (for [[a r] [[60000 rs] [1 rs] [av 1] [(- av 4) rs] [(- av 4) (+ rs 4)] [(- av 1008) rs] [(- av 112) rs]]]
+            (row ref (str "control masked memory: available " av "K, reserved " rs "K -> " a "K, " r "K") :fails
+                 (judge/side path {:label "memory-mutant" :text (-> text (str/replace (str "Memory: " av "K/") (str "Memory: " a "K/")) (str/replace (str " " rs "K reserved") (str " " r "K reserved")))}))))))
+
+(defn- one-fill-row
+  "One fill of the processor's own list of free pages: said on a machine of a gibibyte (no reference here is of one that large), nothing near it, and nothing below 688 MiB."
+  []
+  (let [memory (fn [more] {:avail (str (+ 900000 more)) :reserved "50000"})
+        good (= [1008 -1008 nil nil nil nil]
+                (for [[total more] [[1048576 1008] [1048576 -1008] [1048576 1004] [1048576 -1012] [1048576 -2016] [131072 1008]]] (judge/one-fill total (memory 0) (memory more))))]
+    (host/say (str (if good "ok" "WRONG") ": one fill of the processor's own list, and what is not one")) good))
+
+(defn- controls-k0 []
+  (let [ref (judge/side (here "ref/boot-k0.txt")), a2 (here "ref/k0/boot-a-2.txt"), text (host/text a2), found #(second (re-find % text))
+        code (found #"\((\d+)K kernel code"), more-code (inc (parse-long code)), offset (found #"sched offset of (\d+) cycles"), address (found #"replaced with 0x([0-9a-f]+)\(\)")]
+    (concat
+      [(row ref "the reference, boot 2" :passes (judge/side a2))
+       (row ref "the reference built at another path (tree b), boot 1" :passes (judge/side (here "ref/k0/boot-b-1.txt")))
+       (row ref "control crossed: plan/k0.config with one line changed (CONFIG_PRINTK_TIME=y)" :fails (judge/side (here "ref/k0/boot-crossed-1.txt")))
+       (row ref "control mutant: one letter of the line that names the first program changed in init/main.c" :fails (judge/side (here "ref/k0/boot-mutant-1.txt")) "Ran /sbin/init as init process")
+       (row ref "control tampered: one byte of an unclassed line (ttyS0 -> ttys0 in the Kernel command line)" :fails
+            (changed a2 "tampered" "Kernel command line: console=ttyS0" "Kernel command line: console=ttys0"))
+       (row ref (str "control masked size: the Memory line's kernel code " code "K -> " more-code "K") :fails
+            (changed a2 "size-mutant" (str "(" code "K kernel code") (str "(" more-code "K kernel code")))
+       (row ref "control masked clock: the sched offset -> elapsed-ns + 1" :fails
+            (changed a2 "clock-mutant" (str "offset of " offset " cycles") (str "offset of " (inc (:elapsed (judge/side a2))) " cycles")))
+       (row ref "control masked address: the eoi address + 0x10" :fails
+            (changed a2 "address-mutant" (str "0x" address "()") (format "0x%x()" (+ 0x10 (Long/parseUnsignedLong address 16)))))]
+      (memory-rows) [(one-fill-row)] (same-images "k0"))))
+
+(defn- controls-b4
+  "B4's further boots and tree b's pass; ext2 with one place changed, and a boot from a disk with one byte of a file changed, fail at their lines, the latter for the
+  disk's digest alone too; a result of the program changed fails."
+  []
+  (let [ref (judge/side (here "ref/boot-b4.txt")), a2 (here "ref/b4/boot-a-2.txt")]
+    (concat
+      [(row ref "the reference, boot 2" :passes (judge/side a2))
+       (row ref "the reference, boot 3" :passes (judge/side (here "ref/b4/boot-a-3.txt")))
+       (row ref "the reference built at another path (tree b), boot 1" :passes (judge/side (here "ref/b4/boot-b-1.txt")))
+       (row ref "control mutant: ext2 counts its own tables among the blocks" :fails (judge/side (here "ref/b4/boot-mutant-1.txt")) "mounted: ")
+       (row ref "control one byte of a file on the disk" :fails (judge/side (here "ref/b4/boot-changed-1.txt")) "what is there: ")
+       (row ref "control another disk in the record, the same lines" :fails (assoc (judge/side a2 {:label "another record"}) :disk (str/join (repeat 64 "0"))))
+       (row ref "control the file taken away still there" :fails (changed a2 "changed" "the file taken away -2 " "the file taken away ok ") "again, to read: ")]
+      (same-images "b4"))))
+
+(defn- controls [which]
+  (let [good (doall ((if (= which "k0") controls-k0 controls-b4)))]
+    (host/say (str "judge-boot --controls" (when (= which "b4") " b4") ": " (count (filter true? good)) " of " (count good) " checks as they must be"))
+    (every? true? good)))
+
+(let [[what more & others :as args] *command-line-args*, which (or more "k0")
+      status (cond (and (#{"--controls" "--records"} what) (#{"k0" "b4"} which) (not= more "k0") (nil? others)) (if ((if (= what "--records") records controls) which) 0 1)
+                   (or (not= 2 (count args)) (str/starts-with? what "-")) (do (host/warn "usage: judge-boot [--controls [b4] | --records [b4] | REF.txt RESULT.txt]") 2)
+                   :else (let [{:keys [ok summary told]} (judge/judge (judge/side what) (judge/side more))]
+                           (run! #(host/say (str "  " %)) told)
+                           (host/say (str "judge-boot: " (if ok "pass" "FAIL") ": " summary))
+                           (if ok 0 1)))]
+  (host/end status))

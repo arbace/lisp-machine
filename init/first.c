@@ -1,5 +1,5 @@
 /* The first program (plan/USER.md): it mounts the disk that holds Arbace's executable alone, /dev/vdb, and becomes it, with the words the kernel was
- * given for it. On a kernel whose disk is a module it is in the initramfs, beside /m/1.ko to /m/3.ko, and loads those and mounts /dev/vda before.
+ * given for it. /dev/vda is an ext4's when the kernel has that (it takes an ext2 as well), else an ext2's. On a kernel whose disk is a module it is in the initramfs, beside /m/1.ko and so on to /m/9.ko at most, and loads as many as there are, in that order, and mounts /dev/vda before.
  * Arbace's native back end and linker make it: no libc. */
 
 /* A Linux system call on x86-64 with up to five arguments, for a program without a C library. The answer is rax's: from -4095 to -1 it is
@@ -41,19 +41,28 @@ static char ko[] = "/m/1.ko";
 /* the initramfs of a kernel whose disk is a module: its modules, then its disk in the initramfs's place */
 static void modules(long fd)
 {
+	long r;
+
 	for (;;) {
 		need(sys(313, fd, (long)"", 0, 0, 0), ko);
 		sys(3, fd, 0, 0, 0, 0);
-		if (++ko[3] > '3')
+		if (++ko[3] > '9' || (fd = sys(2, (long)ko, 0, 0, 0, 0)) == -2)
 			break;
-		need(fd = sys(2, (long)ko, 0, 0, 0, 0), ko);
+		need(fd, ko);
 	}
 	need(sys(165, (long)"dev", (long)"/dev", (long)"devtmpfs", 0, 0), "/dev");
-	need(sys(165, (long)"/dev/vda", (long)"/new", (long)"ext2", 0, 0), "the disk");
+	r = sys(165, (long)"/dev/vda", (long)"/new", (long)"ext4", 0, 0);
+	if (r == -19)
+		r = sys(165, (long)"/dev/vda", (long)"/new", (long)"ext2", 0, 0);
+	need(r, "the disk");
 	need(sys(80, (long)"/new", 0, 0, 0, 0), "/new");
 	need(sys(165, (long)".", (long)"/", 0, 0x2000, 0), "the move of the root");
 	need(sys(161, (long)".", 0, 0, 0, 0), "the root");
-	say("first: three modules in, the disk mounted\n");
+	ko[4] = 0;
+	ko[3]--;
+	say("first: ");
+	say(ko + 3);
+	say(" modules in, the disk mounted\n");
 }
 
 void first(long *sp)

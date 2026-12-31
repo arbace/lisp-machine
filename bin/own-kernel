@@ -53,7 +53,7 @@ sliced() {
     [ $st = 3 ] || return $st
   done
 }
-py() { python3 -IB "$repo/bin/lib/own_kernel.py" "$@"; }
+records() { "$repo/bin/lib/tool" own-kernel "$@"; } # bin/lib/own-kernel.ae
 export OWN_OUT=$w OWN_REF=$ref OWN_SRC=$src
 for s in "${steps[@]}"; do
   say "$s $name"
@@ -64,8 +64,8 @@ for s in "${steps[@]}"; do
       if [ ! -e "$out.arbace" ]; then git -C "$ARBACE" rev-parse HEAD > "$out.arbace"; fi
       [ "$(cat "$out.arbace")" = "$(git -C "$ARBACE" rev-parse HEAD)" ] || die "$out was begun by Arbace $(cat "$out.arbace")"
       sliced "$out" "$repo/pin/b4-own.tsv" ;;
-    record) py record "$name"; [ "$name" != b4-own ] || py took "$name" ;;
-    boot) py boot "$name" "$name" ""; py boot "$name" "$name-setup" -setup; "$repo/bin/vdso-check" "$out/arch/x86/boot/bzImage" "$name" ;;
+    record) records record "$name"; [ "$name" != b4-own ] || records took "$name" ;;
+    boot) records boot "$name" "$name" ""; records boot "$name" "$name-setup" -setup; "$repo/bin/vdso-check" "$out/arch/x86/boot/bzImage" "$name" ;;
     control)
       f=$name-fault; { grep '^[*#]' pin/b4-own.tsv; printf 'lib/sort.o\t--mutant branch:__sort_r:1\n'; } > "$w/$f.asked"
       sliced "$w/$f.unit" "$w/$f.asked" --goal=lib/sort.o
@@ -73,11 +73,11 @@ for s in "${steps[@]}"; do
       # the whole build once more but for that object, by the command of the build itself: what is made of it is made again
       [ -e "$w/$f/.kernel-build.with" ] || { rm -rf "${w:?}/$f.part"; cp -a "$out" "$w/$f.part"; cp "$w/$f.unit/lib/sort.o" "$w/$f.part/lib/sort.o"; : > "$w/$f.part/.fault"; mv "$w/$f.part" "$w/$f"; }
       if [ -e "$w/$f/.fault" ]; then ${OWN_CMD:-} "$0" --slice "$w/$f" "$repo/pin/b4-own.tsv" --jobs=1 --changed=lib/sort.o; rm "$w/$f/.fault"; fi
-      cp "$out.arbace" "$w/$f.arbace"; py record "$f"; py refused "$f" "$f"
+      cp "$out.arbace" "$w/$f.arbace"; records record "$f"; records refused "$f" "$f"
       # who compiles isn't said to be Arbace: gcc would be, and so nothing is made
       rm -rf "${w:?}/$name-gcc"; st=0
       "$ARBACE/bin/lib/kernel-build" "$src" "$ref/.config" "$w/$name-gcc" "${vars[@]}" --programs --only-ours --xz="$w/xz" > "$w/$name-gcc.said" 2>&1 || st=$?
       [ $st = 1 ] || die "a build with gcc's units under --only-ours: exit $st"
-      py foreign "$name" "$w/$name-gcc" "$w/$name-gcc.said" ;;
+      records foreign "$name" "$w/$name-gcc" "$w/$name-gcc.said" ;;
   esac
 done

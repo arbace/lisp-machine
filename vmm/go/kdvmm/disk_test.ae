@@ -1,0 +1,145 @@
+(in-ns 'go.kdvmm)
+
+(go/file "disk_test.go"
+  :imports [[binary "encoding/binary"] [os "os"] [strings "strings"] [testing "testing"]])
+
+(go/func rig
+  "A guest's side by hand: memory with a table at 0x1000, the rings at 0x2000 and 0x3000, a header at 0x4000, data at 0x5000, a status at 0x6000.\n"
+  [^bool ro] :results [(* disk) (slice byte) (* int)]
+  (let [(values mem raised) (values (make (slice byte) 0x8000) 0)
+      d (addr (lit disk :mem mem :data (conv (slice byte) (strings/Repeat "0123456789abcdef" 128)) :ro ro :line (fn [^bool l]
+            (when l
+              (inc! raised)))))]
+    (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x38 8) (lit _ 0x80 0x1000) (lit _ 0x90 0x2000) (lit _ 0xa0 0x3000) (lit _ 0x44 1))]
+      (when [err (.write d (conv uint64 (aget w 0)) (aget w 1))] (!= err nil)
+        (panic err)))
+    (return d mem (addr raised))))
+
+(go/func desc [^{:tag (slice byte)} mem ^int i ^uint64 addr ^uint32 n ^uint16 flags ^uint16 next]
+  (let [(values e le) (values (subslice mem (+ 0x1000 (* 16 i))) binary/LittleEndian)]
+    (.PutUint64 le e addr)
+    (.PutUint32 le (subslice e 8) n)
+    (.PutUint16 le (subslice e 12) flags)
+    (.PutUint16 le (subslice e 14) next)))
+
+(go/func ask
+  "ask puts the chain that starts at descriptor 0 in the ring, for a request of the kind at the sector, and notifies.\n"
+  ^error [^{:tag (* disk)} d ^{:tag (slice byte)} mem ^uint32 kind ^uint64 sector]
+  (let [le binary/LittleEndian]
+    (.PutUint32 le (subslice mem 0x4000) kind)
+    (.PutUint64 le (subslice mem 0x4008) sector)
+    (aset mem 0x6000 0xee)
+    (.PutUint16 le (subslice mem 0x2002) (+ (.Uint16 le (subslice mem 0x2002)) 1))
+    (.write d 0x50 0)))
+
+(go/func chain [^{:tag (slice byte)} mem ^uint32 n ^uint16 device]
+  (desc mem 0 0x4000 16 1 1)
+  (desc mem 1 0x5000 n (bit-or 1 device) 2)
+  (desc mem 2 0x6000 1 2 0))
+
+(go/func TestRequests [^{:tag (* testing/T)} t]
+  (let [(values d mem raised) (rig false)]
+    (chain mem 512 2)
+    (when [err (ask d mem 0 1)] (or (!= err nil) (!= (aget mem 0x6000) 0) (!= (conv string (subslice mem 0x5000 0x5010)) "0123456789abcdef"))
+      (.Fatal t "read" err (aget mem 0x6000)))
+    (when [u (.Uint32 binary/LittleEndian (subslice mem 0x3008))] (or (!= u 513) (!= @raised 1) (!= (.read d 0x60 4) 1))
+      (.Fatal t "used" u @raised))
+    (chain mem 512 0)
+    (copy (subslice mem 0x5000) "written")
+    (when [err (ask d mem 1 3)] (or (!= err nil) (!= (aget mem 0x6000) 0) (!= (conv string (subslice (.-data d) 1536 1543)) "written"))
+      (.Fatal t "write" err))
+    (range [_ c (lit (slice (struct
+              ^uint32 kind
+              ^uint64 sector
+              ^byte status))
+          (lit _ 1 4 1) (lit _ 1 (<< 1 63) 1) (lit _ 1 (bit-not (conv uint64 0)) 1) (lit _ 77 0 2))] ; past the end, far past it, no such request
+      (when [err (ask d mem (.-kind c) (.-sector c))] (or (!= err nil) (!= (aget mem 0x6000) (.-status c)))
+        (.Error t c err (aget mem 0x6000))))
+    (set! (values d mem _) (rig true))
+    (chain mem 512 0)
+    (when [err (ask d mem 1 0)] (or (!= err nil) (!= (aget mem 0x6000) 1) (!= (aget (.-data d) 0) \0))
+      (.Error t "a write to a disk that refuses them" err (aget mem 0x6000)))))
+
+(go/func TestRefusals [^{:tag (* testing/T)} t]
+  (range [name f (lit (map string (func [^{:tag (slice byte)} mem]))
+        ["no memory" (fn [^{:tag (slice byte)} m] (desc m 1 0x7fff 512 3 2))]
+        ["are no memory" (fn [^{:tag (slice byte)} m] (desc m 1 (- (bit-not (conv uint64 0)) 3) 512 3 2))]
+        ["leaves the" (fn [^{:tag (slice byte)} m] (desc m 1 0x5000 512 3 8))]
+        ["does not end" (fn [^{:tag (slice byte)} m] (desc m 1 0x5000 512 3 0))]
+        ["indirect" (fn [^{:tag (slice byte)} m] (desc m 1 0x5000 512 7 2))]
+        ["other direction" (fn [^{:tag (slice byte)} m] (desc m 1 0x5000 512 1 2))]
+        ["another shape" (fn [^{:tag (slice byte)} m] (desc m 0 0x4000 15 1 1))])]
+    (let [(values d mem _) (rig false)]
+      (chain mem 512 2)
+      (f mem)
+      (when [err (ask d mem 0 0)] (or (== err nil) (not (strings/Contains (.Error err) name)))
+        (.Errorf t "%s: %v" name err))))
+  (let [(values d _ _) (rig false)]
+    (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x20 1) (lit _ 0x30 1))] ; a feature and a queue that were not offered
+      (when (== (.write d (conv uint64 (aget w 0)) (aget w 1)) nil)
+        (.Error t "taken" w)))
+    (.write d 0x44 0)
+    (when [(.write d 0x38 7)] (== (.write d 0x44 1) nil)
+      (.Error t "a queue of 7"))
+    (when [(.write d 0x70 0)] (== (.write d 0x50 0) nil)
+      (.Error t "a notification after a reset"))))
+
+(go/func TestDiskDMA [^{:tag (* testing/T)} t]
+  (let [(values d _ _) (rig false)
+      word (fn ^uint32 [^uint32 sel]
+        (when [err (.write d 0x14 sel)] (!= err nil)
+          (.Fatal t err))
+        (.read d 0x10 4))]
+    (when [(values a b c) (values (word 0) (word 1) (.read d 0x10c 4))] (or (!= a featFlush) (!= b 1) (!= c 0))
+      (.Errorf t "without -disk-dma: features %#x %#x, pieces %d" a b c))
+    (set! (.-dma d) true)
+    (when [(values a b c) (values (word 0) (word 1) (.read d 0x10c 4))] (or (!= a (bit-or featFlush featSegMax)) (!= b 3) (!= c diskPieces))
+      (.Errorf t "with -disk-dma: features %#x %#x, pieces %d" a b c))
+    (when (or (!= (.read d 0x100 4) (conv uint32 (/ (len (.-data d)) 512))) (!= (.read d 0x108 4) 0))
+      (.Error t "the capacity, or the size of a piece"))))
+
+(go/func TestSecondDisk [^{:tag (* testing/T)} t] ; mapped: read as it is, a write refused, the file as before
+  (let [file (+ (.TempDir t) "/two")
+      was (strings/Repeat "0123456789abcdef" 64)]
+    (when [err (os/WriteFile file (conv (slice byte) was) 8r600)] (!= err nil)
+      (.Fatal t err))
+    (let [(values r mem _) (rig false)
+        d (newDisk2 file mem (fn [bool]))]
+      (set! (values (.-num d) (.-ready d) (.-desc d) (.-avail d) (.-used d)) (values (.-num r) (.-ready r) (.-desc r) (.-avail r) (.-used r)))
+      (when (== (bit-and (.features d) featRO) 0)
+        (.Error t "it doesn't say that it is only read"))
+      (chain mem 512 2)
+      (when [err (ask d mem 0 1)] (or (!= err nil) (!= (aget mem 0x6000) 0) (!= (conv string (subslice mem 0x5000 0x5010)) "0123456789abcdef"))
+        (.Error t "read" err (aget mem 0x6000)))
+      (chain mem 512 0)
+      (copy (subslice mem 0x5000) "written")
+      (when [err (ask d mem 1 0)] (or (!= err nil) (!= (aget mem 0x6000) 1) (!= (.-refused d) 1))
+        (.Error t "a write isn't refused" err (aget mem 0x6000) (.-refused d)))
+      (when [(values b _) (os/ReadFile file)] (!= (conv string b) was)
+        (.Error t "the file changed")))))
+
+(go/func TestDiskKeep [^{:tag (* testing/T)} t] ; a flush of a clean ext2 is answered when the file is there and the command has done its part, else with an error
+  (let [(values d mem _) (rig false)]
+    (set! (.-data d) (make (slice byte) 4096))
+    (let [at (.TempDir t)]
+      (set! (.-keep d) (.keeper d (+ at "/out") (+ "test ! -e '" at "/no' && mv '" at "/out' '" at "/kept'")))
+      (let [flush (fn ^byte []
+            (desc mem 0 0x4000 16 1 1)
+            (desc mem 1 0x6000 1 2 0)
+            (when [err (ask d mem 4 0)] (!= err nil)
+              (.Fatal t err))
+            (aget mem 0x6000))
+          there (fn ^bool [] (let [(values b err) (os/ReadFile (+ at "/kept"))] (and (== err nil) (== (conv string b) (conv string (.-data d))))))]
+        (when (or (!= (flush) 0) (there))
+          (.Error t "no file system: kept, or refused"))
+        (copy (subslice (.-data d) (+ 1024 56)) (lit (slice byte) 0x53 0xef 0))
+        (when (or (!= (flush) 0) (there))
+          (.Error t "one that isn't clean: kept, or refused"))
+        (aset (.-data d) (+ 1024 58) 1)
+        (when (or (!= (flush) 0) (not (there)) (!= (len (.-kept d)) 1))
+          (.Error t "a clean one isn't kept"))
+        (aset (.-data d) 3000 7)
+        (when [err (os/WriteFile (+ at "/no") nil 8r644)] (!= err nil)
+          (.Fatal t err))
+        (when (or (!= (flush) 1) (there) (!= (len (.-kept d)) 1))
+          (.Error t "the command fails and the guest isn't told"))))))

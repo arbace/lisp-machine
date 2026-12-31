@@ -1,0 +1,77 @@
+;; The guest's memory (-mem MIB). Up to 3,328 MiB it is one piece from 0. What is more begins at 4 GiB, as on a PC: below that stand the devices' registers
+;; (0xd0000000 on), the interrupt controllers' and KVM's own pages. Here too it is one slice whose index is the guest's address, so the hole is in it, as
+;; addresses that nothing can be read from or written to; what an address from the guest leads to is asked of ram, which refuses the hole by name.
+(in-ns 'go.kdvmm)
+
+(go/file "memory.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [syscall "syscall"]])
+
+(go/const
+  [lowMost diskAddr] ; where the hole begins
+  [highAddr (<< 1 32)] ; and where it ends
+  [mostMiB (<< 1 20)]) ; 1 TiB: a number of the command line, not more than the processor's addresses
+
+(go/func memRefusal
+  "memRefusal says why a guest can't have so much memory; \"\" when it can.\n"
+  ^string [^int mib]
+  (when (or (< mib 2) (> mib mostMiB))
+    (return (fmt/Sprintf "-mem %d: 2 to %d MiB" mib mostMiB)))
+  "")
+
+(go/func span
+  "span is where a guest with SIZE bytes of memory has them: the end of the first piece, and the end of all.\n"
+  [^uint64 size] :results [^uint64 low ^uint64 end]
+  (when (<= size lowMost)
+    (return size size))
+  (return lowMost (- (+ highAddr size) lowMost)))
+
+(go/func newMemory
+  "newMemory maps it; only what the guest touches is taken from this host.\n"
+  [^uint64 size] :results [(slice byte) error]
+  (let [(values low end) (span size)
+      (values mem err) (syscall/Mmap -1 0 (conv int end) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
+                         (bit-or syscall/MAP_PRIVATE syscall/MAP_ANONYMOUS syscall/MAP_NORESERVE))]
+    (when (and (== err nil) (< low end))
+      (set! err (syscall/Mprotect (subslice mem lowMost highAddr) syscall/PROT_NONE)))
+    (return mem err)))
+
+(go/func ram
+  "ram is the N bytes of memory from ADDR on; false when some of them are none.\n"
+  [^{:tag (slice byte)} mem ^uint64 addr ^uint64 n] :results [(slice byte) bool]
+  (let [size (conv uint64 (len mem))]
+    (when (or (> addr size) (> n (- size addr)) (and (> size highAddr) (< addr highAddr) (> (+ addr n) lowMost)))
+      (return nil false))
+    (return (subslice mem addr (+ addr n)) true)))
+
+(go/func slots
+  "slots are the pieces that KVM is told of. A machine that is entered at its setup has no memory where a display's would be (setup.ae).\n"
+  ^{:tag (slice memRegion)} [^uint64 size ^bool setup]
+  (let [(values low end) (span size)
+      rs (lit (slice memRegion) (lit _ :GPA 0 :Size low))]
+    (when setup
+      (set! rs (lit (slice memRegion) (lit _ :GPA 0 :Size holeAddr) (lit _ :GPA holeEnd :Size (- low holeEnd)))))
+    (when (> end low)
+      (set! rs (append rs (lit memRegion :GPA highAddr :Size (- end highAddr)))))
+    (range [i rs]
+      (set! (.-Slot (aget rs i)) (conv uint32 i)))
+    rs))
+
+(go/func memoryMap
+  "memoryMap is the list that the kernel is given: low memory, the EBDA, the BIOS area, the rest above 1 MiB, and what lies above 4 GiB.\n"
+  ^{:tag (slice e820Entry)} [^uint64 size]
+  (let [(values low end) (span size)
+      es (lit (slice e820Entry) (lit _ 0 0x9fc00 1) (lit _ 0x9fc00 0x400 2) (lit _ 0xf0000 0x10000 2) (lit _ kernelAddr (- low kernelAddr) 1))]
+    (when (> end low)
+      (set! es (append es (lit e820Entry highAddr (- end highAddr) 1))))
+    es))
+
+(go/func putMap
+  "putMap writes it into the zero page.\n"
+  [^{:tag (slice byte)} page ^{:tag (slice e820Entry)} es]
+  (let [le binary/LittleEndian]
+    (range [i e es]
+      (let [o (+ 0x2d0 (* 20 i))]
+        (.PutUint64 le (subslice page o) (.-addr e))
+        (.PutUint64 le (subslice page (+ o 8)) (.-size e))
+        (.PutUint32 le (subslice page (+ o 16)) (.-typ e))))
+    (aset page 0x1e8 (conv byte (len es)))))

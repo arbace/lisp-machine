@@ -1,0 +1,55 @@
+;; test/usermods-test's program: bin/lib/usermods.ae on a module made up here, whose pages are counted by hand; a size that isn't the file's, a module that the session or the
+;; record doesn't name and any other line changed must each be told, or left for the judge to see.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns usermods-test (:require [arbace.string :as str] [host]))
+
+;; ---- an object file; bytes are a text of a char a byte
+(defn- number "N in SIZE bytes, the lowest first." [size n] (str/join (for [i (range size)] (char (bit-and 0xff (bit-shift-right n (* 8 i)))))))
+(defn- zeros [n] (str/join (repeat n (char 0))))
+(defn- ended [s] (str s (char 0)))
+(def written 1) (def allocated 2) (def code 4)
+
+(defn- symbols "[TABLE NAMES]: its symbols [NAME SECTION], and the names they point into." [syms]
+  (reduce (fn [[table names] [nm section]] [(str table (number 4 (if (= nm "") 0 (count names))) (number 2 0) (number 2 section) (number 8 0) (number 8 0)) (if (= nm "") names (str names (ended nm)))])
+          [(zeros 24) (zeros 1)] syms))
+
+(defn- elf "An object of 64 bits with SECTIONS, [NAME TYPE FLAGS ALIGNMENT CONTENT LINK ENTRY-SIZE], and one of their names." [sections]
+  (let [names (str (str/join (map (comp ended first) sections)) (ended ".shstrtab")), sections (conj (vec sections) [".shstrtab" 3 0 1 names 0 0])
+        starts (reductions + 0 (map #(inc (count (first %))) sections)), places (reductions + 64 (map #(count (nth % 4)) sections)), body (str/join (map #(nth % 4) sections)), n (count sections)
+        head (fn [start place [_ type flags alignment content link entry]]
+               (str (number 4 start) (number 4 type) (number 8 flags) (number 8 0) (number 8 place) (number 8 (count content)) (number 4 link) (number 4 0) (number 8 alignment) (number 8 entry)))]
+    (str (char 0x7f) "ELF" (char 2) (char 1) (char 1) (zeros 9) (number 2 1) (number 2 62) (number 4 1) (number 8 0) (number 8 0) (number 8 (+ 64 (count body))) (number 4 0)
+         (str/join (map (partial number 2) [64 0 0 64 n (dec n)])) body (str/join (map head starts places sections)))))
+
+(defn- module "Code of a page and a byte, 10 bytes never written, 5 written during the start alone, DATA bytes of data, the kept NAMES; and what doesn't stay." [data & names]
+  (let [[table strings] (symbols (concat [["" 1]] (map #(vector % 1) names) [["begun" 5] ["theirs" 0] ["number" 0xfff1]]))]
+    (elf [["" 0 0 0 "" 0 0] [".text" 1 (+ allocated code) 16 (zeros 4097) 0 0] [".rodata" 1 allocated 8 (zeros 10) 0 0] [".data..ro_after_init" 1 (+ allocated written) 8 (zeros 5) 0 0]
+          [".data" 1 (+ allocated written) 8 (zeros data) 0 0] [".init.text" 1 (+ allocated code) 16 (zeros 9000) 0 0] ["__versions" 1 allocated 32 (zeros 9000) 0 0] [".debug" 1 0 1 (zeros 9000) 0 0]
+          [".symtab" 2 0 8 table 9 24] [".strtab" 3 0 1 strings 0 0]])))
+
+;; ---- its sessions
+(defn- session "What (modules) answers when the module takes BYTES." [bytes] (str "user=> (modules)\n[[\"sq\" 12288 \"Live\"] [\"disk\" " bytes " \"Live\"]]\nuser=> (halt)\n"))
+(def two-names (module 4000 "one" "two"))
+(def record (session 8192))
+(def trials "[WHAT, the module, what is said, the record; the status that must come, and whether the session comes out as the record]"
+  [["five pages" two-names (session 20480) record 0 true]
+   ["its data and names four bytes over the page: six" (module 4013 "one" "two") (session 24576) record 0 true]
+   ["a longer name of its own does it too" (module 4000 "one" "two and more") (session 20480) record 0 true]
+   ["and one more" (module 4000 "one" "two" "three") (session 24576) record 0 true]
+   ["CONTROL a page too many said" two-names (session 24576) record 1 false]
+   ["CONTROL the size of the record said" two-names (session 8192) record 1 true]
+   ["CONTROL not in the session" two-names (str/replace (session 20480) "disk" "tape") record 1 false]
+   ["CONTROL not in the record" two-names (session 20480) (str/replace record "disk" "tape") 1 false]
+   ["CONTROL another line changed is left to the judge" two-names (str/replace (session 20480) "Live" "Gone") record 0 false]])
+
+(defn- wrong "Nil when the trial comes out as it must, else what came." [[what ko said record status same]]
+  (let [at (str (java.nio.file.Files/createTempDirectory "usermods-test" (make-array java.nio.file.attribute.FileAttribute 0))), f #(str at "/" %)]
+    (try (doseq [[nm text] [["disk.ko" ko] ["said" said] ["record" record]]] (host/write! (f nm) text))
+         (let [{:keys [exit out err]} (host/run {} (str host/repo "/bin/lib/tool") "usermods" (f "said") (f "out") (f "record") (f "disk.ko")), got [exit (if (.exists (host/file (f "out"))) (= record (host/text (f "out"))) :no-session)]]
+           (when-not (= got [status same]) (str what ": " got ", not " [status same] ": " out err)))
+         (finally (doseq [nm ["disk.ko" "said" "record" "out"]] (.delete (host/file (f nm)))) (.delete (host/file at))))))
+
+(let [told (remove nil? (host/at-once 3 wrong trials))]
+  (doseq [t told] (host/say (str "usermods-test: " t)))
+  (host/say (str "usermods-test: " (if (seq told) "FAIL" "ok") ": " (count trials) " modules and sessions, five of them wrong, each told or left to the judge"))
+  (host/end (if (seq told) 1 0)))

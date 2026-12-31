@@ -1,0 +1,12 @@
+;; An initramfs from files of the host, by init/cpio.ae: the archive the kernel unpacks into its first root. The same files give the same bytes.
+;;   archive.ae alone INIT OUT   INIT as /init, alone; /dev, /dev/console and /root come from the archive that the kernel has built in
+;;   archive.ae tree DIR OUT     everything under DIR
+(ns archive)
+(let [lib (.getParent (java.io.File. ^String *file*))] (load-file (str lib "/host.ae")) (load-file (str lib "/../../init/cpio.ae")))
+(let [[what from to] *command-line-args*]
+  (try (case what
+         "alone" (cpio/alone from to)
+         "tree" (cpio/tree (disk/from-host from) to)
+         (host/die "archive.ae alone INIT OUT | tree DIR OUT"))
+       (host/end 0)
+       (catch Exception e (host/die (str "archive: " (.getMessage e))))))

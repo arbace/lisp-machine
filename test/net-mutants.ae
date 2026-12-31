@@ -1,0 +1,114 @@
+;; test/net-mutants's program: the monitor's network, its memory and its lasting disk with one fault put in at a time. The faults stand in the Go text that is printed from the monitor's
+;; forms (bin/kdvmm --go), for `go test` is what must tell them: with each of them it must fail, and pass without any.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns net-mutants (:require [arbace.string :as str] [host]))
+
+(def faults "[WHAT, FILE of vmm/go/kdvmm as Go, a text that stands there once, what stands there instead]"
+  [["the policy asked once instead of twice, inside" "inside.go" "if o.policy.allows(to) == \"\" {" "if false {"]
+   ["the policy asked once instead of twice, outside" "outside.go" "network != \"tcp4\" || o.policy.allows(to) == \"\"" "network != \"tcp4\""]
+   ["no last question" "outside.go" ", Control: o.control}" "}"]
+   ["any list taken by the open monitor" "outside.go" "sha256.Sum256(list)) != outsideList" "sha256.Sum256(list)) == \"\""]
+   ["a closed monitor that takes -net outside" "main.go" "mode == \"outside\" && outsideList == \"\"" "false"]
+   ["hello: any name" "hello.go" "w.policy.leads(name, f.at.to)" "true"]
+   ["hello: another address's name" "policy.go" "slices.Contains(p.learned[to.Addr()], name) && " ""]
+   ["hello: not asked for" "tcp.go" "f.gated && !f.vouched()" "false"]
+   ["hello: plain text" "hello.go" "r[0] != recordHandshake || " ""]
+   ["hello: no name" "hello.go" "if !named {" "if false {"]
+   ["hello: two names" "hello.go" "if named || " "if "]
+   ["hello: more behind it" "hello.go" "if len(m) > size {" "if false {"]
+   ["hello: a record of any length" "hello.go" " || at+5+n > helloMost" ""]
+   ["hello: waited for without end" "hello.go" "if !heard {" "if !heard && false {"]
+   ["hello: half of it and an end" "hello.go" "err == nil && f.upEnd" "false"]
+   ["hello: a clock that stops who was heard" "hello.go" "f.name, heard = name, true" "f.name = name"]
+   ["rate: connections without a limit" "tcp.go" "if !w.spend() {" "if false {"]
+   ["rate: questions without a limit" "wire.go" "if !w.spend() {" "if false {"]
+   ["rate: a log without a limit" "tcp.go" "if w.counts.connections >= mostConnections {" "if false {"]
+   ["queue: written while ready" "virtio.go" "if r.ready == 1 && (" "if false && ("]
+   ["queue: made ready by 2" "virtio.go" "if v > 1 {" "if false {"]
+   ["queue: its size not looked at again" "virtio.go" "if r.ready != 1 || !r.sized() {" "if false {"]
+   ["an address for good" "policy.go" " && !p.old(to.Addr())" ""]
+   ["a mount in the cage" "cage.go" "sysChroot, sysMount, sysUmount2, sysReboot, sysInitModule" "sysChroot, sysUmount2, sysReboot, sysInitModule"]
+   ["any server for names" "outside.go" "to == s && " "to.Port() == s.Port() && "]
+   ["a refused range missing" "policy.go" "\"198.18.0.0/15\", " ""]
+   ["a refused range too small" "policy.go" "\"172.16.0.0/12\"" "\"172.16.0.0/13\""]
+   ["this host can be reached" "policy.go" " || slices.Contains(p.mine, a)" ""]
+   ["any port of a listed name" "policy.go" "slices.Contains(p.names[name], to.Port())" "true"]
+   ["a pattern in the list" "policy.go" "0123456789-_\"" "0123456789-_*\""]
+   ["a SYN sent to the guest" "tcp.go" "f.rcv, flags|flagACK, free" "f.rcv, flags, free"]
+   ["a door that lets all through" "wire.go" "if kind, ok := w.caused(b, why); !ok {" "if kind, ok := w.caused(b, why); !ok && false {"]
+   ["a cause that is never used up" "wire.go" "\twhy.left--\n" ""]
+   ["a name off the list passed on" "wire.go" "if !w.policy.listed(n) {" "if false {"]
+   ["the sum of a segment not looked at" "wire.go" "len(body) < 20 || fold(sum(pseudo(ip, protoTCP, len(body)), body)) != 0" "len(body) < 20"]
+   ["parts of a packet taken" "wire.go" "&0x3fff != 0" "&0x2000 != 0"]
+   ["the window ignored" "tcp.go" "min(left, f.size, f.window-sent)" "min(left, f.size)"]
+   ["FIN before the last byte" "tcp.go" "!f.downDone && int(f.nxt-f.una) == len(f.down) &&" "!f.downDone && int(f.nxt-f.una) <= len(f.down) &&"]
+   ["what is beyond the window taken" "tcp.go" "n := min(len(data), f.free())" "n := len(data)"]
+   ["what was seen before taken again" "tcp.go" "data, seq = data[old:], f.rcv" "seq = f.rcv"]
+   ["nothing sent again" "tcp.go" "\tf.nxt = f.una\n\tf.want()\n}" "\tf.want()\n}"]
+   ["no end of patience" "tcp.go" "f.tries > mostTries" "false"]
+   ["a connection half ended that stays" "tcp.go" "now.Sub(f.alive) >= halfMost" "now.IsZero()"]
+   ["the half-ended judged by when it began" "tcp.go" "now.Sub(f.alive) >= halfMost" "now.Sub(f.began) >= halfMost"]
+   ["an ACK of what was never sent" "tcp.go" "if before(f.top, ack) {" "if false {"]
+   ["the window of a segment that is ahead" "tcp.go" "!before(f.rcv, seq) && (before" "(before"]
+   ["the window not told open again" "tcp.go" "int(f.edge-f.rcv) < room/2 && f.free() >= room/2" "false"]
+   ["the SYN answered before the outside has" "tcp.go" "\tif f.stage == dialling {\n\t\treturn\n" "\tif f.stage == dialling {\n\t\tf.send(1, flagSYN, nil)\n"]
+   ["connections without number" "tcp.go" " || len(w.flows) >= mostFlows ||" " ||"]
+   ["goroutines without number" "tcp.go" " || w.live >= mostLive" ""]
+   ["a line of the log that the guest writes" "policy.go" "name = strconv.QuoteToASCII(name)" "name = name + \"\""]
+   ["listen allowed" "cage.go" "{sysListen, sysAccept, " "{sysAccept, "]
+   ["io_uring allowed" "cage.go" "sysAccept4, sysIoUringSetup," "sysAccept4,"]
+   ["bind allowed" "cage.go" "{sysBind, sysSocketpair}" "{sysSocketpair}"]
+   ["sockets inside" "cage.go" "if !sockets {" "if false {"]
+   ["a cage for one thread" "cage.go" "seccompModeFilter, seccompTsync," "seccompModeFilter, 0,"]
+   ["TCP by a datagram's number" "cage.go" "bpf{bpfEqual, 3, 4, syscall.IPPROTO_TCP}" "bpf{bpfEqual, 3, 2, syscall.IPPROTO_TCP}"]
+   ["a frame with no room told as given" "nic.go" "\tif at < all {" "\tif false {"]
+   ["no interrupt for what was received" "nic.go" "\tn.given = true\n" ""]
+   ["the guest not told that nothing waits" "nic.go" "\t\tn.wire.refilled()\n" ""]
+   ["a frame too long taken" "nic.go" "if len(b)+len(p.b) > len(n.buf) {" "if false {"]
+   ["a ring at an odd place" "virtio.go" "v == 1 && (r.avail|r.used)&3 != 0" "false"]
+   ["the hole in memory not seen" "memory.go" " || size > highAddr && addr < highAddr && addr+n > lowMost {" " {"]
+   ["KVM not told of the memory above 4 GiB" "memory.go" "\tif end > low {\n\t\trs = " "\tif end > low && false {\n\t\trs = "]
+   ["the kernel not told of it" "memory.go" "\tif end > low {\n\t\tes = " "\tif end > low && false {\n\t\tes = "]
+   ["the memory beside the hole counted twice" "memory.go" "return lowMost, highAddr + size - lowMost" "return lowMost, highAddr + size"]
+   ["the bitmap before the data" "layers.go" "func (l *layer) sync() error {\n\tif err := l.f.Sync(); err != nil {\n\t\treturn err\n\t}\n" "func (l *layer) sync() error {\n"]
+   ["the bitmap not waited for" "layers.go" "\tif err := l.f.Sync(); err != nil {\n\t\treturn err\n\t}\n\tclear(l.dirty)\n" "\tclear(l.dirty)\n"]
+   ["an address given to another card" "dhcp.go" " || [6]byte(m[28:34]) != guestMAC || " " || "]
+   ["another address given than the guest's" "dhcp.go" "if string(want) == string(mine[:]) {" "if len(want) == 4 {"]
+   ["an answer to who took another's offer" "dhcp.go" "; ok && string(s) != string(gate[:]) {" "; ok && len(s) == 0 {"]
+   ["an option read beyond its end" "dhcp.go" "len(b) == 0 || len(b) < 1+int(b[0])" "len(b) == 0"]
+   ["the certificate for every name" "secret.go" "DNSNames: []string{\"web.test\"}" "DNSNames: []string{\"web.test\", \"echo.test\"}"]
+   ["a part of a cluster without the rest" "layers.go" "if err := l.load(whole[:most], c*cluster); err != nil {" "if err := l.load(whole[:0], c*cluster+most-most); err != nil {"]
+   ["a sealed layer written" "layers.go" "if write && l.sealed() {" "if false {"]
+   ["a snapshot half made written" "layers.go" "if write && names(f) != 1 {" "if false {"]
+   ["any layer below taken" "layers.go" "!bytes.Equal(d[:], l.page[288:320]) || " "len(d) == 0 || "]
+   ["a layer below at any place" "layers.go" "if filepath.Base(p) != p || p == \".\" || p == \"..\" {" "if false {"]
+   ["a join that lets go of the layer first" "layers.go" "\tif err := l.sync(); err != nil {\n\t\treturn err\n\t}\n" ""]
+   ["a disk that two may have" "store.go" "lock|syscall.LOCK_NB" "lock&0|syscall.LOCK_SH|syscall.LOCK_NB"]
+   ["a device taken as a disk" "store.go" "err == nil && !st.Mode().IsRegular()" "false"]
+   ["a flush that waits for nothing" "store.go" "return s.f.Sync()" "return nil"]
+   ["written after a flush that failed" "disk.go" " || kind == 1 && d.broken {" " {"]
+   ["a flush that failed told as done" "disk.go" "status, d.broken = d.failed(\"flushed\", err), true" "d.broken = d.failed(\"flushed\", err) == 9"]
+   ["an interrupt that nobody wants" "virtio.go" "atomic.LoadUint32(word(avail))&1 == 0" "atomic.LoadUint32(word(avail))&1 <= 1"]])
+
+(def go "Go's compiler, TamaGo's, by bin/lib/store.bash." (System/getenv "LISPM_GO"))
+(def settings "Its environment: nothing of the host's, nothing fetched." ["CGO_ENABLED=0" "GOFLAGS=" "GOTOOLCHAIN=local" "GOPROXY=off" (str "GOCACHE=" (System/getenv "LISPM_STORE") "/gocache")])
+
+(defn- planted "TEXT with the fault in it." [text [what file from to]]
+  (let [[before behind & more] (str/split text (re-pattern (java.util.regex.Pattern/quote from)) -1)]
+    (when (or (nil? behind) more) (host/die (str "net-mutants: \"" what "\": " file " hasn't once: " from)))
+    (str before to behind)))
+(defn- tests "Runs the tests of the Go text in the directory AT: nil when they pass, else the test that fails, or the panic; WHAT is said when it doesn't compile." [at what]
+  (let [{:keys [exit out err]} (apply host/run {:in at} "env" (concat settings [go "test" "-vet=off" "-timeout" "30s" "."])), said (str out err)]
+    (when (re-find #"\[(build|setup) failed\]" said) (host/die (str "net-mutants: \"" what "\" does not compile:\n" (subs said 0 (min 2000 (count said))))))
+    (when-not (zero? exit) (let [[_ test panic] (re-find #"--- FAIL: (\w+)|panic: (.{1,60})" said)] (or test panic "")))))
+(defn- told-by "The test that tells the fault, nil when none does; the Go text in the directory AT is whole again after it." [at [what file :as fault]]
+  (let [path (str at "/" file), whole (host/text path)]
+    (host/write! path (planted whole fault))
+    (try (tests at what) (finally (host/write! path whole)))))
+
+(let [[place word] *command-line-args*, at (str place "/go"), _ (host/out-of {} (str host/repo "/bin/kdvmm") "--go" at)
+      _ (when (tests at "nothing changed") (host/die "net-mutants: FAIL: the tests fail without a fault"))
+      told (doall (for [[what :as fault] faults :when (str/includes? what (or word "")) :let [test (told-by at fault)]] (do (host/say (format "%-45s %s" what (if test (str "told by " test) "NOT TOLD"))) (some? test))))
+      n (count (filter true? told)), all? (= n (count told))]
+  (host/say (str "net-mutants: " (if all? "ok" "FAIL") ": " n " of " (count told) " faults told, and the tests pass without one"))
+  (host/end (if all? 0 1)))

@@ -1,0 +1,134 @@
+;; What the guest says first on a connection to port 443, before any of it goes out: it must be TLS's ClientHello (RFC 8446, 4.1.2), whole, and the server it names one that the list
+;; has for this address and port. An address alone says little, for a provider's serves many names. Until the message is whole nothing is passed on; what is no such message, names
+;; nobody or somebody else, ends before it is whole or takes too long is stopped with a reset to both sides, and the log says why. The real outside has no other ports.
+;;
+;; What it proves is the name that the guest says it wants, and no more. What follows is encrypted and isn't read: a request inside for another site (HTTP's Host) that the same provider
+;; answers at that address can't be seen. A name can be encrypted too (ECH); then the outer one stands here, and it is held to the list like any: what it hides stays hidden.
+(in-ns 'go.kdvmm)
+
+(go/file "hello.go"
+  :imports [[binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [strconv "strconv"] [time "time"]])
+
+(go/const
+  [helloMost (<< 16 10)] ; bytes, the records' heads among them; today's have some 2,000
+  [helloWait (* 10 time/Second)] ; from the connection's beginning
+
+  [recordHandshake 22]
+  [messageClientHello 1]
+  [extServerName 0]
+  [extECH 0xfe0d])
+
+(go/var
+  [errNoTLS (errors/New "what the guest says first is not TLS")]
+  [errHello (errors/New "a ClientHello that can't be read")]
+  [errNameless (errors/New "a ClientHello that names no server")])
+
+(go/func helloOf
+  "helloOf reads the first message in b: the server's name, in small letters, and whether another may be encrypted beside it. Not whole: more of it is to come.\n"
+  [^{:tag (slice byte)} b] :results [^string name ^bool ech ^bool whole ^error err]
+  (let [be binary/BigEndian
+      m (make (slice byte) 0 (min (len b) helloMost))]
+    (for [at 0] (< at (len b)) _ ; it may stand in several records
+      (let [r (subslice b at)]
+        (when (or (!= (aget r 0) recordHandshake) (and (> (len r) 1) (!= (aget r 1) 3)))
+          (return "" false false errNoTLS))
+        (when (< (len r) 5)
+          (return "" false false nil))
+        (let [n (conv int (.Uint16 be (subslice r 3)))]
+          (when (or (== n 0) (> (+ at 5 n) helloMost))
+            (return "" false false errHello))
+          (when (< (len r) (+ 5 n))
+            (return "" false false nil))
+          (set! m (append m (spread (subslice r 5 (+ 5 n)))))
+          (set! at + (+ 5 n))
+          (when (!= (aget m 0) messageClientHello)
+            (return "" false false errNoTLS))
+          (when (>= (len m) 4)
+            (let [size (+ 4 (conv int (bit-and (.Uint32 be m) 0xffffff)))]
+              (cond (> (len m) size) ; the message ends its record
+                (return "" false false errHello)
+                (== (len m) size) (do
+                  (set! (values name ech err) (helloName (subslice m 4)))
+                  (return name ech (== err nil) err))))))))
+    (return "" false false nil)))
+
+(go/func helloName
+  "helloName reads the message's body, every length of it held to what is there.\n"
+  [^{:tag (slice byte)} m] :results [^string name ^bool ech ^error err]
+  (let [ok true
+      take (fn ^{:tag (slice byte)} [^int n]
+        (when (or (not ok) (> n (len m)))
+          (set! ok false)
+          (return nil))
+        (let [x (subslice m _ n)]
+          (set! m (subslice m n))
+          x))
+      number (fn ^int [^int n]
+        (let [v 0]
+          (range [_ c (take n)]
+            (set! v (bit-or (<< v 8) (conv int c))))
+          v))
+      named false]
+    (take (+ 2 32)) ; the version of old, the random bytes
+    (take (number 1)) ; the session's name
+    (take (number 2)) ; the ciphers
+    (take (number 1)) ; the compressions
+    (when (and ok (== (len m) 0))
+      (return "" false errNameless))
+    (when [n (number 2)] (or (not ok) (!= n (len m)))
+      (return "" false errHello))
+    (while (and ok (> (len m) 0))
+      (let [kind (number 2)
+          x (take (number 2))]
+        (switch
+          (case [(not ok)])
+          (case [(== kind extECH)]
+            (set! ech true))
+          (case [(== kind extServerName)] ; one list, of one name, of the one kind there is
+            (when (or named (< (len x) 6) (!= (conv int (.Uint16 binary/BigEndian x)) (- (len x) 2)) (!= (aget x 2) 0)
+                      (!= (conv int (.Uint16 binary/BigEndian (subslice x 3))) (- (len x) 5)))
+              (return "" false errHello))
+            (set! named true)
+            (let [s (append (conv (slice byte) nil) (spread (subslice x 5)))]
+              (range [i c s]
+                (when (and (>= c \A) (<= c \Z))
+                  (set! (aget s i) + 32)))
+              (set! name (conv string s)))))))
+    (when (not ok)
+      (return "" false errHello))
+    (when (not named)
+      (return "" ech errNameless))
+    (return name ech nil)))
+
+(go/method vouched
+  "vouched waits until the guest has said which server it wants, and says whether it may have it; if not, the connection is over. The writer asks it before it takes a byte out.\n"
+  ^bool [^{:tag (* flow)} f]
+  (let [w (.-w f)
+      heard false]
+    (.Lock (.-mu w))
+    ((.-after w) helloWait (fn []
+        (.Lock (.-mu w))
+        (when (not heard)
+          (.kill f "stopped: no whole ClientHello in time" true))
+        (.leave w)))
+    (while (not (.-dead f))
+      (let [(values name ech whole err) (helloOf (.-up f))]
+        (when whole
+          (when (.leads (.-policy w) name (.-to (.-at f)))
+            (set! (values (.-name f) heard) (values name true))
+            (.Unlock (.-mu w))
+            (return true))
+          (when (not (plainName name)) ; the guest's own bytes: they are to be no line of the log's
+            (set! name (strconv/QuoteToASCII (subslice name _ (min (len name) 80)))))
+          (set! err (fmt/Errorf "it names %s, which the list doesn't have for this address" name))
+          (when ech
+            (set! err (fmt/Errorf "%w, and may hide another" err))))
+        (when (and (== err nil) (.-upEnd f))
+          (set! err (errors/New "the guest ended before its ClientHello was whole")))
+        (when (!= err nil)
+          (inc! (.-refused (.-counts w)))
+          (.kill f (+ "stopped: " (.Error err)) true)
+          (break))
+        (.Wait (.-more f))))
+    (.leave w)
+    false))

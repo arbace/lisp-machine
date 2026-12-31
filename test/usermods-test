@@ -1,45 +1,5 @@
-#!/usr/bin/env python3
-"""test/usermods-test: bin/lib/usermods.py on a module made up here, whose pages are counted by hand; a size that isn't the file's, a module that the session or the
-record doesn't name and any other line changed must each be told, or left for the judge to see."""
-import os, struct, subprocess, sys, tempfile
-
-repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-W, A, X = 1, 2, 4
-
-
-def ko(data=4000, names=('one', 'two')):
-    """Code of a page and a byte, 10 bytes never written, 5 written during the start alone, DATA bytes of data, the kept NAMES; and what doesn't stay."""
-    secs = [('', 0, 0, 0, b'', 0, 0), ('.text', 1, A | X, 16, 4097, 0, 0), ('.rodata', 1, A, 8, 10, 0, 0), ('.data..ro_after_init', 1, A | W, 8, 5, 0, 0), ('.data', 1, A | W, 8, data, 0, 0),
-            ('.init.text', 1, A | X, 16, 9000, 0, 0), ('__versions', 1, A, 32, 9000, 0, 0), ('.debug', 1, 0, 1, 9000, 0, 0)]
-    strs, syms = b'\0', bytes(24)
-    for n, sec in [('', 1), *((n, 1) for n in names), ('begun', 5), ('theirs', 0), ('number', 0xfff1)]:
-        syms += struct.pack('<IBBHQQ', len(strs) if n else 0, 0, 0, sec, 0, 0)
-        if n: strs += n.encode() + b'\0'
-    secs += [('.symtab', 2, 0, 8, syms, 9, 24), ('.strtab', 3, 0, 1, strs, 0, 0)]
-    nms = b''.join(s[0].encode() + b'\0' for s in secs) + b'.shstrtab\0'
-    secs.append(('.shstrtab', 3, 0, 1, nms, 0, 0))
-    body, heads, at = b'', b'', 0
-    for n, ty, fl, al, what, link, ent in secs:
-        b = what if isinstance(what, bytes) else bytes(what)
-        heads += struct.pack('<IIQQQQIIQQ', at, ty, fl, 0, 64 + len(body), len(b), link, 0, al, ent); body += b; at += len(n) + 1
-    return b'\x7fELF\2\1\1' + bytes(9) + struct.pack('<HHIQQQIHHHHHH', 1, 62, 1, 0, 0, 64 + len(body), 0, 64, 0, 0, 64, len(secs), len(secs) - 1) + body + heads
-
-
-LINE = 'user=> (modules)\n[["sq" 12288 "Live"] ["disk" %d "Live"]]\nuser=> (halt)\n'
-bad = n = 0
-with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as t:
-    for what, file, said, rec, st, same in (
-            ('five pages', ko(), LINE % 20480, LINE % 8192, 0, True),
-            ('its data and names four bytes over the page: six', ko(4013), LINE % 24576, LINE % 8192, 0, True),
-            ('a longer name of its own does it too', ko(names=('one', 'two and more')), LINE % 20480, LINE % 8192, 0, True),
-            ('and one more', ko(names=('one', 'two', 'three')), LINE % 24576, LINE % 8192, 0, True),
-            ('CONTROL a page too many said', ko(), LINE % 24576, LINE % 8192, 1, False),
-            ('CONTROL the size of the record said', ko(), LINE % 8192, LINE % 8192, 1, True),
-            ('CONTROL not in the session', ko(), LINE.replace('disk', 'tape') % 20480, LINE % 8192, 1, False),
-            ('CONTROL not in the record', ko(), LINE % 20480, LINE.replace('disk', 'tape') % 8192, 1, False),
-            ('CONTROL another line changed is left to the judge', ko(), LINE.replace('Live', 'Gone') % 20480, LINE % 8192, 0, False)):
-        for f, b in (('disk.ko', file), ('said', said.encode()), ('record', rec.encode())): open(t + '/' + f, 'wb').write(b)
-        r = subprocess.run([sys.executable, '-I', repo + '/bin/lib/usermods.py', t + '/said', t + '/out', t + '/record', t + '/disk.ko'], capture_output=True, text=True)
-        n += 1; got = (r.returncode, open(t + '/out').read() == rec)
-        if got != (st, same): bad += 1; print('usermods-test: %s: %s, not %s: %s' % (what, got, (st, same), r.stdout + r.stderr[-300:]))
-print('usermods-test: %s: %d modules and sessions, five of them wrong, each told or left to the judge' % ('FAIL' if bad else 'ok', n)); sys.exit(bool(bad))
+#!/bin/bash
+# test/usermods-test: what bin/lib/usermods.ae says of the bytes a module takes in the kernel, on a module made up here (test/usermods.ae).
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+exec "$repo/bin/lib/tool" test/usermods

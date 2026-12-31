@@ -1,0 +1,102 @@
+;; The network card (-net): virtio's (Virtual I/O Device 1.2, 5.1), the third device of its kind, at the page behind the second disk's and the interrupt 10. It offers
+;; its address and nothing else, so the driver uses one queue each way, a header of 12 zeros, and does all sums itself. Behind it is no network of the host's but
+;; wire.ae.
+;;
+;; What the guest sends is taken in the exit that notifies; what it receives is written when it is there, also while the guest runs, under the monitor's lock.
+(in-ns 'go.kdvmm)
+
+(go/file "nic.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"]])
+
+(go/const
+  [nicAddr (+ disk2Addr 0x1000)]
+  [nicIRQ 10]
+  [nicQueue 256]
+  [nicHead 12] ; struct virtio_net_hdr_v1, all zeros but the number of buffers, 1, of what is received
+
+  [featMAC (<< 1 5)]) ; VIRTIO_NET_F_MAC
+
+(go/type nic (struct
+    mmio
+    ^{:tag (array 2 vring)} rings ; what the guest receives, what it sends
+    ^{:tag (* wire)} wire
+    ^bool given ; something was received that the guest wasn't interrupted for yet
+    ^{:tag (array (+ nicHead frameMost) byte)} buf))
+
+(go/method about [^{:tag (* nic)} n] :results [^uint32 id ^uint32 most] (return 1 nicQueue))
+(go/method features ^uint64 [^{:tag (* nic)} n] (bit-or featV1 featMAC))
+
+(go/method ring ^{:tag (* vring)} [^{:tag (* nic)} n ^uint32 i]
+  (when (> i 1)
+    (return nil))
+  (addr (aget (.-rings n) i)))
+
+(go/method config [^{:tag (* nic)} n ^uint64 off ^{:tag (slice byte)} b]
+  (when (< off 6)
+    (copy b (subslice guestMAC off))))
+
+(go/method read ^uint32 [^{:tag (* nic)} n ^uint64 off ^int size] (.get n n off size))
+(go/method write ^error [^{:tag (* nic)} n ^uint64 off ^uint32 v] (.set n n off v))
+
+(go/method notify ^error [^{:tag (* nic)} n ^uint32 i ^{:tag (* vring)} r]
+  (when (== i 0) ; room again
+    (.refilled (.-wire n))
+    (return (.settle (.-wire n))))
+  (let [sent false]
+    (while true
+      (let [(values head chain err) (.take n r)]
+        (when (!= err nil)
+          (return err))
+        (when (== chain nil)
+          (break))
+        (let [b (subslice (.-buf n) _ 0)]
+          (range [_ p chain]
+            (when (.-device p)
+              (return (fmt/Errorf "a frame to send with a piece that the card should write")))
+            (when (> (+ (len b) (len (.-b p))) (len (.-buf n)))
+              (return (fmt/Errorf "a frame to send of more than %d bytes" frameMost)))
+            (set! b (append b (spread (.-b p)))))
+          (when (< (len b) (+ nicHead frameLeast))
+            (return (fmt/Errorf "a frame to send of %d bytes with its header" (len b))))
+          (when [err (.give n r head 0)] (!= err nil)
+            (return err))
+          (set! sent true)
+          (.input (.-wire n) (subslice b nicHead)))))
+    (when sent
+      (when [err (.raise (.-mmio n) r)] (!= err nil)
+        (return err)))
+    (.settle (.-wire n))))
+
+(go/method put
+  "put gives the guest a frame; false when it has no room for one now.\n"
+  [^{:tag (* nic)} n ^{:tag (slice byte)} frame] :results [bool error]
+  (let [r (addr (aget (.-rings n) 0))]
+    (when (or (== (.-ready r) 0) (== (bit-and (.-status n) 4) 0)) ; (DRIVER_OK)
+      (return false nil))
+    (let [(values head chain err) (.take n r)]
+      (when (or (!= err nil) (== chain nil))
+        (return false err))
+      (let [^{:tag (array nicHead byte)} h (zero (array nicHead byte))]
+        (.PutUint16 binary/LittleEndian (subslice h 10) 1)
+        (let [(values at all) (values 0 (+ nicHead (len frame)))]
+          (range [_ p chain]
+            (when (not (.-device p))
+              (return false (fmt/Errorf "room for a frame with a piece that the card may not write")))
+            (let [b (.-b p)]
+              (when (< at nicHead)
+                (let [c (copy b (subslice h at))]
+                  (set! (values at b) (values (+ at c) (subslice b c)))))
+              (when (>= at nicHead)
+                (set! at + (copy b (subslice frame (- at nicHead)))))))
+          (when (< at all)
+            (return false (fmt/Errorf "room of %d bytes for a frame of %d" at all)))
+          (when [err (.give n r head all)] (!= err nil)
+            (return false err))
+          (set! (.-given n) true)
+          (return true nil))))))
+
+(go/method raise ^error [^{:tag (* nic)} n]
+  (when (not (.-given n))
+    (return nil))
+  (set! (.-given n) false)
+  (.raise (.-mmio n) (addr (aget (.-rings n) 0))))

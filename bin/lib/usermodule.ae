@@ -1,0 +1,26 @@
+;; usermodule.ae BUILD SRC OUT: what a module of alp's kernel needs of it, for the disk of Arbace as process 1 (bin/boot-user module; plan/USER.md, step 2.4).
+;; BUILD is alp's build tree (work/VERSION/alp/a/out), SRC the sources it was made of. Written:
+;;   OUT/linux, OUT/build    the headers that ext2's units and .module-common.c read, by Kbuild's own lists: the sources' and the made ones
+;;   OUT/module.edn          the options of a module's unit
+;;   OUT/Module.symvers      the names vmlinux gives to modules, each with its CRC
+;; All of it is the kernel's: it goes to the disk, never into the repository.
+(doseq [f ["host" "kbuild"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns usermodule (:require [arbace.string :as str] [host] [kbuild]))
+
+(defn- ext2-units "Each unit of ext2, and what every module has of its own, as paths in the build." [build]
+  (conj (vec (for [f (.list (host/file build "/fs/ext2")) :let [[_ made] (re-matches #"\.(.*\.o)\.cmd" f)] :when made] (str "fs/ext2/" made)))
+        ".module-common.o"))
+
+(defn- given "The names of Module.symvers that vmlinux itself gives, with their CRCs, a line each." [symvers]
+  (for [[crc nm from] (map #(str/split % #"\t") (host/lines symvers)) :when (= "vmlinux" from)] (str crc "\t" nm "\n")))
+
+(let [[build src out] *command-line-args*, build (host/real build), src (host/real src)
+      headers (into (sorted-set "include/generated/autoconf.h") ; the one header Kbuild's lists leave out
+                    (comp (mapcat #(kbuild/read-files (kbuild/record build %))) (filter #(str/ends-with? % ".h"))) (ext2-units build))
+      size (kbuild/lay! headers build src out)
+      opts (remove #(re-find #"KBUILD_|fs/ext2" %) (kbuild/opts (kbuild/command (kbuild/record build "fs/ext2/super.o")) src))
+      names (given (host/text (str build "/Module.symvers")))]
+  (host/write! (str out "/module.edn") (str "[" (str/join " " (map host/quoted (into kbuild/read-opts opts))) "]\n"))
+  (host/write! (str out "/Module.symvers") (str/join names))
+  (host/say (str "usermodule: " (count headers) " files, " size " bytes, " (count names) " names"))
+  (host/end 0))

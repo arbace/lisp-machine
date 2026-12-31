@@ -1,0 +1,87 @@
+;; test/net-outgoing-test's program: that the monitor has no code by which anything could come in, and one place alone that connects outwards. The monitor's forms (vmm/go/kdvmm) are read
+;; as data, every symbol of them, those in types and hints too; nothing of them is loaded. Arguments: the checkout. The controls: the same faults planted in copies, each of which must be told.
+(ns net-outgoing (:require [arbace.string :as str]) (:import (java.io File PushbackReader StringReader)))
+(def root (first *command-line-args*))
+
+(def imports "What a file may import that reaches the network, the system or other programs, by the file." {"net" #{"outside" "secret"} "os/exec" #{"disk"} "context" #{"outside"} "crypto/tls" #{"secret"}})
+(def tls-names "All of crypto/tls that is used: it makes no connection, it speaks over a pipe of the monitor's own." '#{tls/Server tls/Config tls/Certificate})
+(def secret-net "And all of net that the invented server uses." '#{net/Addr})
+(def never-imported #"net/(?!netip$).*|golang\.org/.*|plugin|internal/.*|C")
+(def net-names "All of net that is used." '#{net/Dialer net/Resolver net/Conn net/TCPConn net/InterfaceAddrs})
+(def coming-in #"(?i)\.?-?(listen.*|.*listener|accept[0-9]*|acceptTCP|acceptUnix|bind.*|fileconn|filepacketconn|socketpair|recvmsg|recvfrom|forkexec|startprocess)")
+(def raw #{"Syscall" "Syscall6" "RawSyscall" "RawSyscall6" "Syscall9" "RawSyscallNoError" "AllThreadsSyscall" "AllThreadsSyscall6"})
+(def numbers "The raw system calls, by constants alone." '#{syscall/SYS_IOCTL sysPrctl sysSeccomp})
+(def cage-names "The numbers that the cage forbids have names that would else be told." '#{sysListen sysAccept sysAccept4 sysBind sysSocketpair})
+
+(defn forms [text]
+  (let [r (PushbackReader. (StringReader. text))] (loop [out []] (let [f (read {:eof ::end :read-cond :allow} r)] (if (= f ::end) out (recur (conj out f)))))))
+(defn everything "The form and all in it, what its metadata holds too." [f]
+  (tree-seq #(or (coll? %) (meta %)) #(concat (when (coll? %) (if (map? %) (mapcat identity %) (seq %))) (when-let [m (meta %)] (vals (dissoc m :doc)))) f))
+
+(def five "The places that the user allowed on 2026-12-31." ["api.anthropic.com 443" "claude.ai 443" "claude.com 443" "downloads.claude.ai 443" "platform.claude.com 443"])
+(def opening "bin/kdvmm's one line that links the list's digest in."
+  "name=kdvmm ld=-buildid=; if [ \"$how\" = --outside ]; then ld=\"-buildid= -X main.outsideList=$(sha256sum < \"$repo/vmm/outside.names\" | cut -c1-64)\" name=kdvmm-outside key=$(echo \"$key $ld\" | sha256sum); fi")
+
+(defn faults [texts scripts]
+  (concat
+   (mapcat
+    (fn [[file text]]
+      (let [all (mapcat everything (forms text)), syms (filter symbol? all), says #(str file ": " %)
+            imported (for [f all :when (and (seq? f) (= 'go/file (first f))) [_ p] (:imports (apply hash-map (drop 2 f)))] p)]
+        (concat
+         (for [p imported :when (or (re-matches never-imported p) (when-let [in (imports p)] (not (in file))))] (says (str "imports " p)))
+         (for [s (distinct syms) :when (and (re-matches coming-in (name s)) (not (cage-names s)))] (says (str s)))
+         (for [s (distinct syms) :when (and (= "net" (namespace s)) (not ((if (= file "secret") secret-net net-names) s)))] (says (str s)))
+         (for [s (distinct syms) :when (and (= "tls" (namespace s)) (not (tls-names s)))] (says (str s)))
+         (for [s (distinct syms) :when (and (= "syscall" (namespace s)) (re-matches #"Socket|Connect|Sendto|Sendmsg|Dup.*|Exec|SYS_(?!IOCTL$).*" (name s)))] (says (str s)))
+         (for [f all :when (and (seq? f) (symbol? (first f)) (= "syscall" (namespace (first f))) (raw (name (first f))) (not (numbers (let [n (second f)] (if (and (seq? n) (= 'conv (first n))) (nth n 2) n)))))]
+           (says (str "a raw system call whose number is not one of the list: " (pr-str (take 2 f)))))
+         (for [s syms :when (and (= "syscall" (namespace s)) (raw (name s)) (not-any? #(and (seq? %) (identical? s (first %))) all))] (says (str s " handed on")))
+         (for [f all :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)) (not (= '(.-control o) (:Control (apply hash-map (drop 2 f))))))] (says "a dialer without the last question"))
+         (for [f all :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Resolver (second f)) (not (and (= true (:PreferGo (apply hash-map (drop 2 f)))) (:Dial (apply hash-map (drop 2 f))))))]
+           (says "a resolver with a dialer of its own")))))
+    texts)
+   (let [n (count (for [[_ text] texts f (mapcat everything (forms text)) :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)))] f))] (when (not= 1 n) [(str n " dialers are made, and not one")]))
+   (when-not (re-find #"(?m)^\(go/var (?:\^\{:doc \"(?:[^\"\\]|\\.)*\"\} )?outsideList \"\"\)" (texts "outside" "")) ["outside: the source has a list with which the real outside is open"])
+   (for [[file text] texts f (mapcat everything (forms text)) :when (and (seq? f) (= 'set! (first f)) (some #{'outsideList} (flatten (rest f))))] (str file ": sets outsideList: " (pr-str f)))
+   ;; one step of one script asks for the real outside, and one place each makes and takes the monitor that has it
+   (for [[file text] scripts [n l] (map-indexed vector (str/split-lines text))
+         :let [code (str/replace l #"^\s*#.*|\s# .*" ""), step (last (keep #(second (re-matches #"    ([a-z][a-z |-]*)\)" %)) (take n (str/split-lines text))))]
+         :when (and (re-find #"-net[= \"']+outside|outsideList|kdvmm\"? +--outside" code)
+                    (not (and (= file "bin/boot-user") (= step "internet | internet-record")))
+                    (not (and (= file "bin/kdvmm") (= code opening))))]
+     (str file " asks for the real outside: " (str/trim l)))
+   (when-not (= five (sort (remove str/blank? (map #(str/trim (str/replace % #"#.*" "")) (str/split-lines (get scripts "vmm/outside.names" "")))))) ["vmm/outside.names: not the five names, by port 443"])))
+
+;; the program's files: the tests beside them, *_test.ae, are neither loaded nor built into it (test/forms-test holds that)
+(def texts (into {} (for [^File f (.listFiles (File. (str root "/vmm/go/kdvmm"))) :when (not (str/ends-with? (.getName f) "_test.ae"))] [(str/replace (.getName f) ".ae" "") (slurp f)])))
+(def scripts (into {"vmm/outside.names" (slurp (str root "/vmm/outside.names"))} (for [d ["bin" "bin/lib"] ^File f (.listFiles (File. (str root "/" d))) :when (.isFile f)] [(str d "/" (.getName f)) (slurp f)])))
+(def bad (vec (faults texts scripts)))
+(doseq [b bad] (println "net-outgoing-test:" b))
+
+(defn planted "TEXTS with FORM behind file FILE's." [file form] (update texts file str "\n" form "\n"))
+(def controls
+  [["a listener" (planted "wire" "(go/func x [] (net/Listen \"tcp\" \":80\"))")]
+   ["a listener's configuration" (planted "outside" "(go/func x [] (let [c (lit net/ListenConfig)] (.Listen c)))")]
+   ["net in another file" (update texts "wire" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [net \"net\"]")]
+   ["http" (update texts "outside" str/replace "[net \"net\"]" "[net \"net\"] [http \"net/http\"]")]
+   ["another program" (update texts "nic" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [exec \"os/exec\"]")]
+   ["accept" (planted "main" "(go/func x [] (syscall/Accept4 3 0))")] ["bind" (planted "tcp" "(go/func x [] (syscall/Bind 3 nil))")] ["a socket" (planted "nic" "(go/func x [] (syscall/Socket 2 1 0))")]
+   ["a method that accepts" (planted "outside" "(go/func x [] (.AcceptTCP l))")] ["a descriptor made a connection" (planted "outside" "(go/func x [] (net/FileConn f))")]
+   ["a raw call by its number" (planted "main" "(go/func x [] (syscall/RawSyscall 50 3 0 0))")] ["one by a variable" (planted "main" "(go/func x [n] (syscall/Syscall (conv uintptr n) 3 0 0))")]
+   ["a raw call handed on" (planted "main" "(go/var x syscall/RawSyscall)")] ["listen by its name's number" (planted "main" "(go/var x syscall/SYS_LISTEN)")]
+   ["TLS that connects" (planted "secret" "(go/func x [] (tls/Dial \"tcp\" \"a:1\" nil))")] ["TLS that listens" (planted "secret" "(go/func x [] (tls/NewListener nil nil))")] ["TLS in another file" (update texts "inside" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [tls \"crypto/tls\"]")]
+   ["the invented server with a dialer" (planted "secret" "(go/func x [] (lit net/Dialer :Control (.-control o)))")]
+   ["a second dialer" (planted "outside" "(go/var d (lit net/Dialer :Control (.-control o)))")] ["the dialer without the question" (update texts "outside" str/replace ":Control (.-control o)" "")]
+   ["net's own dialling" (planted "outside" "(go/func x [] (net/Dial \"tcp\" \"a:1\"))")] ["a hint alone" (planted "wire" "(go/func x [^net/Listener l] 1)")]
+   ["the outside opened in the source" (update texts "outside" str/replace "outsideList \"\"" "outsideList \"ab\"")] ["the outside opened as it runs" (planted "main" "(go/func x [] (set! outsideList \"ab\"))")]
+   ["a sixth name" texts (update scripts "vmm/outside.names" str "example.com 443\n")] ["port 80" texts (update scripts "vmm/outside.names" str/replace "\nclaude.ai 443" "\nclaude.ai 80")]
+   ["another step that opens it" texts (update scripts "bin/boot-user" str/replace "net=(-net inside -net-log" "net=(-net outside -net-log")]
+   ["another script that takes that monitor" texts (assoc scripts "bin/x" "\"$repo/bin/kdvmm\" --outside")] ["the digest of another list" texts (update scripts "bin/kdvmm" str/replace "< \"$repo/vmm/outside.names\"" "< \"$NAMES\"")]
+   ["a script that opens it" texts (assoc scripts "bin/x" "kdvmm -net outside -net-names f")] ["the same in quotes" texts (assoc scripts "bin/x" "args=(-net \"outside\")")]])
+(def untold (vec (for [[what t s] controls :when (empty? (faults t (or s scripts)))] what)))
+(doseq [u untold] (println "net-outgoing-test: the control" (pr-str u) "is not told"))
+(println (str "net-outgoing-test: " (if (and (empty? bad) (empty? untold)) "ok" "FAIL") ": " (count texts) " files of the monitor's forms, read as data: nothing listens, one dialer behind the last question, closed but for one step of bin/boot-user and five names; "
+              (- (count controls) (count untold)) " of " (count controls) " planted faults told"))
+(flush)
+(System/exit (if (and (empty? bad) (empty? untold)) 0 1))

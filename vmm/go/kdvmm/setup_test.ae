@@ -1,0 +1,51 @@
+(in-ns 'go.kdvmm)
+
+(go/file "setup_test.go"
+  :imports [[binary "encoding/binary"] [testing "testing"]])
+
+(go/func TestBIOS
+  "The BIOS's answers, without a processor: the memory's list to its end, the older ways, what it doesn't know.\n"
+  [^{:tag (* testing/T)} t]
+  (let [le binary/LittleEndian
+      (values mem img) (values (make (slice byte) 0x110000) (make (slice byte) (* 40 512)))]
+    (aset img 0x211 1)
+    (let [list (lit (slice e820Entry) (lit _ 0 0x9fc00 1) (lit _ 0xf0000 0x10000 2) (lit _ 0x100000 (<< 127 20) 1))
+        (values b err) (newBIOS mem img 30 list 0x20000 (lit (array 2 uint32) 0x5000000 77))]
+      (when (!= err nil)
+        (.Fatal t err))
+      (let [h (subslice mem setupAddr)]
+        (when (or (!= (.Uint32 le (subslice h 0x228)) 0x20000) (!= (.Uint32 le (subslice h 0x218)) 0x5000000) (!= (.Uint32 le (subslice h 0x21c)) 77)
+                  (!= (aget h 0x211) 0x81) (!= (aget h 0x210) 0xff))
+          (.Error t "the loader's fields"))
+        (when [at (.Uint32 le (subslice mem (* 4 0x15)))] (!= (+ (<< (>> at 16) 4) (bit-and at 0xffff)) (+ biosAddr (* 4 0x15)))
+          (.Errorf t "the vector of 15h is %x" at))
+        (let [r (lit regs :RDX 0x534d4150 :RDI 0x100)]
+          (range [i e list]
+            (set! (values (.-RAX r) (.-RCX r)) (values 0xe820 20))
+            (when [c (.call b 0x15 (addr r) 0x1000)] (or (!= c 0) (!= (.-RAX r) 0x534d4150) (!= (.-RCX r) 20))
+              (.Fatalf t "entry %d: carry %d, %+v" i c r))
+            (let [p (subslice mem 0x1100)]
+              (when [got (lit e820Entry (.Uint64 le p) (.Uint64 le (subslice p 8)) (.Uint32 le (subslice p 16)))] (!= got e)
+                (.Errorf t "entry %d is %v, not %v" i got e))
+              (when (!= (== (.-RBX r) 0) (== i (- (len list) 1)))
+                (.Errorf t "entry %d goes on with %d" i (.-RBX r)))))
+          (set! r (lit regs :RAX 0xe820 :RBX 3 :RCX 20 :RDX 0x534d4150))
+          (when (!= (.call b 0x15 (addr r) 0) 1)
+            (.Error t "an entry behind the last"))
+          (set! r (lit regs :RAX 0xe801))
+          (when (or (!= (.call b 0x15 (addr r) 0) 0) (!= (.-RAX r) (<< 15 10)) (!= (.-RBX r) (<< (- 127 15) 4)) (!= (.-RCX r) (.-RAX r))
+                    (!= (.-RDX r) (.-RBX r)))
+            (.Errorf t "e801: %+v" r))
+          (set! r (lit regs :RAX 0x8800))
+          (when (or (!= (.call b 0x15 (addr r) 0) 0) (!= (.-RAX r) 0xffff))
+            (.Errorf t "88: %+v" r))
+          (set! r (lit regs :RAX 0x12344100))
+          (when (or (!= (.call b 0x13 (addr r) 0) 1) (!= (.-RAX r) 0x12348600))
+            (.Errorf t "a disk's call: %+v" r))
+          (when [got (.about b)] (!= got "13/41:1 15/8800:1 15/e801:1 15/e820:4")
+            (.Errorf t "asked: %s" got))
+          (aset img 0x211 0)
+          (when [(values _ err) (newBIOS mem img 30 list 0 (lit (array 2 uint32)))] (== err nil)
+            (.Error t "a kernel that is not loaded high was taken"))
+          (when [(values _ err) (newBIOS mem img 120 list 0 (lit (array 2 uint32)))] (== err nil)
+            (.Error t "a setup part longer than its place was taken")))))))

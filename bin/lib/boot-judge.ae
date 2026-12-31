@@ -1,0 +1,195 @@
+;; The boot judge (bin/judge-boot; bin/own-kernel takes it too): what a kernel printed as it started, its transcript, against a reference's, byte for byte but for the
+;; classes of test/classes-k0.edn, lines whose numbers may differ; each such number is held to its own source.
+;;
+;; Beside a transcript X.txt lies its boot record X.edn (where the boot stopped, how long it took, the host), which names a build record (:build: the kernel's banner,
+;; its symbols). Refused is
+;;   - a boot that did not stop where the reference did (the panic's end marker, or the kernel halted), or a last line that is not that;
+;;   - a boot with another initial RAM disk, or another disk, than the reference's;
+;;   - a different number of lines;
+;;   - an unclassed line that differs by one byte;
+;;   - a classed line whose text with its numbers masked differs, or whose number disagrees with its own source, on either side;
+;;   - a Memory line whose free and reserved pages are not the reference's but for the image's own size;
+;;   - a "Linux version" line that is not its build record's banner;
+;;   - where the kernel puts its clock before its lines: a line that has it on one side alone, a time before the last one's, or one after the boot's end.
+;;     The rest of such a line is judged as any other.
+(ns boot-judge (:require [arbace.string :as str] [host]))
+
+(def stops "Where a boot may stop, in the monitor's words (vmm/go/kdvmm/main.ae), and how its last line begins."
+  {"panic end marker" ["---[ end Kernel panic"]
+   "system halted" ["reboot: System halted" "reboot: Power off not available: System halted instead"]
+   "powered off" ["reboot: Power down"]})
+
+(defn number "The number of the digits S; one of more than 15 is none that a boot has, and counts as 10^15." [s] (if (< (count s) 16) (parse-long s) 1000000000000000))
+(defn- address "The number of the hexadecimal digits S, nil when they are more than an address has." [s] (when (<= (count s) 16) (Long/parseUnsignedLong s 16)))
+
+;; ---- a transcript with its records
+(defn- home "The repository, or a copy of it, that holds the file: the nearest directory above with a pin/linux.edn." [path]
+  (loop [d (.getParentFile (.getAbsoluteFile (host/file path)))] (if (and (.getParentFile d) (not (.exists (host/file d "/pin/linux.edn")))) (recur (.getParentFile d)) d)))
+
+(defn- clocked? "Whether the build's kernel puts its clock before its lines; it is the one that runs a first program, too." [build] (= "plan/b4.config" (:fragment (:config build))))
+
+(defn- clock-off "{:text :time} of a line: its clock, in microseconds, taken from its text." [line]
+  (if-let [[clock s us] (re-find #"^\[ *(\d+)\.(\d{6})\] " line)] {:text (subs line (count clock)) :time (number (str s us))} {:text line}))
+
+(defn side
+  "One side of a judgement: the transcript PATH, with the text :text in its place and under the name :label where they are given."
+  ([path] (side path {}))
+  ([path {:keys [text label]}]
+   (let [record (str/replace path #"\.txt$" ".edn"), boot (read-string (host/text record)), build (read-string (host/text (str (home record) "/" (:build boot))))
+         lines (str/split (or text (host/text path)) #"\r\n" -1), lines (if (= "" (peek lines)) (pop lines) lines)]
+     {:label (or label (host/relative (.getAbsolutePath (host/file path)) host/repo)) :boot boot :build build :elapsed (or (:elapsed-ns boot) 0)
+      :symbols (update-vals (:symbols build) address) :initrd (:archive-sha256 (:initrd boot)) :disk (:image-sha256 (:disk boot))
+      :lines (mapv (if (clocked? build) clock-off #(array-map :text %)) lines)})))
+
+;; ---- the classes
+(def ^:private classes-in "The classes of test/classes-NAME.edn, :names the names of the pattern's numbers."
+  (memoize (fn [nm] (for [c (read-string (host/text (str host/repo "/test/classes-" nm ".edn")))]
+                      ;; (?d): a line ends at a line feed alone
+                      (assoc c :pattern (re-pattern (str "(?d)" (:pattern c))) :names (map second (re-seq #"\(\?<([a-z]\w*)>" (:pattern c))))))))
+(defn- classes-of "The classes the reference's lines may fall in: K0's, and for a kernel that runs a first program those of classes-b2.edn." [ref]
+  (mapcat classes-in (if (clocked? (:build ref)) ["k0" "b2"] ["k0"])))
+
+(defn- match
+  "The LINE taken by a class's pattern: {:numbers {:NAME DIGITS} :masked the line with <NAME> in the place of each}, but `what` is a name and no number; nil when it isn't of the class."
+  [{:keys [pattern names]} ^String line]
+  (let [m (re-matcher pattern line)]
+    (when (.lookingAt m)
+      (let [found (sort-by #(.start m ^String %) (filter #(.group m ^String %) names))
+            [masked at] (reduce (fn [[out at] ^String nm] [(str out (subs line at (.start m nm)) "<" nm ">") (.end m nm)]) ["" 0] (remove #{"what"} found))]
+        {:numbers (into {} (for [^String nm found] [(keyword nm) (.group m nm)])) :masked (str masked (subs line at))}))))
+(defn- class-of [classes line] (first (filter #(match % line) classes)))
+
+;; ---- each number's own source
+(defn- page-up [x] (bit-and (+ x 4095) -4096))
+(defn- page-down [x] (bit-and x -4096))
+(defn- kib [bytes] (bit-shift-right bytes 10))
+
+(defn- image-sizes
+  "The sizes of the Memory line, in KiB, from the image's symbols Y, as the kernel's mem_init_print_info counts them (mm/mm_init.c): what lies inside another part is taken off that."
+  [y]
+  (let [size (fn [from to] (- (y to) (y from)))
+        less (fn [n from to at inner] (if (and (<= (y from) (y at)) (< (y at) (y to)) (> n inner)) (- n inner) n))
+        rodata (size "__start_rodata" "__end_rodata"), init-code (size "_sinittext" "_einittext")
+        init-data (less (size "__init_begin" "__init_end") "__init_begin" "__init_end" "_sinittext" init-code)
+        code (-> (size "_stext" "_etext") (less "_stext" "_etext" "_sinittext" init-code) (less "_stext" "_etext" "__start_rodata" rodata))
+        data (-> (size "_sdata" "_edata") (less "_sdata" "_edata" "__init_begin" init-data) (less "_sdata" "_edata" "__start_rodata" rodata))]
+    [[:code (kib code)] [:rwdata (kib data)] [:rodata (kib rodata)] [:init (kib (+ init-data init-code))] [:bss (kib (size "__bss_start" "__bss_stop"))]]))
+
+(defn- freed "What `Freeing unused kernel image (WHAT) memory` has to say, in KiB." [y what]
+  (let [[from to] (case what
+                    "initmem" [(y "__init_begin") (y "__init_end")]
+                    "text/rodata gap" [(page-up (y "_etext")) (page-up (y "__start_rodata"))]
+                    [(page-up (y "__end_rodata")) (y "_sdata")])]
+    (kib (- (page-down to) (page-up from)))))
+
+(defn- total "The machine's memory, in KiB, by its Memory line." [line] (number (second (re-find #"K/(\d+)K available" line))))
+
+(defmulti ^:private wrong "What of a classed line's NUMBERS disagrees with its own source on the SIDE that has the LINE, in words; by the class's rule." (fn [rule _side _numbers _line] rule))
+
+(defmethod wrong :clock [_ {:keys [elapsed]} {:keys [offset]} _]
+  (when-not (< 0 (number offset) elapsed) [(str "sched offset " offset " not within (0, elapsed-ns " elapsed ")")]))
+
+(defmethod wrong :symbol [_ {y :symbols} {:keys [addr]} _]
+  (let [want (y "kvm_guest_apic_eoi_write")]
+    (when-not (= want (address addr)) [(str "address 0x" addr " is not kvm_guest_apic_eoi_write (" (format "%x" (or want 0)) ")")])))
+
+(defmethod wrong :memory [_ {y :symbols} {:keys [avail reserved] :as numbers} line]
+  (concat (for [[part size] (image-sizes y) :when (not= size (number (part numbers)))] (str (part numbers) "K " (name part) ", the image says " size "K"))
+          (when (> (+ (number avail) (number reserved)) (total line)) [(str "available " avail " + reserved " reserved " > total " (total line))])))
+
+(defmethod wrong :freeing [_ {y :symbols} {:keys [what kib]} _]
+  (let [size (freed y what)] (when-not (= size (number kib)) [(str what " " kib "K, the image says " size "K")])))
+
+(defmethod wrong :write-protect [_ {y :symbols} {n :kib} _]
+  (let [size (kib (- (y "__end_rodata_hpage_align") (page-down (y "_text"))))] (when-not (= size (number n)) [(str n "k, the image says " size "k")])))
+
+(defn- stack-pointer [{:keys [sp sp2]}] (address (or sp sp2)))
+(defmethod wrong :stack [_ {:keys [stack]} numbers _] ; within the 16 GiB, and the 8 MiB of its limit, below the end of a program's addresses
+  (let [sp (stack-pointer numbers), end 0x7ffffffff000]
+    (cond (not (and sp (zero? (rem sp 16)) (<= (- end (bit-shift-left 16 30) (bit-shift-left 8 20)) sp) (< sp end)))
+          [(str "sp " (or (:sp numbers) (:sp2 numbers)) " is no place of the first process's stack")]
+          (not= sp stack) [(str "sp " (format "%x" sp) ", the faults before it " (format "%x" stack))])))
+(defn- with-stack "The SIDE with the stack pointer that the first line of the class :stack names." [classes side]
+  (assoc side :stack (first (for [{:keys [text]} (:lines side) :let [c (class-of classes text)] :when (= :stack (:rule c))] (stack-pointer (:numbers (match c text)))))))
+
+;; ---- the Memory line of two images
+(defn- image-end
+  "The memory the kernel's image keeps from memblock's free ranges (arch/x86's setup_arch: _text to __end_of_kernel_reserve, the .bss's end), in KiB. The brk after it
+  is a reservation of its own."
+  [{y :symbols}] (kib (- (page-up (y "__bss_stop")) (y "_text"))))
+
+(defn- third-fill
+  "What the third fill of a processor's own list of free pages takes on a machine of TOTAL KiB, in KiB (mm/page_alloc.c: the batch is a 4096th of the zone's pages, 64 at most, made
+  2^n - 1 from half as much again, and doubles at each fill): 252 pages from 688 MiB on. Below it nothing is said."
+  [total] (when (>= (min 64 (bit-shift-right (quot total 4) 12)) 43) 1008))
+
+(defn- free-and-reserved [{:keys [avail reserved]}] (+ (number avail) (number reserved)))
+(defn one-fill
+  "The difference of the two Memory lines' sums (KiB, signed) when it is exactly that one fill, else nil. The pages on a processor's own list are free, only not counted
+  in `available`: a kernel that asks for one single page more before the line may have fetched 252."
+  [total ours theirs]
+  (let [d (- (free-and-reserved theirs) (free-and-reserved ours))] (when (= (abs d) (third-fill total)) d)))
+
+(defn- wrong-memory
+  "The Memory line's free and reserved pages against the reference's: the sum is the reference's (a page is one or the other), but for one fill of the processor's own
+  list, and what is reserved differs by the two images' sizes and nothing else."
+  [ref res a b total]
+  (let [grown (- (image-end res) (image-end ref)), want (+ (number (:reserved a)) grown)]
+    (concat (when-not (or (= (free-and-reserved a) (free-and-reserved b)) (one-fill total a b))
+              [(str "available " (:avail b) "K + reserved " (:reserved b) "K = " (free-and-reserved b) "K, the reference's " (free-and-reserved a) "K")])
+            (when-not (= want (number (:reserved b)))
+              [(str "reserved " (:reserved b) "K, the reference's " (:reserved a) "K and the image's " (format "%+d" grown) "K say " want "K")]))))
+
+;; ---- the judgement. A fault is {:text}, with :at and :line the line's number and text where it is one line's
+(defn- wrong-clocks "The lines whose time is before the last one's or behind the boot's end." [{:keys [label lines elapsed]}]
+  (let [clock #(format "%d.%06d" (quot % 1000000) (rem % 1000000))]
+    (first (reduce (fn [[faults last] [i {:keys [text time]}]]
+                     [(cond-> faults
+                        (and time (not (<= last time (/ elapsed 1000))))
+                        (conj {:at i :line text :text (str "line " i " on " label ": the time " (clock time) ", the one before " (clock last) ", the boot's end " elapsed " ns")}))
+                      (max last (or time 0))])
+                   [[] 0] (map-indexed (fn [i l] [(inc i) l]) lines)))))
+
+(defn- wrong-ends "A side that stopped elsewhere than the reference, or whose banner isn't its build record's." [ref {:keys [label boot build lines]}]
+  (let [want (:stop (:boot ref)), stop (:stop boot)]
+    (concat (when-not (and (= stop want) (stops stop)) [(str label ": the boot stopped at " (if stop (host/shown stop) "no place said") ", not the " want)])
+            (when-not (some #(str/starts-with? (:text (peek lines) "") %) (stops want)) [(str label ": the last line is not the " want)])
+            (for [{:keys [text]} lines :when (and (str/starts-with? text "Linux version ") (not= text (:banner build)))] (str label ": the banner is not its build record's")))))
+
+(defn- judge-line
+  "The line I of both sides: {:equal true}, or {:faults ...}, and of a classed line {:classed true :notes [what is said of it all the same]}."
+  [classes ref res i]
+  (let [{a :text a-time :time} (get-in ref [:lines i]), {b :text b-time :time} (get-in res [:lines i]), n (inc i)
+        {:keys [id rule] :as class} (class-of classes a), classed (str " (class :" (some-> id name) ")")
+        fault (fn [& words] {:at n :line b :text (apply str "line " n words)}), both (str (host/shown b) ", the reference " (host/shown a))
+        same-host (= (:host (:boot ref)) (:host (:boot res)))]
+    (cond
+      (not= (nil? a-time) (nil? b-time)) {:faults [(fault " has the kernel's clock on one side alone: " both)]}
+      (or (nil? class) (and (= rule :same-host) same-host)) (if (= a b) {:equal true} {:faults [(fault " differs: " both)]})
+      (= rule :same-host) {:classed true :notes [(str "line " n ": class :" (name id) ", masked (the hosts differ)")]}
+      :else
+      (let [x (match class a), y (match class b)]
+        (if-not (= (:masked x) (:masked y))
+          {:classed true :faults [(fault classed " differs beyond its numbers: " both)]}
+          (let [memory (= rule :memory), all (when memory (total b)), fill (when memory (one-fill all (:numbers x) (:numbers y)))]
+            {:classed true
+             :notes (when fill [(str "line " n classed ": " (format "%+d" fill) "K available against the reference: 252 free pages on the processor's own list, which this line doesn't count")])
+             :faults (for [[side whys] [[ref (wrong rule ref (:numbers x) a)] [res (wrong rule res (:numbers y) b)] [res (when memory (wrong-memory ref res (:numbers x) (:numbers y) all))]]
+                           why whys]
+                       (fault classed " on " (:label side) ": " why))}))))))
+
+(defn judge
+  "The side RES against the side REF: {:ok, :summary in one line, :first [NUMBER TEXT] of the first line that is at fault, :told what there is to say of single lines}."
+  [ref res]
+  (let [classes (classes-of ref), ref (with-stack classes ref), res (with-stack classes res), n (count (:lines ref)), m (count (:lines res))
+        lines (map #(judge-line classes ref res %) (range (min n m)))
+        faults (concat (for [side [ref res] why (wrong-ends ref side)] {:text why})
+                       (for [[k what] [[:initrd "initial RAM disk"] [:disk "disk"]] :when (not= (k ref) (k res))] {:text (str "the " what " is " (or (k res) "none") ", the reference's " (or (k ref) "none"))})
+                       (mapcat wrong-clocks [ref res])
+                       (when-not (= n m) [{:text (str m " lines, the reference " n)}])
+                       (mapcat :faults lines))]
+    {:ok (empty? faults)
+     :summary (str (:label res) " against " (:label ref) ": " (count (filter :equal lines)) " of " n " lines byte for byte, " (count (filter :classed lines))
+                   " in classes (each checked against its source), " (count faults) " problems")
+     :first (first (for [{:keys [at line]} faults :when at] [at line]))
+     :told (concat (mapcat :notes lines) (map :text (take 20 faults)))}))

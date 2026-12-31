@@ -1,0 +1,219 @@
+;; virtio's MMIO transport (Virtual I/O Device 1.2, 4.2), version 2 of its registers, with split rings: what the disks (disk.ae) and the network
+;; card (nic.ae) have in common. A device embeds mmio, holds its rings (vring) and says what is its own by the interface device.
+;;
+;; A ring may be written while the guest runs: a card receives when the wire wants, not when the guest asks. So the index of the used ring goes out
+;; behind all that it announces, and only then is asked whether the driver wants an interrupt: both by 32-bit atomics, for the flags and the index
+;; of a ring share one word, and Go's are sequentially consistent. That word must stand at a multiple of 4, which the specification doesn't ask of
+;; the available ring and Linux does; one that doesn't is refused by name.
+;;
+;; Nothing of the guest's is believed: a queue's size and places can't be written while it is ready, for they were looked at when it became so; a descriptor outside memory, a chain with a loop or a register's value out of its range ends the run by name (exit 4).
+(in-ns 'go.kdvmm)
+
+(go/file "virtio.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+
+(go/const
+  [featV1 (<< 1 32)] ; VIRTIO_F_VERSION_1
+  [mostRing 256]) ; descriptors: no device here has more in a queue
+
+(go/type vring
+  "vring is one queue: its size, whether it is ready, where its three parts stand, and how many of the driver's chains were taken.\n"
+  (struct
+    ^uint32 num ^uint32 ready
+    ^uint64 desc ^uint64 avail ^uint64 used
+    ^uint16 seen))
+
+(go/type mmio
+  "mmio is the registers all devices have.\n"
+  (struct
+    ^{:tag (slice byte)} mem
+    ^{:tag (func [^bool level])} line
+    ^uint32 devSel ^uint32 drvSel ^uint32 ringAt
+    ^uint32 status ^uint32 isr))
+
+(go/type device
+  "device is what is one device's own.\n"
+  (interface
+    (about [] :results [^uint32 id ^uint32 most]) ; virtio's number of the kind; the most descriptors a queue may have
+    (features ^uint64 [])
+    (ring ^{:tag (* vring)} [^uint32 i]) ; nil: no such queue
+    (config [^uint64 off ^{:tag (slice byte)} b]) ; the configuration from off on, into b, which is zeros
+    (notify ^error [^uint32 i ^{:tag (* vring)} r]))) ; the driver has put chains into queue i
+
+(go/type registers
+  "registers is a device as the exit loop sees it.\n"
+  (interface
+    (read ^uint32 [^uint64 off ^int size])
+    (write ^error [^uint64 off ^uint32 v])))
+
+(go/method get
+  "get reads a register.\n"
+  ^uint32 [^{:tag (* mmio)} m ^device d ^uint64 off ^int size]
+  (let [(values id most) (.about d)]
+    (switch off
+      (case [0x000]
+        (return 0x74726976)) ; "virt"
+      (case [0x004]
+        (return 2))
+      (case [0x008]
+        (return id))
+      (case [0x00c]
+        (return 0x4d56444b)) ; "KDVM"
+      (case [0x010]
+        (when (> (.-devSel m) 1)
+          (return 0))
+        (return (conv uint32 (>> (.features d) (* 32 (.-devSel m))))))
+      (case [0x034]
+        (return most))
+      (case [0x044]
+        (return (.-ready (.ring d (.-ringAt m)))))
+      (case [0x060]
+        (return (.-isr m)))
+      (case [0x070]
+        (return (.-status m)))
+      (case [0x0fc]
+        (return 0)))
+    (when (>= off 0x100)
+      (let [^{:tag (array 4 byte)} b (zero (array 4 byte))]
+        (.config d (- off 0x100) (subslice b _ (min size 4)))
+        (return (.Uint32 binary/LittleEndian (subslice b)))))
+    0))
+
+(go/method set
+  "set writes a register.\n"
+  ^error [^{:tag (* mmio)} m ^device d ^uint64 off ^uint32 v]
+  (let [r (.ring d (.-ringAt m))
+      part (fn [^{:tag (* uint64)} p ^bool high]
+        (if high
+          (set! @p (bit-or (bit-and @p 0xffffffff) (<< (conv uint64 v) 32)))
+          (set! @p (bit-or (bit-and-not @p 0xffffffff) (conv uint64 v)))))]
+    (when (and (== (.-ready r) 1) (or (== off 0x038) (and (>= off 0x080) (<= off 0x0a4))))
+      (return (fmt/Errorf "register %#x of a queue written while that is ready" off)))
+    (switch off
+      (case [0x014]
+        (set! (.-devSel m) v))
+      (case [0x020]
+        (when (or (and (> (.-drvSel m) 1) (!= v 0)) (and (<= (.-drvSel m) 1) (!= (bit-and-not (<< (conv uint64 v) (* 32 (.-drvSel m))) (.features d)) 0)))
+          (return (fmt/Errorf "the driver takes features %#x (word %d) that were not offered" v (.-drvSel m)))))
+      (case [0x024]
+        (set! (.-drvSel m) v))
+      (case [0x030]
+        (when (== (.ring d v) nil)
+          (return (fmt/Errorf "queue %d, which the device doesn't have" v)))
+        (set! (.-ringAt m) v))
+      (case [0x038]
+        (set! (.-num r) v))
+      (case [0x044]
+        (when (> v 1)
+          (return (fmt/Errorf "a queue made ready by %#x, neither 0 nor 1" v)))
+        (when [(values _ most) (.about d)] (and (== v 1) (or (> (.-num r) most) (not (.sized r))))
+          (return (fmt/Errorf "a queue of %d" (.-num r))))
+        (when (and (== v 1) (!= (bit-and (bit-or (.-avail r) (.-used r)) 3) 0))
+          (return (fmt/Errorf "a ring at %#x and %#x, not at a multiple of 4" (.-avail r) (.-used r))))
+        (set! (.-ready r) v))
+      (case [0x050]
+        (let [to (.ring d v)]
+          (when (== to nil)
+            (return (fmt/Errorf "a notification of queue %d, which the device doesn't have" v)))
+          (when (== (.-ready to) 0)
+            (return (fmt/Errorf "a notification of a queue that is not ready")))
+          (return (.notify d v to))))
+      (case [0x064]
+        (set! (.-isr m) bit-and-not v)
+        (when (== (.-isr m) 0)
+          ((.-line m) false)))
+      (case [0x070]
+        (when [(set! (.-status m) v)] (== v 0) ; reset
+          (for [i (conv uint32 0)] (!= (.ring d i) nil) (inc! i)
+            (set! @(.ring d i) (lit vring)))
+          (set! (values (.-isr m) (.-ringAt m)) (values 0 0))
+          ((.-line m) false)))
+      (case [0x080 0x084]
+        (part (addr (.-desc r)) (!= (bit-and off 4) 0)))
+      (case [0x090 0x094]
+        (part (addr (.-avail r)) (!= (bit-and off 4) 0)))
+      (case [0x0a0 0x0a4]
+        (part (addr (.-used r)) (!= (bit-and off 4) 0))))
+    nil))
+
+(go/method sized
+  "sized: a power of two, and no more than any queue may have.\n"
+  ^bool [^{:tag (* vring)} r] (and (!= (.-num r) 0) (<= (.-num r) mostRing) (== (bit-and (.-num r) (- (.-num r) 1)) 0)))
+
+(go/method at
+  "at is the guest's memory from addr on, n bytes of it.\n"
+  [^{:tag (* mmio)} m ^uint64 addr ^uint64 n] :results [(slice byte) error]
+  (let [(values b ok) (ram (.-mem m) addr n)]
+    (when (not ok)
+      (return nil (fmt/Errorf "%d bytes at %#x are no memory" n addr)))
+    (return b nil)))
+
+(go/func word
+  "word is the flags (low) and the index (high) of a ring, as one.\n"
+  ^{:tag (* uint32)} [^{:tag (slice byte)} ring] (conv (* uint32) (conv unsafe/Pointer (addr (aget ring 0)))))
+
+(go/var ^int above) ; the pieces of the guest's requests that lay above 4 GiB, for the report
+
+(go/type piece (struct
+    ^{:tag (slice byte)} b
+    ^bool device)) ; the device writes it
+
+(go/method take
+  "take is the driver's next chain, its head's number and its pieces; nil when there is none.\n"
+  [^{:tag (* mmio)} m ^{:tag (* vring)} r] :results [uint16 (slice piece) error]
+  (when (or (!= (.-ready r) 1) (not (.sized r))) ; (again: a size of 0 would end the program without the disk's flush, a great one cost the host its memory)
+    (return 0 nil (fmt/Errorf "a queue of %d, ready %d" (.-num r) (.-ready r))))
+  (let [(values le n) (values binary/LittleEndian (conv uint64 (.-num r)))
+      (values avail err) (.at m (.-avail r) (+ 6 (* 2 n)))]
+    (when (!= err nil)
+      (return 0 nil err))
+    (when (== (.-seen r) (conv uint16 (>> (atomic/LoadUint32 (word avail)) 16)))
+      (return 0 nil nil))
+    (let [(values desc ^:assign err) (.at m (.-desc r) (* 16 n))]
+      (when (!= err nil)
+        (return 0 nil err))
+      (let [head (.Uint16 le (subslice avail (+ 4 (* 2 (% (conv uint64 (.-seen r)) n)))))
+          ^{:tag (slice piece)} chain (zero (slice piece))]
+        (for [(values i left) (values head n)] _ (dec! left)
+          (when (or (>= (conv uint64 i) n) (== left 0))
+            (return 0 nil (fmt/Errorf "a chain that leaves the table or does not end")))
+          (let [e (subslice desc (* 16 (conv uint64 i)))
+              (values b err) (.at m (.Uint64 le e) (conv uint64 (.Uint32 le (subslice e 8))))]
+            (when (!= err nil)
+              (return 0 nil err))
+            (when (>= (.Uint64 le e) highAddr)
+              (inc! above))
+            (let [flags (.Uint16 le (subslice e 12))]
+              (when (!= (bit-and flags 4) 0)
+                (return 0 nil (fmt/Errorf "an indirect table, which was not offered")))
+              (set! chain (append chain (lit piece b (!= (bit-and flags 2) 0))))
+              (when (== (bit-and flags 1) 0)
+                (break))
+              (set! i (.Uint16 le (subslice e 14))))))
+        (inc! (.-seen r))
+        (return head chain nil)))))
+
+(go/method give
+  "give marks a chain used, wrote bytes of it written by the device.\n"
+  ^error [^{:tag (* mmio)} m ^{:tag (* vring)} r ^uint16 head ^int wrote]
+  (let [(values le n) (values binary/LittleEndian (conv uint64 (.-num r)))
+      (values used err) (.at m (.-used r) (+ 6 (* 8 n)))]
+    (when (!= err nil)
+      (return err))
+    (let [at (conv uint16 (>> (atomic/LoadUint32 (word used)) 16))
+        u (subslice used (+ 4 (* 8 (% (conv uint64 at) n))))]
+      (.PutUint32 le u (conv uint32 head))
+      (.PutUint32 le (subslice u 4) (conv uint32 wrote))
+      (atomic/StoreUint32 (word used) (<< (conv uint32 (+ at 1)) 16)) ; the flags stay 0: a device that wants every notification
+      nil)))
+
+(go/method raise
+  "raise interrupts the driver for what give has marked, unless it has said that it needs none.\n"
+  ^error [^{:tag (* mmio)} m ^{:tag (* vring)} r]
+  (let [(values avail err) (.at m (.-avail r) 4)]
+    (when (!= err nil)
+      (return err))
+    (when (== (bit-and (atomic/LoadUint32 (word avail)) 1) 0)
+      (set! (.-isr m) bit-or 1)
+      ((.-line m) true))
+    nil))

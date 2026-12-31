@@ -1,0 +1,183 @@
+(in-ns 'go.kdvmm)
+
+(go/file "hello_test.go"
+  :imports [[bytes "bytes"] [tls "crypto/tls"] [binary "encoding/binary"] [io "io"] [netip "net/netip"] [strings "strings"] [testing "testing"] [time "time"]])
+
+(go/func helloFor
+  "helloFor is what Go's own client says first to a server of that name, \"\" for none: over a pipe, to nobody.\n"
+  ^{:tag (slice byte)} [^{:tag (* testing/T)} t ^string name]
+  (let [(values a b) (newPipe)
+      k (tls/Client (lit pipeConn a) (addr (lit tls/Config :ServerName name :InsecureSkipVerify true)))]
+    (go (.Handshake k))
+    (let [h (make (slice byte) 5)]
+      (when [(values _ err) (io/ReadFull b h)] (!= err nil)
+        (.Fatal t err))
+      (let [m (make (slice byte) (conv int (.Uint16 binary/BigEndian (subslice h 3))))]
+        (when [(values _ err) (io/ReadFull b m)] (!= err nil)
+          (.Fatal t err))
+        (.Abort b)
+        (append h (spread m))))))
+
+(go/func extended
+  "extended is the message with one more extension at its end, every length made right.\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} h ^uint16 kind ^{:tag (slice byte)} body]
+  (let [be binary/BigEndian
+      b (append (conv (slice byte) nil) (spread h))
+      n (+ 4 (len body))
+      at (+ 9 34)]
+    (set! at + (+ 1 (conv int (aget b at))))
+    (set! at + (+ 2 (conv int (.Uint16 be (subslice b at)))))
+    (set! at + (+ 1 (conv int (aget b at))))
+    (.PutUint16 be (subslice b at) (+ (.Uint16 be (subslice b at)) (conv uint16 n)))
+    (.PutUint16 be (subslice b 3) (+ (.Uint16 be (subslice b 3)) (conv uint16 n)))
+    (.PutUint16 be (subslice b 7) (+ (.Uint16 be (subslice b 7)) (conv uint16 n))) ; (24 bits: the high ones are 0)
+    (set! b (append b (conv byte (>> kind 8)) (conv byte kind) (conv byte (>> (len body) 8)) (conv byte (len body))))
+    (append b (spread body))))
+
+(go/func TestHello
+  "By port 443 nothing goes out before the guest has named a server that the list has for the address.\n"
+  [^{:tag (* testing/T)} t]
+  (let [web (helloFor t "web.test")
+      upper (bytes/Replace web (conv (slice byte) "web.test") (conv (slice byte) "WEB.Test") 1)
+      parts (append (append (append (conv (slice byte) "\u0016\u0003\u0001\u0000\u0003") (spread (subslice web 5 8))) 0x16 3 1 (conv byte (>> (- (len web) 8) 8)) (conv byte (- (len web) 8)))
+                    (spread (subslice web 8))) ; in two records
+      behind (append (append (conv (slice byte) nil) (spread web)) 0) ; a byte more, in the same record
+      plain "GET / HTTP/1.1\r\nHost: web.test\r\n\r\n"]
+    (.PutUint16 binary/BigEndian (subslice behind 3) (conv uint16 (- (len behind) 5)))
+    (range [i c (lit (slice (struct
+              ^string what
+              ^{:tag (slice byte)} says
+              ^int each ; bytes a segment
+              ^string stopped)) ; what the log says; "": all of it goes out
+          (lit _ "a listed name" web 1400 "")
+          (lit _ "in single bytes" web 1 "")
+          (lit _ "in capitals" upper 1400 "")
+          (lit _ "in two records" parts 1400 "")
+          (lit _ "with what follows it" (append (append (conv (slice byte) nil) (spread web)) 0x17 3 3 0 1 9) 1400 "")
+          (lit _ "an encrypted name behind a listed one" (extended web extECH (lit (slice byte) 0 1 2)) 1400 "")
+          (lit _ "another name" (helloFor t "evil.example") 1400 "it names evil.example, which the list doesn't have for this address")
+          (lit _ "another name in single bytes" (helloFor t "evil.example") 1 "it names evil.example,")
+          (lit _ "a listed name of another address" (helloFor t "echo.test") 1400 "it names echo.test,")
+          (lit _ "an encrypted name behind another" (extended (helloFor t "evil.example") extECH (lit (slice byte) 0 1 2)) 1400 "and may hide another")
+          (lit _ "a name that would be a line of the log" (bytes/Replace web (conv (slice byte) "web.test") (conv (slice byte) "a\nb\tc.de") 1) 1400 "it names \"a\\nb\\tc.de\",")
+          (lit _ "no name" (helloFor t "") 1400 "names no server")
+          (lit _ "two names" (extended web extServerName (append (conv (slice byte) "\u0000\u000f\u0000\u0000\u000c") (spread (conv (slice byte) "evil.example")))) 1400 "can't be read")
+          (lit _ "plain text" (conv (slice byte) plain) 1400 "is not TLS")
+          (lit _ "plain text in single bytes" (conv (slice byte) plain) 1 "is not TLS")
+          (lit _ "the message in a record of another kind" (append (lit (slice byte) 0x17) (spread (subslice web 1))) 1400 "is not TLS")
+          (lit _ "another message of TLS" (conv (slice byte) "\u0016\u0003\u0001\u0000\u0004\u0002\u0000\u0000\u0000") 1400 "is not TLS")
+          (lit _ "more in its record" behind 1400 "can't be read")
+          (lit _ "too long a record" (conv (slice byte) "\u0016\u0003\u0001\u007f\u007f\u0001\u0000") 1400 "can't be read")
+          (lit _ "a length that is not there" (bytes/Replace web (conv (slice byte) "\u0000\u0008web.test") (conv (slice byte) "\u0000\u0009web.test") 1) 1400 "can't be read"))]
+      (let [b (newLab t)
+          (values near far) (newPipe)
+          out (fn ^{:tag (slice byte)} [] (.-b (.-r far)))]
+        (set! (.-peer b) near)
+        (.lookup b "web.test")
+        (aset (.-learned (.-policy b)) (netip/MustParseAddr "192.0.2.99") (lit (slice string) "echo.test"))
+        (let [(values at una) (.begin b 1000 (placeOf "web.test" 443))
+            seq (conv uint32 101)
+            gone (fn ^bool [] (== (len (.-flows (.-w b))) 0))]
+          (for [d (.-says c)] (> (len d) 0) _
+            (let [n (min (.-each c) (len d))]
+              (when (and (== n (len d)) (< (len d) (len (.-says c)))) ; all but the last bytes are with the monitor
+                (.Lock (.-mu b))
+                (let [m (len (out))]
+                  (.Unlock (.-mu b))
+                  (when (!= m 0)
+                    (.Errorf t "%s: %d bytes went out before the message was whole" (.-what c) m))))
+              (.give b (tcpOf at seq una 24 8000 nil (subslice d _ n)))
+              (set! (values d seq) (values (subslice d n) (+ seq (conv uint32 n))))))
+          (if (== (.-stopped c) "")
+            (do
+              (.until b (.-what c) (fn ^bool [] (>= (len (out)) (len (.-says c)))))
+              (when (not (bytes/Equal (out) (.-says c)))
+                (.Errorf t "%s: other bytes went out" (.-what c)))
+              (.pass b (* 2 helloWait)) ; the clock that was set has nothing to say any more
+              (when (gone)
+                (.Errorf t "%s: stopped later: %q" (.-what c) (.-lines b)))
+              (.give b (tcpOf at seq una 4 0 nil nil)))
+            (do
+              (.until b (.-what c) gone)
+              (when (!= (len (out)) 0)
+                (.Errorf t "%s: %d bytes went out" (.-what c) (len (out))))
+              (let [got (.take b)
+                  l (strings/Join (.-lines b) "\n")]
+                (when (or (== (len got) 0) (== (bit-and (.-flags (segOf (aget got (- (len got) 1)))) flagRST) 0))
+                  (.Errorf t "%s: the guest isn't told" (.-what c)))
+                (when (or (not (strings/Contains l "\tstopped: ")) (not (strings/Contains l (.-stopped c))) (!= (strings/Count l "\n") 0))
+                  (.Errorf t "%s: the log, %d: %q" (.-what c) i l)))))
+          (.over b))))))
+
+(go/func TestHelloWaits
+  "A guest that says half of it is not waited for, whether it ends or goes on being silent; and port 80 of the invented outside has no such rule.\n"
+  [^{:tag (* testing/T)} t]
+  (let [web (helloFor t "web.test")]
+    (range [_ c (lit (slice (struct ^string what ^{:tag (slice byte)} says ^byte flags ^time/Duration pass ^string log))
+          (lit _ "silence" nil 16 helloWait "no whole ClientHello in time")
+          (lit _ "half and silence" (subslice web _ 60) 24 helloWait "no whole ClientHello in time")
+          (lit _ "half and an end" (subslice web _ 60) 25 0 "the guest ended before"))]
+      (let [b (newLab t)
+          (values near far) (newPipe)]
+        (set! (.-peer b) near)
+        (.lookup b "web.test")
+        (let [(values at una) (.begin b 1000 (placeOf "web.test" 443))]
+          (.until b "the clock is set" (fn ^bool []
+              (range [_ x (.-timers b)]
+                (when (.Equal (.-at x) (.Add (.-clock b) helloWait))
+                  (return true)))
+              false))
+          (.give b (tcpOf at 101 una (.-flags c) 8000 nil (.-says c)))
+          (.pass b (.-pass c))
+          (.until b (.-what c) (fn ^bool [] (== (len (.-flows (.-w b))) 0)))
+          (when (or (!= (len (.-b (.-r far))) 0) (not (strings/Contains (strings/Join (.-lines b) "\n") (.-log c))))
+            (.Errorf t "%s: %d bytes went out, %q" (.-what c) (len (.-b (.-r far))) (.-lines b)))
+          (.take b)
+          (.over b))))
+    (let [(values p err) (newPolicy "name.example 443\nname.example 80\n")]
+      (when (or (!= err nil) (not (.tls p 443)) (not (.tls p 80)) (not (.tls p 8443)) (.tls (.-policy (newLab t)) 80))
+        (.Error t "which ports must begin with TLS")))))
+
+(go/func TestRate
+  "A guest that begins and gives up without end: some go out at once, then so many a second, and an honest one still gets through.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (newLab t)
+      at (lit pair 1000 (placeOf "echo.test" 7))
+      loop (fn ^int [^int n]
+        (let [was (len (.-dials b))]
+          (for [i 0] (< i n) (inc! i)
+            (.give b (tcpOf at 100 0 2 8000 nil nil))
+            (.give b (tcpOf at 101 0 4 0 nil nil)))
+          (.until b "they are over" (fn ^bool [] (== (.-live (.-w b)) 0)))
+          (.take b)
+          (- (len (.-dials b)) was)))]
+    (set! (.-burst (.-w b)) burstMost)
+    (.lookup b "echo.test") ; takes one too
+    (when [n (loop 1000)] (!= n (- burstMost 1))
+      (.Errorf t "%d connections at once" n))
+    (when [n (loop 10)] (!= n 0)
+      (.Errorf t "%d more in the same moment" n))
+    (.pass b time/Second)
+    (when [n (loop 1000)] (!= n 20)
+      (.Errorf t "%d in the next second" n))
+    (.pass b time/Hour)
+    (when [n (loop 1000)] (!= n burstMost)
+      (.Errorf t "%d after an hour" n))
+    (set! (.-names b) nil) ; names are asked for with the same tokens
+    (for [i 0] (< i 100) (inc! i)
+      (.give b (udp nameIP 5353 53 (ask4 (conv uint16 i) "echo.test" 1))))
+    (.until b "the questions are over" (fn ^bool [] (== (.-live (.-w b)) 0)))
+    (when (!= (len (.-names b)) 0)
+      (.Errorf t "%d questions" (len (.-names b))))
+    (.take b)
+    (.pass b time/Second)
+    (.begin b 1001 (.-to at))
+    (.give b (tcpOf (lit pair 1001 (.-to at)) 101 0 4 0 nil nil))
+    (set! (.-connections (.-counts (.-w b))) mostConnections) ; the log is full
+    (.pass b time/Second)
+    (.until b "it is over" (fn ^bool [] (== (.-live (.-w b)) 0)))
+    (when [n (loop 5)] (!= n 0)
+      (.Errorf t "%d connections without a line of the log" n))
+    (when [l (strings/Join (.-lines b) "\n")] (or (!= (strings/Count l "too many at once") 1) (!= (strings/Count l "the log is full") 1))
+      (.Error t "the log doesn't say it, each once"))
+    (.over b)))

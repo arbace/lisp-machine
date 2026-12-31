@@ -1,0 +1,9 @@
+#!/bin/bash
+# test/net-outgoing-test: the monitor has no code by which anything could come in from the network, and one place alone that connects outwards, closed as yet: its forms (vmm/go/)
+# are read as data by Arbace, and refused where they import net elsewhere than in outside, name what listens, accepts or binds, make a raw system call
+# that isn't on a short list, or a dialer without the policy's last question; and no script asks for the real outside. The controls: each of these planted. test/net-outgoing.ae
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash"
+exec env -u ARBACE_PATH "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}" "$repo/test/net-outgoing.ae" "$repo"

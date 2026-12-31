@@ -1,0 +1,14 @@
+;; klink-changed.ae SAID HZ: a kernel that the machine linked with a constant of init/calibrate doubled (bin/boot-user, klink_changed): what bin/judge-boot said of its boot, the
+;; file SAID, must be one problem, the line that gives BogoMIPS: the measure lpj the same as the reference's, the number made of it half as large. HZ is the kernel's CONFIG_HZ:
+;; BogoMIPS are lpj / (500000 / HZ), and with the constant doubled lpj / (1000000 / HZ). Status 1 when anything else differs.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns klink-changed (:require [host]))
+
+(def line-told "The judge's words for that line: the BogoMIPS and the measure, ours and the reference's."
+  #"line \d+ differs: 'Calibrating delay loop .*?(\d+)\.\d\d BogoMIPS \(lpj=(\d+)\)', the reference 'Calibrating delay loop .*?(\d+)\.\d\d BogoMIPS \(lpj=(\d+)\)'")
+
+(let [[said hz] *command-line-args*, said (host/text said), hz (or (some-> hz parse-long) (host/die "klink-changed: no CONFIG_HZ")), [found & more] (re-seq line-told said), [mips lpj their-mips their-lpj] (some->> found rest (map parse-long))
+      ok (and found (not more) (re-find #", 1 problems" said) (= lpj their-lpj) (= their-mips (quot their-lpj (quot 500000 hz))) (= mips (quot lpj (quot 1000000 hz))))]
+  (host/say (if ok (str "ok: klink: the changed kernel says one line otherwise, " mips " BogoMIPS for " their-mips "; the numbers of its layout are its own image's")
+                "FAIL: klink: the changed kernel differs otherwise than in its one line"))
+  (host/end (if ok 0 1)))

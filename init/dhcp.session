@@ -1,0 +1,6 @@
+# Alpine's udhcpc asks the invented network for the machine's address (bin/boot-user dhcp, plan/SERVE.md)
+(run "/bin/busybox" "ifconfig" "eth0" "up")
+(run "/bin/busybox" "udhcpc" "-i" "eth0" "-n" "-q" "-f" "-s" "/lease")
+(slurp "/etc/resolv.conf")
+(fetch "http://web.test/")
+(halt)

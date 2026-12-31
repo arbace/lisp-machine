@@ -1,0 +1,25 @@
+# the real outside, one small public file (bin/boot-user internet; plan/SERVE.md). No other step connects to the internet. What is typed shows no address.
+(mapv (juxt :name :up) (net))
+(defn why [f] (try (f) (catch Exception e (or (:arbace.tls/error (ex-data e)) (.getSimpleName (class e))))))
+(import '(java.net InetAddress InetSocketAddress Socket))
+(defn to [host port] (with-open [c (Socket.)] (.connect c (InetSocketAddress. (InetAddress/getByName host) (int port)) 20000) :connected))
+# a sixth name: nobody is asked for it
+(why #(lookup "example.com"))
+(why #(fetch "https://example.com/"))
+# a listed name has an address; by port 80 it is refused, and so is an address that no name led to, the gateway, a cloud's metadata
+(pos? (count (lookup "downloads.claude.ai")))
+(why #(to "downloads.claude.ai" 80))
+(why #(to "192.0.2.77" 443))
+(why #(to "10.0.2.2" 443))
+(why #(to "169.254.169.254" 80))
+# the one connection: the manifest of a release of Claude Code, some kilobytes, by TLS with Mozilla's roots
+(def manifest (fetch "https://downloads.claude.ai/claude-code-releases/2.1.358/manifest.json"))
+(second (re-find #"\"version\"\s*:\s*\"([^\"]+)\"" manifest))
+(second (re-find #"(?s)\"linux-x64-musl\"\s*:\s*\{.*?\"checksum\"\s*:\s*\"([0-9a-f]{64})\"" manifest))
+# what was refused stays so
+(why #(to "downloads.claude.ai" 80))
+(why #(lookup "example.com"))
+# nobody listens, and what was begun is over
+(ports)
+(count (re-seq #"(?m)^ *\d+: \S+ \S+ 01 " (slurp "/proc/net/tcp")))
+(halt)

@@ -9,6 +9,9 @@
 # STEPs:
 #   config   the kernel's tinyconfig with the lines of plan/NAME.config, every line checked to hold in the result (alp: Alpine's file, the lines, the key)
 #   build    bzImage (and alp's modules) under Arbace's bin/heavy-lock (HEAVY_MEM_GIB=4), the names and the time in it said, so that the same bytes come out at each run
+#   net-modules  alp: the network card's three modules (failover, net_failover, virtio_net), and af_packet, which udhcpc wants, in the store's work/VERSION/alp/net/. Built beside a copy of what the build of alp says of itself
+#            (its configuration, headers, tools and symbols, some 30 MB), for that build may be another's: nothing is written in it. Seconds
+#   disk-modules   alp: ext4's three (crc16, jbd2, ext4), the same way, in alp/disk/. A minute
 #   units    b4: ref/units-b4.tsv, the C and assembler units of vmlinux with the SHA-256 of each C unit's text after the preprocessor
 #   boot     k0 and b4: BOOTS boots (1) by bin/kdvmm with their records, in the store's work/VERSION/NAME/a/judged/, judged against the first and against the committed
 #            reference; RECORD=1: they take its place, ref/build-NAME.edn and ref/boot-NAME.{txt,edn}
@@ -80,6 +83,26 @@ build() {
   say "build: bzImage $(stat -c %s "$image") bytes, sha256 $(sha256sum "$image" | cut -c1-16)..."
 }
 
+# aside DIR KO...: modules built in DIR/modules, whose Kbuild and sources `fill` puts there, beside DIR/tree
+aside() {
+  [ -f "$out/Module.symvers" ] || die "no $out/Module.symvers (build first)"
+  local n=$1 f; shift
+  toolchain; rm -rf "${n:?}"; mkdir -p "$n/tree/tools" "$n/modules"
+  (cd "$out" && cp -a --parents .config Module.symvers include scripts arch/x86/include tools/objtool "$n/tree/"); ln -s "$src" "$n/tree/source"
+  (cd "$n/modules" && fill)
+  out=$n/tree kmake -j4 M="$n/modules" modules > "$n/build.log" 2>&1 || { tail -20 "$n/build.log" >&2; die "the modules' build failed ($n/build.log)"; }
+  for f; do say "$f $(stat -c %s "$n/modules/$f") bytes, for $(modinfo -F vermagic "$n/modules/$f")"; done
+}
+net_modules() {
+  fill() { cp "$src/net/core/failover.c" "$src/drivers/net/net_failover.c" "$src/drivers/net/virtio_net.c" "$src/net/packet/af_packet.c" "$src/net/packet/internal.h" .
+    echo "obj-m := failover.o net_failover.o virtio_net.o af_packet.o" > Kbuild; }
+  aside "$LISPM_WORK/alp/net" failover.ko net_failover.ko virtio_net.ko af_packet.ko
+}
+disk_modules() {
+  fill() { cp "$src/lib/crc/crc16.c" .; cp -r "$src/fs/jbd2" "$src/fs/ext4" .; echo "obj-m := crc16.o jbd2/ ext4/" > Kbuild; }
+  aside "$LISPM_WORK/alp/disk" crc16.ko jbd2/jbd2.ko ext4/ext4.ko
+}
+
 # the symbols that bin/judge-boot holds the numbers of a boot against
 symbols="_text _stext _etext _sinittext _einittext __start_rodata __end_rodata __end_rodata_hpage_align _sdata _edata __init_begin __init_end __bss_start __bss_stop _brk_end kvm_guest_apic_eoi_write"
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -129,4 +152,4 @@ boot() {
   [ -z "${RECORD:-}" ] || { cp "$j/ref/build-$name.edn" "$j/ref/boot-$name.txt" "$j/ref/boot-$name.edn" "$repo/ref/"; say "ref/ has it now"; }
 }
 
-for s in "$@"; do case $s in config | build | boot) $s ;; units) [ $name = b4 ] || die "units: b4's"; lispm_cc; python3 -I "$repo/bin/lib/units.py" "$out" "$src" "$repo/ref/units-b4.tsv" ;; *) usage ;; esac; done
+for s in "$@"; do case $s in config | build | boot) $s ;; net-modules) [ $name = alp ] || die "net-modules: alp's"; net_modules ;; disk-modules) [ $name = alp ] || die "disk-modules: alp's"; disk_modules ;; units) [ $name = b4 ] || die "units: b4's"; lispm_cc; "$repo/bin/lib/tool" units "$out" "$src" "$repo/ref/units-b4.tsv" ;; *) usage ;; esac; done

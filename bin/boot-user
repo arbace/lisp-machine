@@ -12,12 +12,23 @@
 #               what you write is kept in a disk file of your own, the store's kept/user.img, for both kernels one (DIR/kept.img where DIR is given), made at the first start and
 #               replaced as a whole after a clean halt, and in between at each (keep) and each save of the editor: a pulled plug, a crash or a kill leaves it as it was then. One machine at a time has it. KEPT=0: a
 #               fresh disk, gone at the end; every other step has one too, so nothing recorded depends on what somebody typed
-#   kept        all that tried in guests (bin/lib/userkept.py): kept, not lost, not shared, of an older image; judged against results/user/kept.txt; kept-record
+#   kept        all that tried in guests (bin/lib/userkept.ae): kept, not lost, not shared, of an older image; judged against results/user/kept.txt; kept-record
 #   kept-renew  the machine's own files on your disk (init.ae and so on) as the image has them; one that you changed stays beside it as NAME.yours
 #   kept-reset  your disk forgotten: the next start makes it anew
 #   tty-kernel  the same with the disk of `kernel` below: (load-file "/src/kernel.ae")
 #   serve       services, orphans, the network inside the guest and the second prompt (init/serve.session, plan/SERVE.md) on b4c, B4 with sockets (or KERNEL=alp); the same disk started again, its service
 #               running before anything is typed; and the control, lo left down. Judged against results/user/serve*.txt; serve-record. On a host: bin/user-serve, bin/user-prompt
+#   outside     a network card, eth0, and behind it a network that is the monitor's own, with an outside that is invented in the monitor (`-net inside`, vmm/go/kdvmm/inside.ae): names, 64 MiB, a cut body, resets,
+#               refusals (init/outside.session). On alp's kernel, with the card's modules (bin/gcc-kernel alp net-modules). Judged against results/user/outside.txt; bin/net-watch looks from the
+#               host meanwhile: the machine must have no socket at all. outside-record. Nothing leaves this host
+#   internet    THE ONLY STEP THAT CONNECTS TO THE INTERNET: the same card, and behind it the real outside for the five names of vmm/outside.names, port 443, and nothing else. init/internet.session fetches one
+#               small public file, the manifest of a release of Claude Code, and tries what must be refused. On our own build of alp's kernel by gcc, by a monitor that is built for that list alone
+#               (bin/kdvmm --outside; every other one is closed); strace has each of its calls that touch a network, and bin/lib/net-calls.ae and bin/net-watch hold them to the list. It asks the
+#               servers of this host's resolv.conf. Judged against results/user/internet.txt; internet-record. In no check
+#   dhcp        the card again, and nothing set: busybox's udhcpc asks for the address (init/dhcp.session). BUSYBOX, the host's, goes on that disk with its loader; nothing recorded
+#   lasting     a machine with 6 GiB whose disk lasts, an ext4 in layers (vmm/go/kdvmm/layers.ae), with the modules of bin/gcc-kernel alp disk-modules: written, a snapshot, written on (init/lasting*.session),
+#               back to the snapshot, and the same disk in place in one file; judged against results/user/lasting*.txt; lasting-record. HEAVY_MEM_GIB=7
+#   plug N      on such a disk the monitor killed N times (20) while files are written: what a sync came back behind is there each time (bin/lib/userplug.ae)
 #   mem MIB...  the same session with that much memory, each size judged; it says which passed
 #   mem-prompt MIB...  that of the prompt alone (init/prompt.session: no child is started)
 #   kernel      the prompt holds its own kernel (init/kernel.ae): its units, their functions, held to what the running kernel says of
@@ -49,7 +60,7 @@
 #   image-klink the disk of both, DIR/klink.img, made anew; PROGRAMS: a directory with xz (made by Arbace's bin/lib/kernel-xz), cirun (Arbace's C
 #               interpreter), the build's own programs read by it, NAME.nodes (bin/lib/kernel-hostprog), and x86m, that processor (Arbace's bin/repr-asm x86m light)
 #   kernel-record, look-record, made-record, module-record, apart-record, inside-record, kexec-record, next-record   the same, recorded instead
-# KERNEL, before any step: which kernel. Its sessions are recorded on gcc's; an answer that tells of the image is held to the running image's own symbols first (bin/lib/usersaid.py)
+# KERNEL, before any step: which kernel. Its sessions are recorded on gcc's; an answer that tells of the image is held to the running image's own symbols first (bin/lib/usersaid.ae)
 #   own         the machine's configuration by Arbace's own compiler, assembler and linker, no other program in its build (bin/own-kernel; OWN=DIR, default the store's own/b4-own)
 #   b4          the same by gcc; what every step but tty takes. b4c: with sockets, serve's
 #   alp         Alpine's configuration by gcc, before run, words, control, kernel, made, look and kept, their record steps and made-host: its disk's three modules are loaded by our
@@ -57,7 +68,7 @@
 #   FILE        a bzImage from elsewhere (a name with a /), of the machine's configuration, or with KO=DIR of Alpine's, DIR its mbcache.ko, ext2.ko and virtio_blk.ko: tty, run, words
 #               and control; with KO also module, kexec and next, which begin on it. Its SHA-256 is said; no record here rests on it. What it writes and its kept disk are apart,
 #               in the store's work/VERSION/b4/user-NAME or alp/user-NAME
-# MONITOR=forms | go: the monitor (vmm/) run by Arbace from its forms, vmm/forms/, or Go's executable of the same files (bin/kdvmm). Default: forms for tty, run, words and klink, go for the
+# MONITOR=forms | go: the monitor (vmm/) run by Arbace from its forms, vmm/go/, or Go's executable of the same forms (bin/kdvmm). Default: forms for tty, run, words and klink, go for the
 # other steps, until each has passed so; the prompt is there some 9 s later by the forms, and the monitor takes 1.1 GB more (plan/USER.md).
 # The disks are made by Arbace (init/disk.ae), and checked by it (init/diskfs.ae); where the host has e2fsck a disk that a machine left must pass that too. MAKER=mke2fs: made by the host's.
 # Environment: ARBACE_EXE (default: Arbace's stage 0), USER_MEM (MiB, default 1536), DIR (the store's work/VERSION/KERNEL/user).
@@ -67,6 +78,7 @@ export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
 [[ ${1:-} != serve* || -n ${KERNEL:-} ]] || KERNEL=b4c exec "$0" "$@"
+[[ ${1:-} != outside* && ${1:-} != internet* && ${1:-} != lasting* && ${1:-} != plug && ${1:-} != dhcp || -n ${KERNEL:-} ]] || KERNEL=alp exec "$0" "$@"
 exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} own_at=${OWN:-$LISPM_STORE/own/b4-own}
 asked=${KERNEL:-} kernel=${KERNEL:-b4} mem=${USER_MEM:-1536} given=${DIR:-} records=$repo/results/user first= ko= other= laid= name=
 # other: the kernel that runs isn't the one its records are of; laid: its objects, where they are there
@@ -101,6 +113,8 @@ link_rev=89746a755907600346eeca19aafdf7045aefcc18
 # the disk of the executable, by its size and date (its content is Arbace's to pin); a machine maps it, so it is never written in place
 shared=$LISPM_WORK/user; mkdir -p "$shared"
 exe_img=$shared/arbace-$(stat -Lc '%s-%Y' "$exe").img
+# our own first program, by what it is made of: checkouts with different ones share the store
+first_exe=$shared/first-$(cat "$repo/init/first.c" "$repo/init/first.lds" | sha256sum | cut -c1-12)
 # own STEP...: init/machine.ae, Arbace's program that makes, checks and reads ext2 (init/disk.ae, init/diskfs.ae), run by the executable the machine has too
 own() { ARBACE_EXE=$exe GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$exe" "$repo/init/machine.ae" "$@"; }
 # MAKER=mke2fs: the disks by the host's mke2fs, at its pin, as they were made until 2026-12-28; else no program of the host's makes one
@@ -128,14 +142,18 @@ exe_disk() {
 own_files=(init.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
 # image prompt|kernel|module|klink|kexec|next: DIR/NAME.img (the prompt's was user.img until 2026-12-28; that name is left to a checkout of before, for each puts the files of its own image on your disk).
 # What makes it failed: that is said and nothing goes on without the disk (exit, for a step in parentheses or behind || is not ended by set -e)
-declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M)
+declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M)
 image() {
   local t f
   rm -rf "$dir/tree"; t=$dir/tree; mkdir "$t"
   mkdir "$t"/{proc,sys,dev,tmp,exe}; : > "$t/arbace"
-  [ -s "$shared/first" ] || first; install -m 755 "$shared/first" "$t/first"
+  [ -s "$first_exe" ] || first; install -m 755 "$first_exe" "$t/first"
   cp "$repo/init/user.ae" "$t/init.ae"; for f in "${own_files[@]:1}"; do cp "$repo/init/$f" "$t/"; done
-  if [ "$1" != prompt ]; then
+  if [ "$1" = dhcp ]; then
+    mkdir "$t"/{bin,lib,etc}; cp -L "${BUSYBOX:-/bin/busybox}" "$t/bin/busybox"; cp -L /lib/ld-musl-x86_64.so.1 "$t/lib/"
+    printf '%s\n' '#!/bin/busybox sh' '[ "$1" = bound ] || exit 0' '/bin/busybox ifconfig eth0 "$ip" netmask "$subnet" && /bin/busybox route add default gw "$router" && echo "nameserver $dns" > /etc/resolv.conf' > "$t/lease"
+    chmod 755 "$t/lease" "$t/bin/busybox" "$t/lib/ld-musl-x86_64.so.1"
+  elif [ "$1" != prompt ] && [ "$1" != lasting ]; then
     mkdir "$t/src"
     git -C "$ARBACE" archive "$c2r_rev" arbace/c arbace/kernel arbace/kernel.ae arbace/repr/c.ae arbace/repr/c arbace/repr/rust arbace/repr/rust.ae test/c/host \
       arbace/asm arbace/repr/asm arbace/repr/asm.ae arbace/repr/kept.ae arbace/datafile.ae arbace/build/running.ae test/core/flat.edn \
@@ -150,9 +168,9 @@ image() {
         { grep -v "recur arg\|^Reflection\|^Auto-boxing" "$dir/userlink.err" >&2 || true; echo "boot-user: the disk $1.img is not made: bin/lib/userlink.ae failed ($dir/userlink.err)" >&2; exit 1; }
     elif [ "$1" = module ]; then
       cp "$repo/init/module.ae" "$repo/init/load.ae" "$repo/init/frame.c" "$t/src/"
-      python3 -I "$repo/bin/lib/usermodule.py" "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" || exit 1
+      "$repo/bin/lib/tool" usermodule "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" || exit 1
     else
-      python3 -I "$repo/bin/lib/userkernel.py" "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" "$(sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$/\1/p' \
+      "$repo/bin/lib/tool" userkernel "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" "$(sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$/\1/p' \
         "$LISPM_WORK/$kernel/a/out/include/generated/compile.h")" "$vmlinux" ${laid:+"$laid"} || exit 1
       cp "$t/src/index.edn" "$dir/$1.edn"
       if [ "$1" = kexec ]; then cp "$repo/init/kexec.ae" "$repo/init/kexload.ae" "$t/src/"; mkdir "$t/boot"; cp "$next" "$t/boot/$kernel"; fi
@@ -235,12 +253,13 @@ boot-user: it is left as it is; KEPT=0 bin/boot-user tty starts with a fresh dis
   kept_renew "$@" || exit 1
 }
 
-initrd=() STILL=
+initrd=() STILL= net=() lasts=()
 # boot NAME WORDS KDVMM-ARGS...: WORDS for the init
 boot() {
   local name=$1 words=$2; shift 2
   [ -f "$exe_img" ] || exe_disk >&2
-  ${RUN:-} "${monitor[@]}" -mem "$mem" -disk "${own:-$dir/$disk.img}" -disk2 "$exe_img" -cmdline "console=ttyS0 ${ROOT-root=/dev/vda rootfstype=ext2 rw init=/first} ${ENVIRON:-} -- /init.ae $words${STILL:+ $STILL}" "${initrd[@]}" "$@" "$img"
+  local at=("${lasts[@]}"); [ ${#at[@]} -gt 0 ] || at=(-disk "${own:-$dir/$disk.img}")
+  ${RUN:-} "${monitor[@]}" -mem "$mem" "${at[@]}" -disk2 "$exe_img" -cmdline "console=ttyS0 ${ROOT-root=/dev/vda rootfstype=ext2 rw init=/first} ${ENVIRON:-} -- /init.ae $words${STILL:+ $STILL}" "${initrd[@]}" "${net[@]}" "$@" "$img"
 }
 
 # session FILE: what was typed and answered, the kernel's own lines and the times left out, and the number the reader gave to a line typed (it counts the init's forms too)
@@ -274,6 +293,30 @@ typed() {
   echo "ok: $1: the machine halted, and our check$second find$([ -n "$second" ] || echo s) the disk clean$([ "$talk" != user ] || echo ", the file written at the prompt on it")"
 }
 
+# lasting_disk TOP: an ext4 of our own files, in one layer. (ext2 by init/disk.ae, and the host's tune2fs lays the journal.)
+lasting_disk() {
+  lispm_disktools || return 1
+  image lasting > /dev/null && tune2fs -O has_journal "$dir/lasting.img" > "$dir/lasting.tune" 2>&1 || { cat "$dir/lasting.tune"; return 1; }
+  rm -f "$1" "$dir/lasting.before"; "$repo/bin/kdvmm" layers from "$1" "$dir/lasting.img" && rm "$dir/lasting.img"
+}
+lasting_modules() {
+  local m=$LISPM_WORK/alp/disk/modules f
+  [ -n "$first" ] || { echo "boot-user $step: its disk is an ext4, whose modules are alp's" >&2; return 1; }
+  for f in crc16 jbd2/jbd2 ext4/ext4; do [ -f "$m/$f.ko" ] || { echo "boot-user $step: no $m/$f.ko (bin/gcc-kernel alp disk-modules)" >&2; return 1; }; done
+  first_cpio lasting "$m"/{crc16,jbd2/jbd2,ext4/ext4}.ko > /dev/null; initrd=(-initrd "$dir/lasting.cpio" -acpi full)
+}
+# lasted NAME SESSION RAW: one machine on a disk that lasts, its session in NAME.session; then its bytes, taken from RAW or the layers, without a fault by e2fsck
+lasted() {
+  local raw=$3
+  boot "$1" "kept cols=160" -timeout "${TIMEOUT:-300s}" -session "$repo/init/$2.session" -prompt 'user=> ' > "$dir/$1.txt" 2> "$dir/$1.err" || true
+  session "$dir/$1.txt" > "$dir/$1.session"; cat "$dir/$1.err"
+  grep -qE '^kdvmm: (system halted|powered off);' "$dir/$1.err" || { echo "FAIL: $1: the machine did not halt: $dir/$1.txt"; return 1; }
+  if [ -z "$raw" ]; then raw=$dir/lasting.raw; rm -f "$raw"; "$repo/bin/kdvmm" layers raw "$dir/lasting.top" "$raw" || return 1; fi
+  e2fsck -fn "$raw" > "$dir/$1.fsck" 2>&1 || { echo "FAIL: $1: the disk has faults: $dir/$1.fsck"; return 1; }
+  echo "ok: $1: the machine halted, and e2fsck finds the disk clean"
+  if [ "$rec" = lasting ]; then judged "$1" "$repo/results/user/$1.txt" "$dir/$1.session" "$dir/$1.diff"; else cp "$dir/$1.session" "$repo/results/user/$1.txt"; echo "recorded: results/user/$1.txt"; fi
+}
+
 want=$records/session.txt disk=prompt talk=user
 # the disk that holds the kernel's sources too, and what c2r needs of memory and environment
 own_kernel() { disk=kernel mem=${USER_MEM:-2048} ENVIRON="GOMEMLIMIT=1500MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"; }
@@ -283,7 +326,7 @@ same_arbace() {
 }
 # alp's kernel, whose disk is a module: its initramfs, its disk of the prompt with what a module needs
 k0=$LISPM_WORK/k0/a/out
-# (a machine with a disk has less than 3,328 MiB: from there on are the addresses of its devices)
+# (3,328 MiB is the most in one piece: from there to 4 GiB are the addresses of the devices, plan/LASTING.md)
 linked=$k0
 # (the heap's limit follows the machine's memory: what is left is the kernel's, the disks' pages and the program's own)
 own_klink() { disk=klink mem=${USER_MEM:-3200}; ENVIRON="GOMEMLIMIT=$((mem - 800))MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"; c2r_rev=${C2R_ARBACE:-$link_rev}; }
@@ -297,7 +340,7 @@ own_kexec() {
   [ -f "$dir/first.cpio" ] || first_cpio
 }
 # the same, and on the disk what links B4 anew (its record in the place of K0's)
-own_next() { own_klink; own_kexec; c2r_rev=${C2R_ARBACE:-$link_rev} disk=next linked=$LISPM_WORK/$kernel/a/out mem=${USER_MEM:-3328}; ENVIRON="GOMEMLIMIT=$((mem - 768))MiB ${ENVIRON#* } $KEXECS"; } # (3,328 MiB is the most our monitor gives a machine with a disk)
+own_next() { own_klink; own_kexec; c2r_rev=${C2R_ARBACE:-$link_rev} disk=next linked=$LISPM_WORK/$kernel/a/out mem=${USER_MEM:-3328}; ENVIRON="GOMEMLIMIT=$((mem - 768))MiB ${ENVIRON#* } $KEXECS"; } # (3,328 MiB: the most in one piece)
 # klink_boot NAME: a kernel the machine made, started by the reference's own (128 MiB, no disk), with the records bin/judge-boot reads: the numbers that may differ
 # from the reference's are the classes of test/classes-k0.edn alone, each held to this image's symbols
 klink_boot() {
@@ -320,14 +363,7 @@ klink_dump() { for f in "$@"; do rm -f "$dir/klink.${f##*/}"; own cat "$dir/$ste
 klink_changed() {
   klink_boot changed || return 1
   "$repo/bin/judge-boot" "$repo/ref/boot-k0.txt" "$dir/judged/changed.txt" > "$dir/judged/changed.out" 2>&1 || true
-  python3 -I - "$dir/judged/changed.out" "$(sed -n 's/^CONFIG_HZ=//p' "$k0/.config")" <<'P' || { cat "$dir/judged/changed.out"; return 1; }
-import re, sys
-out, hz = open(sys.argv[1]).read(), int(sys.argv[2])
-m = re.findall(r"line \d+ differs: 'Calibrating delay loop .*?(\d+)\.\d\d BogoMIPS \(lpj=(\d+)\)', the reference 'Calibrating delay loop .*?(\d+)\.\d\d BogoMIPS \(lpj=(\d+)\)'", out)
-ok = ', 1 problems' in out and len(m) == 1 and m[0][1] == m[0][3] and int(m[0][2]) == int(m[0][3]) // (500000 // hz) and int(m[0][0]) == int(m[0][1]) // (1000000 // hz)
-print('ok: klink: the changed kernel says one line otherwise, %s BogoMIPS for %s; the numbers of its layout are its own image\'s' % (m[0][0], m[0][2]) if ok else 'FAIL: klink: the changed kernel differs otherwise than in its one line')
-sys.exit(not ok)
-P
+  "$repo/bin/lib/tool" klink-changed "$dir/judged/changed.out" "$(sed -n 's/^CONFIG_HZ=//p' "$k0/.config")" || { cat "$dir/judged/changed.out"; return 1; }
 }
 own_module() {
   STILL= kernel=alp dir=${DIR:-$LISPM_WORK/alp/user} img=${first:-$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage} disk=module mem=${USER_MEM:-3072} ROOT= c2r_rev=${C2R_ARBACE:-89746a755907600346eeca19aafdf7045aefcc18}
@@ -337,23 +373,24 @@ own_module() {
 }
 first() {
   # any Arbace whose native back end reads it will do; the boot judges the program
-  local at=${AT:-$ARBACE} o=$shared/first.d
+  local at=${AT:-$ARBACE} o=$first_exe.d$$
   grep -q 'native-obj)' "$at/bin/core-kernel" || { echo "boot-user first: AT=$at has no native-obj (bin/core-kernel)" >&2; return 1; }
   rm -rf "$o"; mkdir "$o"; printf 'first\t%s\t-std=gnu11 -ffreestanding\n' "$repo/init/first.c" > "$o/first.tsv"
   "$at/bin/core-kernel" native-obj "$o/first.tsv" "$o" --skip-rax-setup || return 1
-  "$at/bin/repr-asm" gld -T "$repo/init/first.lds" -o "$o/first" "$o/first.o" 2>&1 | { grep -v "^Reflection warning\|: no digest" || true; }
+  (cd "$at" && bin/repr-asm gld -T "$repo/init/first.lds" -o "$o/first" "$o/first.o") 2>&1 | { grep -v "^Reflection warning\|: no digest" || true; }
   [ -s "$o/first" ] || return 1
-  mv "$o/first" "$shared/first"; rm -r "$o"; ls -l "$shared/first"
+  mv "$o/first" "$first_exe"; rm -r "$o"; ls -l "$first_exe"
 }
-# the initramfs of a kernel whose disk is a module
+# the initramfs of a kernel whose disk is a module; first_cpio NAME MODULE...: with these modules too
 first_cpio() {
-  local t=$dir/ftree a=$LISPM_WORK/alp/a/out k=$ko
-  [ -s "$shared/first" ] || first || return 1
+  local t=$dir/ftree a=$LISPM_WORK/alp/a/out k=$ko name=${1:-first} n=3 m
+  [ -s "$first_exe" ] || first || return 1
   rm -rf "$t"; mkdir -p "$t"/{m,new,dev}
   strip -g -o "$t/m/1.ko" "${k:-$a/fs}/mbcache.ko"; strip -g -o "$t/m/2.ko" "${k:-$a/fs/ext2}/ext2.ko"
   strip -g -o "$t/m/3.ko" "${k:-$a/drivers/block}/virtio_blk.ko"
-  install -m 755 "$shared/first" "$t/init"
-  python3 -I "$repo/init/mktree.py" "$t" "$dir/first.cpio"; rm -r "$t"; ls -l "$dir/first.cpio"
+  for m in "${@:2}"; do n=$((n + 1)); strip -g -o "$t/m/$n.ko" "$m"; done
+  install -m 755 "$first_exe" "$t/init"
+  "$repo/bin/lib/tool" archive tree "$t" "$dir/$name.cpio"; rm -r "$t"; ls -l "$dir/$name.cpio"
 }
 . "$repo/bin/lib/userjudge.bash"
 judge() { judged "$1" "$want" "$dir/$1.session" "$dir/$1.diff"; }
@@ -368,7 +405,7 @@ fi
 # as_c NAME: what the kernel that ran answered of itself, held to its own image and then put as the C kernel's record has it, for the judges below
 as_c() {
   mv "$dir/$1.session" "$dir/$1.said"
-  MADE=$LISPM_WORK/$kernel/user/made python3 -I "$repo/bin/lib/usersaid.py" "$dir/$disk.edn" "$dir/$1.said" "$dir/$1.session" "$records/kernel.txt" "$records/made.txt" || { cp "$dir/$1.said" "$dir/$1.session"; return 1; }
+  MADE=$LISPM_WORK/$kernel/user/made "$repo/bin/lib/tool" usersaid "$dir/$disk.edn" "$dir/$1.said" "$dir/$1.session" "$records/kernel.txt" "$records/made.txt" || { cp "$dir/$1.said" "$dir/$1.session"; return 1; }
 }
 
 while [ $# -gt 0 ]; do
@@ -401,6 +438,36 @@ while [ $# -gt 0 ]; do
     first) first || bad=1 ;;
     first-cpio) (own_module; first_cpio) || bad=1 ;;
     exe-disk) exe_disk || bad=1 ;;
+    outside | outside-record)
+      ([ -n "$first" ] || { echo "boot-user $step: it needs a kernel with a network card's driver: alp" >&2; exit 2; }
+        mods=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
+        for f in "${mods[@]}"; do [ -f "$f" ] || { echo "boot-user $step: no $f (bin/gcc-kernel alp net-modules)" >&2; exit 1; }; done
+        first_cpio outside "${mods[@]}" > /dev/null; initrd=(-initrd "$dir/outside.cpio" -acpi full)
+        rm -f "$dir/outside.log" "$dir/outside.watch"; net=(-net inside -net-log "$dir/outside.log") RUN="$repo/bin/net-watch $dir/outside.watch inside" talk=outside rec=$step step=outside st=0
+        typed outside outside || st=1
+        grep '^;; ' <(sed 's/\r//g' "$dir/outside.txt") | grep ' ms' || true
+        tail -1 "$dir/outside.watch" | sed 's/^\(ok\|FAIL\): /\1: outside: /'; tail -1 "$dir/outside.watch" | grep -q '^ok: ' || { st=1; head -20 "$dir/outside.watch"; }
+        [ $st = 0 ] || exit 1
+        want=$repo/results/user/outside.txt
+        if [ "$rec" = outside ]; then judge outside; else cp "$dir/outside.session" "$want"; echo "recorded: ${want#"$repo/"}"; fi) || bad=1 ;;
+    internet | internet-record)
+      ([ "$asked" = alp ] && [ -z "$other" ] && [ -z "${MONITOR:-}" ] || { echo "boot-user $step: on our own build of alp's kernel and by its own monitor alone, no KERNEL and no MONITOR" >&2; exit 2; }
+        [ -n "$(command -v strace)" ] || { echo "boot-user $step: no strace here, and nothing goes out unwatched" >&2; exit 1; }
+        mods=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
+        for f in "${mods[@]}"; do [ -f "$f" ] || { echo "boot-user $step: no $f (bin/gcc-kernel alp net-modules)" >&2; exit 1; }; done
+        "$repo/test/net-outgoing-test" > "$dir/internet.source" && "$repo/bin/net-watch" --controls >> "$dir/internet.source" && "$exe" "$repo/bin/lib/net-calls.ae" --controls >> "$dir/internet.source" || { cat "$dir/internet.source"; echo "boot-user $step: what watches is not whole: nothing was started" >&2; exit 1; }
+        open=$("$repo/bin/kdvmm" --outside) || exit 1; monitor=("${open%% *}"); trace=$dir/internet.trace
+        first_cpio internet "${mods[@]}" > /dev/null; initrd=(-initrd "$dir/internet.cpio" -acpi full)
+        rm -f "$dir"/internet.{log,watch,trace}; touch "$dir/internet.log"
+        net=(-net outside -net-names "$repo/vmm/outside.names" -net-log "$dir/internet.log")
+        RUN="$repo/bin/net-watch $dir/internet.watch $dir/internet.log strace -f -x -s 600 -e trace=%network,write,writev,close,io_uring_setup -o $trace" talk=internet rec=$step step=internet st=0
+        typed internet outside || st=1
+        tail -1 "$dir/internet.watch" | sed 's/^\(ok\|FAIL\): /\1: internet: /'; tail -1 "$dir/internet.watch" | grep -q '^ok: ' || { st=1; head -20 "$dir/internet.watch"; }
+        "$exe" "$repo/bin/lib/net-calls.ae" "$trace" "$dir/internet.log" "$repo/vmm/outside.names" /etc/resolv.conf || st=1
+        sed 's/^/  log: /' "$dir/internet.log"
+        [ $st = 0 ] || { echo "FAIL: internet: nothing is recorded; the log, the trace and the session are in $dir/internet.*"; exit 1; }
+        want=$repo/results/user/internet.txt
+        if [ "$rec" = internet ]; then judge internet; else cp "$dir/internet.session" "$want"; echo "recorded: ${want#"$repo/"}"; fi) || bad=1 ;;
     klink-units | klink-units-record)
       (own_klink; talk=klink-units; rec=$step; step=klink-units; TIMEOUT=${TIMEOUT:-7200s}
         [ -f "$dir/klink.img" ] || image klink
@@ -471,7 +538,7 @@ while [ $# -gt 0 ]; do
       if [ -n "$ko" ]; then # modules of its own: other sizes, each held to its file
         rm -rf "$dir/ko"; mkdir "$dir/ko"; for f in mbcache ext2 virtio_blk; do strip -g -o "$dir/ko/$f.ko" "$ko/$f.ko"; done
         mv "$dir/module.session" "$dir/module.said"
-        python3 -I "$repo/bin/lib/usermods.py" "$dir/module.said" "$dir/module.session" "$repo/results/user/module.txt" "$dir"/ko/*.ko || bad=1
+        "$repo/bin/lib/tool" usermods "$dir/module.said" "$dir/module.session" "$repo/results/user/module.txt" "$dir"/ko/*.ko || bad=1
       fi
       if [ "$step" = module-record ]; then cp "$dir/module.session" "$repo/results/user/module.txt"; fi
       want=$repo/results/user/module.txt; judge module || bad=1 ;;
@@ -537,7 +604,7 @@ while [ $# -gt 0 ]; do
         exit $st) || bad=1 ;;
     kept | kept-record)
       present || image prompt
-      KERNEL=${asked:-b4} MONITOR=${MONITOR:-go} python3 -I "$repo/bin/lib/userkept.py" "$repo" "$dir/kept-trial" "$dir/prompt.img" > "$dir/kept.session" || { cat "$dir/kept.session"; bad=1; continue; }
+      KERNEL=${asked:-b4} MONITOR=${MONITOR:-go} "$repo/bin/lib/tool" userkept "$repo" "$dir/kept-trial" "$dir/prompt.img" > "$dir/kept.session" || { cat "$dir/kept.session"; bad=1; continue; }
       [ "$step" = kept ] || cp "$dir/kept.session" "$repo/results/user/kept.txt"
       want=$repo/results/user/kept.txt; judge kept || bad=1
       want=$records/session.txt ;;
@@ -549,7 +616,7 @@ while [ $# -gt 0 ]; do
     made-host)
       at=${AT:-$ARBACE}; same_arbace "$at" made-host || exit 1
       rm -rf "$dir/made"; mkdir "$dir/made"; ref=$LISPM_WORK/$kernel/a/out
-      opts=$(python3 -I -c 'import ast,sys; print(next(ast.literal_eval(n.value) for n in ast.parse(open(sys.argv[1]).read()).body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "READ_OPTS"))' "$repo/bin/lib/userkernel_opts.py")
+      opts=$(env -u ARBACE_PATH "$exe" -e "(doseq [f [\"host\" \"kbuild\"]] (load-file (str \"$repo/bin/lib/\" f \".ae\"))) (apply println kbuild/read-opts)")
       for u in $(sed -n 's/^(made "\([^"]*\)")$/\1/p' "$repo/init/made.session"); do
         n=${u//\//__}
         cmd=$(sed -n '1s/^savedcmd_[^ ]* := //p' "$ref/$(dirname "$u")/.$(basename "$u").o.cmd" | sed 's/ ; .*//; s/-Wp,-MMD,[^ ]* //')
@@ -584,6 +651,30 @@ while [ $# -gt 0 ]; do
         look) judge look-own || bad=1; (cd "$dir" && sha256sum -c "$records/look.sha256") || bad=1 ;;
         look-record) cp "$dir/look-own.session" "$want"; (cd "$dir" && sha256sum look.session) > "$records/look.sha256" ;;
       esac ;;
+    dhcp)
+      ([ -n "$first" ] || { echo "boot-user $step: it needs a kernel with a network card's driver: alp" >&2; exit 2; }
+        image dhcp > /dev/null; first_cpio dhcp "$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net,af_packet}.ko > /dev/null
+        initrd=(-initrd "$dir/dhcp.cpio" -acpi full) net=(-net inside) RUN="$repo/bin/net-watch $dir/dhcp.watch inside" talk=dhcp disk=dhcp
+        typed dhcp "" || exit 1
+        cat "$dir/dhcp.session"; grep -q ' leases 2;' "$dir/dhcp.err" && grep -qF '"This page comes from inside the monitor.\n"' "$dir/dhcp.session" && tail -1 "$dir/dhcp.watch" | grep '^ok: ' ||
+          { echo "FAIL: dhcp: no address, or a socket on the host"; exit 1; }
+        echo "ok: dhcp: an address asked for and given, and a page fetched with it"; rm "$dir/dhcp.img") || bad=1 ;;
+    lasting | lasting-record)
+      (rec=$step mem=${USER_MEM:-6144} t=$dir/lasting.top l="$repo/bin/kdvmm layers"
+        lasting_modules && lasting_disk "$t" || exit 1
+        lasts=(-disk-layers "$t")
+        lasted lasting lasting "" && $l snap "$t" lasting.before || exit 1
+        grep -q '; pieces above 4 GiB [1-9]' "$dir/lasting.err" || { echo "FAIL: lasting: no request of the disk lay above 4 GiB"; exit 1; }
+        mem=${USER_MEM:-1536}
+        lasted lasting-on lasting-on "" && $l list "$t" && cp --sparse=always "$dir/lasting.raw" "$dir/lasting.file" && $l back "$t" lasting.before && lasted lasting-back lasting-on "" || exit 1
+        lasts=(-disk-file "$dir/lasting.file"); lasted lasting-file lasting-on "$dir/lasting.file" || exit 1
+        rm -f "$t" "$dir"/lasting.{before,raw,file}) || bad=1 ;;
+    plug)
+      n=20; case ${1:-} in [1-9]*) n=$1; shift ;; esac
+      (t=$dir/plug.top; lasting_modules && lasting_disk "$t" && read -r exe_m _ < <("$repo/bin/kdvmm" --build) || exit 1
+        [ -f "$exe_img" ] || exe_disk >&2
+        "$repo/bin/lib/tool" userplug "$n" "$dir" "$t" "$exe_m" "${PLUGGED:-$exe_m}" -mem "$mem" -disk-layers "$t" -disk2 "$exe_img" -tty -timeout 300s \
+          -cmdline "console=ttyS0 ${ENVIRON:-} -- /init.ae kept cols=160 nokaslr" "${initrd[@]}" "$img" && rm -f "$t") || bad=1 ;;
     mem | mem-prompt)
       [ $step = mem ] || talk=prompt
       while [ $# -gt 0 ] && [[ $1 =~ ^[0-9]+$ ]]; do

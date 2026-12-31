@@ -1,0 +1,85 @@
+;; test/usersaid-test's program: bin/lib/usersaid.ae on a small kernel made up here, of two units and a third without a function. A session on another build of it becomes the
+;; record's, line by line; and an answer that isn't the image's own, a sum of our own object's or any other line changed must each be told.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns usersaid-test (:require [arbace.string :as str] [host]))
+
+;; ---- the kernel, built twice: what each build's index says, and a session on it
+(def index-text "{:by \"cc 1\"
+ :units {
+\"lib/one\" {:source \"lib/one.c\"BY :opts [\"-O2\" \"-DN=\\\"a b\\\"\"] :functions [[\"one\" \"ONE\" SIZE] [\"both\" nil 7]MORE]}
+\"lib/two\" {:source \"lib/two.c\" :opts [] :functions [[\"both\" \"BOTH\" 9]]}
+\"lib/none\" {:source \"lib/none.c\" :opts [] :functions []}
+}
+ :own {\"own\" {:source \"/src/own.c\" :opts [] :functions []}}}
+")
+(def session-text "init: process 1
+user=> (count (units))
+3
+user=> (unit \"lib/one\")
+{:source \"lib/one.c\", :compiled-by \"BY\", :functions [NAMES]}
+user=> (where \"both\")
+[WHERE]
+user=> (running)
+{:units 2, :functions ALL, :there ALL, :not-there []}
+user=> (running (assoc-in @index [:units \"lib/one\" :functions 0 1] \"00ff\"))
+{:units 2, :functions ALL, :there LESS, :not-there [[\"one\" \"00ff\"]]}
+user=> (made \"lib/one\")
+;; made
+{:unit \"lib/one\", :bytes 100, :sha256 \"ab\", :functions [[\"both\" 8 7] [\"one\" 20 SIZE]], :there LESS, :ours-alone [\"fls\"], :running-alone [ALONE]}
+user=> (halt)
+init: the end
+")
+(defn- filled "TEXT with its words in capitals as WORDS have them." [text words] (str/replace text (re-pattern (str/join "|" (keys words))) (comp str words)))
+(def recorded "The build of the record, [INDEX SESSION]."
+  [(filled index-text {"BY" "" "ONE" "0010" "SIZE" 5 "MORE" "" "BOTH" "0020"})
+   (filled session-text {"BY" "cc 1" "NAMES" "\"one\" \"both\"" "WHERE" "[\"lib/one\" nil 7] [\"lib/two\" \"0020\" 9]" "ALL" 2 "LESS" 1 "SIZE" 5 "ALONE" ""})])
+(def other "Another: other addresses and sizes, one unit by another compiler, a function more."
+  [(filled index-text {"BY" " :by \"rc 2\"" "ONE" "0030" "SIZE" 6 "MORE" " [\"more\" \"0038\" 3]" "BOTH" "0040"})
+   (filled session-text {"BY" "rc 2" "NAMES" "\"one\" \"both\" \"more\"" "WHERE" "[\"lib/two\" \"0040\" 9] [\"lib/one\" nil 7]" "ALL" 3 "LESS" 2 "SIZE" 6 "ALONE" "\"more\""})])
+
+(defn- put "TEXT with each A, which it must have, now B." [text & a-b]
+  (reduce (fn [text [a b]] (assert (str/includes? text a) a) (str/replace text a b)) text (partition 2 a-b)))
+
+;; ---- its trials
+(def lines-changed "[WHAT, A, B, does usersaid.ae pass it]: an answer that tells of the image must be refused, any other line is left for the judge of sessions to see."
+  [["an address" "\"0040\" 9" "\"0041\" 9" false] ["a size" "\"0040\" 9" "\"0040\" 8" false] ["who compiled it" "rc 2" "cc 1" false] ["a function left out" "\"both\" \"more\"]" "\"both\"]" false]
+   ["one that is not there" ":there 3, :not-there []" ":there 2, :not-there [[\"one\" \"0030\"]]" false] ["the planted address not told" ":there 2, :not-there [[\"one\" \"00ff\"]]" ":there 3, :not-there []" false]
+   ["the size of the one that runs" "20 6]" "20 5]" false] ["the size of ours" "20 6]" "21 6]" false] ["our sum" "\"ab\"" "\"ac\"" false] ["a line more" ";; made" ";; made\nExecution error" false]
+   ["another line" "user=> (count (units))\n3" "user=> (count (units))\n4" true] ["a line that no one typed" "user=> (halt)" "user=> (stop)" true]])
+
+(defn- trials
+  "[WHAT, index, session, record, the directory of our own objects, what must come: does usersaid.ae pass it, and is what it writes the record]. OURS: a directory with our object of
+  lib/one, in which is a function that the record's kernel lacks and the other has; its size is that object's, SHA its digest."
+  [ours sha]
+  (let [[index said] other, record (recorded 1), other-sum (str/join (repeat 64 "0")), of-ours (put record "\"ab\"" (host/quoted sha)), index+ (put index " [\"more\" \"0038\" 3]" " [\"more\" \"0038\" 3] [\"fls\" \"0050\" 4]")
+        said+ (put said "\"ab\"" (host/quoted sha) "\"one\" \"both\" \"more\"" "\"one\" \"both\" \"more\" \"fls\"" ":functions 3, :there 3" ":functions 4, :there 4" ":functions 3, :there 2" ":functions 4, :there 3"
+                   "[[\"both\" 8 7] " "[[\"both\" 8 7] [\"fls\" 11 4] " ":there 2, :ours-alone [\"fls\"]" ":there 3, :ours-alone []")]
+    (concat
+      [["the record on its own kernel" (recorded 0) record record nil [true true]]
+       ["the session on the other build" index said record nil [true true]]]
+      (for [[what a b passes] lines-changed] [(str what ", changed") index (put said a b) record nil [passes false]])
+      [["a function of ours that this kernel has" index+ said+ of-ours ours [true true]]
+       ["its size, changed" index+ (put said+ "\"fls\" 11 4" "\"fls\" 12 4") of-ours ours [false false]]
+       ["without our object" index+ said+ of-ours (str ours "/none") [false false]]
+       ["our object, and the record has another's sum" index+ (put said+ sha other-sum) (put of-ours sha other-sum) ours [false false]]
+       ["the record against the other build" index of-ours of-ours (str ours "/none") [false true]]])))
+
+(defn- wrong "Nil when the trial comes out as it must, else what came." [at [n [what index said record ours must]]]
+  (let [f #(str at "/" n % ".txt")]
+    (doseq [[nm text] {"index" index "said" said "record" record}] (host/write! (f nm) text))
+    (let [{:keys [exit out err]} (host/run {} "env" (str "MADE=" ours) (str host/repo "/bin/lib/tool") "usersaid" (f "index") (f "said") (f "out") (f "record"))
+          got [(zero? exit) (and (.exists (host/file (f "out"))) (= record (host/text (f "out"))))]]
+      (when (not= got must) (str what ": " got ", not " must ": " out err)))))
+
+(defn- our-object "Our own object of lib/one in the directory AT: a function of 11 bytes; its digest." [at]
+  (let [source (str at "/fls.s"), object (str at "/lib__one.o")]
+    (host/write! source ".globl fls\n.type fls,@function\nfls: .skip 11\n.size fls,.-fls\n")
+    (host/out-of {} "as" "-o" object source)
+    (host/sha256 (host/bytes-of object))))
+
+(let [at (str (java.nio.file.Files/createTempDirectory "usersaid-test" (make-array java.nio.file.attribute.FileAttribute 0)))
+      told (try (vec (remove nil? (host/at-once 3 (partial wrong at) (map-indexed vector (trials at (our-object at))))))
+                (finally (run! #(.delete %) (.listFiles (host/file at))) (.delete (host/file at))))]
+  (doseq [t told] (host/say (str "usersaid-test: " t)))
+  (host/say (str "usersaid-test: " (if (seq told) "FAIL" "ok") ": " (+ 3 (count lines-changed)) " answers and lines changed one at a time and a session of another build, each told"))
+  (host/end (if (seq told) 1 0)))

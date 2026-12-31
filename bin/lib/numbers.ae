@@ -1,0 +1,101 @@
+;; bin/numbers: the numbers of README.md that move, each made anew from the records that have it (its head says how it is asked). A block of the page stands between two marks,
+;; <!-- numbers:NAME --> and <!-- /numbers -->; `blocks` says what each has to hold.
+(doseq [f ["host" "boot-judge"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns numbers (:require [arbace.string :as str] [host] [boot-judge :as judge]))
+
+(defn- fail "Ends the making of the page: a record that isn't what the page tells of, or a mark that is gone." [& words] (throw (ex-info (str "numbers: " (apply str words)) {:told true})))
+(defn- here "A file of this checkout." [path] (str host/repo "/" path))
+(defn- text [path] (host/text (here path)))
+(defn- cells "The rows of a table whose cells stand between tabs, the lines that begin with # left out." [path] (for [l (host/lines (text path)) :when (not (str/starts-with? l "#"))] (str/split l #"\t" -1)))
+
+(defn- with-commas "1234567 as 1,234,567." [n] (str/replace (str n) #"\B(?=(\d{3})+$)" ","))
+
+;; ---- today: what runs on the machine's own kernel
+(def boots-alike "How much of a boot is the reference's, by the judge of boots."
+  (memoize (fn [reference boot] ; (the page is made again for each control, and the records are the same)
+             (let [{:keys [ok summary told]} (judge/judge (judge/side (here reference)) (judge/side (here boot))), [_ same all] (re-find #": (\d+) of (\d+) lines byte for byte, \d+ in classes .*, 0 problems" summary)]
+               (if (and ok same) (str same " of " all " lines") (fail boot ": " (str/join "; " (concat told [summary]))))))))
+
+(defn- compiled "How many units the parts of the kernel have from Arbace's compiler, by the part." [own]
+  (into {} (for [[part makers] (:bytes own)] [part (first (get makers "Arbace's compiler" [0]))])))
+
+(defn- made-by-whom "The row that tells who made the files of the build. In the record - is a text that a program of the kernel's own wrote." [own]
+  (let [who (frequencies (map second (rest (cells "results/k3/b4-own.own.tsv")))), makers (dissoc who "-"), ours (reduce + (vals makers))
+        foreign (remove #(re-find #"^(our compiler|ours)" (key %)) makers)]
+    (when (seq foreign) (fail "files of others in the own kernel: " (into {} foreign)))
+    ["files of that build, by who made them"
+     (str (with-commas ours) " of " (with-commas (+ ours (get who "-" 0))) " by Arbace's tools, the last a text that one of the kernel's own programs wrote, run by Arbace's interpreter of C; programs started: `"
+          (str/join "`, `" (map first (:started own))) "`, both Arbace's")
+     "`results/k3/b4-own.own.tsv`"]))
+
+(defn- passed-on-it "The names of the sessions that came out right on the own kernel; their record must be of that image." [own]
+  (let [said (text "results/user/own-b4-own.txt")]
+    (when (not= (:bzImage-sha256 own) (second (re-find #"bzImage-sha256 (\w+)" said))) (fail "results/user/own-b4-own.txt is of another image"))
+    (sort (set (map second (re-seq #"(?m)^ok: (\S+): (?:the session is|without the reaping)" said))))))
+
+(defn- sessions "How many lines each recorded session on gcc's kernels has." []
+  (for [f (.listFiles (host/file (here "results/user"))) :let [nm (.getName f)] :when (and (str/ends-with? nm ".txt") (not (re-find #"^\.|-host|own-b4-own" nm)))] (count (host/lines (host/text f)))))
+
+(defn- today []
+  (let [own (read-string (text "results/k3/b4-own.own.edn")), units (compiled own), elsewhere (reduce + (vals (dissoc units "the kernel" "the setup part"))), passed (passed-on-it own), lines (sessions)]
+    [["C units of the machine's kernel compiled by Arbace"
+      (str "**" (with-commas (units "the kernel")) "** in the kernel, " (units "the setup part") " in the setup part, " elsewhere " in the wrapper and the vDSO; **none by anybody else**") "`results/k3/b4-own.own.edn`"]
+     (made-by-whom own)
+     ["that kernel's boot against that of gcc's build"
+      (str (boots-alike "ref/boot-b4.txt" "results/k3/b4-own.txt") " byte for byte, the others checked number by number; begun at the setup part: " (boots-alike "ref/boot-b4.txt" "results/k3/b4-own-setup.txt"))
+      "`results/k3/b4-own.txt`, `-setup.txt`"]
+     ["sessions passed on that kernel" (str (count passed) ": " (str/join ", " passed)) "`results/user/own-b4-own.txt`"]
+     ["sessions recorded, on kernels built by gcc" (str (count lines) ", " (with-commas (reduce + lines)) " lines typed and answered") "`results/user/`"]]))
+
+(defn- table [rows] (str "\n| | | record |\n|---|---|---|\n" (str/join (map #(str "| " (str/join " | " %) " |\n") rows))))
+
+;; ---- forms, speed and prompt
+(defn- code? "Whether a file counts as code: no page, record, pin or configuration." [path]
+  (not (or (re-find #"^(ref/|results/|pin/|plan/|\.git)" path) (re-find #"\.(md|edn|txt|mod)$" path))))
+(defn- forms "How much of this repository's code is Arbace's forms, in bytes." []
+  (let [sizes (for [path (str/split (host/out-of {:in host/repo} "git" "ls-files" "-z") #"\x00") :let [f (host/file (here path))] :when (and (code? path) (.isFile f))] [(.length f) (boolean (re-find #"\.(ae|session)$" path))])
+        all (reduce + (map first sizes))]
+    (str (host/decimals 1 (/ (* 100.0 (reduce + (map first (filter second sizes)))) all)) " % of the " (with-commas all) " bytes")))
+
+(defn- typed "[LINE MS] of the short lines typed at the prompt of KERNEL, the middle one of each line's times; (run ...) starts a program and is none of them." [kernel]
+  (let [times (for [[k _ _ line ms] (cells "results/speed/prompt-1229.tsv") :when (and (= k kernel) (str/starts-with? line "(") (not (str/starts-with? line "(run ")))] [line (parse-double ms)]), by-line (group-by first times)]
+    (for [line (distinct (map first times))] [line (host/median (map second (by-line line)))])))
+(defn- speeds "{:speed :prompt}: the lines on the machine's own kernel against gcc's of the same source and configuration, and how long they take." []
+  (let [own (typed "b4-own"), gcc (typed "b4-gcc"), n (count own), sum #(host/sum (map second %)), [slowest ms] (reduce #(if (> (second %2) (second %1)) %2 %1) own)]
+    (when-not (= 24 n (count (filter (set (map first own)) (map first gcc))) (count gcc)) (fail "results/speed/prompt-1229.tsv: not the same 24 lines on both kernels"))
+    {"speed" (str n " short lines at the prompt take " (host/decimals 2 (/ (sum own) (sum gcc))) " times as long on the machine's own kernel as on gcc's of the same source and configuration")
+     "prompt" (str (host/decimals 2 (/ (sum own) n 1000)) " s on average, the slowest, `" slowest "`, " (host/decimals 2 (/ ms 1000)) " s")}))
+
+;; ---- the page
+(defn- mark [block] (str "<!-- numbers:" block " -->"))
+(defn- in-block "The page with what stands in BLOCK as F makes it of what stood there: the table begins below its mark, any other block stands in one line." [page block f]
+  (let [[before behind & more] (str/split page (re-pattern (mark block)) -1), end (some-> behind (str/index-of "<!-- /numbers -->")), inside (when end (subs behind 0 end))]
+    (when (or (nil? inside) more (if (= block "today") (not (str/starts-with? inside "\n")) (re-find #"[<\n]" inside))) (fail "README.md has no block \"" block "\""))
+    (str before (mark block) (f inside) (subs behind end))))
+(defn- written "The page with every block as the records have it." [page]
+  (let [blocks (assoc (speeds) "forms" (forms) "today" (table (today)))]
+    (reduce (fn [page block] (in-block page block (constantly (blocks block)))) page ["forms" "speed" "prompt" "today"])))
+
+(defn- next-digit "The first digit of S as another one." [s] (str/replace-first s #"\d" #(str (mod (inc (parse-long %)) 10))))
+(def changes "[WHAT, the block, what is made of it]"
+  [["a digit changed" "today" next-digit] ["a row gone" "today" #(str/replace % #"\| files of that build.*\n" "")] ["another share of forms" "forms" #(str/replace-first % #"\S+" "100.0")]
+   ["another speed" "speed" #(str/replace-first % #"\d\.\d\d times" "1.00 times")] ["another prompt" "prompt" #(str "0.00" (subs % 4))]])
+(defn- controls [page]
+  (let [right (written page), refused? (fn [page] (try (written page) false (catch Exception e (if (:told (ex-data e)) true (throw e)))))
+        tell (fn [told what] (host/say (str (if told "ok: " "WRONG: ") what)) told)
+        told (concat (for [[what block change] changes :let [changed (in-block right block change)]] (tell (and (not= changed right) (= right (written changed))) what))
+                     (for [block ["today" "forms" "speed" "prompt"]] (tell (refused? (str/replace right (mark block) "")) (str "the mark of " block " gone"))))
+        n (count (filter true? told))]
+    (host/say (str "numbers: controls: " n " of 9 told"))
+    (if (= n 9) 0 1)))
+
+(defn- answered "What is asked for by ARGS, done; the status." [args]
+  (let [page (text "README.md")]
+    (case (vec args)
+      [] (do (host/write! (here "README.md") (written page)) (host/say "numbers: README.md written") 0)
+      ["--check"] (let [ok (= page (written page))]
+                    (host/say (str "numbers: README.md: " (if ok "4 of 4 blocks are the records'" "a block is NOT what the records say, \"forms\", \"speed\", \"prompt\" or \"today\" (bin/numbers)"))) (if ok 0 1))
+      ["--controls"] (controls page)
+      (do (host/warn "usage: bin/numbers [--check | --controls]") 2))))
+
+(host/end (try (answered *command-line-args*) (catch Exception e (if (:told (ex-data e)) (do (host/warn (ex-message e)) 1) (throw e)))))

@@ -1,8 +1,6 @@
-;; vmm/acpi.ae's tables against vmm/acpi.go's, byte for byte: both register sets, with the clock and without. The Go side is that file's own newACPI, read
-;; into Arbace's forms and run by Arbace's interpreter of them, so no Go toolchain is needed:
+;; vmm/acpi.ae's tables against the monitor's (go/kdvmm/acpi.ae), byte for byte: both register sets, with the clock and without. That side is the file's own newACPI, run by Arbace's interpreter of them, so no Go toolchain is needed:
 ;;
-;;   (cd vmm && ARBACE/bin/repr-go read --reader native --goos linux --goarch amd64 --out FORMS .)      a minute, once
-;;   ARBACE_PATH=FORMS arbace vmm/acpi-check.ae                                                         seconds; ends with 1 at a difference
+;;   ARBACE_PATH=vmm arbace vmm/acpi-check.ae      seconds; ends with 1 at a difference
 ;;
 ;; Its controls: a table with one bit turned must be found, and so must the tables of another machine.
 (ns acpi-check (:require [arbace.go :as go] [arbace.string :as str]))

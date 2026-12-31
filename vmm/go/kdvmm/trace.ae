@@ -1,0 +1,109 @@
+(in-ns 'go.kdvmm)
+
+(go/file "trace.go"
+  :imports [[bufio "bufio"] [binary "encoding/binary"] [fmt "fmt"] [os "os"] [strconv "strconv"] [strings "strings"] [time "time"] [unsafe "unsafe"]])
+
+(go/const
+  "The executed set (-trace): one-shot software breakpoints. A hardware breakpoint at the kernel's entry (startup_64,
+physical) stops the guest once the compressed image is unpacked; there int3 is written over the first byte of each listed
+instruction, each byte first compared with the image's. A listed address run stops the guest (KVM_EXIT_DEBUG), is reported in the
+order of the first hits, and gets its byte back, so an address costs one exit however often it runs. A #BP of the guest's own (the
+kernel's int3 self-test) goes back to it.\n"
+  [kvmSetGuestDebug 0x4048AE9B]
+  [exitDebug 4]
+
+  [dbgEnable 0x00001]
+  [dbgSW 0x10000]
+  [dbgHW 0x20000]
+  [dbgInjectBP 0x80000]
+
+  [kernelMap 0xffffffff80000000]) ; __START_KERNEL_map: a kernel text address less this is its physical one
+
+(go/type guestDebug (struct
+    ^uint32 Control ^uint32 Pad
+    ^{:tag (array 8 uint64)} Reg))
+
+(go/type tracer (struct
+    ^uintptr vcpu
+    ^{:tag (slice byte)} mem
+    ^uint64 entry ; startup_64, virtual
+    ^{:tag (map uint64 uint8)} want ; the listed addresses not yet hit, each with its byte
+    ^{:tag (map uint64 time/Duration)} hold ; the pause at an address's hit
+    ^{:tag (* bufio/Writer)} hits
+    ^bool set
+    ^int own)) ; the guest's own #BPs, sent back
+
+(go/method debug [^{:tag (* tracer)} t ^uint32 control & ^{:tag (slice uint64)} regs]
+  (let [d (lit guestDebug :Control control)]
+    (copy (subslice (.-Reg d)) regs)
+    (must (.-vcpu t) kvmSetGuestDebug (conv uintptr (conv unsafe/Pointer (addr d))) "KVM_SET_GUEST_DEBUG")))
+
+(go/func newTracer
+  "newTracer reads LIST: its first line the entry's address, then one line an address, \"HEXADDR HEXBYTE\" or \"HEXADDR HEXBYTE MS\": the
+guest held for MS milliseconds at that address's first run, its clock and timers going on (a host that takes the CPU away, at a
+chosen place).\n"
+  ^{:tag (* tracer)} [^string list ^string hits ^uintptr vcpu ^{:tag (slice byte)} mem]
+  (let [(values b err) (os/ReadFile list)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (let [(values f ^:assign err) (os/Create hits)]
+      (when (!= err nil)
+        (fail "%v" err))
+      (let [t (addr (lit tracer :vcpu vcpu :mem mem :want (lit (map uint64 uint8)) :hold (lit (map uint64 time/Duration)) :hits (bufio/NewWriter f)))]
+        (range [i l (strings/Split (strings/TrimSpace (conv string b)) "\n")]
+          (let [w (strings/Fields l)
+              (values a err) (strconv/ParseUint (aget w 0) 16 64)]
+            (when (or (!= err nil) (< a kernelMap) (>= (- a kernelMap) (conv uint64 (len mem))) (and (== i 0) (!= (len w) 1))
+                      (and (> i 0) (!= (len w) 2) (!= (len w) 3)))
+              (fail "%s: line %d: %q" list (+ i 1) l))
+            (when (== i 0)
+              (set! (.-entry t) a)
+              (continue))
+            (let [(values v ^:assign err) (strconv/ParseUint (aget w 1) 16 8)]
+              (when (!= err nil)
+                (fail "%s: line %d: %q" list (+ i 1) l))
+              (aset (.-want t) a (conv uint8 v))
+              (when (== (len w) 3)
+                (let [(values ms err) (strconv/Atoi (aget w 2))]
+                  (when (!= err nil)
+                    (fail "%s: line %d: %q" list (+ i 1) l))
+                  (aset (.-hold t) a (* (conv time/Duration ms) time/Millisecond)))))))
+        ;; DR7: breakpoint 0 on execution, global
+        (.debug t (bit-or dbgEnable dbgHW) (- (.-entry t) kernelMap) 0 0 0 0 0 0 0x402)
+        t))))
+
+(go/method exit
+  "exit handles a KVM_EXIT_DEBUG; a reason to stop, or \"\".\n"
+  ^string [^{:tag (* tracer)} t ^{:tag (slice byte)} run]
+  (let [le binary/LittleEndian
+      pc (.Uint64 le (subslice run 40))]
+    (when (< pc (conv uint64 (len (.-mem t)))) ; the identity mapping of the first instructions
+      (set! pc + kernelMap))
+    (when (not (.-set t))
+      (when (!= pc (.-entry t))
+        (return (fmt/Sprintf "a debug exit at %#x before the entry" pc)))
+      (range [a v (.-want t)]
+        (when [g (aget (.-mem t) (- a kernelMap))] (!= g v)
+          (return (fmt/Sprintf "the text at %#x is %#x, not the image's %#x" a g v)))
+        (aset (.-mem t) (- a kernelMap) 0xcc))
+      (set! (.-set t) true)
+      (.debug t (bit-or dbgEnable dbgSW))
+      (return ""))
+    (when [(values v ok) (aget (.-want t) pc)] ok
+      (aset (.-mem t) (- pc kernelMap) v)
+      (delete (.-want t) pc)
+      (fmt/Fprintf (.-hits t) "%x\n" pc)
+      (time/Sleep (aget (.-hold t) pc))
+      (return ""))
+    (inc! (.-own t))
+    (.debug t (bit-or dbgEnable dbgSW dbgInjectBP))
+    ""))
+
+(go/method close
+  "close writes the hits and the addresses the guest wrote over (\"lost ADDR\": neither hit nor holding the int3 at the stop).\n"
+  [^{:tag (* tracer)} t]
+  (range [a (.-want t)]
+    (when (and (.-set t) (!= (aget (.-mem t) (- a kernelMap)) 0xcc))
+      (fmt/Fprintf (.-hits t) "lost %x\n" a)))
+  (fmt/Fprintf (.-hits t) "own %d\nend\n" (.-own t))
+  (.Flush (.-hits t)))

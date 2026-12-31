@@ -19,13 +19,13 @@ true
 user=> (fetch "/")
 ".cache/\narbace\ndev/\neditor.ae\nexe/\nfirst\ninit.ae\nlost+found/\nnet.ae\nproc/\nprompt.ae\nserve.ae\nservices.ae\nsys/\ntmp/\nweb.ae\nwords.ae\n"
 user=> (fetch "/no/such/file")
-Execution error (ExceptionInfo) at net/fetch (net.ae:17).
+Execution error (ExceptionInfo) at net/good (net.ae:6).
 404 Not Found: there is no /no/such/file
 user=> (log "web" 1)
 GET /no/such/file HTTP/1.0 -> 404 26
 nil
 user=> (fetch "/proc/cmdline")
-Execution error (ExceptionInfo) at net/fetch (net.ae:17).
+Execution error (ExceptionInfo) at net/good (net.ae:6).
 404 Not Found: there is no /proc/cmdline
 user=> (stop (:pid (first (services))))
 :gone

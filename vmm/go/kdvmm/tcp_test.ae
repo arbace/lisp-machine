@@ -1,0 +1,411 @@
+(in-ns 'go.kdvmm)
+
+(go/file "tcp_test.go"
+  :imports [[bytes "bytes"] [sha256 "crypto/sha256"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [io "io"] [rand "math/rand"]
+            [netip "net/netip"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [testing "testing"] [time "time"]])
+
+(go/type seg (struct
+    ^uint32 seq ^uint32 ack
+    ^byte flags
+    ^int window
+    ^{:tag (slice byte)} data))
+
+(go/func segOf ^seg [^{:tag (slice byte)} f]
+  (let [d (subslice f 34)
+      be binary/BigEndian]
+    (lit seg (.Uint32 be (subslice d 4)) (.Uint32 be (subslice d 8)) (aget d 13) (conv int (.Uint16 be (subslice d 14)))
+         (subslice d (* (conv int (>> (aget d 12) 4)) 4)))))
+
+(go/func placeOf ^netip/AddrPort [^string name ^uint16 port]
+  (netip/AddrPortFrom (aget insideAddrs name) port))
+
+(go/method seg ^seg [^{:tag (* lab)} b ^string what]
+  (.Helper (.-t b))
+  (let [f (.next b what)]
+    (when (!= (aget f 23) 6)
+      (.Fatalf (.-t b) "%s: %x" what f))
+    (segOf f)))
+
+(go/method begin
+  "begin has the guest connect from a port; its next number is 101, and it returns the wire's.\n"
+  [^{:tag (* lab)} b ^uint16 port ^netip/AddrPort to] :results [pair uint32]
+  (.Helper (.-t b))
+  (let [at (lit pair port to)]
+    (.give b (tcpOf at 100 0 2 8000 (lit (slice byte) 2 4 5 180) nil))
+    (let [s (.seg b "the SYN's answer")]
+      (when (or (!= (.-flags s) 0x12) (!= (.-ack s) 101) (!= (.-window s) 65535))
+        (.Fatalf (.-t b) "the SYN's answer: %+v" s))
+      (.give b (tcpOf at 101 (+ (.-seq s) 1) 16 8000 nil nil))
+      (return at (+ (.-seq s) 1)))))
+
+(go/func TestConnect [^{:tag (* testing/T)} t]
+  (let [b (newLab t)
+      at (lit pair 1000 (placeOf "echo.test" 7))
+      syn (fn ^{:tag (slice byte)} [^pair at] (tcpOf at 100 0 2 8000 (lit (slice byte) 2 4 5 180) nil))
+      code (fn ^byte [^string what]
+        (.Helper t)
+        (let [f (.next b what)]
+          (when (or (!= (aget f 23) 1) (!= (aget f 34) 3))
+            (.Fatalf t "%s: %x" what f))
+          (aget f 35)))]
+    (when [(.give b (syn at))] (or (!= (code "a place no name has led to") 13) (!= (len (.-dials b)) 0))
+      (.Error t "connected without a name"))
+    (range [_ n (lit (slice string) "echo.test" "closed.test" "home.test")]
+      (.lookup b n))
+    (range [_ to (lit (slice netip/AddrPort) (placeOf "echo.test" 22) (placeOf "home.test" 80) (netip/AddrPortFrom gateIP 80)
+                      (netip/MustParseAddrPort "169.254.169.254:80"))]
+      (when [(.give b (syn (lit pair 1000 to)))] (or (!= (code (.String to)) 13) (!= (len (.-dials b)) 0))
+        (.Error t "not refused:" to)))
+    (range [to want (lit (map netip/AddrPort error) [(placeOf "web.test" 80) errForbidden] [(placeOf "echo.test" 22) errForbidden]
+                         [(placeOf "home.test" 80) errForbidden] [(placeOf "closed.test" 80) errRefused])]
+      (when [(values s err) (.dial (.-in b) to)] (or (!= s nil) (!= err want)) ; the same question, at the last moment
+        (.Errorf t "the outside connects to %v: %v" to err)))
+    (set! (.-hold b) (make (chan error)))
+    (for [i 0] (< i 3) (inc! i) ; the guest is impatient
+      (.give b (syn at)))
+    (.until b "the outside is asked" (fn ^bool [] (== (len (.-dials b)) 1)))
+    (time/Sleep (* 5 time/Millisecond))
+    (when [g (.take b)] (!= (len g) 0)
+      (.Errorf t "answered before the outside has: %x" g))
+    (>! (.-hold b) nil)
+    (when [s (.seg b "the answer")] (or (!= (.-flags s) 0x12) (!= (.-ack s) 101) (!= (len (.-dials b)) 1))
+      (.Errorf t "%+v, asked %d times" s (len (.-dials b))))
+    (for [i 0] (< i mostTries) (inc! i) ; and again until it is acknowledged
+      (.pass b mostWait)
+      (when [s (.seg b "the answer again")] (!= (.-flags s) 0x12)
+        (.Errorf t "%+v" s)))
+    (.pass b mostWait)
+    (when [s (.seg b "the end of patience")] (!= (.-flags s) 0x14)
+      (.Errorf t "%+v" s))
+    (range [how want (lit (map error int) [errRefused -1] [errForbidden 13] [(errors/New "no way there") 1])]
+      (.give b (syn at))
+      (>! (.-hold b) how)
+      (let [f (.next b (.Error how))]
+        (when (or (and (< want 0) (or (!= (aget f 23) 6) (!= (aget f 47) 0x14) (!= (.-ack (segOf f)) 101)))
+                  (and (>= want 0) (or (!= (aget f 23) 1) (!= (conv int (aget f 35)) want)
+                                       (!= (conv string (subslice f 62 66)) (conv string (subslice (syn at) 34 38))))))
+          (.Errorf t "%v: %x" how f))))
+    (for [i 0] (< i (* 2 mostLive)) (inc! i) ; begun and given up at once, again and again
+      (.give b (syn at))
+      (.give b (tcpOf at 101 0 4 0 nil nil)))
+    (.until b "the outside is asked" (fn ^bool [] (>= (len (.-dials b)) mostLive)))
+    (.take b)
+    (let [n (len (.-dials b))]
+      (.Lock (.-mu b))
+      (let [live (.-live (.-w b))]
+        (.Unlock (.-mu b))
+        (when (!= live mostLive)
+          (.Errorf t "%d goroutines" live))
+        (for [i 0] (< i live) (inc! i)
+          (>! (.-hold b) errRefused))
+        (.until b "they are over" (fn ^bool [] (== (.-live (.-w b)) 0)))
+        (when (!= (len (.-dials b)) n)
+          (.Error t "more of them than may be"))
+        (.give b (syn at)) ; given up by the guest while the outside is asked
+        (.give b (tcpOf at 101 0 4 0 nil nil))
+        (>! (.-hold b) nil)
+        (.until b "the late connection is thrown away" (fn ^bool [] (== (.-live (.-w b)) 0)))
+        (.give b (syn at)) ; begun anew from the same port
+        (.give b (tcpOf at 900 0 2 8000 nil nil))
+        (>! (.-hold b) nil)
+        (>! (.-hold b) nil)
+        (when [s (.seg b "the second one's answer")] (!= (.-ack s) 901)
+          (.Errorf t "%+v" s))
+        (.give b (tcpOf at 901 0 4 0 nil nil))
+        (set! (.-hold b) nil)
+        (when [(.give b (syn (lit pair 1000 (placeOf "closed.test" 80))))] (!= (.-flags (.seg b "closed")) 0x14)
+          (.Error t "closed.test isn't"))
+        (for [i 0] (< i mostFlows) (inc! i)
+          (.begin b (conv uint16 (+ 2000 i)) (.-to at)))
+        (set! n (len (.-dials b)))
+        (when [(.give b (syn (lit pair 1999 (.-to at))))] (or (!= (.-flags (.seg b "one too many")) 0x14) (!= (len (.-dials b)) n))
+          (.Error t "one connection too many"))
+        (for [i 0] (< i mostFlows) (inc! i)
+          (.give b (tcpOf (lit pair (conv uint16 (+ 2000 i)) (.-to at)) 101 0 4 0 nil nil)))
+        (.over b)))))
+
+(go/func TestData [^{:tag (* testing/T)} t]
+  (let [b (newLab t)]
+    (.lookup b "echo.test")
+    (let [(values at una) (.begin b 1000 (placeOf "echo.test" 7))
+        want (fn [^string what ^seg w]
+          (.Helper t)
+          (let [s (.seg b what)]
+            (when (or (!= (.-seq s) (.-seq w)) (!= (.-ack s) (.-ack w)) (!= (.-flags s) (.-flags w)) (not (bytes/Equal (.-data s) (.-data w))))
+              (.Fatalf t "%s: %+v, wanted %+v" what s w))))]
+      (.give b (tcpOf at 101 una 24 8000 nil (conv (slice byte) "hello")))
+      (want "the ACK" (lit seg :seq una :ack 106 :flags 16))
+      (want "its echo" (lit seg :seq una :ack 106 :flags 24 :data (conv (slice byte) "hello")))
+      (.give b (tcpOf at 101 (+ una 5) 24 8000 nil (conv (slice byte) "hello")))
+      (want "seen before" (lit seg :seq (+ una 5) :ack 106 :flags 16))
+      (.give b (tcpOf at 200 (+ una 5) 24 8000 nil (conv (slice byte) "ahead")))
+      (want "ahead" (lit seg :seq (+ una 5) :ack 106 :flags 16))
+      (.give b (tcpOf at 104 (+ una 5) 24 8000 nil (conv (slice byte) "lo, you")))
+      (want "the ACK of the new part" (lit seg :seq (+ una 5) :ack 111 :flags 16))
+      (want "the new part alone" (lit seg :seq (+ una 5) :ack 111 :flags 24 :data (conv (slice byte) ", you")))
+      (.pass b (+ firstWait tickEach))
+      (want "what wasn't acknowledged" (lit seg :seq (+ una 5) :ack 111 :flags 24 :data (conv (slice byte) ", you")))
+      (.give b (tcpOf at 111 (+ una 10) 16 0 nil nil)) ; no window
+      (.give b (tcpOf at 111 (+ una 10) 24 0 nil (conv (slice byte) "more")))
+      (want "the ACK" (lit seg :seq (+ una 10) :ack 115 :flags 16))
+      (.until b "the echo waits" (fn ^bool [] (== (len (.-down (aget (.-flows (.-w b)) at))) 4)))
+      (when [g (.take b)] (!= (len g) 0)
+        (.Errorf t "sent without a window: %x" g))
+      (.pass b (+ firstWait tickEach))
+      (want "a byte to see" (lit seg :seq (+ una 10) :ack 115 :flags 24 :data (conv (slice byte) "m")))
+      (.give b (tcpOf at 115 (+ una 10) 16 0 nil nil))
+      (.give b (tcpOf at 115 (+ una 10) 16 3 nil nil)) ; a window of 3
+      (want "three" (lit seg :seq (+ una 10) :ack 115 :flags 16 :data (conv (slice byte) "mor")))
+      (.give b (tcpOf at 115 (+ una 13) 16 8000 nil nil))
+      (want "the rest" (lit seg :seq (+ una 13) :ack 115 :flags 24 :data (conv (slice byte) "e")))
+      (.give b (tcpOf at 115 (+ una 99) 16 8000 nil nil))
+      (want "an ACK of what was never sent" (lit seg :seq (+ una 14) :ack 115 :flags 16))
+      (.give b (tcpOf at 115 (+ una 14) 17 8000 nil nil)) ; the guest's end
+      (want "the ACK of it" (lit seg :seq (+ una 14) :ack 116 :flags 16))
+      (want "the other end" (lit seg :seq (+ una 14) :ack 116 :flags 17))
+      (.give b (tcpOf at 116 (+ una 15) 16 8000 nil nil))
+      (.over b)
+      (.give b (tcpOf at 116 (+ una 15) 16 8000 nil nil))
+      (want "a late segment" (lit seg :seq (+ una 15) :ack 0 :flags 4))
+      (when [l (aget (.-lines b) (- (len (.-lines b)) 1))] (not (strings/HasSuffix l "\techo.test\t192.0.2.11:7\tended\t14\t14"))
+        (.Errorf t "the log: %q" l))
+
+      (set! (values at una) (.begin b 1001 (placeOf "echo.test" 8))) ; the other side ends first
+      (want "its line" (lit seg :seq una :ack 101 :flags 24 :data (conv (slice byte) "that is all from here\n")))
+      (want "its end" (lit seg :seq (+ una 22) :ack 101 :flags 17))
+      (.give b (tcpOf at 101 (+ una 23) 24 8000 nil (conv (slice byte) "but not from here")))
+      (want "still heard" (lit seg :seq (+ una 23) :ack 118 :flags 16))
+      (.give b (tcpOf at 118 (+ una 23) 17 8000 nil nil))
+      (want "the ACK of the end" (lit seg :seq (+ una 23) :ack 119 :flags 16))
+      (.over b)
+
+      (set! (values at una) (.begin b 1002 (placeOf "echo.test" 9))) ; the other side resets
+      (.give b (tcpOf at 101 una 24 8000 nil (conv (slice byte) "x\n")))
+      (want "the ACK" (lit seg :seq una :ack 103 :flags 16))
+      (want "the reset" (lit seg :seq una :ack 103 :flags 20))
+      (.over b))))
+
+(go/func TestWindow
+  "A slow outside: the window closes, what is beyond it is cut and nothing grows, and when there is room again the guest is told, though nothing is sent to it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (newLab t)]
+    (.lookup b "echo.test")
+    (let [(values near far) (newPipe)]
+      (set! (.-peer b) near)
+      (let [(values at una) (.begin b 1000 (placeOf "echo.test" 7))
+          ^{:tag (slice byte)} sent (zero (slice byte))
+          send (fn ^seg [^int n]
+            (.Helper t)
+            (let [data (bytes/Repeat (lit (slice byte) (conv byte (/ (len sent) 7))) n)]
+              (.give b (tcpOf at (+ 101 (conv uint32 (len sent))) una 24 8000 nil data))
+              (while true
+                (let [s (.seg b "an ACK")]
+                  (if [took (- (conv int (- (.-ack s) 101)) (len sent))] (> took 0) (do
+                      (set! sent (append sent (spread (subslice data _ took))))
+                      (return s))
+                    (when (== (.-window s) 0)
+                      (return s)))))))
+          full (fn ^bool [] ; the pipe, and all that stands before it
+            (.Lock (.-mu b))
+            (defer (.Unlock (.-mu b)))
+            (.Lock (.-mu (.-w near)))
+            (defer (.Unlock (.-mu (.-w near))))
+            (let [f (aget (.-flows (.-w b)) at)]
+              (and (== (len (.-b (.-w near))) room) (== (+ (len (.-up f)) (.-busy f)) room))))]
+        (for [n 0] (or (<= (len sent) room) (not (full))) (inc! n) ; (what is on its way counts twice for a moment)
+          (when [(send 1400)] (> n 5000)
+            (.Fatal t "the window never closes")))
+        (let [was (len sent)]
+          (when [s (send 1400)] (or (!= (.-window s) 0) (!= (conv int (- (.-ack s) 101)) was) (<= was room) (> was (* 2 room)))
+            (.Errorf t "beyond the window: %+v after %d bytes" s was))
+          (.take b)
+          (let [got (make (slice byte) was)]
+            (when [(values _ err) (io/ReadFull far got)] (or (!= err nil) (not (bytes/Equal got sent)))
+              (.Error t "what the outside got" err))
+            (when [s (.seg b "the window")] (or (< (.-window s) (/ room 2)) (!= (conv int (- (.-ack s) 101)) was) (!= (len (.-data s)) 0) (!= (.-flags s) 16))
+              (.Errorf t "%+v" s))
+            (.give b (tcpOf at (+ 101 (conv uint32 was)) una 4 0 nil nil))
+            (.over b)))))))
+
+(go/type guest
+  "guest is a small TCP of the guest's side, that loses frames, closes its window and repeats itself.\n"
+  (struct
+    ^{:tag (* lab)} b
+    ^{:tag (* rand/Rand)} r
+    ^pair at
+    ^uint32 una ; of its own numbers, from 101 on
+    ^uint32 rcv
+    ^{:tag (slice byte)} out ^{:tag (slice byte)} in
+    ^int window
+    ^bool rough
+    ^bool end ; it has ended when out is sent
+    ^bool ended ; the other side has
+    ^int quiet
+    ^int repeated))
+
+(go/method acked ^int [^{:tag (* guest)} g] (conv int (- (.-una g) 101)))
+
+(go/method turn
+  "turn sends some of what is not acknowledged, and an ACK at least.\n"
+  [^{:tag (* guest)} g]
+  (when (.-rough g)
+    (set! (.-window g) (aget (lit (slice int) 0 1 700 1460 9000 65535) (.Intn (.-r g) 6))))
+  (let [(values at sent) (values (.acked g) false)]
+    (for [k 0] (and (< k 8) (< at (len (.-out g)))) (inc! k)
+      (let [n (min 1460 (- (len (.-out g)) at))]
+        (when (.-rough g)
+          (set! n (min n (+ 1 (.Intn (.-r g) 1460)))))
+        (.give (.-b g) (tcpOf (.-at g) (+ 101 (conv uint32 at)) (.-rcv g) 24 (conv uint16 (.-window g)) nil (subslice (.-out g) at (+ at n))))
+        (when [(set! at + n)] (and (.-rough g) (== (.Intn (.-r g) 9) 0))
+          (set! at (+ (.acked g) (.Intn (.-r g) (+ (- at (.acked g)) 1))))
+          (inc! (.-repeated g)))
+        (set! sent true)))
+    (cond (and (.-end g) (== at (len (.-out g))))
+      (.give (.-b g) (tcpOf (.-at g) (+ 101 (conv uint32 at)) (.-rcv g) 17 (conv uint16 (.-window g)) nil nil))
+      (not sent)
+      (.give (.-b g) (tcpOf (.-at g) (+ 101 (conv uint32 (min (.acked g) (len (.-out g))))) (.-rcv g) 16 (conv uint16 (.-window g)) nil nil)))))
+
+(go/method hear ^bool [^{:tag (* guest)} g]
+  (let [any false]
+    (range [_ f (.take (.-b g))]
+      (let [s (segOf f)]
+        (when (or (!= (aget f 23) 6) (!= (bit-and (.-flags s) 4) 0))
+          (.Fatalf (.-t (.-b g)) "a reset, or no segment: %x" f))
+        (when (and (.-rough g) (== (.Intn (.-r g) 12) 0))
+          (continue))
+        (when (not (before (.-ack s) (.-una g)))
+          (set! (.-una g) (.-ack s)))
+        (cond (== (.-seq s) (.-rcv g)) (do
+            (set! (.-in g) (append (.-in g) (spread (.-data s))))
+            (set! (.-rcv g) + (conv uint32 (len (.-data s))))
+            (set! any (or any (> (len (.-data s)) 0)))
+            (when (!= (bit-and (.-flags s) 1) 0)
+              (inc! (.-rcv g))
+              (set! (.-ended g) true)))
+          (and (before (.-rcv g) (.-seq s)) (not (.-rough g)))
+          (.Fatalf (.-t (.-b g)) "a hole: %d, expected %d" (.-seq s) (.-rcv g)))))
+    any))
+
+(go/method run
+  "run goes on until both sides have ended and know it, or the test's patience has.\n"
+  [^{:tag (* guest)} g]
+  (.Helper (.-t (.-b g)))
+  (for [i 0] _ (inc! i)
+    (when (.-rough g)
+      (.Lock (.-mu (.-b g)))
+      (set! (.-room (.-b g)) (.Intn (.-r g) 12))
+      (.refilled (.-w (.-b g)))
+      (.leave (.-w (.-b g))))
+    (.turn g)
+    (let [heard (.hear g)]
+      (when (and (.-ended g) (.-end g) (== (.acked g) (+ (len (.-out g)) 1)))
+        (.Lock (.-mu (.-b g)))
+        (set! (.-room (.-b g)) -1)
+        (.Unlock (.-mu (.-b g)))
+        (.give (.-b g) (tcpOf (.-at g) (.-una g) (.-rcv g) 16 65535 nil nil))
+        (return))
+      (if heard
+        (set! (.-quiet g) 0)
+        (if [(inc! (.-quiet g))] (> (.-quiet g) 20000)
+          (.Fatalf (.-t (.-b g)) "it stands: %d of %d acknowledged, %d heard, ended %v" (.acked g) (len (.-out g)) (len (.-in g)) (.-ended g))
+          (when (== (% (.-quiet g) 4) 3)
+            (time/Sleep (* 20 time/Microsecond))
+            (.pass (.-b g) tickEach)))))))
+
+(go/func TestBytesArrive [^{:tag (* testing/T)} t]
+  (for [seed (conv int64 1)] (<= seed 30) (inc! seed)
+    (let [(values b r) (values (newLab t) (rand/New (rand/NewSource seed)))]
+      (set! (.-first (.-w b)) (fn ^uint32 [] (- (conv uint32 0) (conv uint32 (.Intn r 70000))))) ; the numbers go round on the way
+      (.lookup b "echo.test")
+      (let [(values at una) (.begin b (conv uint16 (+ 1000 seed)) (placeOf "echo.test" 7))
+          g (addr (lit guest :b b :r r :at at :una 101 :rcv una :window 65535 :rough true :end true :out (make (slice byte) (.Intn r 200000))))]
+        (.Read r (.-out g))
+        (.run g)
+        (when (not (bytes/Equal (.-in g) (.-out g)))
+          (.Fatalf t "seed %d: %d bytes out, %d in, or not the same" seed (len (.-out g)) (len (.-in g))))
+        (.over b)))))
+
+(go/func TestManyBytes [^{:tag (* testing/T)} t] ; 64 MiB, whole and in order, and what an endless body meets
+  (let [b (newLab t)]
+    (.lookup b "web.test")
+    (let [(values at una) (.begin b 1000 (placeOf "web.test" 80))
+        g (addr (lit guest :b b :at at :una 101 :rcv una :window 65535 :out (conv (slice byte) "GET /64m HTTP/1.0\r\n\r\n")))]
+      (set! (.-end g) true)
+      (let [t0 (time/Now)]
+        (.run g)
+        (.Logf t "64 MiB in %v" (time/Since t0))
+        (let [(values head body _) (bytes/Cut (.-in g) (conv (slice byte) "\r\n\r\n"))
+            want (sha256/New)]
+          (for [(values i p) (values 0 (make (slice byte) (<< 64 10)))] (< i manyBlocks) (inc! i)
+            (block p i)
+            (.Write want p))
+          (when (or (!= (conv string head) "HTTP/1.0 200 OK\r\nContent-Length: 67108864") (!= (sha256/Sum256 body) (conv (array 32 byte) (.Sum want nil))))
+            (.Errorf t "%q, %d bytes" head (len body)))
+          (when [s (fmt/Sprintf "%x" (.Sum want nil))] (!= s "a7dd6ae9d91505ee8483cf171b98e4c160453284f412262c2a4f026ddbda8f3e")
+            (.Errorf t "the 64 MiB have another digest: %s" s))
+          (.over b)
+          (set! (values at una) (.begin b 1001 (placeOf "web.test" 80)))
+          (.give b (tcpOf at 101 una 24 8000 nil (conv (slice byte) "GET /endless HTTP/1.0\r\n\r\n")))
+          (.until b "a buffer is full" (fn ^bool [] (let [f (aget (.-flows (.-w b)) at)] (and (!= f nil) (> (len (.-down f)) (- room (<< 32 10)))))))
+          (.take b)
+          (.give b (tcpOf at 126 una 4 0 nil nil))
+          (.over b))))))
+
+(go/type never
+  "never is an outside that takes everything, says what it is told to and doesn't end.\n"
+  (struct
+    ^{:tag (chan (slice byte))} say
+    ^{:tag (chan (struct))} over
+    ^atomic/Int32 told
+    ^sync/Once once))
+
+(go/method Read [^{:tag (* never)} n ^{:tag (slice byte)} b] :results [int error]
+  (select
+    (case [d (<! (.-say n))]
+      (return (copy b d) nil))
+    (case (<! (.-over n))
+      (return 0 errReset))))
+(go/method Write [^{:tag (* never)} n ^{:tag (slice byte)} b] :results [int error] (return (len b) nil))
+(go/method CloseWrite ^error [^{:tag (* never)} n] (.Add (.-told n) 1) nil)
+(go/method Close ^error [^{:tag (* never)} n] (.Abort n) nil)
+(go/method Abort [^{:tag (* never)} n] (.Do (.-once n) (fn [] (close (.-over n)))))
+
+(go/func TestHalfEnded [^{:tag (* testing/T)} t] ; the guest has ended, and the outside never does
+  (let [b (newLab t)]
+    (.lookup b "echo.test")
+    (let [n (addr (lit never :say (make (chan (slice byte))) :over (make (chan (struct)))))]
+      (set! (.-peer b) n)
+      (let [to (placeOf "echo.test" 7)
+          here (fn [^pair at] :results [^bool ok]
+            (.Lock (.-mu b))
+            (defer (.Unlock (.-mu b)))
+            (set! (values _ ok) (aget (.-flows (.-w b)) at))
+            (return))
+          (values at una) (.begin b 1000 to)]
+        (.pass b (* 3 halfMost)) ; idle, and neither side has ended: that is no reason
+        (when (or (not (here at)) (!= (len (.-timers b)) 0) (!= (len (.take b)) 0))
+          (.Fatal t "an idle connection is not left alone"))
+        (.give b (tcpOf at 101 una 17 8000 nil nil))
+        (when [s (.seg b "the FIN's answer")] (or (!= (.-flags s) 16) (!= (.-ack s) 102))
+          (.Fatalf t "%+v" s))
+        (.until b "the outside is told" (fn ^bool [] (== (.Load (.-told n)) 1)))
+        (.pass b (- halfMost halfEach))
+        (when (or (not (here at)) (!= (len (.take b)) 0))
+          (.Fatal t "ended too soon"))
+        (>! (.-say n) (conv (slice byte) "late")) ; something moves: the time begins anew
+        (when [s (.seg b "what comes late")] (!= (conv string (.-data s)) "late")
+          (.Fatalf t "%+v" s))
+        (.give b (tcpOf at 102 (+ una 4) 16 8000 nil nil))
+        (.pass b (- halfMost halfEach))
+        (when (or (not (here at)) (!= (len (.take b)) 0))
+          (.Fatal t "ended though something had moved"))
+        (.pass b (* 2 halfEach))
+        (when (here at)
+          (.Fatal t "it stays for good"))
+        (when [s (.seg b "the guest is told")] (or (!= (.-flags s) 0x14) (!= (.-seq s) (+ una 4)))
+          (.Errorf t "%+v" s))
+        (when [l (aget (.-lines b) (- (len (.-lines b)) 1))] (not (strings/Contains l "the other side silent"))
+          (.Errorf t "the log: %q" l))
+        (.over b)
+        (when (!= (len (.-timers b)) 0)
+          (.Error t "the slow timer goes on for nothing"))))))

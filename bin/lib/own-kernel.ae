@@ -1,0 +1,185 @@
+;; bin/own-kernel's records and boots.
+;;   record NAME              results/k3/NAME.own.tsv, NAME.own.edn and build-NAME.edn of the build $OWN_OUT/NAME (own-record.ae says what they are)
+;;   took NAME                what that build took, said in the files that say it
+;;   boot NAME AS [MORE]      NAME's image on kdvmm with B4's archive and disk, judged against ref/boot-b4.txt: results/k3/AS.{txt,edn,said}; MORE: a word more for the monitor
+;;   refused NAME AS          the same of an image with a planted fault: 0 when the judge refuses it
+;;   foreign NAME DIR SAID    what a build said that may start no compiler of another's and was given none of ours: refused, and nothing made
+(doseq [f ["host" "elf" "boot-judge" "own-record"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns own-kernel (:require [arbace.string :as str] [host] [elf] [boot-judge :as judge] [own-record :as own]))
+
+(def q host/quoted)
+(defn- here "A file of this repository." [& path] (apply str host/repo "/" path))
+(defn- built "A file of the build NAME, or beside it." [name & path] (apply str (System/getenv "OWN_OUT") "/" name path))
+(defn- there? [path] (.exists (host/file path)))
+(defn- size [path] (.length (host/file path)))
+(defn- digest [path] (host/sha256 (host/bytes-of path)))
+(defn- refuse [& words] (host/die (apply str "own-kernel: " words)))
+
+;; ---- record: who made what
+(defn- log-of "[[FILE WHO]] of a build that --resume may have gone on with, by the files' names: the last word said of a file counts." [name]
+  (let [said (for [f ["/.kernel-build.done" "/.kernel-build.log"] :when (there? (built name f)), l (host/lines (host/text (built name f)))
+                   :let [[_ who file] (re-matches #"\[\d+/\d+\] ([^\t]*)\t(\S+)" l)] :when file]
+               [file who])]
+    (sort-by key (reduce (fn [m [file who]] (if (and (= who "there before") (m file)) m (assoc m file who))) {} said))))
+
+(defn- unpacked "What the gzip archive at the byte AT of B holds, whatever stands behind it." [^bytes b at]
+  (with-open [in (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. b at (- (alength b) at)))] (.readAllBytes in)))
+
+(defn- wrong-image "What of the image is not what was linked: nothing when its payload is vmlinux.bin, vmlinux's code is in that, and its beginning is the setup part's." [name]
+  (let [image (host/bytes-of (built name "/arch/x86/boot/bzImage")), linked (host/bytes-of (built name "/arch/x86/boot/compressed/vmlinux.bin"))
+        packed (str/index-of (host/latin image) (host/latin (byte-array [0x1f (unchecked-byte 0x8b) 8]))) ; (B4's configuration packs by gzip)
+        vmlinux (host/bytes-of (built name "/vmlinux")), text (first (filter #(= ".text" (:name %)) (elf/sections vmlinux)))
+        code (String. vmlinux (int (:at text)) (int (:size text)) "ISO-8859-1"), setup (host/text (built name "/arch/x86/boot/setup.bin"))]
+    (remove nil? [(when-not (and packed (java.util.Arrays/equals ^bytes (unpacked image packed) linked)) "the payload is not vmlinux.bin")
+                  (when-not (str/includes? (host/latin linked) code) "vmlinux's code is not in vmlinux.bin")
+                  (when-not (str/starts-with? (host/latin image) (subs setup 0 (min 0x1f1 (count setup)))) "the setup part is another")])))
+
+(defn- place "Where an object goes; nil for one that goes nowhere: a tool's of scripts/, and those whose code another has too (vmlinux.o is all of them once more, X.pi.o is X.o)." [file]
+  (let [in #(str/includes? file %), under #(str/starts-with? file %)]
+    (cond (or (not (str/ends-with? file ".o")) (under "scripts/") (= file "vmlinux.o") (str/ends-with? file ".pi.o")) nil
+          (and (in "/vdso/") (not (or (in "image") (in "vma") (in "extable")))) "the vDSO"
+          (in "/realmode/rm/") "the real-mode part"
+          (under "arch/x86/boot/compressed/") "the wrapper"
+          (and (under "arch/x86/boot/") (not (in "/startup/"))) "the setup part"
+          :else "the kernel")))
+
+(defn- brought "[1 CODE DATA], the bytes an object brings to its link: code is what runs, data what is loaded beside it and not zeros." [path]
+  (let [loaded (filter #(and (elf/has? % :alloc) (not= elf/zeros (:type %))) (elf/sections (host/bytes-of path))), sum #(reduce + 0 (map :size %))]
+    [1 (sum (filter #(elf/has? % :exec) loaded)) (sum (remove #(elf/has? % :exec) loaded))]))
+(defn- account "{PLACE {MAKER [OBJECTS CODE DATA]}}: what the objects bring to their links, by where they go." [name log]
+  (reduce (fn [m [at maker file]] (update-in m [at maker] #(mapv + (or % [0 0 0]) (brought (built name "/" file))))) {}
+          (for [[file who] log :let [at (place file)] :when (and at (str/starts-with? who "our"))] [at (if (own/compiled? who) "Arbace's compiler" "Arbace's assembler or linker") file])))
+
+(defn- started "[[PROGRAM DIGEST] TIMES] of every program the build started." [name]
+  (sort-by key (reduce (fn [m l] (let [[n sha path] (str/split l #"\t")] (update m [(.getName (host/file path)) sha] (fnil + 0) (parse-long n)))) {} (host/lines (host/text (built name "/.kernel-build.started"))))))
+
+(defn- slices "[BEGAN SECONDS JOBS CPU-SECONDS EXIT LOAD] of each slice of the build, as bin/own-kernel wrote them down; nil for what it couldn't tell." [name]
+  (when (there? (built name ".slices"))
+    (for [l (host/lines (host/text (built name ".slices"))) :let [[began & numbers] (str/split l #"\t")]] (cons began (map #(when-not (= "-" %) (long (parse-double %))) numbers)))))
+
+(defn- planted "{FILE FAULT} of a build that has one on purpose, NAME-fault." [name]
+  (when (str/ends-with? name "-fault") {"lib/sort.o" (second (str/split ((own/asked (host/text (built name ".asked"))) "lib/sort.o") #" "))}))
+(defn- planted-line [fault] (when fault (str " :planted {" (str/join " " (for [[f m] fault] (str (q f) " " (q m)))) "}\n")))
+
+(defn- files-text "NAME.own.tsv." [name log asked fault]
+  (str "file\twho\tsha256\tasked of the compiler\n"
+       (str/join (for [[file who] log :let [f (built name "/" file)]]
+                   (str file "\t" who "\t" (if (.isFile (host/file f)) (digest f) "-") "\t"
+                        (when (own/compiled? who) (str (own/asked-of asked file) (when-let [m (get fault file)] (str " --mutant " m)))) "\n")))))
+
+(defn- record-text "NAME.own.edn." [name log asked fault]
+  (let [image (built name "/arch/x86/boot/bzImage"), slices (slices name)]
+    (str ";; bin/own-kernel record: B4's kernel made from its configuration file by Arbace's bin/lib/kernel-build --only-ours, nothing copied from a build of another's\n"
+         "{:arbace " (q (str/trim (host/text (built name ".arbace")))) " :configuration-sha256 " (q (digest (built name "/.config"))) "\n"
+         " :asked-sha256 " (q (host/sha256 (host/latin-bytes asked))) "  ;; pin/b4-own.tsv\n"
+         (planted-line fault)
+         " :started [  ;; every program the build started, its digest, how often; no shell\n"
+         (str/join "\n" (for [[[program sha] n] (started name)] (str "  [" (q program) " " (q sha) " " n "]"))) "]\n"
+         " :bytes {  ;; what the objects bring to their links: objects, bytes of code, bytes of data that are not zeros\n"
+         (str/join "\n" (for [[at makers] (sort-by key (account name log))] (str "  " (q at) " {" (str/join " " (for [[maker sums] (sort-by key makers)] (str (q maker) " " sums))) "}"))) "}\n"
+         " :vmlinux-sha256 " (q (digest (built name "/vmlinux"))) "\n :bzImage-sha256 " (q (digest image)) " :bzImage-bytes " (size image)
+         (when (seq slices)
+           (str "\n :slices [  ;; when it began, seconds, jobs at once, seconds of the processor, exit (3: its time was over), the load of the host at its end; nil: not written down\n"
+                (str/join "\n" (for [[began & numbers] slices] (str "  [" (q began) " " (str/join " " (map #(if (nil? %) "nil" %) numbers)) "]"))) "]"))
+         "}\n")))
+
+(def symbols "What bin/judge-boot holds the numbers of a boot against."
+  ["_text" "_stext" "_etext" "_sinittext" "_einittext" "__start_rodata" "__end_rodata" "__end_rodata_hpage_align" "_sdata" "_edata" "__init_begin" "__init_end" "__bss_start" "__bss_stop"
+   "_brk_end" "kvm_guest_apic_eoi_write"])
+
+(defn- build-text "build-NAME.edn: the facts of the build that a boot is judged by." [name log fault]
+  (let [reference (host/text (here "ref/build-b4.edn")), linux (read-string (host/text (here "pin/linux.edn"))), alpine (read-string (host/text (here "pin/alpine.edn")))
+        vmlinux (host/bytes-of (built name "/vmlinux")), image (built name "/arch/x86/boot/bzImage")
+        address (into {} (map (juxt :name :value)) (elf/symbols vmlinux (elf/sections vmlinux))), lost (remove address symbols)]
+    (when (seq lost) (refuse "vmlinux has no " (str/join " " lost)))
+    (str ";; The build record of a kernel by Arbace's own tools (bin/own-kernel record): the facts of the build, none of its products; who made each file: " name ".own.tsv\n"
+         "{:tree " (q (str "k3/" name)) " :arbace " (q (str/trim (host/text (built name ".arbace")))) "\n"
+         (planted-line fault)
+         " :kernel {:pin \"pin/linux.edn\" :version " (q (:version linux)) " :sha256 " (q (:sha256 linux)) "\n"
+         "          :patches \"pin/alpine.edn\" :tree-sha256 " (q (:sha256 (:tree alpine))) "}\n"
+         " :config {" (re-find #":fragment \"[^\"]*\" :fragment-sha256 \"\w+\"" reference) " :dotconfig-sha256 " (q (digest (built name "/.config"))) "}\n"
+         " " (re-find #":knobs \{[^}]*\}" reference) "\n"
+         " :units {:c " (count (for [[file who] log :when (and (own/compiled? who) (str/ends-with? file ".o"))] file)) "}  ;; the units our compiler made\n"
+         " :banner " (q (re-find #"Linux version [^\x00\n]*" (host/latin vmlinux))) "\n"
+         " :vmlinux {:bytes " (alength vmlinux) " :sha256 " (q (host/sha256 vmlinux)) "}\n"
+         " :bzImage {:bytes " (size image) " :sha256 " (q (digest image)) "}\n"
+         " :symbols {" (str/join " " (for [s symbols] (str (q s) (format " \"%016x\"" (address s))))) "}}\n")))
+
+(defn- record [name]
+  (when-not (there? (built name "/arch/x86/boot/bzImage")) (refuse (built name) " has no image"))
+  (let [bad (wrong-image name), _ (when (seq bad) (refuse (str/join "; " bad)))
+        log (log-of name), asked (host/text (built name "/.kernel-build.cc-with")), fault (planted name)]
+    (host/write! (here "results/k3/" name ".own.tsv") (files-text name log (own/asked asked) fault))
+    (host/write! (here "results/k3/" name ".own.edn") (record-text name log asked fault))
+    (host/write! (here "results/k3/build-" name ".edn") (build-text name log fault))
+    (host/say (str "own-kernel: " name ": " (count log) " files, " (str/join ", " (for [[who n] (sort-by key (frequencies (map val log)))] (str who " " n)))))
+    0))
+
+;; ---- took
+(defn- took [name]
+  (let [words (or (own/took (read-string (host/text (here "results/k3/" name ".own.edn")))) (refuse "the record of " name " says nothing of its slices"))]
+    (doseq [f own/says-it :let [path (here f), text (host/text path), n (count (re-seq own/sentence text)), new (str/replace text own/sentence (fn [[_ begin _ end]] (str begin words end)))]]
+      (when-not (= n 1) (refuse f " has " n " places for what the build took"))
+      (when-not (= new text) ; beside it, then given its name: a shell may be reading it
+        (let [path (.toPath (host/file path)), beside (.toPath (host/file path ".new"))]
+          (host/write! (str beside) new)
+          (java.nio.file.Files/setPosixFilePermissions beside (java.nio.file.Files/getPosixFilePermissions path (make-array java.nio.file.LinkOption 0)))
+          (java.nio.file.Files/move beside path (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE])))))
+    (host/say (str "own-kernel: " name " took " words))
+    0))
+
+;; ---- boot
+(defn- machine
+  "The machine that ref/boot-b4.edn records, :cmdline, the monitor's :arguments, and what a record says of them, :said; its archive and its disk are held to their digests."
+  []
+  (let [text (host/text (here "ref/boot-b4.edn")), {:keys [cmdline initrd disk]} (read-string text), of #(str (System/getenv "LISPM_WORK") "/b4/init/" %)
+        archive (of "initramfs.cpio"), image (of "disk.img")]
+    (doseq [[f sha] [[archive (:archive-sha256 initrd)] [image (:image-sha256 disk)]] :when (not (and (there? f) (= sha (digest f))))]
+      (refuse f " is not the one ref/boot-b4.edn records (bin/diskimage)"))
+    {:cmdline cmdline :arguments ["-irq" "-initrd" archive "-disk" image]
+     :said (str " :irq true " (re-find #":initrd \{[^}]*\}" text) "\n " (re-find #":disk \{[^}]*\}" text))}))
+
+(defn- boot "One boot, its record and the judge's word: what is wrong, nothing when nothing is." [name as & more]
+  (let [more (remove str/blank? more), {:keys [cmdline arguments said]} (machine), image (built name "/arch/x86/boot/bzImage"), at (str "results/k3/" as), after (built "after.img")
+        [monitor & version] (re-seq #"\S+" (host/out-of {} (here "bin/kdvmm") "--build"))
+        {:keys [err]} (apply host/run {:to (here at ".txt")} (concat [monitor "-mem" "128" "-timeout" "60s" "-cmdline" cmdline] arguments more ["-disk-out" after image]))
+        clean (and (there? after) (zero? (:exit (host/run {} "e2fsck" "-fn" after)))), _ (.delete (host/file after))
+        found (fn [pattern other] (or (second (re-find pattern err)) other)), text (host/text (here at ".txt"))]
+    (host/write! (here at ".edn")
+      (str ";; A boot of a kernel by Arbace's own tools (bin/own-kernel boot): the monitor's run of the build results/k3/build-" name ".edn.\n"
+           "{:tree " (q (str "k3/" name)) " :boot 1 :build " (q (str "results/k3/build-" name ".edn")) " :transcript " (q (str at ".txt")) "\n"
+           " :bzImage-sha256 " (q (digest image)) "\n :vmm {:source \"vmm/\" :build " (q (str/join " " version)) "}\n"
+           " :cmdline " (q cmdline) (if clean said (str/replace said "clean, by" "NOT clean, by")) (when (some #{"-setup"} more) " :entry \"the setup part, in real mode\"") " :mem-mib 128\n"
+           " :stop " (q (found #"(?m)^kdvmm: ([^;]*);" "none")) " :elapsed-ns " (found #"; elapsed_ns (\d+);" "0")
+           " :exits {" (str/replace (found #"(?m); exits map\[(.*)\]$" "") #"(\d+):(\d+)" "$1 $2") "}\n"
+           " :lines " (count (filter #{\newline} text)) " :bytes " (count text) " :sha256 " (q (host/sha256 (host/latin-bytes text))) "\n"
+           " :host {:cpu " (q (str/trim (second (re-find #"(?m)^model name[^:]*:(.*)$" (slurp "/proc/cpuinfo"))))) " :kernel " (q (str/trim (slurp "/proc/sys/kernel/osrelease"))) "}}\n"))
+    (let [{:keys [ok summary told]} (judge/judge (judge/side (here "ref/boot-b4.txt")) (judge/side (here at ".txt"))), up-to (fn [n s] (subs s 0 (min n (count s))))
+          wrong (concat (when-not ok (cons summary told)) (when-not clean ["the disk is not clean after the boot"]))]
+      (host/write! (here at ".said") summary)
+      (host/say (str "own-kernel: " as ": " (up-to 300 summary)))
+      (doseq [w (take 6 wrong)] (host/say (str "  " (up-to 240 w))))
+      wrong)))
+
+(defn- refused [name as]
+  (let [told (seq (boot name as))] (host/say (str "own-kernel: the planted fault: " (if told "refused" "NOT REFUSED"))) (if told 0 1)))
+
+;; ---- foreign
+(defn- foreign [name dir said]
+  (let [text (host/text said), [_ n files] (re-find #"kernel-build: (\d+) files that no program of ours makes: (.*)" text), n (some-> n parse-long)
+        made (remove #(or (.isDirectory ^java.io.File %) (re-find #"^\.(config|kernel-build)" (.getName ^java.io.File %))) (file-seq (host/file dir)))
+        ok (and n (>= n 805) (= n (count (re-seq #"\(gcc[^)]*\)" files))) (empty? made) (not (there? (str dir "/.kernel-build.started"))))
+        words (str "without --own-cc, under --only-ours: "
+                   (if n (str "refused before a file was made: " n " files are gcc's to make") (str "NOT REFUSED: " (subs text (max 0 (- (count text) 300))))))]
+    (host/write! (here "results/k3/" name "-gcc.said") (str words "\n"))
+    (host/say (str/trim words))
+    (if ok 0 1)))
+
+(let [[verb & more] *command-line-args*]
+  (host/end (case verb
+              "record" (apply record more)
+              "took" (apply took more)
+              "boot" (if (seq (apply boot more)) 1 0)
+              "refused" (apply refused more)
+              "foreign" (apply foreign more)
+              (do (host/warn "own-kernel.ae record NAME | took NAME | boot NAME AS [MORE] | refused NAME AS | foreign NAME DIR SAID") 2))))

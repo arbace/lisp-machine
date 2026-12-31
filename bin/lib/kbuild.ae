@@ -1,0 +1,38 @@
+;; What Kbuild wrote down of each file it made, in .NAME.cmd beside it: the command, the source, the headers that were read; and what of a C unit's command
+;; Arbace's front end has to be told. Used by usermodule.ae, userkernel.ae and units.ae.
+(ns kbuild (:require [arbace.string :as str] [host]))
+
+(def read-opts
+  "How our front end is told to read a unit: what of gcc's options changes the meaning of the text, and no floating point, as Kbuild has it."
+  (str/split (str "-std=gnu11 -funsigned-char -ffreestanding -fms-extensions -fshort-wchar -fno-strict-overflow -fno-common -fno-builtin-wcslen "
+                  "-fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all -mno-sse -mno-mmx -mno-sse2 -mno-3dnow "
+                  "-mno-avx -mno-sse4a -mno-80387 -mno-fp-ret-in-387") #" "))
+
+(defn record "The text of what is written down of the file MADE, a path in the build tree OUT." [out made]
+  (let [i (str/last-index-of (str "/" made) "/")] (host/text (str out "/" (subs made 0 i) "." (subs made i) ".cmd"))))
+(defn command "The first command of a record, without what Kbuild does behind it." [record]
+  (str/trim (first (str/split (second (re-find #"(?m)^savedcmd_\S+ := (.*)$" record)) #" ;(?: |$)" 2))))
+(defn source [record] (second (re-find #"(?m)^source_\S+ := (\S+)" record)))
+(defn read-files "The files that a unit's text came out of; not the marks of its configuration, include/config/, nor what make would look up." [record]
+  (when-let [[_ files] (re-find #"(?ms)^deps_\S+ :=(.*?)\n\n" record)]
+    (remove #(or (= "\\" %) (str/starts-with? % "$(") (str/ends-with? % ")") (str/starts-with? % "include/config/")) (re-seq #"\S+" files))))
+
+(def ^:private word #"(?s)(?:[^\s'\"\\]+|\\.|'[^']*'|\"(?:[^\"\\]|\\.)*\")+")
+(def ^:private piece #"(?s)([^'\"\\]+)|\\(.)|'([^']*)'|\"((?:[^\"\\]|\\.)*)\"")
+(defn words "A command's words, as a shell takes them apart: '...' as it stands, in \"...\" a \\ holds a \" and a \\ alone, outside any char." [line]
+  (when-not (str/blank? (str/replace line word "")) (throw (ex-info (str "a quote that nothing closes: " line) {})))
+  (for [w (re-seq word line)]
+    (str/join (for [[_ plain escaped single double] (re-seq piece w)] (or plain escaped single (str/replace double #"\\([\"\\])" "$1"))))))
+
+(defn opts "What of a unit's command says what its text is and means; the kernel's sources SRC under the name they have on the machine's disk." [command src]
+  (loop [[o & more] (rest (words command)), out []]
+    (cond (nil? o) (mapv #(str/replace % src "/src/linux") out)
+          (#{"-include" "-I" "-D" "-U"} o) (recur (rest more) (conj out o (first more)))
+          (or (re-find #"^-(?:[DUIO].|fmacro-prefix-map=)" o) (#{"-nostdinc" "-fPIC"} o)) (recur more (conj out o))
+          :else (recur more out))))
+
+(defn on-disk "Where the file F of the build OUT (a path from there, or an absolute one) goes under TO: the kernel's own sources, SRC, to linux/, what was made to build/." [f out src to]
+  (let [at (if (str/starts-with? f "/") f (str out "/" f))]
+    (if (str/starts-with? at (str src "/")) (str to "/linux/" (host/relative at src)) (str to "/build/" f))))
+(defn lay! "Copies the FILES there; how many bytes." [files out src to]
+  (reduce + 0 (for [f files] (host/copy! (if (str/starts-with? f "/") f (str out "/" f)) (on-disk f out src to)))))

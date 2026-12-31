@@ -1,5 +1,5 @@
 # A familiar interface to the machine, nothing more: each target runs a script of bin/, which holds the logic. `make help` lists them.
-.PHONY: help check run words serve own-kernel numbers kept tty host check-makefile
+.PHONY: help check run words serve outside net-tests own-kernel numbers kept tty host check-makefile
 
 help: ## this list
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -18,6 +18,12 @@ words: ## the everyday words and the editor, what they refuse too, typed and jud
 
 serve: ## a second prompt, services, orphans, the network inside the machine, typed and judged (minutes)
 	bin/boot-user serve
+
+outside: ## a network card, and behind it an outside invented in the monitor: names, 64 MiB, refusals; nothing leaves this host (alp's kernel: bin/gcc-kernel alp net-modules)
+	bin/boot-user outside
+
+net-tests: ## the monitor's network without a guest: one fault at a time put into its code, each must be told (minutes; TamaGo's Go)
+	test/net-mutants
 
 kept: ## the disk that `make tty` keeps, tried in guests: a pulled plug, kills, two at once, older disks (minutes)
 	bin/boot-user kept

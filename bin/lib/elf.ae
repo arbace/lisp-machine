@@ -1,0 +1,38 @@
+;; An ELF file taken apart, of 32 or 64 bits, little-endian: its sections and its symbols. Used by usermods.ae and own-kernel.ae.
+(ns elf (:import (java.nio ByteBuffer ByteOrder)))
+
+(def flag "What a section's flags say: written to, there when the program runs, run." {:write 1 :alloc 2 :exec 4})
+(def symbol-table "The type of the section that holds the symbols." 2)
+(def zeros "The type of a section whose bytes are zeros and stand in no file." 8)
+
+(defn- buffer ^ByteBuffer [^bytes b] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN))
+(defn- u16 [^ByteBuffer b at] (bit-and (.getShort b (int at)) 0xffff))
+(defn- u32 [^ByteBuffer b at] (bit-and (.getInt b (int at)) 0xffffffff))
+(defn- u64 [^ByteBuffer b at] (.getLong b (int at)))
+(defn- string "The name at AT, up to its zero byte." [^bytes b at]
+  (let [at (int at), end (int (loop [i at] (if (zero? (aget b i)) i (recur (inc i)))))] (String. b at (- end at) "ISO-8859-1")))
+
+(defn elf? [^bytes b] (and (< 64 (alength b)) (= [0x7f 0x45 0x4c 0x46] (map #(aget b %) (range 4)))))
+
+(defn sections
+  "[{:name :type :flags :at :size :link :align}] of the ELF file B, :at the place of its bytes in the file; [] of any other file."
+  [^bytes b]
+  (if-not (elf? b)
+    []
+    (let [wide (= 2 (aget b 4)), buf (buffer b)
+          [heads n names size] (if wide [(u64 buf 40) (u16 buf 60) (u16 buf 62) 64] [(u32 buf 32) (u16 buf 48) (u16 buf 50) 40])
+          head (fn [i] (let [h (+ heads (* i size))]
+                         (if wide
+                           {:name (u32 buf h) :type (u32 buf (+ h 4)) :flags (u64 buf (+ h 8)) :at (u64 buf (+ h 24)) :size (u64 buf (+ h 32)) :link (u32 buf (+ h 40)) :align (u64 buf (+ h 48))}
+                           {:name (u32 buf h) :type (u32 buf (+ h 4)) :flags (u32 buf (+ h 8)) :at (u32 buf (+ h 16)) :size (u32 buf (+ h 20)) :link (u32 buf (+ h 24)) :align (u32 buf (+ h 32))})))
+          strings (:at (head names))]
+      (mapv (fn [i] (update (head i) :name #(string b (+ strings %)))) (range n)))))
+
+(defn has? "Whether the section S has the flag F." [s f] (not (zero? (bit-and (:flags s) (flag f)))))
+
+(defn symbols
+  "[{:name :section :value :size}] of an ELF file of 64 bits, B, whose sections are SECTIONS: those that have a name, in the table's order; :section is a number."
+  [^bytes b sections]
+  (let [buf (buffer b), table (first (filter #(= symbol-table (:type %)) sections)), strings (:at (nth sections (:link table)))]
+    (for [at (range (:at table) (+ (:at table) (:size table)) 24) :let [nm (u32 buf at)] :when (pos? nm)]
+      {:name (string b (+ strings nm)) :section (u16 buf (+ at 6)) :value (u64 buf (+ at 8)) :size (u64 buf (+ at 16))})))

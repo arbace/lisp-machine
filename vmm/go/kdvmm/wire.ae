@@ -1,0 +1,411 @@
+;; The wire behind the network card (nic.ae), and all that stands at its other end: a gateway at 10.0.2.2 and a name server at 10.0.2.3 that are nobody but
+;; this program. It answers ARP, echo, names and the question for an address (dhcp.ae) itself, ends the guest's TCP connections (tcp.ae) and has the outside (outside.ae, inside.ae)
+;; make one of its own for each. What it doesn't do it refuses with ICMP's "administratively prohibited", so that a program fails at once. Nothing here imports
+;; net or makes a system call: frames in, frames out.
+;;
+;; Nothing comes in: there is no code that begins anything towards the guest, and emit, the one door to it, holds each frame to its cause: a question that the guest
+;; asked, or a connection that it began. A frame without one ends the run by name.
+;;
+;; All of it is under the monitor's lock, as every device's state is. What can wait (a connection made, a name looked up, a read, a write) is done by
+;; goroutines outside the lock.
+(in-ns 'go.kdvmm)
+
+(go/file "wire.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [netip "net/netip"] [sync "sync"] [time "time"]])
+
+(go/var
+  [guestMAC (lit (array 6 byte) 0x02 0x6b 0x64 0x76 0x6d 0x01)]
+  [gateMAC (lit (array 6 byte) 0x02 0x6b 0x64 0x76 0x6d 0x02)]
+  [guestIP (netip/AddrFrom4 (lit (array 4 byte) 10 0 2 15))]
+  [gateIP (netip/AddrFrom4 (lit (array 4 byte) 10 0 2 2))]
+  [nameIP (netip/AddrFrom4 (lit (array 4 byte) 10 0 2 3))])
+
+(go/const
+  [etherLen 14]
+  [frameMost (+ etherLen 1500)]
+  [frameLeast etherLen]
+
+  [(values protoICMP protoTCP protoUDP) (values 1 6 17)]
+
+  [mostLookups 64]) ; names under way at once
+
+(go/type outside
+  "outside is what connections and names are made of.\n"
+  (interface
+    (resolve [^string name] :results [(slice netip/Addr) error]) ; IPv4's
+    (dial [^netip/AddrPort to] :results [stream error]))) ; errRefused, errForbidden, or it can't be reached
+
+(go/type stream (interface
+    (Read [^{:tag (slice byte)} b] :results [int error])
+    (Write [^{:tag (slice byte)} b] :results [int error])
+    (CloseWrite ^error [])
+    (Close ^error [])
+    (Abort []))) ; at once, the other side is told by a reset
+
+(go/type card
+  "card is the guest's end.\n"
+  (interface
+    (put [^{:tag (slice byte)} frame] :results [bool error]) ; false: the guest has no room for it now
+    (raise ^error []))) ; the interrupt for what was put
+
+(go/type cause
+  "cause is why a frame goes to the guest: of what kind, how many frames it may still be the reason of, or the connection.\n"
+  (struct
+    ^string kind
+    ^int left
+    ^{:tag (* flow)} flow))
+
+(go/type wire (struct
+    ^{:tag (* sync/Mutex)} mu
+    ^card card
+    ^outside out
+    ^{:tag (* policy)} policy
+    ^{:tag (func [error])} end ; ends the run; called without the lock
+    ^{:tag (func [] [time/Time])} now
+    ^{:tag (func [^time/Duration d ^{:tag (func [])} f])} after
+    ^{:tag (func [] [uint32])} first ; a connection's first number
+
+    ^{:tag (map pair (* flow))} flows
+    ^{:tag (slice (* flow))} due ; have something to send
+    ^bool stalled ; a flow found the guest without room
+    ^bool ticking
+    ^bool halves ; the slow timer is set
+    ^int lookups
+    ^int live ; goroutines
+    ^int tokens ^int burst ^time/Time filled ; what may still go out, how many at most, and when they were counted (spend, tcp.ae)
+    ^error broken
+
+    ^uint16 id
+    ^{:tag (array frameMost byte)} buf
+    ^{:tag (struct ^int in ^int out ^int dropped ^int noRoom ^int refused ^int names ^int connections ^int leases)} counts))
+
+(go/func newWire ^{:tag (* wire)} [^{:tag (* sync/Mutex)} mu ^card c ^outside o ^{:tag (* policy)} p ^{:tag (func [error])} end]
+  (addr (lit wire :mu mu :card c :out o :policy p :end end :now time/Now 
+             :after (fn [^time/Duration d ^{:tag (func [])} f] (time/AfterFunc d f)) :first firstNumber :burst burstMost :flows (lit (map pair (* flow))))))
+
+(go/method about ^string [^{:tag (* wire)} w]
+  (let [(values c leases) (values (addr (.-counts w)) "")]
+    (when (> (.-leases c) 0)
+      (set! leases (fmt/Sprintf " leases %d" (.-leases c))))
+    (fmt/Sprintf "; net in %d out %d dropped %d no_room %d refused %d names %d connections %d left %d%s" (.-in c) (.-out c) (.-dropped c) (.-noRoom c)
+                 (.-refused c) (.-names c) (.-connections c) (len (.-flows w)) leases)))
+
+(go/method spawn
+  "spawn runs f, which may wait, beside all else, without the lock. The caller has the lock.\n"
+  [^{:tag (* wire)} w ^{:tag (func [])} f]
+  (inc! (.-live w))
+  (go ((fn []
+        (f)
+        (.Lock (.-mu w))
+        (dec! (.-live w))
+        (.Unlock (.-mu w))))))
+
+(go/method leave
+  "leave sends what is due and gives the lock back; when the network's own rule was broken the run ends.\n"
+  [^{:tag (* wire)} w]
+  (let [err (.settle w)]
+    (.Unlock (.-mu w))
+    (when (!= err nil)
+      ((.-end w) err))))
+
+(go/method settle
+  "settle sends what is due and interrupts the guest.\n"
+  ^error [^{:tag (* wire)} w]
+  (while (> (len (.-due w)) 0)
+    (let [due (.-due w)]
+      (set! (.-due w) nil)
+      (range [_ f due]
+        (set! (.-due f) false)
+        (.pump f))))
+  (when [err (.raise (.-card w))] (and (!= err nil) (== (.-broken w) nil))
+    (set! (.-broken w) err))
+  (.-broken w))
+
+(go/method refilled
+  "refilled: the guest has given the card room again.\n"
+  [^{:tag (* wire)} w]
+  (when (.-stalled w)
+    (set! (.-stalled w) false)
+    (range [_ f (.-flows w)]
+      (.want f))))
+
+(go/func sum
+  "sum adds b, as 16-bit words, to a sum of the internet's kind; fold ends it.\n"
+  ^uint64 [^uint64 s ^{:tag (slice byte)} b]
+  (for [] (>= (len b) 4) (set! b (subslice b 4))
+    (set! s + (conv uint64 (.Uint32 binary/BigEndian b))))
+  (when (>= (len b) 2)
+    (set! s + (conv uint64 (.Uint16 binary/BigEndian b)))
+    (set! b (subslice b 2)))
+  (when (== (len b) 1)
+    (set! s + (<< (conv uint64 (aget b 0)) 8)))
+  s)
+
+(go/func fold ^uint16 [^uint64 s]
+  (while (> s 0xffff)
+    (set! s (+ (bit-and s 0xffff) (>> s 16))))
+  (bit-not (conv uint16 s)))
+
+(go/func pseudo
+  "pseudo is the sum of the header that TCP and UDP put before their own: ip's addresses, the protocol, n bytes.\n"
+  ^uint64 [^{:tag (slice byte)} ip ^int proto ^int n] (sum (conv uint64 (+ proto n)) (subslice ip 12 20)))
+
+(go/method input
+  "input takes a frame of the guest's. What isn't well formed, isn't the guest's or isn't spoken here is counted and dropped.\n"
+  [^{:tag (* wire)} w ^{:tag (slice byte)} b]
+  (inc! (.-in (.-counts w)))
+  (when (not (.taken w b))
+    (inc! (.-dropped (.-counts w)))))
+
+(go/method taken ^bool [^{:tag (* wire)} w ^{:tag (slice byte)} b]
+  (let [be binary/BigEndian]
+    (when (or (< (len b) frameLeast) (> (len b) frameMost) (!= (conv (array 6 byte) (subslice b 6 12)) guestMAC))
+      (return false))
+    (switch (.Uint16 be (subslice b 12))
+      (case [0x0806]
+        (return (.arp w b)))
+      (case [0x0800])
+      (default
+        (return false)))
+    (when (< (len b) (+ etherLen 20))
+      (return false))
+    (let [ip (subslice b etherLen)
+        (values head total) (values (* (conv int (bit-and (aget ip 0) 15)) 4) (conv int (.Uint16 be (subslice ip 2))))]
+      (when (or (!= (>> (aget ip 0) 4) 4) (< head 20) (< total head) (> total (len ip)) (!= (fold (sum 0 (subslice ip _ head))) 0)
+                (!= (bit-and (.Uint16 be (subslice ip 6)) 0x3fff) 0))
+        (return false))
+      (set! ip (subslice ip _ total))
+      (let [(values to body) (values (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 16 20))) (subslice ip head))]
+        (when (asksLease ip body to)
+          (return (and (or (== (conv (array 6 byte) (subslice b _ 6)) gateMAC) (== (conv string (subslice b _ 6)) (byte-string 0xff 0xff 0xff 0xff 0xff 0xff)))
+                       (== (conv int (.Uint16 be (subslice body 4))) (len body))
+                       (or (== (.Uint16 be (subslice body 6)) 0) (== (fold (sum (pseudo ip protoUDP (len body)) body)) 0)) (.lease w (subslice body 8)))))
+        (when (or (!= (conv (array 6 byte) (subslice b _ 6)) gateMAC) (!= (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 12 16))) guestIP))
+          (return false))
+        (when (or (.IsMulticast to) (== to everybody) (== to (netip/AddrFrom4 (lit (array 4 byte) 10 0 2 255))))
+          (return false))
+        (switch (aget ip 9)
+          (case [protoICMP]
+            (when (or (< (len body) 8) (!= (fold (sum 0 body)) 0) (!= (aget body 0) 8)) ; an echo request, and nothing else is answered
+              (return false))
+            (when (and (!= to gateIP) (!= to nameIP))
+              (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
+              (return true))
+            (let [out (.packet w protoICMP to (len body))]
+              (copy out body)
+              (set! (values (aget out 0) (aget out 2) (aget out 3)) (values 0 0 0))
+              (.PutUint16 be (subslice out 2) (fold (sum 0 out)))
+              (.emit w (len body) (addr (lit cause :kind "echo" :left 1)))
+              (return true)))
+          (case [protoUDP]
+            (when (or (< (len body) 8) (!= (conv int (.Uint16 be (subslice body 4))) (len body))
+                      (and (!= (.Uint16 be (subslice body 6)) 0) (!= (fold (sum (pseudo ip protoUDP (len body)) body)) 0)))
+              (return false))
+            (when (and (== to nameIP) (== (.Uint16 be (subslice body 2)) 53))
+              (return (.name w (.Uint16 be body) (subslice body 8))))
+            (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
+            (return true))
+          (case [protoTCP]
+            (when (or (< (len body) 20) (!= (fold (sum (pseudo ip protoTCP (len body)) body)) 0))
+              (return false))
+            (return (.tcp w ip to body))))
+        (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
+        true))))
+
+(go/method arp ^bool [^{:tag (* wire)} w ^{:tag (slice byte)} b]
+  (let [a (subslice b etherLen)]
+    (when (or (< (len a) 28) (!= (conv (array 8 byte) (subslice a _ 8)) (lit (array 8 byte) 0 1 8 0 6 4 0 1))
+              (!= (conv (array 6 byte) (subslice a 8 14)) guestMAC) (!= (netip/AddrFrom4 (conv (array 4 byte) (subslice a 14 18))) guestIP))
+      (return false))
+    (when [to (netip/AddrFrom4 (conv (array 4 byte) (subslice a 24 28)))] (and (!= to gateIP) (!= to nameIP))
+      (return false))
+    (let [out (subslice (.-buf w) _ (+ etherLen 28))]
+      (copy out (subslice guestMAC))
+      (copy (subslice out 6) (subslice gateMAC))
+      (set! (values (aget out 12) (aget out 13)) (values 8 6))
+      (let [r (subslice out etherLen)]
+        (copy r (lit (slice byte) 0 1 8 0 6 4 0 2))
+        (copy (subslice r 8) (subslice gateMAC))
+        (copy (subslice r 14) (subslice a 24 28))
+        (copy (subslice r 18) (subslice guestMAC))
+        (copy (subslice r 24) (subslice a 14 18))
+        (.pass w out (addr (lit cause :kind "arp" :left 1)))
+        true))))
+
+(go/method packet
+  "packet begins a packet to the guest in the wire's buffer, n bytes behind its IP header: those are returned, to be filled in; emit sends it.\n"
+  ^{:tag (slice byte)} [^{:tag (* wire)} w ^byte proto ^netip/Addr from ^int n]
+  (let [be binary/BigEndian
+      b (subslice (.-buf w) _ (+ etherLen 20 n))]
+    (copy b (subslice guestMAC))
+    (copy (subslice b 6) (subslice gateMAC))
+    (set! (values (aget b 12) (aget b 13)) (values 8 0))
+    (let [ip (subslice b etherLen)]
+      (inc! (.-id w))
+      (set! (values (aget ip 0) (aget ip 1)) (values 0x45 0))
+      (.PutUint16 be (subslice ip 2) (conv uint16 (+ 20 n)))
+      (.PutUint16 be (subslice ip 4) (.-id w))
+      (.PutUint16 be (subslice ip 6) 0x4000) ; not to be cut
+      (set! (values (aget ip 8) (aget ip 9) (aget ip 10) (aget ip 11)) (values 64 proto 0 0))
+      (let [(values f t) (values (.As4 from) (.As4 guestIP))]
+        (copy (subslice ip 12) (subslice f))
+        (copy (subslice ip 16) (subslice t))
+        (.PutUint16 be (subslice ip 10) (fold (sum 0 (subslice ip _ 20))))
+        (subslice ip 20)))))
+
+(go/method emit ^bool [^{:tag (* wire)} w ^int n ^{:tag (* cause)} why] (.pass w (subslice (.-buf w) _ (+ etherLen 20 n)) why))
+
+(go/method pass
+  "pass is the one door to the guest: true when the frame went through, false when the guest had no room. A frame that the guest is no cause of ends the run.\n"
+  ^bool [^{:tag (* wire)} w ^{:tag (slice byte)} b ^{:tag (* cause)} why]
+  (when (!= (.-broken w) nil)
+    (return false))
+  (when [(values kind ok) (.caused w b why)] (not ok)
+    (set! (.-broken w) (fmt/Errorf "the network would send the guest what it did not ask for (%s)" kind))
+    (return false))
+  (let [(values ok err) (.put (.-card w) b)]
+    (when (!= err nil)
+      (set! (.-broken w) err)
+      (return false))
+    (if ok
+      (inc! (.-out (.-counts w)))
+      (inc! (.-noRoom (.-counts w))))
+    ok))
+
+(go/method caused
+  "caused reads the frame anew, as the guest will, and holds it to its cause.\n"
+  [^{:tag (* wire)} w ^{:tag (slice byte)} b ^{:tag (* cause)} why] :results [string bool]
+  (let [(values be kind) (values binary/BigEndian "arp")]
+    (when [ip (subslice b etherLen)] (== (.Uint16 be (subslice b 12)) 0x0800)
+      (let [(values from seg) (values (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 12 16))) (subslice ip 20))]
+        (switch (aget ip 9)
+          (case [protoICMP]
+            (set! kind "icmp")
+            (when (== (aget seg 0) 0)
+              (set! kind "echo"))
+            (when (and (!= why nil) (!= (.-flow why) nil)) ; the connection couldn't be made
+              (return kind (and (== kind "icmp") (== (aget (.-flows w) (.-at (.-flow why))) (.-flow why))))))
+          (case [protoUDP]
+            (set! kind "name")
+            (cond (and (== from gateIP) (== (conv string (subslice seg _ 4)) (byte-string 0 67 0 68)))
+              (set! kind "lease")
+              (or (!= from nameIP) (!= (.Uint16 be seg) 53))
+              (return "udp" false)))
+          (case [protoTCP]
+            (set! kind "reset")
+            (if [flags (aget seg 13)] (== (bit-and flags (bit-or flagSYN flagACK)) flagSYN)
+              (return "a connection begun towards it" false)
+              (cond (and (!= why nil) (!= (.-flow why) nil))
+                (let [at (lit pair (.Uint16 be (subslice seg 2)) (netip/AddrPortFrom from (.Uint16 be seg)))]
+                  (return "a segment of no connection of the guest's" (and (== at (.-at (.-flow why))) (== (aget (.-flows w) at) (.-flow why)))))
+                (== (bit-and flags flagRST) 0)
+                (return "a segment without a connection" false))))
+          (default
+            (return "another protocol" false)))))
+    (when (or (== why nil) (!= (.-kind why) kind) (<= (.-left why) 0))
+      (return kind false))
+    (dec! (.-left why))
+    (return kind true)))
+
+(go/method unreachable
+  "unreachable answers the packet ip with ICMP's \"destination unreachable\": code 1, the host; code 13, forbidden.\n"
+  [^{:tag (* wire)} w ^{:tag (slice byte)} ip ^byte code ^{:tag (* cause)} why]
+  (when (== code 13)
+    (inc! (.-refused (.-counts w))))
+  (let [quote (subslice ip _ (min (len ip) (+ (* (conv int (bit-and (aget ip 0) 15)) 4) 8)))
+      n (+ 8 (len quote))
+      out (.packet w protoICMP gateIP n)]
+    (clear (subslice out _ 8))
+    (set! (values (aget out 0) (aget out 1)) (values 3 code))
+    (copy (subslice out 8) quote)
+    (.PutUint16 binary/BigEndian (subslice out 2) (fold (sum 0 out)))
+    (.emit w n why)))
+
+(go/const
+  [typeA 1]
+  [(values nameOK nameBad nameFail nameNot) (values 0 1 2 3)]) ; DNS's answers: good, not understood, failed, no such name
+
+(go/func question
+  "question reads a DNS message with one question: the name in small letters, the type, and where the question ends; false when it is something else.\n"
+  [^{:tag (slice byte)} m] :results [string uint16 int bool]
+  (let [be binary/BigEndian]
+    (when (or (< (len m) 12) (!= (bit-and (.Uint16 be (subslice m 2)) 0xf800) 0) (!= (.Uint16 be (subslice m 4)) 1))
+          ; an answer, another operation, not one question
+      (return "" 0 0 false))
+    (let [(values name at) (values (lit (slice byte)) 12)]
+      (while true
+        (when (>= at (len m))
+          (return "" 0 0 false))
+        (let [n (conv int (aget m at))]
+          (inc! at)
+          (when (== n 0)
+            (break))
+          (when (or (> n 63) (> (+ at n) (len m)) (> (+ (len name) n) 253)) ; (a name of one question has no pointer in it)
+            (return "" 0 0 false))
+          (when (> (len name) 0)
+            (set! name (append name \.)))
+          (range [_ c (subslice m at (+ at n))]
+            (when (and (>= c \A) (<= c \Z))
+              (set! c + 32))
+            (set! name (append name c)))
+          (set! at + n)))
+      (when (or (> (+ at 4) (len m)) (!= (.Uint16 be (subslice m (+ at 2))) 1))
+        (return "" 0 0 false))
+      (return (conv string name) (.Uint16 be (subslice m at)) (+ at 4) true))))
+
+(go/method name
+  "name answers a question for a name. One that isn't on the list is not passed on to anybody: there is no such name.\n"
+  ^bool [^{:tag (* wire)} w ^uint16 port ^{:tag (slice byte)} m]
+  (let [(values n kind end ok) (question m)]
+    (when (not ok)
+      (return false))
+    (inc! (.-names (.-counts w)))
+    (let [(values why q) (values (addr (lit cause :kind "name" :left 1)) (append (conv (slice byte) nil) (spread (subslice m _ end))))]
+      (when (not (.listed (.-policy w) n))
+        (inc! (.-refused (.-counts w)))
+        (.refuse (.-policy w) "a name that is not on the list" n "-")
+        (.answer w port q nameNot nil why)
+        (return true))
+      (when (!= kind typeA) ; no IPv6, and no more to say of it
+        (.answer w port q nameOK nil why)
+        (return true))
+      (when (>= (.-lookups w) mostLookups)
+        (.answer w port q nameFail nil why)
+        (return true))
+      (when (not (.spend w))
+        (return true))
+      (inc! (.-lookups w))
+      (.spawn w (fn []
+          (let [(values as err) (.resolve (.-out w) n)]
+            (set! as (.learn (.-policy w) n as))
+            (.Lock (.-mu w))
+            (dec! (.-lookups w))
+            (if (!= err nil)
+              (.answer w port q nameFail nil why)
+              (.answer w port q nameOK as why))
+            (.leave w))))
+      true)))
+
+(go/method answer [^{:tag (* wire)} w ^uint16 port ^{:tag (slice byte)} q ^uint16 code ^{:tag (slice netip/Addr)} as ^{:tag (* cause)} why]
+  (let [be binary/BigEndian]
+    (set! as (subslice as _ (min (len as) 8)))
+    (let [n (+ 8 (len q) (* 16 (len as)))
+        u (.packet w protoUDP nameIP n)]
+      (.PutUint16 be u 53)
+      (.PutUint16 be (subslice u 2) port)
+      (.PutUint16 be (subslice u 4) (conv uint16 n))
+      (.PutUint16 be (subslice u 6) 0)
+      (let [m (subslice u 8)]
+        (copy m q)
+        (.PutUint16 be (subslice m 2) (bit-or 0x8080 (bit-and (.Uint16 be (subslice q 2)) 0x0100) code)) ; an answer, recursion as asked and available
+        (.PutUint16 be (subslice m 6) (conv uint16 (len as)))
+        (.PutUint32 be (subslice m 8) 0)
+        (range [i a as]
+          (let [(values r b) (values (subslice m (+ (len q) (* 16 i))) (.As4 a))]
+            (copy r (lit (slice byte) 0xc0 12 0 typeA 0 1 0 0 0 60 0 4)) ; the question's name, for 60 s
+            (copy (subslice r 12) (subslice b))))
+        (let [s (fold (sum (pseudo (subslice (.-buf w) etherLen) protoUDP n) u))]
+          (when (== s 0)
+            (set! s 0xffff))
+          (.PutUint16 be (subslice u 6) s)
+          (.emit w n why))))))

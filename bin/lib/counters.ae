@@ -1,0 +1,23 @@
+;; The processor's own counters of a program and all it starts, as Go forms (bin/lib/prompt-speed.ae): perf_event_open, of which man 2 perf_event_open tells.
+(ns go.counters (:require [arbace.go :as go]))
+(go/file "counters.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func Counter "Counter begins to count for the process pid and the threads it makes later: its file, or the error's number below zero.\n"
+  ^int [^int kind ^int config ^int pid ^bool user]
+  (let [flags (conv uint64 2)] ; inherit
+    (when user (set! flags bit-or (<< 1 5))) ; exclude_kernel
+    ;; struct perf_event_attr, of 112 bytes: its type and size, what is counted, three fields that stay 0, the flags
+    (let [attributes (addr (lit (array 14 uint64) (bit-or (conv uint64 kind) (<< 112 32)) (conv uint64 config) 0 0 0 flags))
+          none (bit-not (conv uintptr 0))
+          (values fd _ e) (syscall/Syscall6 syscall/SYS_PERF_EVENT_OPEN (conv uintptr (conv unsafe/Pointer attributes)) (conv uintptr pid) none none 8 0)] ; 8: closed in what is started
+      (when (!= e 0) (return (- (conv int e))))
+      (return (conv int fd)))))
+
+(go/func Counted "Counted is where a counter stands.\n"
+  ^int [^int fd]
+  (let [n (addr (lit (array 1 int64)))]
+    (syscall/Syscall syscall/SYS_READ (conv uintptr fd) (conv uintptr (conv unsafe/Pointer n)) 8)
+    (return (conv int (aget n 0)))))
+
+(go/func Stop "Stop ends a counter.\n" [^int fd] (syscall/Close fd))
+(go/func Why "Why tells an error by its number.\n" ^string [^int e] (return (.Error (conv syscall/Errno e))))

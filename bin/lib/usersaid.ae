@@ -1,0 +1,81 @@
+;; usersaid.ae INDEX SAID OUT RECORD...: a session of the prompt on a kernel that isn't the records' (bin/boot-user with KERNEL=own), made one that their judges take.
+;;
+;; INDEX is the units and functions of the kernel that ran, made on the host from its vmlinux and its objects (bin/lib/userkernel.ae). An answer that tells of the image,
+;; where a function stands, how large it is, who compiled the unit, must be the one INDEX gives; it is then written to OUT as the RECORDs, sessions on the C kernel, have
+;; it. Every other line goes to OUT as it was said, so the judges see it. MADE=DIR: our own objects as the host made them (bin/boot-user made-host), for a function of
+;; ours that the C kernel lacks and this one has. Status 1, each such answer named, when one is not INDEX's: OUT has it as it was said.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns usersaid (:require [arbace.string :as str] [host]))
+
+(defn- data "The one form that the text S is, nil when it is none or doesn't print as it stands." [s]
+  (when-let [x (try (binding [*read-eval* false] (read-string s)) (catch Exception _ nil))] (when (= s (pr-str x)) x)))
+
+(defn- turns "[LINE TYPED, THE LINES AFTER IT] of a session, in its order; nil is typed before the first." [session]
+  (reduce (fn [turns l] (if (str/starts-with? l "user=> ") (conj turns [(subs l 7) []]) (update-in turns [(dec (count turns)) 1] conj l)))
+          [[nil []]] (host/lines session)))
+
+;; ---- what the words of init/kernel.ae have to answer of the kernel INDEX describes
+(defn- unit [{:keys [units by]} id]
+  (when-let [u (units id)] (array-map :source (:source u) :compiled-by (or (:by u) by) :functions (mapv first (:functions u)))))
+
+(defn- where [{:keys [units]} nm] (vec (for [[id u] units [f at size] (:functions u) :when (= f nm)] [id at size])))
+
+(defn- placed "[NAME ADDRESS] of every function that has an address." [{:keys [units]}] (for [[_ u] units [f at] (:functions u) :when at] [f at]))
+(defn- running "The answer of (running CHANGED), CHANGED the index or one with an address changed, on the kernel of INDEX." [index changed]
+  (let [fs (placed changed), no (remove (set (placed index)) fs)]
+    (array-map :units (count (filter #(seq (:functions %)) (vals (:units changed)))) :functions (count fs) :there (- (count fs) (count no)) :not-there (vec (take 10 no)))))
+
+(defn- sizes-in-ours
+  "{NAME SIZE} of the functions NAMES in our own object of the unit ID, the host's file; {} where that isn't the one with the digest SHA."
+  [id sha names]
+  (let [o (host/file (System/getenv "MADE") "/" (str/replace id "/" "__") ".o")]
+    (if (and (.isFile o) (= sha (host/sha256 (host/bytes-of o))))
+      (into {} (for [l (host/lines (host/out-of {} "nm" "-S" "--defined-only" (str o))) :let [[_ size kind nm] (re-seq #"\S+" l)] :when (and (#{"t" "T" "w" "W"} kind) (names nm))]
+                 [nm (Long/parseLong size 16)]))
+      {})))
+
+(defn- made
+  "The answer to (made ID) with the running kernel's part of it INDEX's: our own object is the same whatever runs, so it is as in RECORDED, the record's answer. A text where
+  it can't be told: why."
+  [{:keys [units]} id {:keys [sha256 functions ours-alone] :as recorded}]
+  (let [fs (:functions (units id)), theirs (into {} (for [[f _ size] fs] [f size])), alone (set ours-alone), both (into #{} (filter theirs) alone)
+        ;; (the size of one that stands alone in the record isn't in it: it is our own object's, or such a name in this kernel's unit can't be held)
+        ours (into (into {} (for [[f size] functions] [f size])) (when (seq both) (sizes-in-ours id sha256 both)))]
+    (if-not (every? ours both)
+      (str "functions of ours whose size the record lacks: " (str/join " " (sort both)))
+      (assoc recorded
+             :functions (vec (for [f (sort (keys ours)) :when (theirs f)] [f (ours f) (theirs f)])) :there (count (filter second fs))
+             :ours-alone (vec (sort (remove theirs (into alone (keys ours))))) :running-alone (vec (sort (remove #(or (ours %) (alone %)) (keys theirs))))))))
+
+(defn- expected
+  "What the kernel of INDEX has to answer to the line TYPED: [the answer], or nil: the line doesn't tell of the image. RECORDED is the record's answer."
+  [index typed recorded]
+  (let [asked (fn [pattern] (rest (re-matches pattern typed)))]
+    (or (when-let [[id] (seq (asked #"\(unit \"([^\"\\]+)\"\)"))] [(unit index id)])
+        (when-let [[nm] (seq (asked #"\(where \"([^\"\\]+)\"\)"))] [(where index nm)])
+        (when (= typed "(running)") [(running index index)])
+        (when-let [[id n at] (seq (asked #"\(running \(assoc-in @index \[:units \"([^\"\\]+)\" :functions (\d+) 1\] \"([0-9a-f]+)\"\)\)"))]
+          [(running index (assoc-in index [:units id :functions (parse-long n) 1] at))])
+        (when-let [[id] (seq (asked #"\(made \"([^\"\\]+)\"(?: \"[^\"\\]+\")?\)"))]
+          (when-let [r (some-> recorded data)] [(made index id r)])))))
+
+(defn- answers? "Whether the text GOT is the answer WANT; the units that have a name come in the order of a hash table: any." [typed got want]
+  (if (str/starts-with? typed "(where ") (let [x (data got)] (and (vector? x) (= (frequencies x) (frequencies want)))) (= got (pr-str want))))
+
+(defn- held
+  "One turn held to the index: {:lines what goes to OUT, :ok or :fault}; neither where it doesn't tell of the image."
+  [index records [typed said]]
+  (let [recorded (get records typed), [want :as tells] (when typed (expected index typed (peek recorded)))
+        out #(cond->> % typed (cons (str "user=> " typed)))]
+    (cond (nil? tells) {:lines (out said)}
+          (and (seq recorded) (= (count said) (count recorded)) (answers? typed (peek said) want)) {:lines (out (conj (pop said) (peek recorded))) :ok true}
+          :else {:lines (out said) :fault (str "FAIL: usersaid: " typed "\n  said " (peek said) "\n  the image has " (cond (empty? recorded) "(no record of this line)" (string? want) want :else (pr-str want)))})))
+
+(let [[index said out & records] *command-line-args*
+      index (read-string (host/text index))
+      records (reduce (fn [m [typed ls]] (if (contains? m typed) m (assoc m typed ls))) {} (mapcat (comp turns host/text) records)) ; (the first record that has a line)
+      answered (mapv #(held index records %) (turns (host/text said))), faults (keep :fault answered)]
+  (run! host/say faults)
+  (host/write! out (str/join (map #(str % "\n") (mapcat :lines answered))))
+  (when (empty? faults) (host/say (str "ok: usersaid: " (count (filter :ok answered)) " answers that tell of the image are what its own symbols and objects say")))
+  (host/end (if (seq faults) 1 0)))

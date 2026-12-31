@@ -1,0 +1,73 @@
+(in-ns 'go.kdvmm)
+
+(go/file "session.go"
+  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [strings "strings"] [time "time"]])
+
+(go/type session
+  "A person at the serial line, or a script of one (plan/USER.md). With -session FILE each line of FILE is typed, a return behind it, when the
+guest shows a prompt: when what it has sent ends with -prompt's text and something was sent since the line before. So a transcript reads as
+a session does, and the bytes arrive in the exit that ended the prompt, at the same place of the guest's run. A line `#keys \"WAIT\" \"KEYS\"`, Go's
+strings, is for a program that takes the whole screen: KEYS and no return, when what the guest sent ends with WAIT instead. With -tty the bytes of
+kdvmm's own standard input are typed as they come, and what the guest sends is written out at once; Ctrl-] ends the machine.\n"
+  (struct
+    ^{:tag (slice byte)} prompt
+    ^{:tag (slice typedLine)} lines
+    ^int seen ; the transcript's length when the last line was typed
+    ^{:tag (slice int64)} at)) ; when each line was typed, ms from the start: the first is the prompt's
+
+(go/type typedLine (struct
+    ^{:tag (slice byte)} wait ; what the guest's text ends with then
+    ^string keys))
+
+(go/func newSession [^string file ^string prompt] :results [(* session) error]
+  (let [(values b err) (os/ReadFile file)]
+    (when (!= err nil)
+      (return nil err))
+    (let [s (addr (lit session :prompt (conv (slice byte) prompt)))]
+      (range [_ l (strings/Split (strings/TrimSuffix (conv string b) "\n") "\n")]
+        (cond (strings/HasPrefix l "#keys ")
+          (let [(values ^string wait ^string keys) (zero string)]
+            (when [(values n err) (fmt/Sscanf l "#keys %q %q" (addr wait) (addr keys))] (or (!= n 2) (!= err nil) (== wait "") (== keys ""))
+              (return nil (fmt/Errorf "%s: not #keys \"WAIT\" \"KEYS\": %s" file l)))
+            (set! (.-lines s) (append (.-lines s) (lit typedLine (conv (slice byte) wait) keys))))
+          (and (!= l "") (not (strings/HasPrefix l "#")))
+          (set! (.-lines s) (append (.-lines s) (lit typedLine (.-prompt s) (+ l "\r"))))))
+      (when (or (== (len (.-lines s)) 0) (== prompt ""))
+        (return nil (fmt/Errorf "%s: no line to type, or no prompt to wait for" file)))
+      (return s nil))))
+
+(go/method next
+  "next is the line to type now, or nil.\n"
+  ^{:tag (slice rune)} [^{:tag (* session)} s ^{:tag (slice byte)} out]
+  (when (or (== (len (.-lines s)) 0) (< (len out) (+ (.-seen s) (len (.-wait (aget (.-lines s) 0))))) (not (bytes/HasSuffix out (.-wait (aget (.-lines s) 0)))))
+    (return nil))
+  (set! (.-at s) (append (.-at s) (.Milliseconds (time/Since started))))
+  (let [l (aget (.-lines s) 0)]
+    (set! (values (.-lines s) (.-seen s)) (values (subslice (.-lines s) 1) (len out)))
+    (conv (slice rune) (.-keys l))))
+
+(go/var ^int shown) ; with -tty: how much of the transcript is written out
+
+(go/func show
+  "show writes out what is new of the transcript.\n"
+  [^{:tag (* uart)} u]
+  (when [b (.Bytes (.-out u))] (> (len b) shown)
+    (.Write os/Stdout (subslice b shown))
+    (set! shown (len b))))
+
+(go/func typist
+  "typist types standard input on the serial line, from a goroutine of its own.\n"
+  [^{:tag (* uart)} u]
+  (let [b (make (slice byte) 256)]
+    (while true
+      (let [(values n err) (.Read os/Stdin b)]
+        (.Lock stopMu)
+        (range [_ c (subslice b _ n)]
+          (when (== c 0x1d)
+            (.Unlock stopMu)
+            (stop u 0 "left by Ctrl-]" nil))
+          (set! (.-in u) (append (.-in u) (conv rune c))))
+        (.drive u)
+        (.Unlock stopMu)
+        (when (!= err nil)
+          (return))))))

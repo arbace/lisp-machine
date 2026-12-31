@@ -1,0 +1,559 @@
+(in-ns 'go.kdvmm)
+
+(go/file "wire_test.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [rand "math/rand"] [netip "net/netip"] [slices "slices"] [strings "strings"] [sync "sync"]
+            [testing "testing"] [time "time"]])
+
+(go/type timer
+  "lab is a guest's end by hand: what the wire sends is kept, and each frame is held to what must be true of all of them, by code that shares nothing
+with the wire's: well formed, for the guest, and never without something the guest did before it.\n"
+  (struct
+    ^time/Time at
+    ^{:tag (func [])} f))
+
+(go/type lab (struct
+    ^testing/TB t
+    ^{:tag (* wire)} w
+    ^sync/Mutex mu
+    ^{:tag (* insideOnly)} in
+    ^{:tag (* policy)} policy
+    ^int room ; frames the card takes before it is full; -1: any number
+    ^{:tag (slice (slice byte))} got
+    ^int raised
+    ^time/Time clock
+    ^{:tag (slice timer)} timers
+    ^{:tag (slice error)} ended
+    ^{:tag (slice string)} lines
+
+    ^{:tag (map string int)} asked ; what the guest has sent that may have an answer
+    ^{:tag (map pair bool)} begun ; its connections
+    ^{:tag (slice netip/AddrPort)} dials
+    ^{:tag (slice string)} names
+    ^stream peer ; when set, what a connection leads to
+    ^{:tag (chan error)} hold)) ; when set, a connection is made only after a word from here: nil lets it through, an error is its end
+
+(go/func newLab ^{:tag (* lab)} [^testing/TB t]
+  (let [b (addr (lit lab :t t :room -1 :clock (time/Unix 1800000000 0) :asked (lit (map string int)) :begun (lit (map pair bool))))]
+    (set! (values (.-in b) (.-policy b)) (newInside))
+    (set! (.-say (.-policy b)) (fn [^string l] (set! (.-lines b) (append (.-lines b) l))))
+    (set! (.-w b) (newWire (addr (.-mu b)) b b (.-policy b) (fn [^error err] (.Lock (.-mu b)) (set! (.-ended b) (append (.-ended b) err)) (.Unlock (.-mu b)))))
+    (set! (.-burst (.-w b)) (<< 1 20)) ; (its limit is TestRate's)
+    (set! (.-now (.-w b)) (fn ^time/Time [] (.-clock b)))
+    (set! (.-after (.-w b)) (fn [^time/Duration d ^{:tag (func [])} f] (set! (.-timers b) (append (.-timers b) (lit timer (.Add (.-clock b) d) f)))))
+    b))
+
+(go/method resolve [^{:tag (* lab)} b ^string name] :results [(slice netip/Addr) error]
+  (.Lock (.-mu b))
+  (set! (.-names b) (append (.-names b) name))
+  (.Unlock (.-mu b))
+  (.resolve (.-in b) name))
+
+(go/method dial [^{:tag (* lab)} b ^netip/AddrPort to] :results [stream error]
+  (.Lock (.-mu b))
+  (set! (.-dials b) (append (.-dials b) to))
+  (let [hold (.-hold b)]
+    (.Unlock (.-mu b))
+    (when (!= hold nil)
+      (when [err (<! hold)] (!= err nil)
+        (return nil err)))
+    (when (!= (.-peer b) nil)
+      (return (.-peer b) nil))
+    (.dial (.-in b) to)))
+
+(go/method raise ^error [^{:tag (* lab)} b] (inc! (.-raised b)) nil)
+
+(go/method put [^{:tag (* lab)} b ^{:tag (slice byte)} f] :results [bool error]
+  (when (== (.-room b) 0)
+    (return false nil))
+  (when (> (.-room b) 0)
+    (dec! (.-room b)))
+  (.check b f)
+  (set! (.-got b) (append (.-got b) (append (conv (slice byte) nil) (spread f))))
+  (return true nil))
+
+(go/func ones
+  "ones is the checksum again, word by word.\n"
+  ^uint16 [& ^{:tag (slice (slice byte))} parts]
+  (let [s (conv uint32 0)]
+    (range [_ p parts]
+      (range [i p]
+        (if (== (% i 2) 0)
+          (set! s + (<< (conv uint32 (aget p i)) 8))
+          (set! s + (conv uint32 (aget p i))))
+        (set! s (+ (bit-and s 0xffff) (>> s 16)))))
+    (conv uint16 s)))
+
+(go/func pseudoOf ^{:tag (slice byte)} [^{:tag (slice byte)} ip]
+  (let [n (- (len ip) 20)]
+    (append (append (conv (slice byte) nil) (spread (subslice ip 12 20))) 0 (aget ip 9) (conv byte (>> n 8)) (conv byte n))))
+
+(go/method check [^{:tag (* lab)} b ^{:tag (slice byte)} f]
+  (let [be binary/BigEndian]
+    (when (or (< (len f) 42) (> (len f) 1514) (!= (conv string (subslice f _ 12)) "\u0002kdvm\u0001\u0002kdvm\u0002"))
+      (.Errorf (.-t b) "a frame that is not for the guest: %x" f)
+      (return))
+    (let [use (fn [^string k]
+          (when [(dec! (aget (.-asked b) k))] (< (aget (.-asked b) k) 0)
+            (.Errorf (.-t b) "nobody asked: %q" k)))]
+      (when (== (.Uint16 be (subslice f 12)) 0x0806)
+        (use (+ "arp " (conv string (subslice f 28 32))))
+        (return))
+      (let [ip (subslice f 14)]
+        (when (or (!= (aget ip 0) 0x45) (!= (conv int (.Uint16 be (subslice ip 2))) (len ip)) (!= (ones (subslice ip _ 20)) 0xffff)
+                  (and (!= (conv string (subslice ip 16 20)) "\n\u0000\u0002\u000f")
+                       (or (!= (conv string (subslice ip 16 20)) (byte-string 0xff 0xff 0xff 0xff)) (!= (aget ip 9) 17) (!= (aget ip 21) 67))))
+          (.Errorf (.-t b) "no packet for the guest: %x" ip)
+          (return))
+        (let [d (subslice ip 20)]
+          (switch (aget ip 9)
+            (case [1]
+              (when (!= (ones d) 0xffff)
+                (.Errorf (.-t b) "ICMP's sum: %x" d))
+              (if (== (aget d 0) 0)
+                (use (+ "echo " (conv string (subslice ip 12 16)) (conv string (subslice d 4 8))))
+                (if [q (subslice d 8)] (or (!= (aget d 0) 3) (and (!= (aget d 1) 1) (!= (aget d 1) 13)))
+                  (.Errorf (.-t b) "ICMP %d/%d" (aget d 0) (aget d 1))
+                  (use (fmt/Sprint "sent " (aget q 9) (subslice q 16 20))))))
+            (case [17]
+              (when (!= (ones (pseudoOf ip) d) 0xffff)
+                (.Errorf (.-t b) "UDP's sum: %x" d))
+              (if (== (aget d 1) 67)
+                (use (+ "lease " (conv string (subslice d 12 16))))
+                (use (+ "name " (conv string (subslice d 2 4)) (conv string (subslice d 8 10))))))
+            (case [6]
+              (when (!= (ones (pseudoOf ip) d) 0xffff)
+                (.Errorf (.-t b) "TCP's sum: %x" d))
+              (let [at (lit pair (.Uint16 be (subslice d 2)) (netip/AddrPortFrom (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 12 16))) (.Uint16 be d)))]
+                (when (== (bit-and (aget d 13) 0x12) 2)
+                  (.Errorf (.-t b) "a connection begun towards the guest: %v" at))
+                (cond (and (!= (bit-and (aget d 13) 4) 0) (not (aget (.-begun b) at)))
+                  (use (+ "tcp " (conv string (subslice ip 12 16)) (conv string (subslice d _ 4))))
+                  (not (aget (.-begun b) at))
+                  (.Errorf (.-t b) "a segment of a connection that the guest didn't begin: %v" at))))
+            (default
+              (.Errorf (.-t b) "protocol %d" (aget ip 9)))))))))
+
+(go/method note
+  "note reads a frame of the guest's as the wire has to, and writes down what may be answered; it says whether it is a good SYN and of what connection.\n"
+  [^{:tag (* lab)} b ^{:tag (slice byte)} f] :results [pair bool]
+  (let [(values be none) (values binary/BigEndian (lit pair))]
+    (when (or (< (len f) 34) (!= (conv string (subslice f 6 12)) "\u0002kdvm\u0001"))
+      (return none false))
+    (when (and (== (conv string (subslice f 12 14)) "\b\u0006") (>= (len f) 42))
+      (inc! (aget (.-asked b) (+ "arp " (conv string (subslice f 38 42))))))
+    (let [ip (subslice f 14)]
+      (when (and (== (conv string (subslice f 12 14)) "\b\u0000") (== (aget ip 0) 0x45) (>= (len ip) (+ 28 240)) (== (aget ip 9) 17)
+                 (== (conv string (subslice ip 20 24)) "\u0000D\u0000C"))
+        (inc! (aget (.-asked b) (+ "lease " (conv string (subslice ip 32 36))))))
+      (when (or (!= (conv string (subslice f _ 6)) "\u0002kdvm\u0002") (!= (conv string (subslice f 12 14)) "\b\u0000") (!= (>> (aget ip 0) 4) 4))
+        (return none false))
+      (let [(values h n) (values (* (conv int (bit-and (aget ip 0) 15)) 4) (conv int (.Uint16 be (subslice ip 2))))]
+        (when (or (< h 20) (< n h) (> n (len ip)) (!= (ones (subslice ip _ h)) 0xffff) (!= (conv string (subslice ip 12 16)) "\n\u0000\u0002\u000f")
+                  (!= (bit-and (aget ip 6) 0x3f) 0) (!= (aget ip 7) 0))
+          (return none false))
+        (let [d (subslice ip h n)]
+          (inc! (aget (.-asked b) (fmt/Sprint "sent " (aget ip 9) (subslice ip 16 20)))) ; (what an ICMP answer quotes)
+          (when (< (len d) 8)
+            (return none false))
+          (switch (aget ip 9)
+            (case [1]
+              (inc! (aget (.-asked b) (+ "echo " (conv string (subslice ip 16 20)) (conv string (subslice d 4 8))))))
+            (case [17]
+              (when (>= (len d) 10)
+                (inc! (aget (.-asked b) (+ "name " (conv string (subslice d _ 2)) (conv string (subslice d 8 10)))))))
+            (case [6]
+              (when (or (< (len d) 20) (< (conv int (>> (aget d 12) 4)) 5) (> (* (conv int (>> (aget d 12) 4)) 4) (len d))
+                        (!= (ones (append (append (conv (slice byte) nil) (spread (subslice ip 12 20))) 0 6 (conv byte (>> (len d) 8)) (conv byte (len d))) d)
+                            0xffff))
+                (return none false))
+              (let [at (lit pair (.Uint16 be d) (netip/AddrPortFrom (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 16 20))) (.Uint16 be (subslice d 2))))]
+                (when (== (bit-and (aget d 13) 0x17) 2) ; SYN alone
+                  (return at true))
+                (inc! (aget (.-asked b) (+ "tcp " (conv string (subslice ip 16 20)) (conv string (subslice d 2 4)) (conv string (subslice d _ 2))))))))
+          (return none false))))))
+
+(go/method give
+  "give is a frame from the guest.\n"
+  [^{:tag (* lab)} b ^{:tag (slice byte)} f]
+  (.Lock (.-mu b))
+  (when [(values at ok) (.note b f)] ok
+    (if (and (!= (.allows (.-policy b) (.-to at)) "") (< (len (.-flows (.-w b))) mostFlows))
+      (aset (.-begun b) at true)
+      (let [d (subslice f (+ 14 (* (conv int (bit-and (aget f 14) 15)) 4)))]
+        (inc! (aget (.-asked b) (+ "tcp " (conv string (subslice f 30 34)) (conv string (subslice d 2 4)) (conv string (subslice d _ 2))))))))
+  (.input (.-w b) f)
+  (.leave (.-w b)))
+
+(go/method take
+  "take is what has come for the guest since.\n"
+  ^{:tag (slice (slice byte))} [^{:tag (* lab)} b]
+  (.Lock (.-mu b))
+  (defer (.Unlock (.-mu b)))
+  (let [g (.-got b)]
+    (set! (.-got b) nil)
+    g))
+
+(go/method until
+  "until waits for what goroutines do.\n"
+  [^{:tag (* lab)} b ^string what ^{:tag (func [] [bool])} f]
+  (.Helper (.-t b))
+  (for [i 0] (< i 5000) (inc! i)
+    (.Lock (.-mu b))
+    (let [ok (f)]
+      (.Unlock (.-mu b))
+      (when ok
+        (return))
+      (time/Sleep time/Millisecond)))
+  (.Fatalf (.-t b) "never: %s" what))
+
+(go/method next ^{:tag (slice byte)} [^{:tag (* lab)} b ^string what]
+  (.Helper (.-t b))
+  (.until b what (fn ^bool [] (> (len (.-got b)) 0)))
+  (.Lock (.-mu b))
+  (defer (.Unlock (.-mu b)))
+  (let [f (aget (.-got b) 0)]
+    (set! (.-got b) (subslice (.-got b) 1))
+    f))
+
+(go/method pass
+  "pass lets time go by, and the timers with it.\n"
+  [^{:tag (* lab)} b ^time/Duration d]
+  (for [] (> d 0) (set! d - tickEach)
+    (.Lock (.-mu b))
+    (set! (.-clock b) (.Add (.-clock b) tickEach))
+    (let [(values ^{:tag (slice timer)} due ^{:tag (slice timer)} left) (zero (slice timer))]
+      (range [_ x (.-timers b)]
+        (if (.After (.-at x) (.-clock b))
+          (set! left (append left x))
+          (set! due (append due x))))
+      (set! (.-timers b) left)
+      (.Unlock (.-mu b))
+      (range [_ x due]
+        ((.-f x))))))
+
+(go/method over [^{:tag (* lab)} b]
+  (.Helper (.-t b))
+  (.until b "no goroutine is left" (fn ^bool [] (== (.-live (.-w b)) 0)))
+  (.Lock (.-mu b))
+  (defer (.Unlock (.-mu b)))
+  (when (or (!= (len (.-flows (.-w b))) 0) (!= (len (.-ended b)) 0))
+    (.Errorf (.-t b) "%d connections left, ended by %v" (len (.-flows (.-w b))) (.-ended b))))
+
+(go/func frame ^{:tag (slice byte)} [^uint16 kind ^{:tag (slice byte)} rest]
+  (append (append (conv (slice byte) "\u0002kdvm\u0002\u0002kdvm\u0001") (conv byte (>> kind 8)) (conv byte kind)) (spread rest)))
+
+(go/func ip4
+  "ip4 is a packet of the guest's, its own sum and the inner protocol's made right.\n"
+  ^{:tag (slice byte)} [^byte proto ^netip/Addr to ^{:tag (slice byte)} d]
+  (let [be binary/BigEndian
+      ip (make (slice byte) 20 (+ 20 (len d)))]
+    (set! (values (aget ip 0) (aget ip 8) (aget ip 9)) (values 0x45 64 proto))
+    (.PutUint16 be (subslice ip 2) (conv uint16 (+ 20 (len d))))
+    (copy (subslice ip 12) "\n\u0000\u0002\u000f")
+    (let [a (.As4 to)]
+      (copy (subslice ip 16) (subslice a))
+      (resum (frame 0x0800 (append ip (spread d)))))))
+
+(go/func resum
+  "resum makes the sums right, whatever stands there.\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} f]
+  (let [be binary/BigEndian]
+    (when (< (len f) 34)
+      (return f))
+    (let [ip (subslice f 14)]
+      (set! (values (aget ip 10) (aget ip 11)) (values 0 0))
+      (let [h (* (conv int (bit-and (aget ip 0) 15)) 4)]
+        (when (or (< h 20) (> h (len ip)))
+          (return f))
+        (.PutUint16 be (subslice ip 10) (bit-not (ones (subslice ip _ h))))
+        (let [d (subslice ip h)]
+          (when [n (conv int (.Uint16 be (subslice ip 2)))] (and (>= n h) (<= n (len ip)))
+            (set! d (subslice ip h n)))
+          (let [at (aget (lit (map byte int) [1 2] [17 6] [6 16]) (aget ip 9))]
+            (when (or (== at 0) (< (len d) (+ at 2)))
+              (return f))
+            (set! (values (aget d at) (aget d (+ at 1))) (values 0 0))
+            (let [p (append (append (conv (slice byte) nil) (spread (subslice ip 12 20))) 0 (aget ip 9) (conv byte (>> (len d) 8)) (conv byte (len d)))]
+              (when (== (aget ip 9) 1)
+                (set! p nil))
+              (.PutUint16 be (subslice d at) (bit-not (ones p d)))
+              f)))))))
+
+(go/func udp ^{:tag (slice byte)} [^netip/Addr to ^uint16 from ^uint16 port ^{:tag (slice byte)} m]
+  (let [d (make (slice byte) 8 (+ 8 (len m)))]
+    (.PutUint16 binary/BigEndian d from)
+    (.PutUint16 binary/BigEndian (subslice d 2) port)
+    (.PutUint16 binary/BigEndian (subslice d 4) (conv uint16 (+ 8 (len m))))
+    (ip4 17 to (append d (spread m)))))
+
+(go/func ask4 ^{:tag (slice byte)} [^uint16 id ^string name ^uint16 kind]
+  (let [m (lit (slice byte) (conv byte (>> id 8)) (conv byte id) 1 0 0 1 0 0 0 0 0 0)]
+    (range [_ l (strings/Split name ".")]
+      (set! m (append (append m (conv byte (len l))) (spread l))))
+    (append m 0 (conv byte (>> kind 8)) (conv byte kind) 0 1)))
+
+(go/func tcpOf ^{:tag (slice byte)} [^pair at ^uint32 seq ^uint32 ack ^byte flags ^uint16 window ^{:tag (slice byte)} options ^{:tag (slice byte)} data]
+  (let [be binary/BigEndian
+      d (make (slice byte) 20 (+ 20 (len options) (len data)))]
+    (.PutUint16 be d (.-port at))
+    (.PutUint16 be (subslice d 2) (.Port (.-to at)))
+    (.PutUint32 be (subslice d 4) seq)
+    (.PutUint32 be (subslice d 8) ack)
+    (set! (values (aget d 12) (aget d 13)) (values (<< (conv byte (+ 5 (/ (len options) 4))) 4) flags))
+    (.PutUint16 be (subslice d 14) window)
+    (ip4 6 (.Addr (.-to at)) (append (append d (spread options)) (spread data)))))
+
+(go/func arpFor ^{:tag (slice byte)} [^netip/Addr a]
+  (let [b (.As4 a)]
+    (frame 0x0806 (append (conv (slice byte) "\u0000\u0001\b\u0000\u0006\u0004\u0000\u0001\u0002kdvm\u0001\n\u0000\u0002\u000f\u0000\u0000\u0000\u0000\u0000\u0000") (spread (subslice b))))))
+
+(go/var stranger (netip/AddrFrom4 (lit (array 4 byte) 8 8 8 8)))
+
+(go/method lookup
+  "lookup has the guest ask for a name's addresses.\n"
+  [^{:tag (* lab)} b ^string name] :results [^byte code ^{:tag (slice netip/Addr)} as]
+  (.Helper (.-t b))
+  (.give b (udp nameIP 5353 53 (ask4 77 name 1)))
+  (let [m (subslice (.next b (+ "an answer for " name)) 42)
+      n (conv int (aget m 7))]
+    (for [i 0] (< i n) (inc! i)
+      (set! as (append as (netip/AddrFrom4 (conv (array 4 byte) (subslice m (+ (- (len m) (* 16 (- n i))) 12)))))))
+    (return (bit-and (aget m 3) 15) as)))
+
+(go/func TestWireAnswers [^{:tag (* testing/T)} t]
+  (let [b (newLab t)
+      one (fn ^{:tag (slice byte)} [^string what ^{:tag (slice byte)} f] (.Helper t) (.give b f) (.next b what))
+      none (fn [^string what ^{:tag (slice byte)} f]
+        (.Helper t)
+        (let [n (.-dropped (.-counts (.-w b)))]
+          (.give b f)
+          (when [g (.take b)] (or (!= (len g) 0) (!= (.-dropped (.-counts (.-w b))) (+ n 1)))
+            (.Errorf t "%s: answered or not counted: %x" what g))))]
+    (range [_ a (lit (slice netip/Addr) gateIP nameIP)]
+      (when [r (one "who has it" (arpFor a))] (or (!= (conv string (subslice r 14 28)) "\u0000\u0001\b\u0000\u0006\u0004\u0000\u0002\u0002kdvm\u0002")
+                                                  (!= (netip/AddrFrom4 (conv (array 4 byte) (subslice r 28 32))) a))
+        (.Errorf t "ARP for %v: %x" a r))
+      (when [r (one "an echo" (ip4 1 a (conv (slice byte) "\b\u0000\u0000\u0000\u00124\u0000\u0001hello")))]
+            (or (!= (conv string (subslice r 38 47)) "\u00124\u0000\u0001hello") (!= (aget r 34) 0))
+        (.Errorf t "echo of %v: %x" a r)))
+    (none "ARP for another" (arpFor (netip/AddrFrom4 (lit (array 4 byte) 10 0 2 9))))
+    (none "ARP for itself" (arpFor guestIP))
+    (range [what f (lit (map string (slice byte))
+          ["an echo outside" (ip4 1 stranger (conv (slice byte) "\b\u0000\u0000\u0000\u00124\u0000\u0001"))]
+          ["UDP" (udp stranger 999 443 (conv (slice byte) "quic"))] ["UDP to the gateway" (udp gateIP 999 53 (conv (slice byte) "a name"))]
+          ["names from a stranger" (udp stranger 999 53 (ask4 1 "web.test" 1))] ["another protocol" (ip4 47 stranger (make (slice byte) 8))])]
+      (when [r (one what f)] (or (!= (aget r 34) 3) (!= (aget r 35) 13) (!= (conv string (subslice r 42 70)) (conv string (subslice f 14 42))))
+        (.Errorf t "%s: %x" what r)))
+    (let [good (fn ^{:tag (slice byte)} [] (udp nameIP 5353 53 (ask4 7 "web.test" 1)))
+        set (fn ^{:tag (slice byte)} [^int at ^byte v] (let [f (good)] (aset f at v) f))]
+      (none "IPv6" (frame 0x86dd (make (slice byte) 40)))
+      (none "a foreign card's" (set 11 9))
+      (none "for another card" (set 5 9))
+      (none "an address not its own" (resum (set 29 16)))
+      (none "a part of a packet" (resum (set 20 0x20)))
+      (none "a part further on" (resum (set 21 1)))
+      (none "the header's sum" (set 22 1))
+      (none "the sum of UDP" (set 50 1))
+      (none "cut" (subslice (good) _ 50))
+      (none "a header of 16" (resum (set 14 0x44)))
+      (none "to all" (udp (netip/AddrFrom4 (lit (array 4 byte) 255 255 255 255)) 68 67 (make (slice byte) 300)))
+      (none "to many" (udp (netip/AddrFrom4 (lit (array 4 byte) 224 0 0 251)) 5353 5353 (make (slice byte) 30)))
+      (none "two questions" (resum (set 47 2)))
+      (none "an answer" (resum (set 44 0x81)))
+      (none "a pointer for a name" (resum (set 54 0xc0)))
+      (none "an ICMP answer" (ip4 1 gateIP (make (slice byte) 8)))
+      (.over b))))
+
+(go/func TestNames [^{:tag (* testing/T)} t]
+  (let [b (newLab t)]
+    (range [name want (lit (map string string) ["web.test" "192.0.2.10"] ["WEB.Test" "192.0.2.10"] ["closed.test" "192.0.2.12"] ["home.test" ""])]
+      (let [(values code as) (.lookup b name)]
+        (when [got (strings/Trim (strings/ReplaceAll (strings/Join (strings/Fields (strings/Trim (netipList as) "[]")) ",") " " "") ",")]
+              (or (!= code 0) (!= got want))
+          (.Errorf t "%s: %d %v" name code as))))
+    (let [asked (len (.-names b))]
+      (range [_ name (lit (slice string) "other.test" "web.test.evil.example" "secret-bytes.example" "test")]
+        (when [(values code as) (.lookup b name)] (or (!= code 3) (!= as nil))
+          (.Errorf t "%s: %d %v" name code as)))
+      (range [_ kind (lit (slice uint16) 28 65 15)] ; IPv6's, HTTPS's, mail's
+        (.give b (udp nameIP 5353 53 (ask4 9 "web.test" kind)))
+        (when [m (subslice (.next b "an answer") 42)] (or (!= (bit-and (aget m 3) 15) 0) (!= (aget m 7) 0) (!= (aget m 1) 9))
+          (.Errorf t "type %d: %x" kind m)))
+      (when (!= (len (.-names b)) asked)
+        (.Errorf t "a name that isn't on the list, or a type, was passed on: %v" (subslice (.-names b) asked)))
+      (when (or (!= (len (.-lines b)) 5) (not (strings/Contains (strings/Join (.-lines b) "\n") "home.test\t192.168.1.1\trefused")))
+        (.Errorf t "the log: %q" (.-lines b)))
+      (.lookup b "x\t1.2.3.4:443\ty\nz")
+      (when [l (aget (.-lines b) (- (len (.-lines b)) 1))] (or (!= (len (.-lines b)) 6) (!= (strings/Count l "\t") 5) (strings/Contains l "\n"))
+        (.Errorf t "a line that the guest wrote itself: %q" l))
+      (.lookup b "other.test")
+      (when (!= (len (.-lines b)) 6)
+        (.Error t "a refused name is said twice"))
+      (.over b))))
+
+(go/func netipList ^string [^{:tag (slice netip/Addr)} as]
+  (let [^{:tag (slice string)} s (zero (slice string))]
+    (range [_ a as]
+      (set! s (append s (.String a))))
+    (strings/Join s " ")))
+
+(go/func TestRandomFrames
+  "Frames at random, half of them cut or changed: what check holds of every answer, and a connection of the outside for good SYNs to allowed places alone.\n"
+  [^{:tag (* testing/T)} t]
+  (for [seed (conv int64 1)] (<= seed 6) (inc! seed)
+    (let [(values b r) (values (newLab t) (rand/New (rand/NewSource seed)))]
+      (range [_ n (lit (slice string) "web.test" "echo.test" "closed.test")]
+        (.lookup b n))
+      (let [places (lit (slice netip/AddrPort) (netip/AddrPortFrom (aget insideAddrs "web.test") 80) (netip/AddrPortFrom (aget insideAddrs "web.test") 81)
+                        (netip/AddrPortFrom (aget insideAddrs "echo.test") 7) (netip/AddrPortFrom (aget insideAddrs "echo.test") 9)
+            (netip/AddrPortFrom (aget insideAddrs "closed.test") 80) (netip/AddrPortFrom stranger 80) (netip/AddrPortFrom gateIP 80)
+            (netip/MustParseAddrPort "127.0.0.1:22") (netip/MustParseAddrPort "169.254.169.254:80"))
+          good (lit (map netip/AddrPort int))
+          last (lit (map pair uint32))]
+        (for [i 0] (< i 5000) (inc! i)
+          (let [at (lit pair (conv uint16 (+ 1000 (.Intn r 6))) (aget places (.Intn r (len places))))
+              ^{:tag (slice byte)} f (zero (slice byte))
+              data (make (slice byte) (* (.Intn r 3) (.Intn r 700)))]
+            (switch (.Intn r 9)
+              (case [8]
+                (set! f (leaseAsk (conv byte (+ 1 (.Intn r 8))) (conv uint32 (.Intn r 9)) (== (.Intn r 2) 0) 50 4 10 0 2 (conv byte (+ 15 (.Intn r 2))))))
+              (case [0]
+                (set! f (arpFor gateIP)))
+              (case [1]
+                (set! f (ip4 1 gateIP (append (lit (slice byte) 8 0 0 0) (spread data)))))
+              (case [2]
+                (set! f (udp nameIP 40000 53 (ask4 (conv uint16 (.Intn r 9)) (aget (lit (slice string) "web.test" "a.b" "home.test") (.Intn r 3))
+                                                   (aget (lit (slice uint16) 1 28) (.Intn r 2))))))
+              (case [3 4]
+                (set! f (tcpOf at (conv uint32 (.Intn r 3)) 0 2 1000 (lit (slice byte) 2 4 5 180) nil)))
+              (default
+                (set! f (tcpOf at (+ 1 (conv uint32 (.Intn r 2000))) (+ (aget last at) (conv uint32 (.Intn r 3)))
+                               (aget (lit (slice byte) 16 24 17 4 20 18 1) (.Intn r 7)) (conv uint16 (* (.Intn r 3) (.Intn r 3000))) nil data))))
+            (when (== (.Intn r 2) 0)
+              (when (== (.Intn r 3) 0)
+                (set! f (subslice f _ (.Intn r (len f)))))
+              (for [k (.Intn r 3)] (and (>= k 0) (> (len f) 0)) (dec! k)
+                (aset f (.Intn r (len f)) (conv byte (.Intn r 256))))
+              (when (== (.Intn r 2) 0)
+                (set! f (resum f))))
+            (.Lock (.-mu b))
+            (when [(values at ok) (.note b (append (conv (slice byte) nil) (spread f)))] (and ok (!= (.allows (.-policy b) (.-to at)) ""))
+              (inc! (aget good (.-to at))))
+            (.Unlock (.-mu b))
+            (.give b f)
+            (range [_ g (.take b)]
+              (when (and (== (aget g 12) 8) (== (aget g 13) 0) (== (aget g 23) 6)) ; so that some acknowledge what was sent
+                (aset last (lit pair (.Uint16 binary/BigEndian (subslice g 36))
+                                (netip/AddrPortFrom (netip/AddrFrom4 (conv (array 4 byte) (subslice g 26 30))) (.Uint16 binary/BigEndian (subslice g 34))))
+                                (+ (.Uint32 binary/BigEndian (subslice g 38)) 1))))
+            (when (== (.Intn r 20) 0)
+              (.pass b time/Second))))
+        (.Lock (.-mu b))
+        (let [made (lit (map netip/AddrPort int))]
+          (range [_ to (.-dials b)]
+            (inc! (aget made to))
+            (when (> (aget made to) (aget good to))
+              (.Errorf t "seed %d: %d connections to %v for %d good SYNs" seed (aget made to) to (aget good to))))
+          (when (< (len (.-dials b)) 20)
+            (.Errorf t "seed %d: %d connections: this tried nothing" seed (len (.-dials b))))
+          (.Unlock (.-mu b))
+          (.pass b (* 2 time/Minute)) ; nobody answers: all are given up, or reset here
+          (.Lock (.-mu b))
+          (range [_ f (.-flows (.-w b))]
+            (.kill f "the test's end" true))
+          (.leave (.-w b))
+          (.over b))))))
+
+(go/func TestDoor [^{:tag (* testing/T)} t] ; a frame that the guest didn't cause ends the run
+  (let [at (lit pair 1000 (netip/AddrPortFrom (aget insideAddrs "web.test") 80))]
+    (range [what f (lit (map string (func [^{:tag (* lab)} b] [bool]))
+          ["a SYN" (fn ^bool [^{:tag (* lab)} b]
+              (.segment (.-w b) at 1 0 flagSYN 0 nil nil)
+              (.emit (.-w b) 20 (addr (lit cause :kind "reset" :left 1))))]
+          ["data of no connection" (fn ^bool [^{:tag (* lab)} b]
+              (.segment (.-w b) at 1 0 flagACK 0 nil (conv (slice byte) "x"))
+              (.emit (.-w b) 21 (addr (lit cause :kind "reset" :left 1))))]
+          ["a forgotten connection" (fn ^bool [^{:tag (* lab)} b]
+              (.segment (.-w b) at 1 0 flagACK 0 nil nil)
+              (.emit (.-w b) 20 (addr (lit cause :flow (addr (lit flow :at at))))))]
+          ["an answer without cause" (fn ^bool [^{:tag (* lab)} b] (aset (.packet (.-w b) protoICMP gateIP 8) 0 0) (.emit (.-w b) 8 nil))]
+          ["a second answer" (fn ^bool [^{:tag (* lab)} b] (aset (.packet (.-w b) protoICMP gateIP 8) 0 0) (.emit (.-w b) 8 (addr (lit cause :kind "echo"))))]
+          ["two answers to one" (fn ^bool [^{:tag (* lab)} b]
+              (let [why (addr (lit cause :kind "echo" :left 1))]
+                (aset (.-asked b) "echo \n\u0000\u0002\u0002\u0000\u0000\u0000\u0000" 1)
+                (aset (.packet (.-w b) protoICMP gateIP 8) 0 0)
+                (clear (subslice (.-buf (.-w b)) 35 42))
+                (set! (values (aget (.-buf (.-w b)) 36) (aget (.-buf (.-w b)) 37)) (values 0xff 0xff))
+                (when (or (not (.emit (.-w b) 8 why)) (!= (len (.-got b)) 1))
+                  (.Error (.-t b) "the first answer didn't go"))
+                (set! (.-got b) nil)
+                (.emit (.-w b) 8 why)))]
+          ["another kind's" (fn ^bool [^{:tag (* lab)} b]
+              (aset (.packet (.-w b) protoICMP gateIP 8) 0 0)
+              (.emit (.-w b) 8 (addr (lit cause :kind "name" :left 1))))]
+          ["a datagram" (fn ^bool [^{:tag (* lab)} b] (.packet (.-w b) protoUDP gateIP 8) (.emit (.-w b) 8 (addr (lit cause :kind "name" :left 1))))]
+          ["another protocol" (fn ^bool [^{:tag (* lab)} b] (.packet (.-w b) 47 gateIP 8) (.emit (.-w b) 8 (addr (lit cause :kind "name" :left 1))))])]
+      (let [b (newLab t)]
+        (.Lock (.-mu b))
+        (let [went (f b)]
+          (.leave (.-w b))
+          (when (or went (!= (len (.-got b)) 0) (!= (len (.-ended b)) 1) (not (strings/Contains (.Error (aget (.-ended b) 0)) "did not ask for")))
+            (.Errorf t "%s: went %v, ended %v" what went (.-ended b))))))))
+
+(go/func TestPolicy
+  "The policy: each refused range from its first address to its last, and what lies beside it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values p err) (newPolicy "# a remark\nname.example 443 # and why\n\nname.example 8443\nother.example 443\n")]
+    (when (!= err nil)
+      (.Fatal t err))
+    (set! (.-mine p) (lit (slice netip/Addr) (netip/MustParseAddr "8.8.4.4")))
+    (let [closed 0]
+      (range [_ r (lit (slice (array 4 string)) (lit _ "0.0.0.0" "0.255.255.255" "" "1.0.0.0") (lit _ "10.0.0.0" "10.255.255.255" "9.255.255.255" "11.0.0.0")
+                       (lit _ "100.64.0.0" "100.127.255.255" "100.63.255.255" "100.128.0.0")
+            (lit _ "127.0.0.0" "127.255.255.255" "126.255.255.255" "128.0.0.0") (lit _ "169.254.0.0" "169.254.255.255" "169.253.255.255" "169.255.0.0")
+            (lit _ "172.16.0.0" "172.31.255.255" "172.15.255.255" "172.32.0.0")
+            (lit _ "168.63.129.16" "168.63.129.16" "168.63.129.15" "168.63.129.17") (lit _ "192.0.0.0" "192.0.0.255" "191.255.255.255" "192.0.1.0") (lit _ "192.0.2.0" "192.0.2.255" "192.0.1.255" "192.0.3.0")
+            (lit _ "192.168.0.0" "192.168.255.255" "192.167.255.255" "192.169.0.0")
+            (lit _ "198.18.0.0" "198.19.255.255" "198.17.255.255" "198.20.0.0") (lit _ "198.51.100.0" "198.51.100.255" "198.51.99.255" "198.51.101.0")
+            (lit _ "203.0.113.0" "203.0.113.255" "203.0.112.255" "203.0.114.0")
+            (lit _ "224.0.0.0" "255.255.255.255" "223.255.255.255" "") (lit _ "8.8.4.4" "8.8.4.4" "8.8.4.3" "8.8.4.5"))]
+        (range [i s r]
+          (when (== s "")
+            (continue))
+          (let [a (netip/MustParseAddr s)
+              got (.learn p "name.example" (lit (slice netip/Addr) a))
+              ok (!= (.allows p (netip/AddrPortFrom a 443)) "")]
+            (aset (.-learned p) a (lit (slice string) "name.example")) ; and when a name had it all the same
+            (when [again (!= (.allows p (netip/AddrPortFrom a 443)) "")] (or (!= (== (len got) 1) (> i 1)) (!= ok (> i 1)) (!= again (> i 1)))
+              (.Errorf t "%s: learned %v, allowed %v, %v" s got ok again))
+            (when (< i 2)
+              (inc! closed)))))
+      (when (!= closed 30)
+        (.Error t closed))
+      (let [a (netip/MustParseAddr "93.184.216.34")]
+        (when (or (!= (.allows p (netip/AddrPortFrom a 443)) "") (!= (.learn p "foreign.example" (lit (slice netip/Addr) a)) nil)
+                  (!= (.allows p (netip/AddrPortFrom a 443)) ""))
+          (.Error t "an address that no listed name had"))
+        (.learn p "other.example" (lit (slice netip/Addr) (netip/AddrFrom16 (.As16 a)))) ; (as a resolver may write it)
+        (range [port want (lit (map uint16 string) [443 "other.example"] [8443 ""] [80 ""])]
+          (when [got (.allows p (netip/AddrPortFrom a port))] (!= got want)
+            (.Errorf t "port %d: %q" port got)))
+        (when (or (not (.leads p "other.example" (netip/AddrPortFrom a 443))) (.leads p "name.example" (netip/AddrPortFrom a 443)) (.leads p "other.example" (netip/AddrPortFrom a 80)))
+          (.Error t "by which name"))
+        (when [t0 (aget (.-until p) a)] (or (.Before t0 (.Add (time/Now) (* 59 time/Minute))) (.After t0 (.Add (time/Now) learnedFor)))
+          (.Error t "learned until" t0))
+        (aset (.-until p) a (.Add (time/Now) -1)) ; an hour later
+        (when (or (!= (.allows p (netip/AddrPortFrom a 443)) "") (.leads p "other.example" (netip/AddrPortFrom a 443)))
+          (.Error t "an address of long ago"))
+        (.learn p "name.example" nil)
+        (when (!= (len (aget (.-learned p) a)) 0)
+          (.Error t "what is too old is kept"))
+        (when (or (!= (.allows p (netip/MustParseAddrPort "[2606:2800:220:1::1]:443")) "")
+                  (!= (.learn p "name.example" (lit (slice netip/Addr) (netip/MustParseAddr "2606:2800:220:1::1"))) nil))
+          (.Error t "IPv6"))
+        (range [_ l (lit (slice string) "" "# nothing\n" "name.example\n" "name.example 443 80\n" "name.example 0\n" "name.example 65536\n" "*.example 443\n"
+                         "Name.example 443\n" "1.2.3.4 443\n" "a..b 443\n" "https://a.b 443\n")]
+          (when [(values _ err) (newPolicy l)] (== err nil)
+            (.Errorf t "taken: %q" l)))
+        (when (not (slices/Equal (aget (.-names p) "name.example") (lit (slice uint16) 443 8443)))
+          (.Error t (.-names p)))))))

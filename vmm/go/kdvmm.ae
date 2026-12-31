@@ -1,0 +1,33 @@
+(ns go.kdvmm
+  (:require [arbace.go :as go]))
+
+(go/package main
+  :path "kdvmm"
+  :files ["acpi.go" "cage.go" "cpuid.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "i8042.go" "inside.go" "layers.go" "main.go" "memory.go" "nic.go" "outside.go"
+          "policy.go" "rip.go" "rtc.go" "secret.go" "session.go" "setup.go" "store.go" "tcp.go" "trace.go" "virtio.go" "wire.go"])
+
+(load "kdvmm/acpi")
+(load "kdvmm/cage")
+(load "kdvmm/cpuid")
+(load "kdvmm/dhcp")
+(load "kdvmm/disk")
+(load "kdvmm/ends")
+(load "kdvmm/hello")
+(load "kdvmm/i8042")
+(load "kdvmm/inside")
+(load "kdvmm/layers")
+(load "kdvmm/main")
+(load "kdvmm/memory")
+(load "kdvmm/nic")
+(load "kdvmm/outside")
+(load "kdvmm/policy")
+(load "kdvmm/rip")
+(load "kdvmm/rtc")
+(load "kdvmm/secret")
+(load "kdvmm/session")
+(load "kdvmm/setup")
+(load "kdvmm/store")
+(load "kdvmm/tcp")
+(load "kdvmm/trace")
+(load "kdvmm/virtio")
+(load "kdvmm/wire")

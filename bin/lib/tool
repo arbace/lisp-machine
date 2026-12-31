@@ -1,0 +1,9 @@
+#!/bin/bash
+# bin/lib/tool NAME ARGUMENT...: a tool or judge of this directory that is Arbace's forms, NAME.ae, run by Arbace's stage 0 (ARBACE_EXE names another executable).
+# test/NAME: one of the tests'.
+repo=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
+LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash" || exit 1
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
+[ -x "$exe" ] || { echo "$1: no Arbace at $exe (ARBACE_EXE names another; in Arbace's directory bin/seed --build makes it)" >&2; exit 1; }
+case $1 in test/*) file=$repo/$1.ae ;; *) file=$repo/bin/lib/$1.ae ;; esac
+exec env -u ARBACE_PATH "$exe" "$file" "${@:2}"

@@ -1,0 +1,448 @@
+;; Layers (-disk-layers TOP): a disk as a stack of files, for snapshots. A layer holds the clusters of 4 KiB that were written while it was the top; what it
+;; doesn't hold is the layer's below, and below the last there are zeros. Only the top is written. A snapshot seals the top and lays an empty one on it: an instant,
+;; whatever the disk's size; going back is an empty top on a sealed layer, the old top thrown away.
+;;
+;; The file, sparse: a page that says what it is, a bitmap of the clusters it holds, then each cluster at its own place. All numbers are little-endian.
+;;
+;;	0     "kdlayer1"          16  the disk's size      24  1: sealed     28  the length of the parent's name
+;;	32    the parent's name   288 the digest of the parent's first page  320 a number drawn for this layer
+;;	4064  the digest of the page up to here
+;;
+;; The parent is a file of the same directory, named without a path, and sealed. The digest says that it is the one.
+;;
+;; What lasts: at the guest's flush the clusters go to this host's disk first, then the bitmap's changed pages, each step waited for (sync). When this
+;; host stops in between, the bitmap lacks some clusters, and the guest finds there what was before: what it had not flushed may be lost, as on any disk with a
+;; write cache, and what it had is there. (Sealing and joining write the first page anew; this host's stop in the middle of that page is not provided for.)
+;; A cluster's place may then hold bytes that the bitmap doesn't name; they are never read.
+(in-ns 'go.kdvmm)
+
+(go/file "layers.go"
+  :imports [[bytes "bytes"] [rand "crypto/rand"] [sha256 "crypto/sha256"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"]
+            [filepath "path/filepath"] [syscall "syscall"]])
+
+(go/const
+  [cluster 4096]
+  [layerMagic "kdlayer1"]
+  [mostLayers 64]
+  [mostLayered (<< 1 40)]) ; 1 TiB, a bitmap of 32 MiB
+
+(go/type layer (struct
+    ^file f
+    ^string name ; the file's
+    ^{:tag (array cluster byte)} page
+    ^{:tag (slice byte)} bits ; the bitmap
+    ^{:tag (map int bool)} dirty ; its pages that are not on the host's disk
+    ^{:tag (* layer)} below
+    ^int64 offset)) ; where cluster 0 is
+
+(go/method disk ^uint64 [^{:tag (* layer)} l] (.Uint64 binary/LittleEndian (subslice (.-page l) 16)))
+(go/method sealed ^bool [^{:tag (* layer)} l] (== (aget (.-page l) 24) 1))
+(go/method parent ^string [^{:tag (* layer)} l] (conv string (subslice (.-page l) 32 (+ 32 (conv int (aget (.-page l) 28))))))
+(go/method sign [^{:tag (* layer)} l] (let [s (sha256/Sum256 (subslice (.-page l) _ 4064))] (copy (subslice (.-page l) 4064) (subslice s))))
+(go/method digest ^{:tag (array 32 byte)} [^{:tag (* layer)} l] (sha256/Sum256 (subslice (.-page l))))
+(go/method has ^bool [^{:tag (* layer)} l ^int64 c] (== (bit-and (>> (aget (.-bits l) (>> c 3)) (bit-and c 7)) 1) 1))
+
+(go/method clusters ^int64 [^{:tag (* layer)} l] (/ (conv int64 (- (+ (.disk l) cluster) 1)) cluster))
+
+(go/method shape
+  "shape sets what follows from the first page.\n"
+  [^{:tag (* layer)} l]
+  (let [n (bit-and-not (- (+ (conv int (/ (+ (.clusters l) 7) 8)) cluster) 1) (- cluster 1))]
+    (set! (values (.-bits l) (.-dirty l) (.-offset l)) (values (make (slice byte) n) (lit (map int bool)) (conv int64 (+ cluster n))))))
+
+(go/func readLayer
+  "readLayer takes a layer from its file, without the one below.\n"
+  [^file f ^string name] :results [(* layer) error]
+  (let [l (addr (lit layer :f f :name name))]
+    (when [(values _ err) (.ReadAt f (subslice (.-page l)) 0)] (and (!= err nil) (!= err io/EOF))
+      (return nil (fmt/Errorf "%s: %w" name err)))
+    (let [s (sha256/Sum256 (subslice (.-page l) _ 4064))]
+      (when (or (!= (conv string (subslice (.-page l) _ 8)) layerMagic) (not (bytes/Equal (subslice s) (subslice (.-page l) 4064))))
+        (return nil (fmt/Errorf "%s is no layer" name)))
+      (when [n (.disk l)] (or (== n 0) (!= (% n 512) 0) (> n mostLayered) (> (aget (.-page l) 24) 1))
+        (return nil (fmt/Errorf "%s: a layer of a disk of %d bytes" name n)))
+      (.shape l)
+      (when [(values _ err) (.ReadAt f (.-bits l) cluster)] (!= err nil)
+        (return nil (fmt/Errorf "%s: %w" name err)))
+      (return l nil))))
+
+(go/method lay
+  "lay sets the layer that l stands on, when it is the one that l names.\n"
+  ^error [^{:tag (* layer)} l ^{:tag (* layer)} p]
+  (when [d (.digest p)] (or (not (bytes/Equal (subslice d) (subslice (.-page l) 288 320))) (not (.sealed p)) (!= (.disk p) (.disk l)))
+    (return (fmt/Errorf "%s is not the layer that %s was laid on" (.-name p) (.-name l))))
+  (set! (.-below l) p)
+  nil)
+
+(go/method newPage
+  "newPage is the first page of a layer on p, or of a disk of n bytes when p is nil.\n"
+  ^error [^{:tag (* layer)} l ^uint64 n ^{:tag (* layer)} p]
+  (let [le binary/LittleEndian]
+    (clear (subslice (.-page l)))
+    (copy (subslice (.-page l)) layerMagic)
+    (when (!= p nil)
+      (let [name (filepath/Base (.-name p))]
+        (when (> (len name) 200)
+          (return (fmt/Errorf "%s: a name too long" name)))
+        (set! n (.disk p))
+        (.PutUint32 le (subslice (.-page l) 28) (conv uint32 (len name)))
+        (copy (subslice (.-page l) 32) name)
+        (let [d (.digest p)]
+          (copy (subslice (.-page l) 288) (subslice d)))))
+    (when (or (== n 0) (!= (% n 512) 0) (> n mostLayered))
+      (return (fmt/Errorf "a disk of %d bytes" n)))
+    (.PutUint64 le (subslice (.-page l) 16) n)
+    (rand/Read (subslice (.-page l) 320 336))
+    (.sign l)
+    (set! (.-below l) p)
+    nil))
+
+(go/method holder
+  "holder is the layer whose cluster c is, or nil where nothing was ever written.\n"
+  ^{:tag (* layer)} [^{:tag (* layer)} l ^int64 c]
+  (for [] (and (!= l nil) (not (.has l c))) (set! l (.-below l)))
+  l)
+
+(go/method size ^uint64 [^{:tag (* layer)} l] (.disk l))
+
+(go/method load ^error [^{:tag (* layer)} l ^{:tag (slice byte)} b ^int64 off]
+  (while (> (len b) 0)
+    (let [c (/ off cluster)
+        h (.holder l c)
+        n (min (- cluster (% off cluster)) (conv int64 (len b)))] ; and as far as the same layer goes on
+      (while (and (< n (conv int64 (len b))) (== (.holder l (+ c (/ (+ (% off cluster) n) cluster))) h))
+        (set! n (min (+ n cluster) (conv int64 (len b)))))
+      (if (== h nil)
+        (clear (subslice b _ n))
+        (when [(values _ err) (.ReadAt (.-f h) (subslice b _ n) (+ (.-offset h) off))] (!= err nil)
+          (return err)))
+      (set! (values b off) (values (subslice b n) (+ off n)))))
+  nil)
+
+(go/method save ^error [^{:tag (* layer)} l ^{:tag (slice byte)} b ^int64 off]
+  (while (> (len b) 0)
+    (let [(values c in) (values (/ off cluster) (% off cluster))
+        n (min (- cluster in) (conv int64 (len b)))]
+      (if (or (.has l c) (== n cluster)) (do
+          (while (and (< n (conv int64 (len b))) (or (.has l (+ c (/ (+ in n) cluster))) (>= (- (conv int64 (len b)) n) cluster)))
+            (set! n (min (+ n cluster) (conv int64 (len b)))))
+          (when [(values _ err) (.WriteAt (.-f l) (subslice b _ n) (+ (.-offset l) off))] (!= err nil)
+            (return err)))
+        ;; a part of a cluster that is below: the rest of it comes up first
+        (let [^{:tag (array cluster byte)} whole (zero (array cluster byte))
+            most (min cluster (- (conv int64 (.disk l)) (* c cluster)))]
+          (when [err (.load l (subslice whole _ most) (* c cluster))] (!= err nil)
+            (return err))
+          (copy (subslice whole in) (subslice b _ n))
+          (when [(values _ err) (.WriteAt (.-f l) (subslice whole) (+ (.-offset l) (* c cluster)))] (!= err nil)
+            (return err))))
+      (for [at c] (<= at (/ (- (+ off n) 1) cluster)) (inc! at)
+        (when (not (.has l at))
+          (set! (aget (.-bits l) (>> at 3)) bit-or ^byte (<< 1 (bit-and at 7)))
+          (aset (.-dirty l) (/ (conv int (>> at 3)) cluster) true)))
+      (set! (values b off) (values (subslice b n) (+ off n)))))
+  nil)
+
+(go/method sync ^error [^{:tag (* layer)} l]
+  (when [err (.Sync (.-f l))] (!= err nil)
+    (return err))
+  (when (== (len (.-dirty l)) 0)
+    (return nil))
+  (range [p (.-dirty l)]
+    (when [(values _ err) (.WriteAt (.-f l) (subslice (.-bits l) (* p cluster) (* (+ p 1) cluster)) (* (conv int64 (+ p 1)) cluster))] (!= err nil)
+      (return err)))
+  (when [err (.Sync (.-f l))] (!= err nil)
+    (return err))
+  (clear (.-dirty l))
+  nil)
+
+(go/method close [^{:tag (* layer)} l]
+  (for [] (!= l nil) (set! l (.-below l))
+    (when [(values f ok) (assert hostFile (.-f l))] ok
+      (.Close f))))
+
+(go/func openLayers
+  "openLayers opens a stack by its top. To write, the top must not be sealed; those below are only read.\n"
+  [^string name ^bool write] :results [^{:tag (* layer)} top ^error err]
+  (let [at name
+      ^{:tag (* layer)} last (zero (* layer))]
+    (for [i 0] _ (inc! i)
+      (when (== i mostLayers)
+        (set! err (fmt/Errorf "%s: more than %d layers" name mostLayers))
+        (break))
+      (let [(values f _ err1) (openAlone at (and write (== last nil)))]
+        (when (!= err1 nil)
+          (set! err err1)
+          (break))
+        (let [(values l ^:assign err1) (readLayer f at)]
+          (when (!= err1 nil)
+            (.Close f)
+            (set! err err1)
+            (break))
+          (if (== last nil) (do
+              (set! top l)
+              (when (and write (.sealed l))
+                (set! err (fmt/Errorf "%s is sealed: a snapshot, which others may stand on" at))
+                (break))
+              (when (and write (!= (names f) 1))
+                (set! err (fmt/Errorf "%s has a second name: a snapshot begun and not finished (kdvmm layers snap, again)" at))
+                (break)))
+            (when [(set! err (.lay last l))] (!= err nil)
+              (.Close f)
+              (break)))
+          (let [p (.parent l)]
+            (when (== p "")
+              (return top nil))
+            (when (or (!= (filepath/Base p) p) (== p ".") (== p ".."))
+              (set! err (fmt/Errorf "%s names %q as the layer below" at p))
+              (break))
+            (set! (values last at) (values l (filepath/Join (filepath/Dir name) p)))))))
+    (.close top)
+    (return nil err)))
+
+(go/func create
+  "create makes the layer NAME in place of what has that name, whole or not at all: on p, or empty for a disk of n bytes. fill, when there is one, writes into it first.\n"
+  ^error [^string name ^uint64 n ^{:tag (* layer)} p ^{:tag (func [(* layer)] [error])} fill]
+  (let [t (+ name ".new")]
+    (when [err (os/Remove t)] (and (!= err nil) (not (errors/Is err os/ErrNotExist)))
+      (return err))
+    (let [(values f err) (os/OpenFile t (bit-or os/O_RDWR os/O_CREATE os/O_EXCL) 8r600)]
+      (when (!= err nil)
+        (return err))
+      (defer (.Close f))
+      (let [l (addr (lit layer :f (lit hostFile f) :name name))]
+        (set! err (.newPage l n p))
+        (when (== err nil)
+          (.shape l)
+          (when [(set! err (.Truncate f (+ (.-offset l) (* (.clusters l) cluster))))] (== err nil)
+            (set! (values _ err) (.WriteAt f (subslice (.-page l)) 0))))
+        (when (and (== err nil) (!= fill nil))
+          (when [(set! err (fill l))] (== err nil)
+            (set! err (.sync l))))
+        (when (== err nil)
+          (set! err (.Sync f)))
+        (when (== err nil)
+          (set! err (os/Rename t name)))
+        (when (!= err nil)
+          (os/Remove t)
+          (return err))
+        (syncDir name)))))
+
+(go/func names
+  "names is how many names a file has.\n"
+  ^uint64 [^hostFile f]
+  (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+    (when [err (syscall/Fstat (conv int (.Fd f)) (addr st))] (!= err nil)
+      (return 0))
+    (conv uint64 (.-Nlink st))))
+
+(go/func syncDir ^error [^string name]
+  (let [(values d err) (os/Open (filepath/Dir name))]
+    (when (!= err nil)
+      (return err))
+    (defer (.Close d))
+    (.Sync d)))
+
+(go/func snapshot
+  "snapshot seals the top TOP under the name AS beside it, and lays an empty one on it. Stopped half-way, it is finished by the same call.\n"
+  ^error [^string top ^string as]
+  (when (or (!= (filepath/Base as) as) (== as ".") (== as "..") (== as (filepath/Base top)))
+    (return (fmt/Errorf "%q: a name beside %s, without a path" as top)))
+  (let [to (filepath/Join (filepath/Dir top) as)
+      (values l err) (openLayers top false)]
+    (when (!= err nil)
+      (return err))
+    (defer (.close l))
+    (let [(values f ^:assign err) (openSame l top)]
+      (when (!= err nil)
+        (return err))
+      (let [begun false] ; and stopped after the second name was given
+        (if [(values a err) (os/Lstat to)] (== err nil) (do
+            (when [(values b err) (os/Lstat top)] (or (!= err nil) (not (os/SameFile a b)))
+              (return (fmt/Errorf "%s is there already" to)))
+            (set! begun true))
+          (when (not (errors/Is err os/ErrNotExist))
+            (return err)))
+        (when (and (.sealed l) (not begun))
+          (return (fmt/Errorf "%s is a snapshot itself" top)))
+        (when (not begun) ; the name first: a sealed file with one name is a snapshot, and never a top
+          (when [err (os/Link top to)] (!= err nil)
+            (return err))
+          (when [err (syncDir to)] (!= err nil)
+            (return err)))
+        (when (not (.sealed l))
+          (aset (.-page l) 24 1)
+          (.sign l)
+          (when [(values _ err) (.WriteAt f (subslice (.-page l)) 0)] (!= err nil)
+            (return err))
+          (when [err (.Sync f)] (!= err nil)
+            (return err)))
+        (set! (.-name l) to)
+        (create top 0 l nil)))))
+
+(go/func openSame
+  "openSame exchanges the hold on a top that was opened to be read for one to write it.\n"
+  [^{:tag (* layer)} l ^string name] :results [hostFile error]
+  (.Close (assert hostFile (.-f l)))
+  (let [(values f _ err) (openAlone name true)]
+    (when (!= err nil)
+      (return f err))
+    (set! (.-f l) f)
+    (let [^{:tag (array cluster byte)} now (zero (array cluster byte))]
+      (when [(values _ err) (.ReadAt f (subslice now) 0)] (or (!= err nil) (!= now (.-page l)))
+        (return f (fmt/Errorf "%s has changed" name)))
+      (return f nil))))
+
+(go/func back
+  "back throws the top away: what was written since the layer AS beside it was sealed is gone, and an empty top stands on that.\n"
+  ^error [^string top ^string as]
+  (when (or (!= (filepath/Base as) as) (== as (filepath/Base top)))
+    (return (fmt/Errorf "%q: a name beside %s, without a path" as top)))
+  (let [(values old err) (openLayers top true)] ; nobody has it
+    (when (!= err nil)
+      (return err))
+    (defer (.close old))
+    (let [(values p ^:assign err) (openLayers (filepath/Join (filepath/Dir top) as) false)]
+      (when (!= err nil)
+        (return err))
+      (defer (.close p))
+      (when (not (.sealed p))
+        (return (fmt/Errorf "%s is no snapshot" as)))
+      (create top 0 p nil))))
+
+(go/func joinBelow
+  "joinBelow brings what the layer below holds up into the top, which then stands on the next. The file of the one that is passed over stays.\n"
+  ^error [^string top]
+  (let [(values l err) (openLayers top true)]
+    (when (!= err nil)
+      (return err))
+    (defer (.close l))
+    (when [p (.-below l)] (!= p nil) ; which l doesn't stand on afterwards
+      (defer (.close p)))
+    (.joinBelow l)))
+
+(go/method joinBelow ^error [^{:tag (* layer)} l]
+  (let [p (.-below l)]
+    (when (== p nil)
+      (return (fmt/Errorf "%s stands on nothing" (.-name l))))
+    (let [^{:tag (array cluster byte)} b (zero (array cluster byte))]
+      (for [c (conv int64 0)] (< c (.clusters l)) (inc! c)
+        (when (or (.has l c) (not (.has p c)))
+          (continue))
+        (when [(values _ err) (.ReadAt (.-f p) (subslice b) (+ (.-offset p) (* c cluster)))] (!= err nil)
+          (return err))
+        (when [(values _ err) (.WriteAt (.-f l) (subslice b) (+ (.-offset l) (* c cluster)))] (!= err nil)
+          (return err))
+        (set! (aget (.-bits l) (>> c 3)) bit-or ^byte (<< 1 (bit-and c 7)))
+        (aset (.-dirty l) (/ (conv int (>> c 3)) cluster) true))
+      (when [err (.sync l)] (!= err nil) ; before the page that no longer names p
+        (return err))
+      (copy (subslice (.-page l) 24 320) (subslice (.-page p) 24 320))
+      (aset (.-page l) 24 0)
+      (.sign l)
+      (set! (.-below l) (.-below p))
+      (when [(values _ err) (.WriteAt (.-f l) (subslice (.-page l)) 0)] (!= err nil)
+        (return err))
+      (.Sync (.-f l)))))
+
+(go/func fromRaw
+  "fromRaw makes the layer NAME of a disk's bytes; what is zeros there takes no place.\n"
+  ^error [^string name ^string raw]
+  (let [(values f n err) (openAlone raw false)]
+    (when (!= err nil)
+      (return err))
+    (defer (.Close f))
+    (create name n nil (fn ^error [^{:tag (* layer)} l]
+        (let [(values b zeros) (values (make (slice byte) cluster) (make (slice byte) cluster))]
+          (for [at (conv int64 0)] (< at (conv int64 n)) (set! at + cluster)
+            (let [c (subslice b _ (min cluster (- (conv int64 n) at)))]
+              (when [(values _ err) (.ReadAt f c at)] (!= err nil)
+                (return err))
+              (when (bytes/Equal c (subslice zeros _ (len c)))
+                (continue))
+              (when [err (.save l c at)] (!= err nil)
+                (return err))))
+          nil)))))
+
+(go/func toRaw
+  "toRaw writes the disk that a stack is into a new file, sparse.\n"
+  ^error [^string name ^string raw]
+  (let [(values l err) (openLayers name false)]
+    (when (!= err nil)
+      (return err))
+    (defer (.close l))
+    (let [(values f ^:assign err) (os/OpenFile raw (bit-or os/O_WRONLY os/O_CREATE os/O_EXCL) 8r600)]
+      (when (!= err nil)
+        (return err))
+      (defer (.Close f))
+      (when [err (.Truncate f (conv int64 (.disk l)))] (!= err nil)
+        (return err))
+      (let [b (make (slice byte) cluster)]
+        (for [c (conv int64 0)] (< c (.clusters l)) (inc! c)
+          (when (== (.holder l c) nil)
+            (continue))
+          (let [b (subslice b _ (min cluster (- (conv int64 (.disk l)) (* c cluster))))]
+            (when [err (.load l b (* c cluster))] (!= err nil)
+              (return err))
+            (when [(values _ err) (.WriteAt f b (* c cluster))] (!= err nil)
+              (return err))))
+        (.Sync f)))))
+
+(go/func stack
+  "stack says a line for each layer, from the top down.\n"
+  [^string name] :results [string error]
+  (let [(values l err) (openLayers name false)]
+    (when (!= err nil)
+      (return "" err))
+    (defer (.close l))
+    (let [s ""]
+      (for [] (!= l nil) (set! l (.-below l))
+        (let [n 0]
+          (for [c (conv int64 0)] (< c (.clusters l)) (inc! c)
+            (when (.has l c)
+              (inc! n)))
+          (let [how "written"]
+            (when (.sealed l)
+              (set! how "sealed"))
+            (set! s + (fmt/Sprintf "%s\t%s\t%d of %d clusters\n" (filepath/Base (.-name l)) how n (.clusters l))))))
+      (return s nil))))
+
+(go/const layerUsage "kdvmm layers new TOP BYTES      an empty disk
+kdvmm layers from TOP RAW       a disk of the bytes of the file RAW
+kdvmm layers snap TOP NAME      what TOP is now stays as NAME beside it
+kdvmm layers back TOP NAME      TOP is again what NAME is; what came after is lost
+kdvmm layers join TOP           the layer below TOP is taken into it
+kdvmm layers raw TOP RAW        the disk's bytes into a new file
+kdvmm layers list TOP           the layers, from the top down")
+
+(go/func layersWord
+  "layersWord does one of these, while no machine has the disk.\n"
+  ^error [^{:tag (slice string)} args]
+  (let [(values word n) (values "" (len args))]
+    (when (> n 0)
+      (set! word (aget args 0)))
+    (switch
+      (case [(and (== word "new") (== n 3))]
+        (let [^uint64 size (zero uint64)]
+          (when [(values _ err) (fmt/Sscanf (aget args 2) "%d" (addr size))] (!= err nil)
+            (return (fmt/Errorf "%q: how many bytes?" (aget args 2))))
+          (when [(values _ err) (os/Lstat (aget args 1))] (== err nil)
+            (return (fmt/Errorf "%s is there already" (aget args 1))))
+          (return (create (aget args 1) size nil nil))))
+      (case [(and (== word "from") (== n 3))]
+        (when [(values _ err) (os/Lstat (aget args 1))] (== err nil)
+          (return (fmt/Errorf "%s is there already" (aget args 1))))
+        (return (fromRaw (aget args 1) (aget args 2))))
+      (case [(and (== word "snap") (== n 3))]
+        (return (snapshot (aget args 1) (aget args 2))))
+      (case [(and (== word "back") (== n 3))]
+        (return (back (aget args 1) (aget args 2))))
+      (case [(and (== word "join") (== n 2))]
+        (return (joinBelow (aget args 1))))
+      (case [(and (== word "raw") (== n 3))]
+        (return (toRaw (aget args 1) (aget args 2))))
+      (case [(and (== word "list") (== n 2))]
+        (let [(values s err) (stack (aget args 1))]
+          (fmt/Print s)
+          (return err))))
+    (errors/New layerUsage)))

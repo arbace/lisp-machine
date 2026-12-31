@@ -1,20 +1,51 @@
-;; The network inside the machine (plan/SERVE.md): what a prompt asks of it. It has the kernel's own device lo and no other. Nothing here listens or changes anything.
-(ns net (:require [arbace.string :as str] [words]) (:import (java.io ByteArrayOutputStream File) (java.net InetAddress InetSocketAddress Socket)))
+;; The network inside the machine (plan/SERVE.md): what a prompt asks of it. It has the kernel's own device lo; in a machine started with a network card (the word `outside`) there is eth0 too,
+;; behind which the monitor's own small network stands (vmm/go/kdvmm/wire.ae). Nothing here listens or changes anything.
+(ns net (:require [arbace.string :as str] [arbace.tls :as tls] [words]) (:import (java.io ByteArrayOutputStream File InputStream) (java.net InetAddress InetSocketAddress Socket) (java.security MessageDigest)))
 (defn- no-net [] (throw (ex-info "this kernel has no network (B4 has none; B4c and Alpine's configuration do)" {})))
+(defn- whole [n size] (when (and size (not= size n)) (throw (ex-info (str "the answer was cut short: " n " bytes of " size) {}))))
+(defn- good [code word said] (when-not (= "200" code) (throw (ex-info (str code " " word ": " (str/trim (said))) {}))))
 (defn- table [ks ms] (with-meta (vec ms) {:words/columns ks}))
+
+(defn lookup "The addresses that NAME has, asked of this machine's name server; a name that has none is refused." [name]
+  (when-not (.exists (File. "/proc/net/tcp")) (no-net))
+  (mapv #(.getHostAddress ^InetAddress %) (InetAddress/getAllByName name)))
+
+(def roots "The certificates that https rests on, when they aren't Mozilla's, which Arbace has in it: PEM." (atom nil))
+(defn trust "https rests on the certificates in the text PEM, and on no other, until (trust) has Mozilla's again."
+  ([] (reset! roots nil) :mozilla)
+  ([pem] (let [n (count (re-seq #"-----BEGIN CERTIFICATE-----" pem))] (when (zero? n) (throw (ex-info "no certificate in that text" {}))) (reset! roots pem) n)))
+
+(defn- place "The host, the port and the path that WHERE names, and whether it is https: a URL, or a path on this machine's own server at PORT." [port where]
+  (if-let [[_ how host p path] (re-matches #"([a-z]+)://([^/:]+)(?::(\d+))?(/\S*)?" where)]
+    (if (#{"http" "https"} how) [host (if p (parse-long p) (if (= "http" how) 80 443)) (or path "/") (= "https" how)] (throw (ex-info (str how ":// isn't spoken here, only http:// and https://") {})))
+    ["127.0.0.1" port where]))
+(defn- ask "Asks for what WHERE names, by HTTP; F is given the status, its word, the length the server says or nil, and the stream behind the head." [port where f]
+  (when-not (.exists (File. "/proc/net/tcp")) (no-net))
+  (let [[host port path secret] (place port where)]
+    (with-open [^Socket c (if secret
+                            (doto ^Socket (tls/connect host port {:roots @roots :timeout 10000}) (.setSoTimeout 30000))
+                            (doto (Socket.) (.setSoTimeout 30000) (.connect (InetSocketAddress. (InetAddress/getByName host) (int port)) 5000)))]
+      (doto (.getOutputStream c) (.write (.getBytes (str "GET " path " HTTP/1.0\r\nHost: " host (when-not (= port (if secret 443 80)) (str ":" port)) "\r\nUser-Agent: fetch/1.0\r\n\r\n") "ISO-8859-1")) (.flush))
+      (let [in (java.io.BufferedInputStream. (.getInputStream c) 65536), head (StringBuilder.)]
+        (loop [] (let [b (.read in)] (when-not (neg? b) (.append head (char b)) (when-not (str/ends-with? head "\r\n\r\n") (recur)))))
+        (let [[_ code word] (re-find #"^HTTP/1\.[01] (\d+) ([^\r\n]*)" head)]
+          (when (or (nil? code) (not (str/ends-with? head "\r\n\r\n"))) (throw (ex-info "that was no answer of HTTP's" {})))
+          (f code word (some-> (re-find #"(?i)\r\ncontent-length: (\d+)" head) second parse-long) in))))))
 
 (defn fetch "The text of PATH from the server of this machine, port 8000 or PORT (init/web.ae); what isn't there is refused with the server's own words."
   ([path] (fetch 8000 path))
   ([port path]
-   (when-not (.exists (File. "/proc/net/tcp")) (no-net))
-   (with-open [c (doto (Socket.) (.setSoTimeout 30000) (.connect (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int port)) 5000))]
-     (doto (.getOutputStream c) (.write (.getBytes (str "GET " path " HTTP/1.0\r\n\r\n") "ISO-8859-1")) (.flush))
-     (let [all (.readAllBytes (.getInputStream c)), head (String. all "ISO-8859-1"), i (.indexOf head "\r\n\r\n")
-           [_ code word] (re-find #"^HTTP/1\.[01] (\d+) ([^\r\n]*)" head), size (some-> (re-find #"(?i)\r\ncontent-length: (\d+)" (if (neg? i) "" (subs head 0 i))) second parse-long)]
-       (when (or (nil? code) (neg? i)) (throw (ex-info "that was no answer of HTTP's" {})))
-       (let [body (String. all (int (+ i 4)) (int (- (alength all) i 4)) "UTF-8")]
-         (when (and size (not= size (- (alength all) i 4))) (throw (ex-info (str "the answer was cut short: " (- (alength all) i 4) " bytes of " size) {})))
-         (if (= "200" code) body (throw (ex-info (str code " " word ": " (str/trim body)) {}))))))))
+   (ask port path (fn [code word size ^InputStream in]
+                    (let [all (.readAllBytes in), body (String. all "UTF-8")]
+                      (whole (alength all) size) (good code word (constantly body)) body)))))
+(defn digest "How many bytes a URL, or a path as fetch has it, gives, and their SHA-256: read as they come and not kept." [where]
+  (ask 8000 where (fn [code word size ^InputStream in]
+                    (good code word (constantly ""))
+                    (let [d (MessageDigest/getInstance "SHA-256"), b (byte-array 65536)]
+                      (loop [n 0]
+                        (let [k (.read in b)]
+                          (if (pos? k) (do (.update d b 0 k) (recur (+ n k)))
+                              (do (whole n size) {:bytes n :sha256 (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest d)))}))))))))
 
 (defn net "The network's devices, and the bytes that went through each." []
   (when-not (.exists (File. "/proc/net/dev")) (no-net))
@@ -29,3 +60,6 @@
   (table [:address :port]
          (for [l (rest (str/split-lines (slurp "/proc/net/tcp"))) :let [w (str/split (str/trim l) #"\s+") [a p] (address (w 1))] :when (= "0A" (w 3))] {:address a :port p})))
 (words/add! "the network inside" #'net #'ports #'fetch)
+(when (some #{"outside"} *command-line-args*)
+  (alter-meta! #'fetch update :doc str " Of a URL too, http://HOST/PATH or https://.")
+  (words/add! "the network behind the card" #'lookup #'digest #'trust))

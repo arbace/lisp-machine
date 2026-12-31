@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/no-mount-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
-found() { grep -rnIE '\b(unshare|nsenter|losetup|pivot_root)\b|\bu?mount +-|(^|[;&|({] *|\b(sudo|exec|then|do|else|busybox) +)u?mount +["$/.a-z]|["'"'"']u?mount["'"'"']|bin/u?mount\b|\bmount\(|CLONE_NEW' "$1" || true; }
+found() { grep -rnIE '\b(unshare|nsenter|losetup|pivot_root)\b|\bu?mount +-|(^|[;&|({] *|\b(sudo|exec|then|do|else|busybox) +)u?mount +["$/.a-z]|["'"'"']u?mount["'"'"']|bin/u?mount\b|\bmount\(|CLONE_NEW|\bsyscall/(Mount|Unmount|Unshare|Setns|PivotRoot)\b|:(Clone|Unshare)flags\b' "$1" || true; }
 n=0 bad=0
 while IFS= read -r l; do
   rm -rf "${t:?}/bin"; mkdir "$t/bin"; { cat "$repo/bin/lib/store.bash"; printf '%s\n' "$l"; } > "$t/bin/a-tool"; n=$((n + 1))
@@ -21,6 +21,9 @@ libc.mount(a, b, None, 4096, None)
 /bin/mount a b
 os.unshare(os.CLONE_NEWNS)
 dev=$(losetup -f --show "$img")
+(syscall/Mount a b "" syscall/MS_BIND "")
+(lit syscall/SysProcAttr :Cloneflags n)
+(host/run {} "mount" "--bind" a b)
 C
 while IFS= read -r l; do
   printf '%s\n' "$l" > "$t/words"; n=$((n + 1))

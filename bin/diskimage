@@ -13,7 +13,7 @@ lispm_cc
   -fno-asynchronous-unwind-tables -fno-ident -mgeneral-regs-only -c -o "$dir/init.o" init4.c)
 ld -static -nostdlib --build-id=none -z noexecstack -s -o "$dir/init" "$dir/init.o"
 rm -f "$dir/init.o"
-python3 -I "$repo/init/mkcpio.py" "$dir/init" "$dir/initramfs.cpio"
+"$repo/bin/lib/tool" archive alone "$dir/init" "$dir/initramfs.cpio"
 rm -rf "$dir/tree" "$dir/disk.img"
 mkdir -p "$dir/tree/d"
 echo 'a file of the disk' > "$dir/tree/hello"

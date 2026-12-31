@@ -1,0 +1,62 @@
+;; The machine code of an object, as objdump tells it, for window-walk.ae. A place in it is [SECTION OFFSET].
+;;   (read-object FILE): {:code {PLACE INSTRUCTION} :functions {PLACE {:name :size}} :owner (fn [place]) the place where the function that has it begins
+;;                        :swaps {PLACE [{:to :old :new}]} :faults {PLACE HANDLER} :labels {PLACE LABEL}}
+;; An instruction: {:op "mov" :args ["$0x1" "%eax"] :text its operands as they stand :target the symbol of its relocation, with what is added :next the place behind it :size}.
+(ns object-code (:require [arbace.string :as str] [host]))
+
+(defn- arguments "The operands of TEXT: a comma in brackets parts none." [text]
+  (loop [[c & more] text, deep 0, word "", out []]
+    (cond (nil? c) (if (= word "") out (conj out word))
+          (and (= c \,) (zero? deep)) (recur more deep "" (conj out word))
+          :else (recur more (case c \( (inc deep) \) (dec deep) deep) (str word c) out))))
+
+(def ^:private prefixed #"((?:notrack |lock |rep |repz |repnz |cs |ds |bnd |data16 )*)(\S+)\s*(.*)")
+(defn- instruction "The instruction of a line of objdump -dr -w at [SECTION OFFSET], nil for a line without one." [section line]
+  (when-let [[_ offset bytes text] (re-matches #"\s*([0-9a-f]+):\t([0-9a-f ]+?)\s*(?:\t(.*))?" line)]
+    (let [[body & relocation] (str/split (or text "") #"\t"), offset (Long/parseLong offset 16), size (count (re-seq #"\S+" bytes))
+          relocation (str/join " " relocation)]
+      (when-let [[_ _ op operands] (re-matches prefixed (str/trim (or body "")))]
+        (let [operands (str/trim (str/replace operands #"\s*#.*$" ""))]
+          [[section offset] {:op op :text operands :args (arguments operands) :target (when (str/includes? relocation "R_X86") (last (re-seq #"\S+" relocation))) :size size
+                             :next [section (+ offset size)]}])))))
+
+(defn- code "{PLACE INSTRUCTION} of the whole object." [dump]
+  (first (reduce (fn [[code section] line]
+                   (if-let [[_ s] (re-matches #"Disassembly of section (.*):" line)] [code s] [(if-let [i (and section (instruction section line))] (conj code i) code) section]))
+                 [{} nil] (host/lines dump))))
+
+(defn- symbols "[{:name :place :size :function?}] of objdump -t." [dump]
+  (for [l (host/lines dump) :let [[_ value flags section size nm] (re-matches #"([0-9a-f]+) (.{7}) (\S+)\t([0-9a-f]+)\s+(?:\.hidden )?(.*)" l)] :when value]
+    {:name nm :place [section (Long/parseUnsignedLong value 16)] :size (Long/parseUnsignedLong size 16) :function? (str/includes? flags "F")}))
+
+(defn- number "Of -0x10 or 0x10." [s] (if (str/starts-with? s "-") (- (number (subs s 1))) (Long/parseUnsignedLong (str/replace-first s "0x" "") 16)))
+(defn symbol-of "The symbol of a relocation's TARGET, SYMBOL+0xN or SYMBOL-0xN." [target] (when target (str/replace target #"[+-]0x[0-9a-f]+$" "")))
+(defn- place-of "The place a relocation's TARGET names, nil when it isn't in this object. NAMED: {NAME PLACE} of its symbols and sections." [named target]
+  (when-let [[section offset] (named (symbol-of target))]
+    [section (+ offset (if-let [added (re-find #"[+-]0x[0-9a-f]+$" target)] (number (str/replace added "+" "")) 0))]))
+
+(defn- table "The relocations of a table's SECTION: {OFFSET TARGET}." [object section]
+  (into {} (for [[_ at target] (re-seq #"(?m)^([0-9a-f]+) R_\S+\s+(\S+)" (:out (host/run {} "objdump" "-r" "-j" section object)))] [(Long/parseLong at 16) target])))
+(defn- pairs "{A B} of the places at 0 and at 4 of each entry of SIZE bytes of a table's SECTION." [object named section size]
+  (let [targets (table object section)] (into {} (for [[at target] targets :when (and (zero? (rem at size)) (targets (+ at 4)))] [(place-of named target) (place-of named (targets (+ at 4)))]))))
+
+(defn- swaps
+  "The instructions that the kernel puts others in the place of when it starts, .altinstructions: at a place, its :old bytes make room for the :new ones that stand at :to."
+  [object named]
+  (let [targets (table object ".altinstructions")
+        dump (:out (host/run {} "objdump" "-s" "-j" ".altinstructions" object))
+        content (vec (for [[_ groups] (re-seq #"(?m)^ [0-9a-f]+ ((?:[0-9a-f]{2,8} ){1,4})" dump), b (re-seq #"[0-9a-f]{2}" groups)] (Long/parseLong b 16)))]
+    (reduce (fn [m at] (update m (place-of named (targets at)) (fnil conj []) {:to (place-of named (targets (+ at 4))) :old (content (+ at 12)) :new (content (+ at 13))}))
+            {} (range 0 (- (count content) 13) 14))))
+
+(defn read-object [object]
+  (let [code (code (host/out-of {} "objdump" "-dr" "-w" object)), symbols (symbols (:out (host/run {} "objdump" "-t" object)))
+        functions (into {} (for [{:keys [name place size function?]} symbols :when (and function? (pos? size))] [place {:name name :size size}]))
+        by-section (reduce (fn [m [[section offset] _]] (update m section (fnil conj (sorted-set)) offset)) {} functions)
+        ;; (a name is its first symbol's; a section's own is its beginning)
+        named (into (into {} (for [{:keys [name place]} (reverse symbols) :when (not= "*UND*" (first place))] [name place])) (for [s (set (map first (keys code)))] [s [s 0]]))]
+    {:code code :functions functions
+     :owner (memoize (fn [[section offset]]
+                       (when-let [begin (some-> (by-section section) (rsubseq <= offset) first)] (when (< offset (+ begin (:size (functions [section begin])))) [section begin]))))
+     :place-of (fn [target] (place-of named target))
+     :swaps (swaps object named) :faults (pairs object named "__ex_table" 12) :labels (pairs object named "__jump_table" 16)}))

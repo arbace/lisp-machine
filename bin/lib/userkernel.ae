@@ -1,0 +1,52 @@
+;; userkernel.ae BUILD SRC OUT CC [IMAGE [LAID]]: the kernel's sources and their index, for the disk of Arbace as process 1 (bin/boot-user kernel; plan/USER.md,
+;; "Its own kernel"). BUILD is a reference's build tree (work/VERSION/b4/a/out), SRC the sources it was made of, CC the compiler's name for itself. Written:
+;;   OUT/linux, OUT/build   every file that a C unit of BUILD's vmlinux read, by Kbuild's own lists: the sources' and the made ones
+;;   OUT/index.edn          the units: {ID {:source :by :opts :functions [[NAME ADDRESS BYTES] ...]}}, the addresses those of BUILD's vmlinux
+;; IMAGE: the addresses are those of this vmlinux, a kernel of the same sources and configuration; LAID: the objects it was linked of, a tree laid out as BUILD's.
+;; A unit whose object there is not BUILD's says who compiled it, by that object.
+;; All of it is the kernel's: it goes to the store and to the disk made of it, never into the repository.
+(doseq [f ["host" "kbuild"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns userkernel (:require [arbace.string :as str] [host] [kbuild]))
+
+(defn- functions "[NAME ADDRESS BYTES] of each function of an object or an image, by nm, which leaves out the size of one that has none." [path & options]
+  (for [l (str/split-lines (apply host/out-of {} (concat ["nm" "-S"] options [path])))
+        :let [[at size kind nm :as words] (re-seq #"\S+" l)] :when (and (= 4 (count words)) (#{"t" "T" "w" "W"} kind))]
+    [nm (Long/parseUnsignedLong at 16) (Long/parseUnsignedLong size 16)]))
+
+(defn- compiler "Who made the object, as it says itself; what Arbace's own back end writes says nothing (no .comment), what gcc writes does." [object]
+  (let [said (distinct (map (comp str/trim second) (re-seq #"(?m)^  \[ *[0-9a-f]+\]  (.*)$" (host/out-of {} "readelf" "-p" ".comment" object))))]
+    (if (seq said) (str/join ", " said) "Arbace, its own back end")))
+
+(defn- placed
+  "The functions of an object with their addresses in the image, of which PLACES gives {NAME [[ADDRESS BYTES] ...]}: of a static name that several units have, the one
+  of this size, when there is one alone, else nil."
+  [object places]
+  (for [[nm _ size] (functions object "--defined-only") :let [[at & more] (for [[at n] (places nm) :when (= n size)] at)]] [nm (when-not more at) size]))
+
+(defn- unit "The C unit of the member OBJECT of vmlinux.a, or nil when it is none; :files is what it read." [{:keys [build src laid places]} object]
+  (let [record (kbuild/record build object), source (kbuild/source record), ours (host/real (str build "/" object)), theirs (host/real (str laid "/" object))]
+    (when (and source (str/ends-with? source ".c"))
+      {:id (subs object 0 (- (count object) 2)) :source (str/replace source (str src "/") "") :files (cons source (kbuild/read-files record))
+       :opts (into kbuild/read-opts (kbuild/opts (kbuild/command record) src)) :functions (vec (placed theirs places))
+       :by (when (not= ours theirs) (compiler theirs))})))
+
+(defn- index "The text of index.edn." [units cc]
+  (let [q host/quoted, words #(str "[" (str/join " " %) "]")]
+    (str "{:by " (q cc) "\n :units {\n"
+         (str/join (for [{:keys [id source by opts functions]} units]
+                     (str (q id) " {:source " (q source) (when by (str " :by " (q by))) " :opts " (words (map q opts)) " :functions "
+                          (words (for [[nm at size] functions] (words [(q nm) (if at (format "\"%016x\"" at) "nil") size]))) "}\n")))
+         ;; a unit of our own, no part of the kernel
+         "}\n :own {\"own\" {:source \"/src/own.c\" :opts [\"-std=gnu11\" \"-ffreestanding\"] :functions []}}}\n")))
+
+(let [[build src out cc image laid] *command-line-args*, build (host/real build), src (host/real src)
+      places (reduce (fn [m [nm at size]] (update m nm (fnil conj []) [at size])) {} (functions (if (str/blank? image) (str build "/vmlinux.unstripped") image)))
+      objects (for [o (str/split-lines (host/out-of {:in build} "ar" "t" "vmlinux.a"))] (host/relative (if (str/starts-with? o "/") o (str build "/" o)) build))
+      units (vec (keep identity (host/at-once 4 #(unit {:build build :src src :laid (or laid build) :places places} %) objects)))
+      files (into #{"include/generated/autoconf.h"} (mapcat :files) units) ; the one header Kbuild's lists leave out (fixdep)
+      size (kbuild/lay! files build src out), functions (mapcat :functions units)]
+  (host/write! (str out "/index.edn") (index units cc))
+  (when laid (host/say (str "userkernel: " (count (filter :by units)) " units by another compiler than the reference's")))
+  (host/say (str "userkernel: " (count units) " units, " (count functions) " functions (" (count (remove second functions)) " without an address of their own), "
+                 (count files) " files, " size " bytes"))
+  (host/end 0))

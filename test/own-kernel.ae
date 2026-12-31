@@ -1,0 +1,113 @@
+;; test/own-kernel-test's program: the kernel that bin/own-kernel made with nothing foreign on the way: its committed record holds, and with one thing in it changed it
+;; doesn't. First on a record made up here, so that what must be told is told; then, when results/k3/NAME.own.edn is there, on that. Reads committed files alone.
+;; Arguments: the checkout, and the build's NAME. What must hold of a record is bin/lib/own-record.ae's.
+(def repo (first *command-line-args*))
+(doseq [f ["host" "boot-judge" "own-record"]] (load-file (str repo "/bin/lib/" f ".ae")))
+(ns own-kernel (:require [arbace.string :as str] [host] [boot-judge :as judge] [own-record :as own]))
+(def nm "The build's name." (second *command-line-args*))
+
+(defn- text "A file of the repository." [path] (host/text (str host/repo "/" path)))
+(defn- sha [s] (host/sha256 (host/latin-bytes s)))
+(def rows "Whether each row came out as it must." (atom []))
+(defn- row [what ok] (swap! rows conj (boolean ok)) (host/say (str (if ok "ok: " "WRONG: ") what)))
+
+(def b4-units "The C units of B4's reference, by their objects."
+  (for [l (host/lines (text "ref/units-b4.tsv")) :when (str/starts-with? l "C") :let [[_ source] (str/split l #"\t")]] ; (one of two position-independent ones is compiled under its plain name, then its names are prefixed)
+    (str/replace (str/replace source "@out/" "") #"\.c$" ".o")))
+
+(defn- changed
+  "The record NM that TEXT gives, with one thing changed at a time: each must be told by the words behind it. WHAT is its name here."
+  [text nm units what]
+  (let [at #(str "results/k3/" nm %), tsv (text (at ".own.tsv")), edn (read-string (text (at ".own.edn")))
+        unit (nth units (quot (count units) 2)), trap (first (for [[f o] (sort (own/asked (text "pin/b4-own.tsv"))) :when (str/includes? o "--absent")] f))
+        turned (fn [path old new] (fn [x] (if (= x path) (str/replace-first (text x) old new) (text x))))
+        line (fn [file] (first (filter #(str/starts-with? % (str file "\t")) (host/lines tsv))))
+        in-line (fn [file old new] (turned (at ".own.tsv") (line file) (str/replace-first (line file) old new)))
+        without (fn [file] (turned (at ".own.tsv") (str (line file) "\n") ""))
+        image (:bzImage-sha256 edn), another (sha "another")]
+    (doseq [[change text words]
+            [["a unit gcc made" (in-line unit "our compiler" "gcc") "is made by"]
+             ["a unit copied from a build by gcc" (in-line unit "our compiler" "the record's, copied") "is made by"]
+             ["a file the shell made" (in-line "include/generated/autoconf.h" "ours" "shell") "is made by"]
+             ["a unit left out" (without unit) "is not Arbace's compiler's"]
+             ["a unit of the setup part left out" (without "arch/x86/boot/main.o") "19 units of the setup part"]
+             ["gcc started" (turned (at ".own.edn") "[\"cirun\" " "[\"gcc\" ") "a program of another's was started"]
+             ["a trap more than was decided" (in-line trap "--absent " "--absent more,") "was asked"]
+             ["the traps of another list" (turned "pin/b4-own.tsv" "--absent " "--absent more,") "is not what was asked"]
+             ["--known-calls left out for a unit" (in-line unit " --known-calls" "") "was asked"]
+             ["a planted fault" (in-line unit "--known-calls" "--known-calls --mutant branch:f:1") "planted fault"]
+             ["another configuration" (turned (at ".own.edn") (:configuration-sha256 edn) another) "not B4's"]
+             ["another image booted" (turned (at ".edn") image another) "booted another image"]
+             ["another image booted at its setup part" (turned (at "-setup.edn") image another) "booted another image"]
+             ["the setup part's boot entered behind it" (turned (at "-setup.edn") ":entry \"the setup part" ":entry \"behind the setup part") "entered elsewhere"]]]
+      (let [told (own/held text nm units)]
+        (row (str what ", with " change ": " (or (first told) "NOT TOLD")) (some #(str/includes? % words) told))))))
+
+;; ---- a record of our own making: three units, the setup part's twenty, and what else a build has
+(let [pin "# made up\n*\t--regs body --known-calls\na/two.o\t--absent gone --alone\n", units ["a/one.o" "a/two.o" "a/three.o"]
+      setup (map #(str "arch/x86/boot/" % ".o") (cons "main" (map #(str "u" %) (range 19)))), image (sha "arch/x86/boot/bzImage")
+      line (fn [file who asked] (str file "\t" who "\t" (sha file) "\t" asked "\n"))
+      files {"pin/b4-own.tsv" pin
+             "ref/build-b4.edn" (pr-str {:config {:dotconfig-sha256 (sha "config")}})
+             "results/k3/x.own.tsv" (str "file\twho\tsha256\tasked\n"
+                                         (str/join (for [f units] (line f "our compiler + ours" (str "--regs body --known-calls" (when (= f "a/two.o") " --absent gone")))))
+                                         (str/join (for [f setup] (line f "our compiler" "--regs body --known-calls")))
+                                         (str/join (for [[f who] [["include/generated/autoconf.h" "ours"] ["t/tool" "ours, run by ci"] ["vmlinux" "ours"] ["arch/x86/boot/bzImage" "ours"] [".vmlinux.export.c" "-"]]]
+                                                     (line f who ""))))
+             "results/k3/x.own.edn" (pr-str {:arbace "1" :configuration-sha256 (sha "config") :asked-sha256 (sha pin) :started [["cirun" (sha "c") 5] ["xz" (sha "x") 1]]
+                                             :vmlinux-sha256 (sha "vmlinux") :bzImage-sha256 image})
+             "results/k3/build-x.edn" (pr-str {:bzImage {:sha256 image}})
+             "results/k3/x.edn" (pr-str {:bzImage-sha256 image})
+             "results/k3/x-setup.edn" (pr-str {:bzImage-sha256 image :entry "the setup part, in real mode"})}
+      told (own/held files "x" units)]
+  (row (str "a record made up here: " (or (first told) "nothing foreign")) (empty? told))
+  (changed files "x" units "made up"))
+(row (str "vmlinux of B4's reference has 773 units in C: " (count b4-units)) (= 773 (count b4-units)))
+
+;; ---- the committed record
+(defn- of-record [& more] (str "results/k3/" nm (str/join more)))
+
+(defn- boots "Its boots by the judge of boots: behind its setup part, at it, and one of a kernel with a planted fault." []
+  (let [ref (judge/side (str host/repo "/ref/boot-b4.txt"))]
+    (doseq [[more must what] [["" true "entered behind its setup part"] ["-setup" true "entered at its setup part, in real mode"] ["-fault" false "with one branch of lib/sort.c turned"]]]
+      (let [{:keys [ok]} (judge/judge ref (judge/side (str host/repo "/" (of-record more ".txt"))))] (row (str what " boots as gcc's does: " (if ok "yes" "no")) (= ok must)))))
+  (let [fault (read-string (text (of-record "-fault.own.edn")))]
+    (row (str "its fault was planted by the same way: " (pr-str (:planted fault)))
+         (and (= {"lib/sort.o" "branch:__sort_r:1"} (:planted fault)) (= (:arbace fault) (:arbace (read-string (text (of-record ".own.edn")))))))))
+
+(defn- pages "What the build took, in the files that say it." []
+  (let [took (own/took (read-string (text (of-record ".own.edn"))))]
+    (doseq [f own/says-it]
+      (row (str f " says what the build took, as the record has it: " took) (and took (= [(str "For b4-own that took " took ".")] (map first (re-seq own/sentence (text f)))))))))
+
+(defn- vdso "Its vDSO, called in it, in gcc's kernel, and in a trial that had no table of ways out." []
+  (let [right (fn [path] (let [t (text path)] (if (and (str/includes? t "vdso: ended by signal 0, status 0") (not (str/includes? t "WRONG"))) (count (re-seq #"(?m)^vdso: .*: right" t)) 0)))]
+    (doseq [[how clock] [["" "the kernel's own clock"] ["-tsc" "the processor's clock"]]]
+      (let [[ours gccs trial :as all] (map #(right (str "results/k3/" % "-vdso" how ".txt")) [nm "b4-gcc" "b4-native-1"])]
+        (row (str "the vDSO called in that kernel, with " clock ": " ours " of 19 right, gcc's kernel " gccs ", the trial without a table of ways out " trial) (= all [19 19 0]))))))
+
+(defn- window "The window to a program's memory: the causes of objtool's warnings, counted, are those that plan/OWN.md has." []
+  (let [warnings (map #(str/split % #"\t" -1) (remove #(str/starts-with? % "#") (host/lines (text (of-record "-window.tsv")))))
+        causes (for [[_ ws] (group-by #(nth % 4) warnings)] [(count ws) (count (filter #(str/starts-with? (nth % 3) "a call") ws))]), page (text "plan/OWN.md")]
+    (row (str "the window to a program's memory: a cause for each of objtool's warnings, and plan/OWN.md has the numbers: "
+              (str/join ", " (for [[all calls] (reverse (sort causes))] (str all " warnings, " calls " of them calls"))))
+         (and (= (count warnings) (:warnings (read-string (text (of-record "-window.edn"))))) (= 3 (count causes))
+              (every? (fn [[all calls]] (and (str/includes? page (str "| " calls " | ")) (str/includes? page (str "| " all " |")))) causes))))
+  (let [{:keys [exit out err]} (host/run {:in host/repo} "bin/window-check" "--held" nm)]
+    (row (or (last (host/lines out)) err) (#{0 2} exit)))
+  (let [{:keys [exit out err]} (host/run {:in host/repo} "bin/window-check" "--controls")] (row (str "its walk on small texts: " (or (last (host/lines out)) err)) (zero? exit))))
+
+(if-not (.exists (host/file host/repo "/" (of-record ".own.edn")))
+  (host/say (str "own-kernel-test: no record of " nm " yet"))
+  (let [told (own/held text nm b4-units)]
+    (doseq [t (take 12 told)] (host/say (str "  " t)))
+    (row (str nm ": every file by Arbace, every program started its own") (empty? told))
+    (when (empty? told) (changed text nm b4-units nm))
+    (boots)
+    (when (= nm "b4-own") (pages))
+    (vdso)
+    (window)
+    (let [said (str/trim (text (of-record "-gcc.said")))] (row said (str/includes? said "refused before a file was made")))))
+
+(host/say (str "own-kernel-test: " (count (filter true? @rows)) " of " (count @rows) " as they must be"))
+(host/end (if (every? true? @rows) 0 1))

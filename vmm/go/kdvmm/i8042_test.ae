@@ -1,0 +1,112 @@
+(in-ns 'go.kdvmm)
+
+(go/file "i8042_test.go"
+  :imports [[strings "strings"] [testing "testing"]])
+
+(go/func bench [^{:tag (* testing/T)} t ^string script] :results [(* i8042) (* (array 2 int))]
+  (let [raised (new (array 2 int))
+      count (fn ^{:tag (func [bool])} [^int i]
+        (fn [^bool l]
+          (when l
+            (inc! (aget raised i)))))
+      c (addr (lit i8042 :ctr (bit-or ctrKbdInt ctrAuxInt ctrXlate) :line (lit (array 2 (func [bool])) (count 0) (count 1))))]
+    (.reset (.-k c))
+    (.reset (.-m c))
+    (let [^error err (zero error)]
+      (when [(set! (values (.-script c) err) (.parsePS2 c script))] (!= err nil)
+        (.Fatal t err))
+      (return c raised))))
+
+(go/method all
+  "all reads what the controller has: the keyboard's bytes and the mouse's.\n"
+  [^{:tag (* i8042)} c] :results [^{:tag (slice byte)} k ^{:tag (slice byte)} m]
+  (while true
+    (let [s (.read c 0x64)]
+      (when (== (bit-and s strFull) 0)
+        (return))
+      (if [b (.read c 0x60)] (!= (bit-and s strAux) 0)
+        (set! m (append m b))
+        (set! k (append k b))))))
+
+(go/method ask ^{:tag (slice byte)} [^{:tag (* i8042)} c & ^{:tag (slice byte)} b]
+  (range [_ x b]
+    (.write c 0x64 0xd4)
+    (.write c 0x60 x))
+  (let [(values _ m) (.all c)]
+    m))
+
+(go/func is [^{:tag (* testing/T)} t ^string what ^{:tag (slice byte)} got & ^{:tag (slice byte)} want]
+  (.Helper t)
+  (when (!= (conv string got) (conv string want))
+    (.Errorf t "%s: % x, not % x" what got want)))
+
+(go/func TestController [^{:tag (* testing/T)} t]
+  (let [(values c raised) (bench t "")]
+    (range [_ x (lit (slice (array 2 byte)) (lit _ 0xaa 0x55) (lit _ 0xab 0) (lit _ 0xa9 0) (lit _ 0x20 (.-ctr c)))]
+      (.write c 0x64 (aget x 0))
+      (let [(values k _) (.all c)]
+        (is t "a command's answer" k (aget x 1))))
+    (when (!= (+ (aget raised 0) (aget raised 1)) 0)
+      (.Error t "the controller's own answers interrupt"))
+    (.write c 0x64 0xd3)
+    (.write c 0x60 0xa5)
+    (when [(values _ m) (.all c)] (or (!= (len m) 1) (!= (aget m 0) 0xa5) (!= (aget raised 1) 1))
+      (.Errorf t "the mouse's loop: % x, %d interrupts" m (aget raised 1)))
+    (.write c 0x64 0xa7)
+    (when (== (bit-and (.-ctr c) ctrAuxDis) 0)
+      (.Error t "the mouse's port isn't off"))
+    (when (or (== (.write c 0x64 0xfe) nil) (== (.write c 0x64 0x01) nil))
+      (.Error t "a reset, or a command it has not, isn't refused"))))
+
+(go/func TestKeyboard [^{:tag (* testing/T)} t]
+  (let [(values c raised) (bench t "after go\ntype a1\nkey up\nafter go\npress shift\nafter none")]
+    (.write c 0x60 0xf2)
+    (let [(values k _) (.all c)]
+      (is t "its name" k 0xfa 0xab 0x41) ; through the controller's table, as a PC sees it
+      (let [was (aget raised 0)]
+        (.give c (conv (slice byte) "go"))
+        (when (!= (.-given c) 0)
+          (.Error t "keys before the line's end"))
+        (let [out (conv (slice byte) "they go\r\n")]
+          (.give c out)
+          (set! (values k _) (.all c))
+          (is t "a, 1, up" k 0x1e 0x9e 0x02 0x82 0xe0 0x48 0xe0 0xc8)
+          (when (!= (- (aget raised 0) was) 8)
+            (.Errorf t "%d interrupts for 8 bytes" (- (aget raised 0) was)))
+          (set! out (append out (spread "go again\n")))
+          (.give c out)
+          (.give c out)
+          (set! (values k _) (.all c))
+          (is t "shift" k 0x2a)
+          (.write c 0x60 0xed)
+          (.write c 0x60 5)
+          (.write c 0x60 0xf0)
+          (.write c 0x60 0)
+          (when [(set! (values k _) (.all c))] (!= (.-leds (.-k c)) 5)
+            (.Error t "the lights"))
+          (is t "the lights' and the set's answers" k 0xfa 0xfa 0xfa 0xfa 0x41)
+          (.write c 0x64 0xad)
+          (.say (.-k c) 0x1c)
+          (.drive c)
+          (when [(set! (values k _) (.all c))] (!= (len k) 0)
+            (.Error t "a port that is off gives a byte")))))))
+
+(go/func TestMouse [^{:tag (* testing/T)} t]
+  (let [(values c _) (bench t "after go\nmove 5 -3\nhold right\nafter go\nmove 1 1\nlet right")]
+    (is t "reset" (.ask c 0xff) 0xfa 0xaa 0)
+    (.give c (conv (slice byte) "go\n"))
+    (is t "off, it reports nothing" (.ask c))
+    (is t "on" (.ask c 0xf4) 0xfa)
+    (.give c (conv (slice byte) "go\ngo\n"))
+    (is t "a move, a button let go" (.ask c) (bit-or 0x08 2) 1 1 0x08 0 0)
+    (is t "the state" (.ask c 0xe8 3 0xf3 40 0xe7 0xe9) 0xfa 0xfa 0xfa 0xfa 0xfa 0xfa 0x30 3 40)
+    (is t "a question of a maker's" (.ask c 0xe1) 0xfe)
+    (when (or (!= (.-given c) 4) (!= (.-unattended c) 2))
+      (.Errorf t "given %d, unattended %d" (.-given c) (.-unattended c)))))
+
+(go/func TestScript [^{:tag (* testing/T)} t]
+  (let [(values c _) (bench t "")]
+    (range [_ s (lit (slice string) "key a" "after" "after x\nkey nokey" "after x\nmove 1" "after x\nmove 1 999" "after x\nhold up" "after x\ntype A"
+                     "after x\ndance x" "after x\nbytes 1ff" "after x\nkey")]
+      (when [(values _ err) (.parsePS2 c s)] (or (== err nil) (not (strings/HasPrefix (.Error err) "line ")))
+        (.Errorf t "%q: %v" s err)))))

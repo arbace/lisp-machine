@@ -11,7 +11,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 steps=$ARBACE/test/core/native-obj/unwind; [ -f "$steps/steps.c" ] || { echo "vdso-check: no $steps/steps.c" >&2; exit 1; }
 lispm_cc; t=$(mktemp -d "$LISPM_STORE/vdso.XXXXXX"); trap 'rm -r "$t"' EXIT
 (cd "$repo/init" && "$LISPM_CC" -Wall -Wextra -Werror -O1 -static -no-pie -fno-pie -fcf-protection=none -I"$steps" -o "$t/init" vdso.c)
-python3 -I "$repo/init/mkcpio.py" "$t/init" "$t/initramfs.cpio"
+"$repo/bin/lib/tool" archive alone "$t/init" "$t/initramfs.cpio"
 bad=0
 for how in "" "-tsc clocksource=tsc tsc=reliable"; do
   end=${how%% *} more=; [ -z "$how" ] || more=" ${how#* }"

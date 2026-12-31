@@ -1,0 +1,52 @@
+(in-ns 'go.kdvmm)
+
+(go/file "virtio_test.go"
+  :imports [[binary "encoding/binary"] [strings "strings"] [testing "testing"]])
+
+(go/func TestRing
+  "What a ring owes its driver beyond a disk's requests (disk_test.ae): the index goes round, the interrupt is left out where it isn't wanted, a word that
+can't be read as one is refused.\n"
+  [^{:tag (* testing/T)} t]
+  (let [le binary/LittleEndian
+      (values d mem raised) (rig false)]
+    (chain mem 512 2)
+    (set! (.-seen d) 65535) ; as after 65,535 requests
+    (.PutUint16 le (subslice mem 0x2002) 65535)
+    (.PutUint16 le (subslice mem 0x3002) 65535)
+    (aset mem (+ 0x2004 (* 2 7)) 0) ; the slot of 65,535 in a ring of 8
+    (when [err (ask d mem 0 1)] (or (!= err nil) (!= (.-seen d) 0) (!= (.Uint16 le (subslice mem 0x3002)) 0)
+                                    (!= (.Uint32 le (subslice mem (+ 0x3004 (* 8 7) 4))) 513) (!= @raised 1))
+      (.Error t "the index doesn't go round" err (.-seen d) (.Uint16 le (subslice mem 0x3002)) @raised))
+    (.PutUint16 le (subslice mem 0x2000) 1) ; VRING_AVAIL_F_NO_INTERRUPT
+    (when [err (ask d mem 0 1)] (or (!= err nil) (!= @raised 1) (!= (.Uint16 le (subslice mem 0x3002)) 1))
+      (.Error t "an interrupt that wasn't wanted" err @raised))
+    (range [reg at (lit (map uint64 uint32) [0x90 0x2002] [0xa0 0x3002])]
+      (let [(values d _ _) (rig false)]
+        (.write d 0x44 0)
+        (.write d reg at)
+        (when [err (.write d 0x44 1)] (or (== err nil) (not (strings/Contains (.Error err) "multiple of 4")))
+          (.Errorf t "a ring at %#x: %v" at err))))
+    (range [_ reg (lit (slice uint64) 0x38 0x80 0x84 0x90 0x94 0xa0 0xa4)] ; what was looked at stays as it was
+      (let [(values d mem _) (rig false)
+          was (.-vring d)]
+        (when [err (.write d reg 0)] (or (== err nil) (not (strings/Contains (.Error err) "while that is ready")) (!= (.-vring d) was))
+          (.Errorf t "register %#x written while the queue is ready: %v" reg err))
+        (chain mem 512 2)
+        (when [err (ask d mem 0 1)] (!= err nil)
+          (.Error t err))))
+    (range [_ v (lit (slice uint32) 2 3 0x80000001)]
+      (let [(values d _ _) (rig false)]
+        (.write d 0x44 0)
+        (.write d 0x38 0)
+        (when [err (.write d 0x44 v)] (or (== err nil) (not (strings/Contains (.Error err) "neither 0 nor 1")) (!= (.-ready d) 0))
+          (.Errorf t "made ready by %d: %v" v err))))
+    (range [_ n (lit (slice uint32) 0 3 512 (<< 1 31))] ; and however it came to be so, no request is taken from such a queue
+      (let [(values d mem _) (rig false)]
+        (chain mem 512 2)
+        (set! (.-num d) n)
+        (when [err (ask d mem 0 1)] (or (== err nil) (not (strings/Contains (.Error err) "a queue of")))
+          (.Errorf t "a queue of %d: %v" n err))))
+    (set! (values d _ _) (rig false))
+    (when [err (.write d 0x50 1)] (or (== err nil) (not (strings/Contains (.Error err) "doesn't have")))
+      (.Error t "a second queue of a disk notified" err))
+    (.read d 0x44 4)))

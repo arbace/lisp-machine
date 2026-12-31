@@ -1,0 +1,151 @@
+;; Where the guest's connections may go (-net-names FILE): a list of names, each with its port, "NAME PORT" a line. A connection is allowed when three things
+;; hold: the port is the list's for a name; the address is one that this name had when the guest asked for it in this run; and the address is public,
+;; so neither this host nor its neighbours nor a cloud's metadata can be reached whatever a name resolves to. That is by address; by port 443 the name that the guest
+;; gives to the server is held to the list too, before a byte goes out (hello.ae). It is asked twice: when the guest
+;; begins (tcp.ae), and again at the last moment before the outside is connected to, of the final address (outside.ae, inside.ae).
+;;
+;; The list keeps honest programs in and mistakes out. It is no wall against a hostile one: a large provider's address serves many names, and an
+;; allowed connection carries bytes both ways.
+(in-ns 'go.kdvmm)
+
+(go/file "policy.go"
+  :imports [[fmt "fmt"] [netip "net/netip"] [slices "slices"] [strconv "strconv"] [strings "strings"] [sync "sync"] [time "time"]])
+
+(go/var ^{:doc "notPublic is what no name can open: this network, private ones, a carrier's, this host, link-local (the metadata), protocols', documentation's,
+a cloud's own server (Azure's), a private one, benchmarks', documentation's twice, multicast and what is above.\n"} notPublic
+  (lit (slice string) "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.0.0.0/24" "192.0.2.0/24" "168.63.129.16/32"
+    "192.168.0.0/16" "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" "224.0.0.0/3"))
+
+(go/const
+  [mostLearned 4096] ; addresses
+  [learnedFor time/Hour] ; then a name has to be asked for again: an address goes to others
+  [mostSaid 1024]) ; lines about what was refused
+
+(go/type policy (struct
+    ^sync/Mutex mu ; its own: the outside asks without the monitor's
+    ^{:tag (map string (slice uint16))} names
+    ^{:tag (slice netip/Prefix)} refused
+    ^{:tag (slice netip/Addr)} mine ; this host's own addresses
+    ^{:tag (slice netip/Addr)} invented ; the outside inside the monitor has these, which aren't public (inside.ae); nil for a real one
+    ^{:tag (map netip/Addr (slice string))} learned
+    ^{:tag (map netip/Addr time/Time)} until ; and for how long
+    ^{:tag (map string bool)} said
+    ^{:tag (func [^string line])} say)) ; the log, or nil
+
+(go/func newPolicy [^string list] :results [(* policy) error]
+  (let [p (addr (lit policy :names (lit (map string (slice uint16))) :learned (lit (map netip/Addr (slice string))) :until (lit (map netip/Addr time/Time)) :said (lit (map string bool))))]
+    (range [_ r notPublic]
+      (set! (.-refused p) (append (.-refused p) (netip/MustParsePrefix r))))
+    (range [i l (strings/Split list "\n")]
+      (set! (values l _ _) (strings/Cut l "#"))
+      (let [w (strings/Fields l)]
+        (when (== (len w) 0)
+          (continue))
+        (let [(values port err) (values (conv uint64 0) (conv error nil))]
+          (when (== (len w) 2)
+            (set! (values port err) (strconv/ParseUint (aget w 1) 10 16)))
+          (when (or (!= (len w) 2) (!= err nil) (== port 0) (not (plainName (aget w 0))))
+            (return nil (fmt/Errorf "line %d of the names: %q is no NAME PORT" (+ i 1) l)))
+          (aset (.-names p) (aget w 0) (append (aget (.-names p) (aget w 0)) (conv uint16 port))))))
+    (when (== (len (.-names p)) 0)
+      (return nil (fmt/Errorf "no name in the list: nothing could be reached")))
+    (return p nil)))
+
+(go/func plainName
+  "plainName: letters, digits, hyphens and points, in small letters, no address and no pattern.\n"
+  ^bool [^string s]
+  (when [(values _ err) (netip/ParseAddr s)] (or (== err nil) (> (len s) 253))
+    (return false))
+  (range [_ l (strings/Split s ".")]
+    (when (or (== (len l) 0) (> (len l) 63) (!= (strings/Trim l "abcdefghijklmnopqrstuvwxyz0123456789-_") ""))
+      (return false)))
+  true)
+
+(go/method listed ^bool [^{:tag (* policy)} p ^string name] (!= (aget (.-names p) name) nil))
+
+(go/method open
+  "open says whether an address may be connected to at all, whatever its name.\n"
+  ^bool [^{:tag (* policy)} p ^netip/Addr a]
+  (when (slices/Contains (.-invented p) a)
+    (return true))
+  (when (or (not (.Is4 a)) (slices/Contains (.-mine p) a))
+    (return false))
+  (range [_ r (.-refused p)]
+    (when (.Contains r a)
+      (return false)))
+  true)
+
+(go/method learn
+  "learn notes the addresses a listed name has and returns those of them that are open.\n"
+  ^{:tag (slice netip/Addr)} [^{:tag (* policy)} p ^string name ^{:tag (slice netip/Addr)} as]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (let [^{:tag (slice netip/Addr)} out (zero (slice netip/Addr))]
+    (range [a _ (.-until p)]
+      (when (.old p a)
+        (delete (.-learned p) a)
+        (delete (.-until p) a)))
+    (range [_ a as]
+      (set! a (.Unmap a))
+      (when (or (not (.listed p name)) (not (.open p a)) (and (== (aget (.-learned p) a) nil) (>= (len (.-learned p)) mostLearned)))
+        (.once p "the name's address" name (.String a))
+        (continue))
+      (when (not (slices/Contains (aget (.-learned p) a) name))
+        (aset (.-learned p) a (append (aget (.-learned p) a) name)))
+      (aset (.-until p) a (.Add (time/Now) learnedFor))
+      (set! out (append out a)))
+    out))
+
+(go/method old
+  "old: the address was learned too long ago.\n"
+  ^bool [^{:tag (* policy)} p ^netip/Addr a]
+  (let [(values t ok) (aget (.-until p) a)]
+    (and ok (.After (time/Now) t))))
+
+(go/method tls
+  "tls says whether a connection by this port must begin with a ClientHello: by 443, and every one to a real outside.\n"
+  ^bool [^{:tag (* policy)} p ^uint16 port] (or (== port 443) (== (.-invented p) nil)))
+
+(go/method leads
+  "leads says whether this very name is one by which the place may be connected to.\n"
+  ^bool [^{:tag (* policy)} p ^string name ^netip/AddrPort to]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.led p name to))
+
+(go/method led ^bool [^{:tag (* policy)} p ^string name ^netip/AddrPort to]
+  (and (.open p (.Addr to)) (not (.old p (.Addr to))) (slices/Contains (aget (.-learned p) (.Addr to)) name) (slices/Contains (aget (.-names p) name) (.Port to))))
+
+(go/method allows
+  "allows is the name by which the place may be connected to, \"\" when it may not.\n"
+  ^string [^{:tag (* policy)} p ^netip/AddrPort to]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (range [_ name (aget (.-learned p) (.Addr to))]
+    (when (.led p name to)
+      (return name)))
+  "")
+
+(go/method refuse
+  "refuse notes what was refused, each once.\n"
+  [^{:tag (* policy)} p ^string what ^string name ^string place]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.once p what name place))
+
+(go/method once [^{:tag (* policy)} p ^string what ^string name ^string place]
+  (let [k (+ what " " name " " place)]
+    (when (or (== (.-say p) nil) (aget (.-said p) k) (>= (len (.-said p)) mostSaid))
+      (return))
+    (aset (.-said p) k true)
+    (when (and (!= name "-") (not (plainName name))) ; the guest's own bytes: they are to be no line of the log's
+      (set! name (strconv/QuoteToASCII name)))
+    ((.-say p) (fmt/Sprintf "%s\t%s\t%s\trefused: %s\t0\t0" (.Format (.UTC (time/Now)) time/DateTime) name place what))))
+
+(go/method ended
+  "ended notes a connection: when it began, the name, the place, how it ended, the bytes out and in. Never a byte of what was in them.\n"
+  [^{:tag (* policy)} p ^time/Time began ^string name ^string place ^string how ^{:tag (array 2 uint64)} bytes]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (when (!= (.-say p) nil)
+    ((.-say p) (fmt/Sprintf "%s\t%s\t%s\t%s\t%d\t%d" (.Format (.UTC began) time/DateTime) name place how (aget bytes 0) (aget bytes 1)))))

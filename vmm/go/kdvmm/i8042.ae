@@ -1,0 +1,424 @@
+;; The keyboard and the mouse (-ps2 FILE): an 8042 controller at the ports 0x60 and 0x64, a keyboard of the scan code set 2 and a plain PS/2
+;; mouse of three buttons, after the data sheets and the PS/2 protocol as IBM's reference describes it. FILE is a script (parsePS2), so that
+;; each boot sees the same keys at the same place: what happens is given in the exit that ends a line of the transcript, as -type's text is.
+;;
+;; The mouse knows no maker's extension: it is what a driver finds when every other protocol's question has had no answer it knows. Nothing here
+;; takes time: a byte sent to a device is answered at once. The controller holds one byte for the reader; a device's further bytes wait in
+;; the device, and the interrupt's line (1 the keyboard's, 12 the mouse's) falls when the byte is read and rises again with the next.
+(in-ns 'go.kdvmm)
+
+(go/file "i8042.go"
+  :imports [[fmt "fmt"] [os "os"] [strconv "strconv"] [strings "strings"]])
+
+(go/const
+  "The controller's command byte and its status.\n"
+  [ctrKbdInt (<< 1 0)]
+  [ctrAuxInt (<< 1 1)]
+  [ctrKbdDis (<< 1 4)]
+  [ctrAuxDis (<< 1 5)]
+  [ctrXlate (<< 1 6)]
+
+  [strFull (<< 1 0)]
+  [strSystem (<< 1 2)]
+  [strCommand (<< 1 3)]
+  [strUnlocked (<< 1 4)]
+  [strAux (<< 1 5)])
+
+(go/type ps2dev
+  "ps2dev is what stands at one end of a cable.\n"
+  (struct
+    ^{:tag (slice byte)} out ; sent, not taken by the controller yet
+    ^byte last ; the last byte taken, for a resend
+    ^byte arg ; the command whose argument is awaited, or 0
+    ^bool on)) ; it reports
+
+(go/method say [^{:tag (* ps2dev)} d & ^{:tag (slice byte)} b] (set! (.-out d) (append (.-out d) (spread b))))
+
+(go/type keyboard (struct
+    ps2dev
+    ^byte set ^byte leds ^byte rate))
+
+(go/type mouse (struct
+    ps2dev
+    ^byte res ^byte rate
+    ^bool twice ^bool asked ; scaling 2:1; the remote mode
+    ^byte buttons
+    ^int dx ^int dy)) ; what a poll finds
+
+(go/type moment
+  "moment is one step of the script: what is done once a line that holds after has gone out whole.\n"
+  (struct
+    ^string after
+    ^{:tag (slice (func []))} do))
+
+(go/type i8042 (struct
+    ^byte ctr ^byte cmd ; cmd: the controller's command whose byte is awaited, or 0
+    ^byte wrote ; the status' command bit: the last write was one
+    ^keyboard k
+    ^mouse m
+
+    ^byte buf
+    ^bool full ^bool aux ; the output buffer holds a byte; it is the mouse's
+    ^bool irq ; and it interrupts, where its port may
+    ^bool broke ; translation: the next byte ends a key
+    ^{:tag (array 2 (func [bool]))} line
+    ^{:tag (array 2 bool)} level
+    ^{:tag (slice moment)} script
+    ^int from ; where in the transcript the next moment's line is looked for
+    ^int given ; the events given
+    ^int unattended)) ; and those that no driver was listening to
+
+(go/func newI8042 ^{:tag (* i8042)} [^string file ^{:tag (func [bool])} kbd ^{:tag (func [bool])} aux]
+  (let [c (addr (lit i8042 :ctr (bit-or ctrKbdInt ctrAuxInt 4 ctrXlate) :line (lit (array 2 (func [bool])) kbd aux)))] ; as a PC's firmware leaves it
+    (.reset (.-k c))
+    (.reset (.-m c))
+    (let [(values t err) (os/ReadFile file)]
+      (when (== err nil)
+        (set! (values (.-script c) err) (.parsePS2 c (conv string t))))
+      (when (!= err nil)
+        (fail "%s: %v" file err))
+      c)))
+
+(go/method drive
+  "drive gives the reader the next byte when the last one was read, and sets the two lines.\n"
+  [^{:tag (* i8042)} c]
+  (while (not (.-full c))
+    (switch
+      (case [(and (> (len (.-out (.-k c))) 0) (== (bit-and (.-ctr c) ctrKbdDis) 0))]
+        (let [b (aget (.-out (.-k c)) 0)]
+          (set! (values (.-out (.-k c)) (.-last (.-k c))) (values (subslice (.-out (.-k c)) 1) b))
+          (when (!= (bit-and (.-ctr c) ctrXlate) 0)
+            (when (== b 0xf0)
+              (set! (.-broke c) true)
+              (continue))
+            (set! b (translate b))
+            (when (.-broke c)
+              (set! (values b (.-broke c)) (values (bit-or b 0x80) false))))
+          (set! (values (.-buf c) (.-full c) (.-aux c) (.-irq c)) (values b true false true))))
+      (case [(and (> (len (.-out (.-m c))) 0) (== (bit-and (.-ctr c) ctrAuxDis) 0))]
+        (set! (values (.-buf c) (.-last (.-m c))) (values (aget (.-out (.-m c)) 0) (aget (.-out (.-m c)) 0)))
+        (set! (.-out (.-m c)) (subslice (.-out (.-m c)) 1))
+        (set! (values (.-full c) (.-aux c) (.-irq c)) (values true true true)))
+      (default
+        (.lines c)
+        (return))))
+  (.lines c))
+
+(go/method lines [^{:tag (* i8042)} c]
+  (let [want (lit (array 2 bool) (and (.-full c) (.-irq c) (not (.-aux c)) (!= (bit-and (.-ctr c) ctrKbdInt) 0))
+                  (and (.-full c) (.-irq c) (.-aux c) (!= (bit-and (.-ctr c) ctrAuxInt) 0)))]
+    (range [i l want]
+      (when (!= l (aget (.-level c) i))
+        (aset (.-level c) i l)
+        ((aget (.-line c) i) l)))))
+
+(go/method answer
+  "answer puts the controller's own byte where it is read. It interrupts nobody but for the two loops, which look like the port's.\n"
+  [^{:tag (* i8042)} c ^byte b ^bool aux ^bool irq] (set! (values (.-buf c) (.-full c) (.-aux c) (.-irq c)) (values b true aux irq)))
+
+(go/method read ^byte [^{:tag (* i8042)} c ^uint16 port]
+  (when (== port 0x64)
+    (let [s (bit-or strSystem strUnlocked (.-wrote c))]
+      (when (.-full c)
+        (set! s bit-or strFull)
+        (when (.-aux c)
+          (set! s bit-or strAux)))
+      (return s)))
+  (let [b (.-buf c)] ; an empty buffer gives the last byte again
+    (set! (.-full c) false)
+    (.lines c)
+    (.drive c)
+    b))
+
+(go/method write ^error [^{:tag (* i8042)} c ^uint16 port ^byte v]
+  (defer (.drive c))
+  (when (== port 0x64)
+    (set! (values (.-wrote c) (.-cmd c)) (values strCommand 0))
+    (switch
+      (case [(== v 0x20)]
+        (.answer c (.-ctr c) false false))
+      (case [(== v 0x60) (and (>= v 0xd1) (<= v 0xd4))] ; a byte follows
+        (set! (.-cmd c) v))
+      (case [(== v 0xa7)]
+        (set! (.-ctr c) bit-or ctrAuxDis))
+      (case [(== v 0xa8)]
+        (set! (.-ctr c) bit-and-not ctrAuxDis))
+      (case [(== v 0xa9) (== v 0xab)] ; the ports' tests: good
+        (.answer c 0 false false))
+      (case [(== v 0xaa)] ; the controller's own
+        (.answer c 0x55 false false))
+      (case [(== v 0xad)]
+        (set! (.-ctr c) bit-or ctrKbdDis))
+      (case [(== v 0xae)]
+        (set! (.-ctr c) bit-and-not ctrKbdDis))
+      (case [(== (bit-and v 0xf0) 0xf0)] ; the output lines pulsed; the lowest is the processor's reset
+        (when (== (bit-and v 1) 0)
+          (return (fmt/Errorf "the processor's reset by the command %#x" v))))
+      (default
+        (return (fmt/Errorf "the controller's command %#x" v))))
+    (return nil))
+  (set! (.-wrote c) 0)
+  (switch [cmd (.-cmd c)] cmd
+    (case [0x60]
+      (set! (.-ctr c) v))
+    (case [0xd1] ; the output port: the address line 20 and the reset
+      (when (== (bit-and v 1) 0)
+        (return (fmt/Errorf "the processor's reset by the output port, %#x" v))))
+    (case [0xd2 0xd3]
+      (.answer c v (== cmd 0xd3) true))
+    (case [0xd4]
+      (set! (.-ctr c) bit-and-not ctrAuxDis)
+      (.told (.-m c) v))
+    (default
+      (set! (.-ctr c) bit-and-not ctrKbdDis)
+      (.told (.-k c) v)))
+  (set! (.-cmd c) 0)
+  nil)
+
+;; ---- the devices
+
+(go/const (values ack again) (values 0xfa 0xfe))
+
+(go/method reset [^{:tag (* keyboard)} k] (set! @k (lit keyboard :set 2 :rate 0x2b :ps2dev (lit ps2dev :on true))))
+
+(go/method told [^{:tag (* keyboard)} k ^byte v]
+  (when [a (.-arg k)] (and (!= a 0) (< v 0xed)) ; the argument, unless a command came in its place
+    (set! (.-arg k) 0)
+    (.say k ack)
+    (switch
+      (case [(== a 0xed)]
+        (set! (.-leds k) v))
+      (case [(== a 0xf3)]
+        (set! (.-rate k) v))
+      (case [(== v 0)]
+        (.say k (.-set k)))
+      (case [(<= v 3)]
+        (set! (.-set k) v)))
+    (return))
+  (set! (.-arg k) 0)
+  (switch v
+    (case [0xed 0xf0 0xf3]
+      (set! (.-arg k) v)
+      (.say k ack))
+    (case [0xee]
+      (.say k 0xee))
+    (case [0xf2]
+      (.say k ack 0xab 0x83))
+    (case [0xf4 0xf5 0xf6]
+      (set! (.-out k) nil)
+      (set! (.-on k) (!= v 0xf5))
+      (.say k ack))
+    (case [0xf7 0xf8 0xf9 0xfa] ; every key's behaviour in the set 3
+      (.say k ack))
+    (case [0xfe]
+      (.say k (.-last k)))
+    (case [0xff]
+      (.reset k)
+      (.say k ack 0xaa))
+    (default
+      (.say k again))))
+
+(go/method reset [^{:tag (* mouse)} m] (set! @m (lit mouse :res 2 :rate 100)))
+
+(go/method told [^{:tag (* mouse)} m ^byte v]
+  (when [a (.-arg m)] (!= a 0)
+    (set! (.-arg m) 0)
+    (.say m ack)
+    (if (== a 0xe8)
+      (set! (.-res m) v)
+      (set! (.-rate m) v))
+    (return))
+  (switch v
+    (case [0xe6 0xe7]
+      (set! (.-twice m) (== v 0xe7))
+      (.say m ack))
+    (case [0xe8 0xf3]
+      (set! (.-arg m) v)
+      (.say m ack))
+    (case [0xe9] ; the state: remote, reporting, scaling, the buttons (left, middle, right); the resolution; the rate
+      (let [s (bit-or (<< (bit-and (.-buttons m) 1) 2) (>> (bit-and (.-buttons m) 4) 1) (>> (bit-and (.-buttons m) 2) 1))]
+        (range [bit is (lit (map byte bool) [0x40 (.-asked m)] [0x20 (.-on m)] [0x10 (.-twice m)])]
+          (when is
+            (set! s bit-or bit)))
+        (.say m ack s (.-res m) (.-rate m))))
+    (case [0xea 0xf0]
+      (set! (.-asked m) (== v 0xf0))
+      (.say m ack))
+    (case [0xeb]
+      (.say m ack)
+      (.packet m))
+    (case [0xf2]
+      (.say m ack 0))
+    (case [0xf4 0xf5]
+      (set! (.-on m) (== v 0xf4))
+      (.say m ack))
+    (case [0xf6]
+      (.reset m)
+      (.say m ack))
+    (case [0xfe]
+      (.say m (.-last m)))
+    (case [0xff]
+      (.reset m)
+      (.say m ack 0xaa 0))
+    (default
+      (.say m again))))
+
+(go/method packet
+  "packet is the plain mouse's report: the buttons, the signs and the overflows; right and up in eight bits each.\n"
+  [^{:tag (* mouse)} m]
+  (let [b (bit-or (conv byte 8) (.-buttons m))
+      axis (fn ^byte [^int v ^byte sign]
+        (when (< v 0)
+          (set! b bit-or sign))
+        (conv byte v))
+      (values x y) (values (axis (.-dx m) 0x10) (axis (.-dy m) 0x20))]
+    (set! (values (.-dx m) (.-dy m)) (values 0 0))
+    (.say m b x y)))
+
+;; ---- the script
+
+(go/method give
+  "give does the moments whose line has gone out.\n"
+  [^{:tag (* i8042)} c ^{:tag (slice byte)} out]
+  (while (> (len (.-script c)) 0)
+    (let [s (aget (.-script c) 0)
+        i (strings/Index (conv string (subslice out (.-from c))) (.-after s))]
+      (when (< i 0)
+        (return))
+      (let [end (strings/IndexByte (conv string (subslice out (+ (.-from c) i))) \newline)]
+        (when (< end 0)
+          (return))
+        (set! (.-from c) + (+ i end 1))
+        (set! (.-script c) (subslice (.-script c) 1))
+        (range [_ f (.-do s)]
+          (f))
+        (.drive c)))))
+
+(go/method key ^{:tag (func [])} [^{:tag (* i8042)} c ^bool up ^{:tag (slice byte)} code]
+  (fn []
+    (when [(inc! (.-given c))] (not (.-on (.-k c)))
+      (inc! (.-unattended c))
+      (return))
+    (if up (do
+        (when (== (aget code 0) 0xe0)
+          (.say (.-k c) 0xe0))
+        (.say (.-k c) 0xf0 (aget code (- (len code) 1))))
+      (.say (.-k c) (spread code)))))
+
+(go/method report ^{:tag (func [])} [^{:tag (* i8042)} c ^{:tag (func [])} change]
+  (fn []
+    (change)
+    (if [(inc! (.-given c))] (not (.-on (.-m c)))
+      (inc! (.-unattended c))
+      (when (not (.-asked (.-m c)))
+        (.packet (.-m c))))))
+
+(go/method parsePS2
+  "parsePS2 reads a script, a step a line, # a remark:
+
+\tafter TEXT            what follows happens once the next line of the transcript that holds TEXT has gone out whole
+\tkey NAME...           each key pressed and let go
+\tpress NAME, release NAME
+\ttype TEXT             the keys of TEXT's letters, digits and spaces, small letters
+\tbytes HEX...          what the keyboard sends, as it stands
+\tmove X Y              the mouse, right and up, -256 to 255
+\thold NAME, let NAME   a button: left, right, middle\n"
+  [^{:tag (* i8042)} c ^string t] :results [^{:tag (slice moment)} r ^error err]
+  (range [n l (strings/Split t "\n")]
+    (let [(values word rest _) (strings/Cut (strings/TrimSpace l) " ")]
+      (when (or (== word "") (== (aget word 0) \#))
+        (continue))
+      (let [bad (fn ^error [^string what] (fmt/Errorf "line %d: %s" (+ n 1) what))]
+        (when (== word "after")
+          (when (== rest "")
+            (return nil (bad "after what?")))
+          (set! r (append r (lit moment :after rest)))
+          (continue))
+        (when (== (len r) 0)
+          (return nil (bad "before the first after")))
+        (let [^{:tag (slice (func []))} do (zero (slice (func [])))
+            words (strings/Fields rest)]
+          (when (== (len words) 0)
+            (return nil (bad (+ word " what?"))))
+          (switch word
+            (case ["key" "press" "release"]
+              (range [_ w words]
+                (let [code (aget keycodes w)]
+                  (when (== code nil)
+                    (return nil (bad (+ "no key " w))))
+                  (when (!= word "release")
+                    (set! do (append do (.key c false code))))
+                  (when (!= word "press")
+                    (set! do (append do (.key c true code)))))))
+            (case ["type"]
+              (range [_ x rest]
+                (let [w (conv string x)]
+                  (when (== x \space)
+                    (set! w "space"))
+                  (let [code (aget keycodes w)]
+                    (when (== code nil)
+                      (return nil (bad (+ "no key " w))))
+                    (set! do (append do (.key c false code) (.key c true code)))))))
+            (case ["bytes"]
+              (range [_ w words]
+                (let [(values v err) (strconv/ParseUint w 16 8)]
+                  (when (!= err nil)
+                    (return nil (bad (.Error err))))
+                  (set! do (append do (.key c false (lit (slice byte) (conv byte v))))))))
+            (case ["move"]
+              (let [^{:tag (array 2 int)} d (zero (array 2 int))]
+                (when (!= (len words) 2)
+                  (return nil (bad "move X Y")))
+                (range [i w words]
+                  (when [(set! (values (aget d i) err) (strconv/Atoi w))] (or (!= err nil) (< (aget d i) -256) (> (aget d i) 255))
+                    (return nil (bad "move X Y, -256 to 255 each"))))
+                (set! do (append do (.report c (fn [] (set! (values (.-dx (.-m c)) (.-dy (.-m c))) (values (aget d 0) (aget d 1)))))))))
+            (case ["hold" "let"]
+              (let [b (aget (lit (map string byte) ["left" 1] ["right" 2] ["middle" 4]) rest)]
+                (when (== b 0)
+                  (return nil (bad (+ "no button " rest))))
+                (set! do (append do (.report c (fn []
+                        (when [(set! (.-buttons (.-m c)) bit-or b)] (== word "let")
+                          (set! (.-buttons (.-m c)) bit-and-not b))))))))
+            (default
+              (return nil (bad (+ "no step " word)))))
+          (let [last (addr (aget r (- (len r) 1)))]
+            (set! (.-do last) (append (.-do last) (spread do))))))))
+  (return r nil))
+
+(go/var ^{:doc "The keys' codes in the set 2.\n"} keycodes
+  ((fn ^{:tag (map string (slice byte))} []
+      (let [m (lit (map string (slice byte))
+                ["space" (lit _ 0x29)] ["enter" (lit _ 0x5a)] ["tab" (lit _ 0x0d)] ["backspace" (lit _ 0x66)] ["escape" (lit _ 0x76)] ["shift" (lit _ 0x12)]
+                ["control" (lit _ 0x14)] ["alt" (lit _ 0x11)] ["capslock" (lit _ 0x58)] ["numlock" (lit _ 0x77)] ["scrolllock" (lit _ 0x7e)] ["sysrq" (lit _ 0x84)]
+                ["up" (lit _ 0xe0 0x75)] ["down" (lit _ 0xe0 0x72)] ["left" (lit _ 0xe0 0x6b)] ["right" (lit _ 0xe0 0x74)]
+                ["home" (lit _ 0xe0 0x6c)] ["end" (lit _ 0xe0 0x69)] ["delete" (lit _ 0xe0 0x71)] ["f1" (lit _ 0x05)] ["f2" (lit _ 0x06)])]
+        (range [i x (lit (slice byte) 0x1c 0x32 0x21 0x23 0x24 0x2b 0x34 0x33 0x43 0x3b 0x42 0x4b 0x3a 0x31 0x44 0x4d 0x15 0x2d 0x1b 0x2c
+              0x3c 0x2a 0x1d 0x22 0x35 0x1a)]
+          (aset m (conv string (conv rune (+ \a i))) (lit (slice byte) x)))
+        (range [i x (lit (slice byte) 0x45 0x16 0x1e 0x26 0x25 0x2e 0x36 0x3d 0x3e 0x46)]
+          (aset m (conv string (conv rune (+ \0 i))) (lit (slice byte) x)))
+        m))))
+
+(go/func translate
+  "translate is the controller's table from the set 2 to the set 1, which PCs have asked for since the AT; from 0x85 on a byte stays.
+The table is a fact of the hardware, the same in every PC.\n"
+  ^byte [^byte b]
+  (switch
+    (case [(< b 0x80)]
+      (return (aget set1 b)))
+    (case [(== b 0x83)]
+      (return 0x41))
+    (case [(== b 0x84)]
+      (return 0x54)))
+  b)
+
+(go/var set1 (lit (array 128 byte)
+    0xff 0x43 0x41 0x3f 0x3d 0x3b 0x3c 0x58 0x64 0x44 0x42 0x40 0x3e 0x0f 0x29 0x59
+    0x65 0x38 0x2a 0x70 0x1d 0x10 0x02 0x5a 0x66 0x71 0x2c 0x1f 0x1e 0x11 0x03 0x5b
+    0x67 0x2e 0x2d 0x20 0x12 0x05 0x04 0x5c 0x68 0x39 0x2f 0x21 0x14 0x13 0x06 0x5d
+    0x69 0x31 0x30 0x23 0x22 0x15 0x07 0x5e 0x6a 0x72 0x32 0x24 0x16 0x08 0x09 0x5f
+    0x6b 0x33 0x25 0x17 0x18 0x0b 0x0a 0x60 0x6c 0x34 0x35 0x26 0x27 0x19 0x0c 0x61
+    0x6d 0x73 0x28 0x74 0x1a 0x0d 0x62 0x6e 0x3a 0x36 0x1c 0x1b 0x75 0x2b 0x63 0x76
+    0x55 0x56 0x77 0x78 0x79 0x7a 0x0e 0x7b 0x7c 0x4f 0x7d 0x4b 0x47 0x7e 0x7f 0x6f
+    0x52 0x53 0x50 0x4c 0x4d 0x48 0x01 0x45 0x57 0x4e 0x51 0x4a 0x37 0x49 0x46 0x54))

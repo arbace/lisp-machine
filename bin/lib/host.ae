@@ -1,0 +1,65 @@
+;; What the judges and tools of bin/lib share: files as text or bytes, digests, the host's programs, numbers in a binary file, the end with a status.
+;; A text is read a char a byte (Latin-1), and written and printed so: whatever a machine said, also what is no UTF-8, stays the bytes it was, and a
+;; line that ends with CR LF keeps its CR. (load-file ".../host.ae") by the one that needs it, then (host/text ...).
+(ns host
+  (:require [arbace.string :as str])
+  (:import (java.io ByteArrayOutputStream File FileOutputStream PrintStream) (java.nio.file Files LinkOption Path)))
+
+;; ---- files
+(def repo "This checkout." (str (.getParentFile (.getParentFile (.getParentFile (.getAbsoluteFile (File. ^String *file*)))))))
+(defn file ^File [& path] (File. ^String (apply str path)))
+(defn real "The path with every link followed; one that isn't there, made absolute." ^String [path]
+  (let [f (file path)] (if (.exists f) (str (.toRealPath (.toPath f) (make-array LinkOption 0))) (str (.normalize (.toPath (.getAbsoluteFile f)))))))
+(defn relative "PATH as seen from the directory DIR, both absolute." ^String [path dir]
+  (str (.relativize (.normalize (.toPath (file dir))) (.normalize (.toPath (file path))))))
+(defn bytes-of ^bytes [path] (Files/readAllBytes (.toPath (file path))))
+(defn latin "Bytes as a text of a char a byte." ^String [^bytes b] (String. b "ISO-8859-1"))
+(defn latin-bytes "And back." ^bytes [^String s] (.getBytes s "ISO-8859-1"))
+(defn text ^String [path] (latin (bytes-of path)))
+(defn write! "The text S, a byte a char, as the file PATH." [path s]
+  (with-open [o (FileOutputStream. (file path))] (.write o (latin-bytes s))))
+(defn copy! "The file FROM at TO, the directories above it made; how many bytes." [from to]
+  (.mkdirs (.getParentFile (file to)))
+  (with-open [o (FileOutputStream. (file to))] (Files/copy (.toPath (file from)) o)))
+(defn lines "The lines of a text, without their ends; what stands behind the last line end counts when there is any." [s]
+  (let [ls (str/split s #"\n" -1)] (if (= "" (peek ls)) (pop ls) ls)))
+
+(defn quoted "S as a string of a record (.edn), its quotes and backslashes escaped and nothing else." [s] (str "\"" (str/escape (str s) {\\ "\\\\", \" "\\\""}) "\""))
+
+(defn shown "A line that somebody is to read, in quotes; what isn't a letter, a digit or a sign of ASCII as \\xNN." [^String s]
+  (let [q (if (and (str/includes? s "'") (not (str/includes? s "\""))) \" \')]
+    (str q (str/join (for [c s] (cond (= c \\) "\\\\" (= c q) (str \\ q) (= c \newline) "\\n" (= c \return) "\\r" (= c \tab) "\\t" (<= 32 (int c) 126) c :else (format "\\x%02x" (int c))))) q)))
+
+(defn decimals "X with N digits behind the point, rounded by its exact value, a half to the even digit." [n x] (.toPlainString (.setScale (BigDecimal. (double x)) (int n) java.math.RoundingMode/HALF_EVEN)))
+(defn sum "The sum of the numbers XS, exact, and rounded once: in whatever order they stand, the same." [xs] (.doubleValue ^BigDecimal (reduce #(.add ^BigDecimal %1 (BigDecimal. (double %2))) (BigDecimal. 0) xs)))
+(defn median "The middle one of the numbers XS, or what lies between the middle two." [xs] (let [s (vec (sort xs)), n (count s), half (quot n 2)] (if (odd? n) (s half) (/ (+ (s (dec half)) (s half)) 2))))
+
+;; ---- digests
+(defn hex [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
+(defn sha256 [^bytes b] (hex (.digest (java.security.MessageDigest/getInstance "SHA-256") b)))
+
+;; ---- what is said, and the end
+(defn- say-on [^PrintStream out words] (.write out (latin-bytes (str (str/join " " words) "\n"))) (.flush out))
+(defn say "A line to the caller, a byte a char." [& words] (say-on System/out words))
+(defn warn "A line to standard error." [& words] (say-on System/err words))
+(defn end "Ends the program." [status] (flush) (shutdown-agents) (System/exit status))
+(defn die "Says why on standard error, and ends with status 1." [& words] (apply warn words) (end 1))
+
+;; ---- the host's programs
+(defn run
+  "Runs WORDS to their end, in the directory :in where it is given: {:exit :out :err}, both as text, :out as its bytes where :raw is asked for, or in the file :to."
+  [{:keys [in raw to]} & words]
+  (let [pb (ProcessBuilder. ^java.util.List (vec words))
+        _ (when in (.directory pb (file in)))
+        _ (when to (.redirectOutput pb (file to)))
+        p (.start pb)
+        all (fn [^java.io.InputStream s] (let [o (ByteArrayOutputStream.)] (.transferTo s o) (.toByteArray o)))
+        err (future (all (.getErrorStream p)))]
+    (.close (.getOutputStream p))
+    (let [out (all (.getInputStream p))] {:exit (.waitFor p) :out (if raw out (latin out)) :err (latin @err)})))
+(defn out-of "What the program WORDS prints; one that fails ends this one too." [opts & words]
+  (let [{:keys [exit out err]} (apply run opts words)]
+    (if (zero? exit) out (die (str (str/join " " words) ": exit " exit "\n" err)))))
+(defn at-once "(F X) of each X, N of them at a time, in the order of XS." [n f xs]
+  (let [pool (java.util.concurrent.Executors/newFixedThreadPool n)]
+    (try (mapv deref (mapv #(.submit pool ^Callable (fn [] (f %))) xs)) (finally (.shutdown pool)))))

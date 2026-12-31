@@ -1,0 +1,77 @@
+(in-ns 'go.kdvmm)
+
+(go/file "acpi_test.go"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [testing "testing"]])
+
+(go/func TestTables [^{:tag (* testing/T)} t]
+  (let [le binary/LittleEndian]
+    (range [_ mode (lit (slice string) "full" "reduced")]
+      (let [mem (make (slice byte) kernelAddr)]
+        (when [(values _ err) (newACPI mem mode true (fn [bool]))] (!= err nil)
+          (.Fatal t err))
+        (let [p (subslice mem acpiAddr)]
+          (when (or (!= (conv string (subslice p _ 8)) "RSD PTR ") (!= (checksum (subslice p _ 20)) 0) (!= (checksum (subslice p _ 36)) 0))
+            (.Fatalf t "%s: the RSDP" mode))
+          (let [at (fn ^{:tag (slice byte)} [^uint64 a ^string sig]
+                (let [b (subslice mem a)]
+                  (set! b (subslice b _ (.Uint32 le (subslice b 4))))
+                  (when (or (!= (conv string (subslice b _ 4)) sig) (!= (checksum b) 0))
+                    (.Fatalf t "%s: %q at %#x, not %s, or its sum" mode (subslice b _ 4) a sig))
+                  b))
+              x (at (.Uint64 le (subslice p 24)) "XSDT")
+              f (at (.Uint64 le (subslice x 36)) "FACP")]
+            (at (.Uint64 le (subslice x 44)) "APIC")
+            (at (.Uint64 le (subslice f 140)) "DSDT")
+            (when [r (== (bit-and (>> (.Uint32 le (subslice f 112)) 20) 1) 1)] (or (!= r (== mode "reduced")) (!= (len f) 276))
+              (.Errorf t "%s: the FADT's flags %#x, %d bytes" mode (.Uint32 le (subslice f 112)) (len f)))))))
+    (when [(values _ err) (newACPI nil "some" false nil)] (== err nil)
+      (.Error t "a mode that is none is taken"))))
+
+(go/func TestAML [^{:tag (* testing/T)} t]
+  (when [g (eisa "PNP0501")] (not (bytes/Equal g (lit (slice byte) 0x0c 0x41 0xd0 0x05 0x01)))
+    (.Errorf t "PNP0501: % x" g))
+  (range [_ n (lit (slice int) 0 62 63 4093 4094)] ; the length read back is the package's
+    (let [(values b l) (values (amlLen (make (slice byte) n)) 0)]
+      (if [k (conv int (>> (aget b 0) 6))] (== k 0)
+        (set! l (conv int (aget b 0)))
+        (do
+          (set! l (conv int (bit-and (aget b 0) 15)))
+          (for [i 0] (< i k) (inc! i)
+            (set! l bit-or (<< (conv int (aget b (+ 1 i))) (+ 4 (* 8 i)))))))
+      (when (!= l (len b))
+        (.Errorf t "%d bytes: a length of %d for %d" n l (len b))))))
+
+(go/func TestPowerOff [^{:tag (* testing/T)} t]
+  (let [level false
+      f (addr (lit acpi :line (fn [^bool l] (set! level l))))
+      b (make (slice byte) 2)]
+    (when [(.read f pmCntl b)] (!= (aget b 0) 1)
+      (.Error t "not in ACPI's mode"))
+    (when (or (.write f pmCntl (lit (slice byte) 0 (<< sleepS5 2))) (.write f pmCntl (lit (slice byte) 0 (bit-or (<< 1 5) (<< 1 2)))))
+      (.Error t "off without SLP_EN, or by another state"))
+    (when (not (.write f pmCntl (lit (slice byte) 0 (bit-or (<< 1 5) (<< sleepS5 2)))))
+      (.Error t "S5 does not turn it off"))
+    (set! (.-status f) (<< 1 8))
+    (when [(.write f (+ pmEvent 2) (lit (slice byte) 0 1))] (not level)
+      (.Error t "an enabled event raises no interrupt"))
+    (when [(.write f pmEvent (lit (slice byte) 0 1))] (or level (!= (.-status f) 0))
+      (.Error t "a status written as 1 stays"))
+    (let [r (addr (lit acpi :reduced true))]
+      (when (or (.write r pmSleep (lit (slice byte) (<< sleepS5 2))) (not (.write r pmSleep (lit (slice byte) (bit-or (<< sleepS5 2) (<< 1 5))))))
+        (.Error t "the sleep control register")))))
+
+(go/func TestTestDevice [^{:tag (* testing/T)} t] ; the bell raises an event, and the line once it is enabled; the scratch memory is the BIOS area's
+  (let [level false
+      a (addr (lit acpi :line (fn [^bool l] (set! level l))))]
+    (when [(.write a pmBell (lit (slice byte) 2 0))] (or level (!= (.-gsts a) 2))
+      (.Error t "the bell alone"))
+    (when [(.write a (+ pmGPE 2) (lit (slice byte) 2 0))] (not level)
+      (.Error t "the bell, enabled, raises no interrupt"))
+    (when [(.write a pmGPE (lit (slice byte) 2 0))] level
+      (.Error t "the event stays"))
+    (let [mem (make (slice byte) kernelAddr)]
+      (when [(values _ err) (newACPI mem "full" true nil)] (!= err nil)
+        (.Fatal t err))
+      (range [i b (subslice mem scratch (+ scratch 64))]
+        (when (!= b 0)
+          (.Fatalf t "a table lies in the scratch memory, byte %d" i))))))

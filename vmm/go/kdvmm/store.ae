@@ -1,0 +1,73 @@
+;; Where a disk's bytes are. In memory (-disk, -disk2): a file read whole, or mapped. In a file (-disk-file): read and written in place, and at the guest's
+;; flush on this host's disk before the answer. In layers (-disk-layers, layers.ae). Which of them a file is only the option says, never its contents: those are
+;; the guest's, who could otherwise write a layer's first page that names another of this host's files.
+(in-ns 'go.kdvmm)
+
+(go/file "store.go"
+  :imports [[fmt "fmt"] [io "io"] [os "os"] [syscall "syscall"]])
+
+(go/type store
+  "store holds the bytes of a disk of whole sectors; load and save stay within size.\n"
+  (interface
+    (load ^error [^{:tag (slice byte)} b ^int64 off])
+    (save ^error [^{:tag (slice byte)} b ^int64 off])
+    (sync ^error []) ; all that was saved lasts
+    (size ^uint64 [])))
+
+(go/type inMemory (struct ^{:tag (slice byte)} data))
+
+(go/method load ^error [^{:tag (* inMemory)} s ^{:tag (slice byte)} b ^int64 off] (copy b (subslice (.-data s) off)) nil)
+(go/method save ^error [^{:tag (* inMemory)} s ^{:tag (slice byte)} b ^int64 off] (copy (subslice (.-data s) off) b) nil)
+(go/method sync ^error [^{:tag (* inMemory)} s] nil)
+(go/method size ^uint64 [^{:tag (* inMemory)} s] (conv uint64 (len (.-data s))))
+
+(go/type file
+  "file is what is asked of a file of this host.\n"
+  (interface
+    io/ReaderAt
+    io/WriterAt
+    (Sync ^error [])))
+
+(go/type inFile (struct
+    ^file f
+    ^uint64 n))
+
+(go/method load ^error [^{:tag (* inFile)} s ^{:tag (slice byte)} b ^int64 off] (let [(values _ err) (.ReadAt (.-f s) b off)] err))
+(go/method save ^error [^{:tag (* inFile)} s ^{:tag (slice byte)} b ^int64 off] (let [(values _ err) (.WriteAt (.-f s) b off)] err))
+(go/method sync ^error [^{:tag (* inFile)} s] (.Sync (.-f s)))
+(go/method size ^uint64 [^{:tag (* inFile)} s] (.-n s))
+
+(go/type hostFile
+  "hostFile is an open file whose Sync is fdatasync.\n"
+  (struct (* os/File)))
+
+(go/method Sync ^error [^hostFile f] (syscall/Fdatasync (conv int (.Fd f))))
+
+(go/func openAlone
+  "openAlone opens a regular file, never a device or a link, and holds it: for writing nobody else may have it, for reading nobody may write it.\n"
+  [^string name ^bool write] :results [hostFile uint64 error]
+  (let [(values how lock) (values os/O_RDONLY syscall/LOCK_SH)]
+    (when write
+      (set! (values how lock) (values os/O_RDWR syscall/LOCK_EX)))
+    (let [(values f err) (os/OpenFile name (bit-or how syscall/O_NOFOLLOW syscall/O_NONBLOCK) 0)]
+      (when (!= err nil)
+        (return (lit hostFile) 0 err))
+      (let [(values st ^:assign err) (.Stat f)]
+        (when (and (== err nil) (not (.IsRegular (.Mode st))))
+          (set! err (fmt/Errorf "%s: no file but a device or the like" name)))
+        (when (== err nil)
+          (when [(set! err (syscall/Flock (conv int (.Fd f)) (bit-or lock syscall/LOCK_NB)))] (!= err nil)
+            (set! err (fmt/Errorf "%s: another program has it (%v)" name err))))
+        (when (!= err nil)
+          (.Close f)
+          (return (lit hostFile) 0 err))
+        (return (lit hostFile f) (conv uint64 (.Size st)) nil)))))
+
+(go/func openInFile [^string name] :results [(* inFile) error]
+  (let [(values f n err) (openAlone name true)]
+    (when (!= err nil)
+      (return nil err))
+    (when (or (== n 0) (!= (% n 512) 0))
+      (.Close f)
+      (return nil (fmt/Errorf "%s: %d bytes are no disk of whole sectors" name n)))
+    (return (addr (lit inFile f n)) nil)))

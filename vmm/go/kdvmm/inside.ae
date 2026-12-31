@@ -1,0 +1,217 @@
+;; The invented outside (-net inside): a few names and what stands behind them, all of it in this program. No socket is opened for it; the cage (cage.ae) refuses this mode
+;; even to make one. The network in front of it, the policy among it, is the same as before a real outside. The names end in .test, which RFC 2606 keeps for this.
+;;
+;;	web.test 80      a server by HTTP/1.0: / a page, /64m 64 MiB, /short a body that ends before its length, /endless one without an end, /root.pem
+;;	web.test 443     the same by TLS, and echo.test 443 with a certificate that isn't its own (secret.ae)
+;;	echo.test 7      sends back what comes, and ends when the other side has
+;;	echo.test 8      a line, then its own end; what comes after that is counted, but nobody is told
+;;	echo.test 9      one line heard, then a reset
+;;	closed.test 80   refuses
+;;	home.test 80     its name leads to a private address: what the policy is for
+(in-ns 'go.kdvmm)
+
+(go/file "inside.go"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [io "io"] [netip "net/netip"] [sync "sync"]])
+
+(go/const insideNames
+  "web.test 80
+web.test 443
+echo.test 443
+echo.test 7
+echo.test 8
+echo.test 9
+closed.test 80
+home.test 80\n"
+  )
+
+(go/var insideAddrs (lit (map string netip/Addr)
+    ["web.test" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 10))]
+    ["echo.test" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 11))]
+    ["closed.test" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 12))]
+    ["home.test" (netip/AddrFrom4 (lit (array 4 byte) 192 168 1 1))]))
+
+(go/type insideOnly (struct ^{:tag (* policy)} policy))
+
+(go/func newInside
+  "newInside is the invented outside and its policy, the only one that opens addresses which aren't public: the three of its peers.\n"
+  [] :results [(* insideOnly) (* policy)]
+  (let [(values p err) (newPolicy insideNames)]
+    (when (!= err nil)
+      (panic err))
+    (set! (.-invented p) (lit (slice netip/Addr) (aget insideAddrs "web.test") (aget insideAddrs "echo.test") (aget insideAddrs "closed.test")))
+    (return (addr (lit insideOnly p)) p)))
+
+(go/method resolve [^{:tag (* insideOnly)} o ^string name] :results [(slice netip/Addr) error]
+  (when [(values a ok) (aget insideAddrs name)] ok
+    (return (lit (slice netip/Addr) a) nil))
+  (return nil (fmt/Errorf "no name %s" name)))
+
+(go/method dial [^{:tag (* insideOnly)} o ^netip/AddrPort to] :results [stream error]
+  (when (== (.allows (.-policy o) to) "")
+    (return nil errForbidden))
+  (let [^{:tag (func [(* pipeEnd)])} peer (zero (func [(* pipeEnd)]))]
+    (switch
+      (case [(and (== (.Addr to) (aget insideAddrs "web.test")) (== (.Port to) 80))]
+        (set! peer (fn [^{:tag (* pipeEnd)} e] (webPeer e))))
+      (case [(== (.Port to) 443)]
+        (set! peer secretPeer))
+      (case [(and (== (.Addr to) (aget insideAddrs "echo.test")) (== (.Port to) 7))]
+        (set! peer echoPeer))
+      (case [(and (== (.Addr to) (aget insideAddrs "echo.test")) (== (.Port to) 8))]
+        (set! peer halfPeer))
+      (case [(and (== (.Addr to) (aget insideAddrs "echo.test")) (== (.Port to) 9))]
+        (set! peer resetPeer))
+      (default
+        (return nil errRefused)))
+    (let [(values a b) (newPipe)]
+      (go (peer b))
+      (return a nil))))
+
+(go/func echoPeer [^{:tag (* pipeEnd)} s]
+  (let [b (make (slice byte) (<< 32 10))]
+    (while true
+      (let [(values n err) (.Read s b)]
+        (when [(values _ e) (.Write s (subslice b _ n))] (!= e nil)
+          (break))
+        (when (!= err nil)
+          (break))))
+    (.Close s)))
+
+(go/func halfPeer [^{:tag (* pipeEnd)} s]
+  (.Write s (conv (slice byte) "that is all from here\n"))
+  (.CloseWrite s)
+  (let [b (make (slice byte) 4096)]
+    (while true
+      (when [(values _ err) (.Read s b)] (!= err nil)
+        (break)))
+    (.Close s)))
+
+(go/func resetPeer [^{:tag (* pipeEnd)} s]
+  (line s 100)
+  (.Abort s))
+
+(go/func line
+  "line is what comes up to the end of a line, at most n bytes; it reads no further.\n"
+  ^string [^io/Reader s ^int n]
+  (let [^{:tag (slice byte)} l (zero (slice byte))]
+    (for [b (make (slice byte) 1)] (< (len l) n) _
+      (when [(values _ err) (io/ReadFull s b)] (!= err nil)
+        (break))
+      (when [(set! l (append l (aget b 0)))] (== (aget b 0) \newline)
+        (break)))
+    (conv string (bytes/TrimRight l "\r\n"))))
+
+(go/const manyBlocks 1024) ; of 64 KiB: 64 MiB
+
+(go/func block
+  "block is the i-th 64 KiB of /64m: its number, then a pattern that has no period of a segment's or a buffer's length.\n"
+  [^{:tag (slice byte)} b ^int i]
+  (when (== i 0)
+    (let [x (conv uint32 2463534242)]
+      (for [k 0] (< k (len b)) (set! k + 4)
+        (set! x bit-xor (<< x 13))
+        (set! x bit-xor (>> x 17))
+        (set! x bit-xor (<< x 5))
+        (.PutUint32 binary/LittleEndian (subslice b k) x))))
+  (.PutUint64 binary/LittleEndian b (conv uint64 i)))
+
+(go/func webPeer [^io/ReadWriteCloser s]
+  (defer (.Close s))
+  (let [ask (line s 1000)]
+    (for [h ask] (!= h "") (set! h (line s 1000)))
+    (let [head (fn [^string code ^int n] (fmt/Fprintf s "HTTP/1.0 %s\r\nContent-Length: %d\r\n\r\n" code n))
+        page "This page comes from inside the monitor.\n"]
+      (switch ask
+        (case ["GET / HTTP/1.0"]
+          (head "200 OK" (len page))
+          (io/WriteString s page))
+        (case ["GET /root.pem HTTP/1.0"]
+          (let [root (.rootPEM invented)]
+            (head "200 OK" (len root))
+            (io/WriteString s root)))
+        (case ["GET /64m HTTP/1.0"]
+          (let [b (make (slice byte) (<< 64 10))]
+            (head "200 OK" (* manyBlocks (len b)))
+            (for [i 0] (< i manyBlocks) (inc! i)
+              (block b i)
+              (when [(values _ err) (.Write s b)] (!= err nil)
+                (return)))))
+        (case ["GET /short HTTP/1.0"]
+          (head "200 OK" (* 2 (len page)))
+          (io/WriteString s page))
+        (case ["GET /endless HTTP/1.0"]
+          (fmt/Fprintf s "HTTP/1.0 200 OK\r\n\r\n")
+          (for [b (bytes/Repeat (conv (slice byte) "and so on\n") 800)] _ _
+            (when [(values _ err) (.Write s b)] (!= err nil)
+              (return))))
+        (default
+          (head "404 Not Found" 0))))))
+
+(go/type half
+  "half is one direction of a pipe.\n"
+  (struct
+    ^sync/Mutex mu
+    ^{:tag (* sync/Cond)} more
+    ^{:tag (slice byte)} b
+    ^bool end ; no more is written
+    ^error gone))
+
+(go/type pipeEnd (struct ^{:tag (* half)} r ^{:tag (* half)} w))
+
+(go/var errGone (errors/New "nobody reads any more"))
+
+(go/func newPipe [] :results [(* pipeEnd) (* pipeEnd)]
+  (let [(values x y) (values (addr (lit half)) (addr (lit half)))]
+    (set! (values (.-more x) (.-more y)) (values (sync/NewCond (addr (.-mu x))) (sync/NewCond (addr (.-mu y)))))
+    (return (addr (lit pipeEnd x y)) (addr (lit pipeEnd y x)))))
+
+(go/method set [^{:tag (* half)} h ^{:tag (func [])} f]
+  (.Lock (.-mu h))
+  (f)
+  (.Broadcast (.-more h))
+  (.Unlock (.-mu h)))
+
+(go/method Read [^{:tag (* pipeEnd)} e ^{:tag (slice byte)} b] :results [int error]
+  (let [h (.-r e)]
+    (.Lock (.-mu h))
+    (defer (.Unlock (.-mu h)))
+    (while (and (== (len (.-b h)) 0) (not (.-end h)) (== (.-gone h) nil))
+      (.Wait (.-more h)))
+    (when (!= (.-gone h) nil)
+      (return 0 (.-gone h)))
+    (let [n (copy b (.-b h))]
+      (set! (.-b h) (subslice (.-b h) n))
+      (.Broadcast (.-more h))
+      (when (and (== n 0) (> (len b) 0))
+        (return 0 io/EOF))
+      (return n nil))))
+
+(go/method Write [^{:tag (* pipeEnd)} e ^{:tag (slice byte)} b] :results [int error]
+  (let [(values h done) (values (.-w e) 0)]
+    (.Lock (.-mu h))
+    (defer (.Unlock (.-mu h)))
+    (while (> (len b) 0)
+      (while (and (>= (len (.-b h)) room) (== (.-gone h) nil))
+        (.Wait (.-more h)))
+      (when (!= (.-gone h) nil)
+        (return done (.-gone h)))
+      (let [n (min (len b) (- room (len (.-b h))))]
+        (set! (.-b h) (append (.-b h) (spread (subslice b _ n))))
+        (set! (values b done) (values (subslice b n) (+ done n)))
+        (.Broadcast (.-more h))))
+    (return done nil)))
+
+(go/method CloseWrite ^error [^{:tag (* pipeEnd)} e] (.set (.-w e) (fn [] (set! (.-end (.-w e)) true))) nil)
+
+(go/method Close ^error [^{:tag (* pipeEnd)} e]
+  (.CloseWrite e)
+  (.set (.-r e) (fn []
+      (when (== (.-gone (.-r e)) nil)
+        (set! (.-gone (.-r e)) errGone))))
+  nil)
+
+(go/method Abort [^{:tag (* pipeEnd)} e]
+  (range [_ h (lit (slice (* half)) (.-r e) (.-w e))]
+    (.set h (fn []
+        (when (== (.-gone h) nil)
+          (set! (.-gone h) errReset))))))

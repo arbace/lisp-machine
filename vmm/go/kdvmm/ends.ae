@@ -1,0 +1,35 @@
+(in-ns 'go.kdvmm)
+
+(go/file "ends.go"
+  :imports [[bytes "bytes"]])
+
+(go/type ender
+  "The lines at which a guest has ended, looked for in what it sends. Each byte is looked at once: a line is asked when its end has come, however many
+writes it came in, and never again. (Until 2026-12-29 the whole transcript was searched after each byte, most of what an answer at the prompt cost.)\n"
+  (struct
+    ^{:tag (slice mark)} marks
+    ^int line ; where the line begins whose end has not come
+    ^int seen)) ; how much of the transcript has been looked at
+
+(go/type mark (struct ^string text ^string why))
+
+(go/func newEnder ^{:tag (* ender)} []
+  (addr (lit ender :marks (lit (slice mark) (lit _ "---[ end Kernel panic" "panic end marker") (lit _ "reboot: System halted" "system halted")
+        (lit _ "reboot: Power off not available: System halted instead" "system halted")))))
+
+(go/method next
+  "next is why the guest has ended, \"\" while it has not. A marker begins its line, or follows the kernel's clock there (PRINTK_TIME): a program may
+print the same words inside one of its own.\n"
+  ^string [^{:tag (* ender)} e ^{:tag (slice byte)} out]
+  (while (< (.-seen e) (len out))
+    (let [n (bytes/IndexByte (subslice out (.-seen e)) \newline)]
+      (when (< n 0)
+        (set! (.-seen e) (len out))
+        (break))
+      (let [l (subslice out (.-line e) (+ (.-seen e) n))]
+        (set! (.-seen e) + (+ n 1))
+        (set! (.-line e) (.-seen e))
+        (range [_ m (.-marks e)]
+          (when [i (bytes/LastIndex l (conv (slice byte) (.-text m)))] (and (>= i 0) (begins (subslice l _ i)))
+            (return (.-why m)))))))
+  "")

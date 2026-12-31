@@ -1,0 +1,87 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (mapv (juxt :name :up) (net))
+[["lo" true] ["eth0" true]]
+user=> (lookup "web.test")
+["192.0.2.10"]
+user=> (lookup "ECHO.test")
+["192.0.2.11"]
+user=> (lookup "other.test")
+Execution error (UnknownHostException) at jdk.internal.jrt.HostNet/lookupAllHostAddr (jdk_internal_jrt_HostNet.ae:62).
+other.test: Name does not resolve
+user=> (lookup "home.test")
+Execution error (UnknownHostException) at jdk.internal.jrt.HostNet/lookupAllHostAddr (jdk_internal_jrt_HostNet.ae:62).
+home.test: Name does not resolve
+user=> (fetch "http://web.test/")
+"This page comes from inside the monitor.\n"
+user=> (fetch "http://web.test/no/such")
+Execution error (ExceptionInfo) at net/good (net.ae:6).
+404 Not Found: 
+user=> (def big (let [t (System/nanoTime) d (digest "http://web.test/64m")] (println ";; 64 MiB in" (quot (- (System/nanoTime) t) 1000000) "ms") d))
+#'user/big
+user=> big
+{:bytes 67108864, :sha256 "a7dd6ae9d91505ee8483cf171b98e4c160453284f412262c2a4f026ddbda8f3e"}
+user=> (fetch "http://web.test/short")
+Execution error (ExceptionInfo) at net/whole (net.ae:5).
+the answer was cut short: 41 bytes of 82
+user=> (defn why [f] (try (f) (catch Exception e (or (:arbace.tls/error (ex-data e)) (str e)))))
+#'user/why
+user=> (why #(fetch "https://web.test/"))
+:verify
+user=> (trust (fetch "http://web.test/root.pem"))
+1
+user=> (fetch "https://web.test/")
+"This page comes from inside the monitor.\n"
+user=> (why #(fetch "https://echo.test/"))
+:verify
+user=> (digest "https://web.test/64m")
+{:bytes 67108864, :sha256 "a7dd6ae9d91505ee8483cf171b98e4c160453284f412262c2a4f026ddbda8f3e"}
+user=> (trust)
+:mozilla
+user=> (why #(fetch "https://web.test/"))
+:verify
+user=> (import '(java.net InetAddress InetSocketAddress Socket))
+java.net.Socket
+user=> (defn to [host port] (doto (Socket.) (.setSoTimeout 20000) (.connect (InetSocketAddress. (InetAddress/getByName host) (int port)) 20000)))
+#'user/to
+user=> (defn say [c s] (doto (.getOutputStream c) (.write (.getBytes s "ISO-8859-1")) (.flush)))
+#'user/say
+user=> (with-open [c (to "web.test" 80)] (say c "GET /endless HTTP/1.0\r\n\r\n") (alength (.readNBytes (.getInputStream c) 1000000)))
+1000000
+user=> (def sent (let [b (byte-array 300000)] (dotimes [i (alength b)] (aset-byte b i (unchecked-byte (* i 31)))) b))
+#'user/sent
+user=> (defn all [c] (.readAllBytes (.getInputStream c)))
+#'user/all
+user=> (defn echo [] (with-open [c (to "echo.test" 7)] (future (.write (.getOutputStream c) sent) (.shutdownOutput c)) (java.util.Arrays/equals (all c) sent))user=> tream c) sent) (.shutdownOutput c)) (java.util.Arrays/equals (all c) sent)))[K[83C
+#'user/echo
+user=> (echo)
+true
+user=> (frequencies (mapv deref (vec (repeatedly 8 #(future (echo))))))
+{true 8}
+user=> (with-open [c (to "echo.test" 8)] (let [s (String. (all c))] (say c "still heard\n") s))
+"that is all from here\n"
+user=> (with-open [c (to "echo.test" 9)] (say c "one line\n") (.read (.getInputStream c)))
+Execution error (SocketException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:55).
+Connection reset
+user=> (to "closed.test" 80)
+Execution error (ConnectException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:50).
+Connection refused
+user=> (to "web.test" 81)
+Execution error (NoRouteToHostException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:51).
+Host is unreachable
+user=> (to "192.0.2.77" 80)
+Execution error (NoRouteToHostException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:51).
+Host is unreachable
+user=> (to "10.0.2.2" 22)
+Execution error (NoRouteToHostException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:51).
+Host is unreachable
+user=> (to "169.254.169.254" 80)
+Execution error (NoRouteToHostException) at jdk.internal.jrt.HostNet/exception (jdk_internal_jrt_HostNet.ae:51).
+Host is unreachable
+user=> (ports)
+[]
+user=> (count (re-seq #"(?m)^ *\d+: \S+ \S+ 01 " (slurp "/proc/net/tcp")))
+0
+user=> (mapv (juxt :name :up) (net))
+[["lo" true] ["eth0" true]]
+user=> (halt)
+init: the end

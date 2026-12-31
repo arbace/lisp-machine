@@ -1,0 +1,56 @@
+;; The committed record of a kernel that bin/own-kernel made with nothing foreign on the way: what must hold of it. bin/lib/own-kernel.ae writes it, test/own-kernel.ae tries it.
+;; Of a build NAME: results/k3/NAME.own.tsv has each file, who made it, its digest and what was asked of the compiler; NAME.own.edn what was started and whose bytes
+;; the image has; build-NAME.edn is the build record that bin/judge-boot takes, NAME.edn and NAME-setup.edn its two boots, behind the setup part and at it.
+(ns own-record (:require [arbace.string :as str] [host]))
+
+(def ours "Who made a file, in the words of Arbace's kernel-build, when it is one of ours." #{"ours" "our compiler" "ours, run by ci"})
+(def may-start "The programs such a build may start." #{"arbace" "cirun" "xz"})
+(defn compiled? [who] (str/starts-with? who "our compiler"))
+
+(defn rows "The files of a NAME.own.tsv: [{:file :who :sha256 :asked}]." [text]
+  (for [l (rest (host/lines text)) :let [[file who sha256 asked] (str/split l #"\t" -1)]] {:file file :who who :sha256 sha256 :asked asked}))
+
+(defn asked "{FILE OPTIONS} of a list like pin/b4-own.tsv, `*` for every unit." [text]
+  (into {} (for [l (host/lines text) :when (not (or (str/blank? l) (str/starts-with? l "#")))] (str/split l #"\t" 2))))
+(defn asked-of "The options of the unit FILE, by such a list; --alone says how it is compiled, not what comes out." [asked file]
+  (str/join " " (remove str/blank? [(asked "*") (str/trim (str/replace (asked file "") #" ?--alone" ""))])))
+
+(defn held
+  "What of the record NAME isn't as it must be, in words; nothing when all is. TEXT gives a file of the repository by its path; UNITS are the objects of B4's C units."
+  [text name units]
+  (let [at #(str "results/k3/" %), files (rows (text (at (str name ".own.tsv")))), by-file (into {} (map (juxt :file identity)) files)
+        record (read-string (text (at (str name ".own.edn")))), pin (text "pin/b4-own.tsv"), options (asked pin)
+        compiled (filter #(compiled? (:who %)) files), image (:sha256 (by-file "arch/x86/boot/bzImage")), said (fn [bad & words] (when bad [(apply str words)]))
+        setup-units (count (filter #(re-matches #"arch/x86/boot/[^/]+\.o" (:file %)) compiled))]
+    (concat
+      (mapcat (fn [{:keys [file who sha256 asked]}]
+                (when-not (and (= who "-") (= file ".vmlinux.export.c")) ; (a file that comes with another)
+                  (concat (said (not-every? ours (str/split who #" \+ ")) file " is made by: " who)
+                          (said (not (re-matches #"[0-9a-f]{64}" (or sha256 ""))) file " has no digest")
+                          (said (str/includes? (or asked "") "--mutant") file " has a planted fault: " asked))))
+              files)
+      (said (:planted record) "the record has a planted fault")
+      (said (not= (:configuration-sha256 record) (:dotconfig-sha256 (:config (read-string (text "ref/build-b4.edn"))))) "the configuration is not B4's")
+      (said (not= (:asked-sha256 record) (host/sha256 (host/latin-bytes pin))) "pin/b4-own.tsv is not what was asked of the compiler")
+      (mapcat (fn [{:keys [file asked]}] (said (not= asked (asked-of options file)) file " was asked: " asked)) compiled)
+      (mapcat (fn [file] (said (not (or (= file "*") (by-file file))) file ", of pin/b4-own.tsv, is no file of the build")) (keys options))
+      (mapcat (fn [file] (said (not (some-> (by-file file) :who compiled?)) file ", a unit of B4's, is not Arbace's compiler's")) units)
+      (said (not= setup-units 20) setup-units " units of the setup part, not 20")
+      (said (empty? (:started record)) "no program is said to be started")
+      (mapcat (fn [[program]] (said (not (may-start program)) "a program of another's was started: " program)) (:started record))
+      (said (not (and image (= image (:bzImage-sha256 record) (:sha256 (:bzImage (read-string (text (at (str "build-" name ".edn")))))))))  "the image is not the build's")
+      (said (not= (:vmlinux-sha256 record) (:sha256 (by-file "vmlinux"))) "vmlinux is not the build's")
+      (mapcat (fn [[boot entry]]
+                (let [{:keys [bzImage-sha256] at-entry :entry} (read-string (text (at (str boot ".edn"))))]
+                  (concat (said (not= bzImage-sha256 image) boot " booted another image")
+                          (said (not= entry (str/starts-with? (or at-entry "") "the setup part")) boot " entered elsewhere"))))
+              [[name false] [(str name "-setup") true]]))))
+
+;; ---- what the build took, and the pages that say it
+(defn took "What the slices of a record come to, in words; nil when it has none." [{:keys [slices]}]
+  (when (seq slices)
+    (let [jobs (sort (distinct (map #(nth % 2) slices))), hours #(/ (reduce + %) 3600.0)]
+      (format "%.0f job-hours: %.1f hours in %d slices, %s jobs at a time" (hours (map (fn [[_ seconds jobs]] (* seconds jobs)) slices)) (hours (map second slices)) (count slices)
+              (if (next jobs) (str (first jobs) " to " (last jobs)) (str (first jobs)))))))
+(def says-it "The files that say it." ["bin/own-kernel" "plan/OWN.md"])
+(def sentence "How they say it." #"(For b4-own that took )\[?([^\].\n]*(?:\.\d[^\].\n]*)*)\]?(\.)")

@@ -1,0 +1,117 @@
+;; test/guest-only-test's program: the programs of init/ that change a running system can't do it on a host. The files are read as text, nothing of them is loaded. What must hold:
+;;   - the system calls that replace a kernel or load a module stand in init/kexload.ae and init/load.ae alone, and each of the two refuses in its first form, before anything is defined,
+;;     unless it is the first program of a kernel started for /init.ae;
+;;   - mounts, reboots, the root held still, the network's lo and the card's address stand in init/user.ae alone, behind the same question; a server (init/web.ae) refuses first too;
+;;   - the words that make a kernel at the prompt write only where a kernel was started for /init.ae: init/klink.ae in its first program, init/relink.ae in a process which that program
+;;     started. The two questions stand there word for word, and each word that writes asks first;
+;;   - no script here does more with the two files than lay them on a guest's disk, and none loads a module into the kernel it runs on.
+;; The controls: the same faults planted, each of which must be told.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns guest-only-test (:require [arbace.string :as str] [host]))
+
+;; ---- the files, {PATH TEXT}
+(defn- below "The files under the directory DIR, by their paths in the checkout; of all that is below, or what stands in it alone." [dir all?]
+  (for [f (.listFiles (host/file host/repo "/" dir)) :let [path (str dir "/" (.getName f))], path (cond (.isFile f) [path] (and all? (.isDirectory f)) (below path true))] path))
+(def programs "The forms of the guest and of the monitor." (filter #(str/ends-with? % ".ae") (concat (below "init" true) (below "vmm" true))))
+(def scripts "What runs on the host; but for this test, which has the planted faults in it."
+  (remove #(re-find #"/guest-only(-test|\.ae)$" %) (concat ["Makefile"] (mapcat #(below % false) ["bin" "bin/lib" "test"]))))
+(def files (into {} (for [path (concat programs scripts)] [path (host/text (str host/repo "/" path))])))
+
+(defn- file-name [path] (str/replace path #".*/" ""))
+(defn- has? "Whether TEXT has the words S as they stand." [text s] (str/includes? text s))
+(defn- times "How often TEXT has the words S." [text s] (dec (count (str/split text (re-pattern (java.util.regex.Pattern/quote s)) -1))))
+(defn- code "A program's text without its comments." [text] (str/join "\n" (map #(str/replace % #"(?d)^\s*;.*|\s;+ .*$" "") (str/split text #"\n" -1))))
+
+;; ---- the questions
+(def started-for-init "(re-find #\" -- /init\\.ae( |$)\" (str/trim (slurp \"/proc/cmdline\")))")
+(def first-program "(= 1 (.pid (java.lang.ProcessHandle/current)))")
+(def refusal "How each of the two files that load begins."
+  (str "(require 'arbace.string)\n(when-not (and " first-program " " (str/replace started-for-init "str/" "arbace.string/") ")\n  (throw (ex-info "))
+(def makers "The two files that make a kernel: the question of each, and those of its functions that write and are called only by those that have asked."
+  {"init/klink.ae" [(str "(when-not (and " first-program " " started-for-init ")\n    (throw ") #{"write!" "started" "ended" "compiled"}]
+   "init/relink.ae" [(str "(when-not (and " started-for-init " (re-find #\"(?m)^PPid:\\s+1$\" (slurp \"/proc/self/status\")))\n    (throw ") #{"write!" "compile!" "link" "plan"}]})
+(def writes "A form that writes a file, or starts or ends a program."
+  #"\((?:spit|write!|started|ended|compiled|compile!|link|ProcessBuilder\.|\.(?:delete|setLastModified|mkdirs|renameTo|start pb|destroyForcibly)|java\.nio\.file\.Files/write)[ )]")
+(def asks-first "A function whose first form is the question." #"\n  \[[^\n]*\]\n  \(in-the-machine!\)\n|^\(defn \S+ \"[^\n]*\" \[[^\n]*\]\n  \(in-the-machine!\)\n")
+
+(defn- maker-faults [path text]
+  (let [nm (file-name path), [question inner] (makers path), forms (str/split text #"\n(?=\()"), asks (filter #(str/starts-with? % "(defn- in-the-machine!") forms)]
+    (concat
+      (when-not (and (= 1 (count asks)) (= 1 (times (first asks) (str "[]\n  " question)))) [(str nm " does not ask for a kernel started for /init.ae and its first program")])
+      (for [form forms :let [[_ how f] (re-find #"^\((defn-?|def) (?:\^:private |\^bytes )*(\S+)" form)]
+            :when (and f (not= f "in-the-machine!") (re-find writes form))
+            :let [fault (if (inner f) (when (and (= how "defn") (not= f "plan")) "writes, and anybody may call it") (when-not (re-find asks-first form) "writes and does not ask first"))]
+            :when fault]
+        (str nm ": " f " " fault)))))
+
+;; ---- the calls
+(def numbers "amd64's kexec_load, kexec_file_load, init_module, finit_module, delete_module, reboot, settimeofday, clock_settime, mount, umount2, pivot_root, swapon, swapoff."
+  #{"246" "320" "175" "313" "176" "169" "164" "227" "165" "166" "155" "167" "168"})
+(def names "The same by name." #"SYS_(?:KEXEC\w*|INIT_MODULE|FINIT_MODULE|DELETE_MODULE|REBOOT|MOUNT|UMOUNT2|SETTIMEOFDAY|CLOCK_SETTIME)|(?:sc|syscall|go\.syscall)/(?:Reboot|Mount|Unmount|Settimeofday|PivotRoot)\b")
+(def still-or-flags "What holds a file system still, and what sets a network device's flags." #"(?i:0xc004587[78])|\b(?i:FIFREEZE)|(?i:SIOC[SAD]\w+)|(?i:0x89(?:14|0b|16|1c))")
+
+(defn- listens-first? "Whether a program with a server asks nothing of the machine before it listens: its first form behind the name of its space must refuse." [text]
+  (let [question (str/index-of text (str "(when-not " started-for-init)), end (str/index-of text "(System/exit 2))"), server (str/index-of text "(ServerSocket.")]
+    (not (and question end server (< question end server) (re-matches #"(?s)\s*\(ns web .*\)\s*" (subs text 0 question))))))
+(defn- program-faults [path text]
+  (let [nm (file-name path), text (code text), called (filter numbers (map second (re-seq #"Syscall6? (?:\(conv uintptr )?(\d+)" text)))]
+    (concat
+      (if (#{"kexload.ae" "load.ae"} nm)
+        [(when-not (str/starts-with? (str/triml text) refusal) (str nm " does not refuse in its first form")) (when (empty? called) (str nm ": no system call found: this test reads it wrongly"))]
+        [(when (seq called) (str nm " makes system call " (str/join ", " called)))])
+      (when (not= nm "user.ae") (for [what [names still-or-flags] :let [found (re-find what text)] :when found] (str nm ": " found)))
+      [(when (and (has? text "ServerSocket.") (listens-first? text)) (str nm " listens and does not refuse first"))])))
+
+(defn- user-faults "init/user.ae: whether each thing it does to a machine stands behind first?, and what that asks." [text]
+  (let [text (code text), once? #(= 1 (times text %))]
+    [(when-not (and (once? "(go.disk/Loopback)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?    \(let \[e \(go\.disk/Loopback\)\]" text)) "user.ae: it sets lo up without asking first?")
+     (when-not (and (once? "(go.disk/Ether)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?  \(when \(some #\{\"outside\"\} \*command-line-args\*\)\n    \(let \[e \(go\.disk/Ether\)\]" text))
+       "user.ae: it gives a card its address without asking first?")
+     (when-not (re-find #"(?s)\(def first\?.*?\(and \(= 1 \(sc/Getpid\)\) \(or \(not \(\.exists \(File\. \"/proc/cmdline\"\)\)\) \(some\? \(re-find #\" -- /init" text) "user.ae: first? asks no longer for the kernel's command line")
+     (when-not (re-find #"(?s)\(defn- end!.*?\n  \[said how\]\n  \(when-not first\? .*?\(\.halt " text) "user.ae: end! does not ask first?")
+     (when-not (has? text "\n(when first?\n  (doseq [[_ at :as p] places]") "user.ae: it mounts without asking first?")]))
+
+(defn- script-faults [path text]
+  (mapcat (fn [line]
+            (let [told #(str (file-name path) % (subs (str/trim line) 0 (min 120 (count (str/trim line)))))]
+              [(when (and (re-find #"init/(?:kex)?load\.ae|/kexload\.ae|relink/child" (str/replace line #"(?d)#.*" "")) (not (re-find #"\bcp \"\$repo/init/[^;]*\"\$t/src/\"" line))) (told ": "))
+               (when (re-find #"(?:^|[\s;&|('\"/])(?:insmod|modprobe|kmod|finit_module|init_module)(?:$|[\s;'\")])" (str/replace line #"(?d)^\s*#.*|\s# .*" "")) (told " loads a module: "))]))
+          (host/lines text)))
+
+(def file-faults "What is wrong in one file; asked once of the same text: a control changes one of them."
+  (memoize (fn [path text]
+             (vec (remove nil? (concat (when (makers path) (maker-faults path text)) (when (= path "init/user.ae") (user-faults text))
+                                       (when (re-find #"^(init|vmm)/" path) (program-faults path text)) (when-not (re-find #"^(init|vmm)/" path) (script-faults path text))))))))
+(defn- faults [files] (mapcat (fn [[path text]] (file-faults path text)) (sort files)))
+
+;; ---- the faults that are planted
+(def controls "[WHAT, FILE, TEXT, what stands there instead]"
+  [["a link on any host" "init/relink.ae" "(when-not (and (re-find #\" -- /init" "(when-not (and (or true (re-find #\" -- /init"]
+   ["a link in any process" "init/relink.ae" "(re-find #\"(?m)^PPid:\\s+1$\" (slurp \"/proc/self/status\"))" "true"]
+   ["a word on any host" "init/klink.ae" "(when-not (and (= 1 (.pid" "(when-not (or (= 1 (.pid"]
+   ["a word that does not ask" "init/klink.ae" "[u]\n  (in-the-machine!)\n" "[u]\n"]
+   ["a child that does not ask" "init/relink.ae" "[ask]\n  (in-the-machine!)\n" "[ask]\n"]
+   ["a writer open to all" "init/relink.ae" "(defn- compile! " "(defn compile! "]
+   ["a script that links here" "bin/check" "rows=()" "arbace -e \"(relink/child 1)\"\nrows=()"]
+   ["a server that does not ask" "init/web.ae" "(when-not (re-find #\" -- /init" "(when-not (or true (re-find #\" -- /init"]
+   ["a server elsewhere" "init/net.ae" "(defn- no-net " "(defn listen [] (ServerSocket. 1))\n(defn- no-net "]
+   ["a card given an address unasked" "init/user.ae" "\n  (when (some #{\"outside\"}" ")\n(do\n  (when (some #{\"outside\"}"]
+   ["a way elsewhere" "init/net.ae" "(defn- no-net " "(def way \"SIOCADDRT\")\n(defn- no-net "]
+   ["the file system held still elsewhere" "init/prompt.ae" "(go/func Raw" "(go/var x 0xC0045877)\n(go/func Raw"]
+   ["no guard" "init/kexload.ae" (subs refusal (count "(require 'arbace.string)\n")) "(when false (throw (ex-info "]
+   ["the process alone asked" "init/load.ae" " (re-find #\" -- /init" " (or true (re-find #\" -- /init"]
+   ["the guard behind the call" "init/kexload.ae" "(require 'arbace.string)\n" "(ns early)\n"]
+   ["the call elsewhere" "init/kexec.ae" "(ns kexec " "(go/func K [] (syscall/Syscall6 246 0 0 0 0 0 0))\n(ns kexec "]
+   ["a mount elsewhere" "init/words.ae" "(ns " "(sc/Mount \"\" \"/\" \"\" 33 \"\")\n(ns "]
+   ["a reboot unasked" "init/user.ae" "(when-not first? " "(when-not true "]
+   ["process 1 enough for user.ae" "init/user.ae" "(= 1 (sc/Getpid)) (or" "(= 1 (sc/Getpid)) #_(or"]
+   ["mounts unasked" "init/user.ae" "\n(when first?\n" "\n(when true\n"]
+   ["a script that loads a module" "bin/check" "rows=()" "insmod \"$t/x.ko\"\nrows=()"]
+   ["a script that loads it" "bin/check" "rows=()" "arbace \"$repo/init/kexload.ae\"\nrows=()"]])
+(defn- planted [path from to] (assert (has? (files path) from) from) (update files path str/replace-first from to))
+
+(let [found (faults files), untold (for [[what path from to] controls :when (= (set found) (set (faults (planted path from to))))] what)]
+  (doseq [f found] (host/say (str "guest-only-test: " f)))
+  (doseq [what untold] (host/say (str "guest-only-test: the control \"" what "\" is not told")))
+  (host/say (str "guest-only-test: " (if (or (seq found) (seq untold)) "FAIL" "ok") ": read, not run: the calls stand where they belong and each file refuses first; " (count controls) " planted faults told"))
+  (host/end (if (or (seq found) (seq untold)) 1 0)))

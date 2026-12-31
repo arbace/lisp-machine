@@ -1,0 +1,31 @@
+;; The processor's CPUID from a file (-cpuid FILE): a row a line, LEAF SUBLEAF FLAGS EAX EBX ECX EDX in hexadecimal, # a comment: the form of Arbace's
+;; test/asm/x86m/cpuid-*.txt, so that the reference's processor and that machine's are the same. KVM refuses nothing of it: a feature it has not got
+;; must not stand there.
+(in-ns 'go.kdvmm)
+
+(go/file "cpuid.go"
+  :imports [[binary "encoding/binary"] [os "os"] [strconv "strconv"] [strings "strings"]])
+
+(go/func readCPUID
+  "readCPUID is struct kvm_cpuid2 with FILE's rows.\n"
+  ^{:tag (slice byte)} [^string file]
+  (let [(values text err) (os/ReadFile file)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (let [le binary/LittleEndian
+        out (make (slice byte) 8)]
+      (range [i line (strings/Split (conv string text) "\n")]
+        (when [(set! line (strings/TrimSpace line))] (or (== line "") (== (aget line 0) \#))
+          (continue))
+        (let [f (strings/Fields line)]
+          (when (!= (len f) 7)
+            (fail "%s, line %d: seven numbers, not %d" file (+ i 1) (len f)))
+          (let [^{:tag (array 40 byte)} e (zero (array 40 byte))] ; struct kvm_cpuid_entry2: function, index, flags, eax, ebx, ecx, edx, three words of padding
+            (range [k x f]
+              (let [(values n err) (strconv/ParseUint x 16 32)]
+                (when (!= err nil)
+                  (fail "%s, line %d: %v" file (+ i 1) err))
+                (.PutUint32 le (subslice e (* 4 k)) (conv uint32 n))))
+            (set! out (append out (spread (subslice e))))
+            (.PutUint32 le out (+ (.Uint32 le out) 1)))))
+      out)))

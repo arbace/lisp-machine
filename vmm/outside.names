@@ -1,0 +1,7 @@
+# The places that the one machine with a real outside may connect to (bin/boot-user internet, plan/SERVE.md): Claude Code's five hosts, by TLS alone.
+# NAME PORT a line. The monitor that may open them is built for this very text (bin/kdvmm --outside); another list is refused.
+downloads.claude.ai 443
+api.anthropic.com 443
+claude.ai 443
+claude.com 443
+platform.claude.com 443

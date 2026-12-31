@@ -38,12 +38,12 @@ orphan standing there as a zombie, status 7, and nothing taken.
 `(halt)` asks for the power off; the machine of `vmm/` has no ACPI, so the kernel says "Power off not available: System halted instead", and the
 monitor ends there.
 
-The monitor has two new options (`vmm/session.go`, its test beside it): `-session FILE` types a line at each prompt, or keys at a screen, `-tty` is a person's. With a disk it refuses more than 3,328 MiB, by
-name: the disk's registers stand there, and the kernel found memory and no disk.
+The monitor has two new options (`vmm/go/kdvmm/session.ae`, its test beside it): `-session FILE` types a line at each prompt, or keys at a screen, `-tty` is a person's. With a disk it refused more than 3,328 MiB, for the
+disk's registers stand there; since 2026-12-31 what is more begins at 4 GiB ([LASTING.md](LASTING.md)).
 
-**Who runs the monitor.** For `tty`, `run`, `words` and `klink` Arbace does, from the monitor's Go forms, `vmm/forms/`: no program of Go's making takes part but Arbace itself. The other steps take Go's executable of the
-same files until each has passed by the forms; `MONITOR=forms` or `MONITOR=go` says it for any step. The forms cost 3 s more at the start, or 9 on a busy host, 1.28 times the time of a small kernel's boot, and 1.1 GB more of memory.
-The session of `run`, five times each on a busy host: 6.7 to 32 s in the machine, the middle one 18 s; with Go's monitor 5.9 to 23 s, the middle one 10. After a change of `vmm/*.go` the forms are read again, a minute (`bin/kdvmm --forms-record`).
+**Who runs the monitor.** For `tty`, `run`, `words` and `klink` Arbace does, from the monitor's forms, `vmm/go/`: no program of Go's making takes part but Arbace itself. The other steps take Go's executable of the
+same forms until each has passed by the forms; `MONITOR=forms` or `MONITOR=go` says it for any step. The forms cost 3 s more at the start, or 9 on a busy host, 1.28 times the time of a small kernel's boot, and 1.1 GB more of memory.
+The session of `run`, five times each on a busy host: 6.7 to 32 s in the machine, the middle one 18 s; with Go's monitor 5.9 to 23 s, the middle one 10. A change of the forms is there at the next start: [MONITOR.md](MONITOR.md).
 
 ## Measured (this host, shared with other work)
 
@@ -126,7 +126,7 @@ in; the words now make names whole themselves, and what is judged is what is cha
 **Text that isn't saved isn't lost** when a form evaluated in the editor doesn't heed Ctrl-C: the new prompt names the file, and `(edit)` opens it with that text. It is held in memory, so not beyond `(halt)`. The
 machine's session has such a form, one that ends while the next editor is open: the first version's thread then came back to the prompt and reported its own end for ever; now it ends unseen.
 
-The names above, the keys, `(edit)` without a name, a list as a table and the monitor's refusal over 3,328 MiB were looked at on 2026-12-27 and stay as they are. A name of yours that is one of these takes its place at the prompt, with a warning; `words/show` is still the first.
+The names above, the keys, `(edit)` without a name, a list as a table and the monitor's refusal over 3,328 MiB were looked at on 2026-12-27 and stay as they are, but for that refusal: more memory is given since 2026-12-31. A name of yours that is one of these takes its place at the prompt, with a warning; `words/show` is still the first.
 
 ## What is on the disk, and what stays
 
@@ -140,7 +140,7 @@ bytes, but for one:
 - **When.** At `(halt)`, at `(keep)`, and at each save in the editor, before it says so. After a pulled plug, a crash, a kill or a closed terminal the file is what the last of these left; a file written by `spit` or `cp`
   since then is lost.
 - **Whole or not at all.** The guest's disk takes the file's place, by one rename, only when it is whole: the superblock says clean, the length is right and e2fsck passes. ext2 is marked clean by the halt's remount to read-only, and
-  while it is held still: `(keep)` freezes the file system (`FIFREEZE`), flushes the disk and thaws it. The monitor answers that flush when the host's file has the disk (`-disk-keep`, `vmm/disk.go`), and with an error when it could not;
+  while it is held still: `(keep)` freezes the file system (`FIFREEZE`), flushes the disk and thaws it. The monitor answers that flush when the host's file has the disk (`-disk-keep`, `vmm/go/kdvmm/disk.ae`), and with an error when it could not;
   `(keep)` says that. The whole image, 16 MiB, is written each time: 0.2 to 0.6 s on this host, as it was busy, so there is no journal and the file's form is what it was.
 - **One machine at a time.** The monitor itself holds the lock, so it lasts as long as the machine does, also when the script is killed. The second is refused by name.
 - **An older disk.** Its label holds the number of its form, `demo-kept-1`; another number, another disk, a cut or a faulty one is refused by name and left as it is. A disk of an older image works: the
@@ -148,7 +148,7 @@ bytes, but for one:
   place and yours beside it, `words.ae.yours`. That is also the way out when such a change stops the machine from starting; the script says so.
 - **Nothing recorded sees it.** Every other step boots an image made from the repository.
 
-`bin/boot-user kept` tries all this in some seventy boots, about ten minutes on a loaded host, at a disk of its own (`bin/lib/userkept.py`, `results/user/kept.txt`): the plug, a kill of the machine, of the script, of both in the
+`bin/boot-user kept` tries all this in some seventy boots, about ten minutes on a loaded host, at a disk of its own (`bin/lib/userkept.ae`, `results/user/kept.txt`): the plug, a kill of the machine, of the script, of both in the
 middle of the save at `(halt)` and twelve times in the middle of a `(keep)`, of both at the moment `(keep)` reports, the terminal closed, two at once, six files that are no such disk, an older image, another kernel. Its controls: with one rule taken out of a copy of the script, for three of them, the trial fails; and so it does when `(keep)` reports before the host has the bytes.
 
 ## Two prompts, services, a network inside
@@ -167,7 +167,7 @@ finished kernel image as an Arbace program that starts no shell and nobody else'
 - `init/disk.ae` makes the ext2 from a tree: superblock and descriptors with their copies, bitmaps, 256-byte inodes, directories, direct to triple indirect blocks, links, devices; blocks of 1024, 2048 or 4096 bytes. UUID,
   label, hash seed and every time are given, so a tree gives the same bytes. Written from the description of the format, not from e2fsprogs.
 - `init/diskfs.ae` reads such a disk, checks what `e2fsck -fn` checks of one, and puts a file into its root (`kept-renew`).
-- `init/cpio.ae` is `init/mktree.py`'s and `init/mkcpio.py`'s archive. `init/terminal.ae` is the lock, the terminal's settings and the monitor's process, as Go forms.
+- `init/cpio.ae` is the archive a kernel unpacks into its first root (`bin/lib/archive.ae` makes one of the host's files). `init/terminal.ae` is the lock, the terminal's settings and the monitor's process, as Go forms.
 - **The machine makes the next one.** `machine.ae self` boots a disk that has these programs in `/src`; at its prompt, `(load-file "/src/machine.ae") (machine/next-disk "/next.img")` makes the disk of another machine
   from its own files. The host takes it off, holds it to its own `image` byte for byte and boots it.
 
@@ -177,8 +177,8 @@ blocks are free; no default mount options (`user_xattr acl`); inode tables nobod
 **Where its check differs from `e2fsck -n`.** A wrong count of free blocks leaves `e2fsck -fn` at status 0, so the script takes such a disk; this check names it. The words for a faulty kept disk are `the check finds
 faults in it`, the script's `e2fsck finds faults in it`.
 
-**Still not Arbace's** between the executable, the kernel image and the running machine: the monitor (`vmm/`, Go, built by Go through `bin/kdvmm --build`); the monitor runs `-disk-keep`'s command through `bash -c`, so a
-kept disk still passes through a shell; the disks of `kernel`, `module`, `klink` and `alp`, staged by the script with `git archive`, Python and binutils. The kernel's build is not this.
+**Still not Arbace's** between the executable, the kernel image and the running machine: the monitor where Go's compiler builds it (`bin/kdvmm --build`; its source is Arbace's forms, `vmm/go/`); the monitor runs `-disk-keep`'s command through `bash -c`, so a
+kept disk still passes through a shell; the disks of `kernel`, `module`, `klink` and `alp`, staged by the script with `git archive` and binutils. The kernel's build is not this.
 
 **Judged**, by hand on 2026-12-27, not by `make check`:
 
@@ -187,7 +187,7 @@ kept disk still passes through a shell; the disks of `kernel`, `module`, `klink`
 - The planted faults (`machine.ae control`) are found by the check, and by `e2fsck`. Against single bits flipped in a small disk's tables, 1500 variants a run, the check was made to name what `e2fsck` names; it names a
   few `e2fsck` lets pass (block numbers in a reserved inode nobody uses).
 - `machine.ae self`: the disk made in the machine is the host's, byte for byte, and the next machine's session is the recorded one.
-- The trials of the kept disk (`bin/lib/userkept.py`, its sections 1 to 6, with `machine.ae` in the script's place): 29 of 30 pass; the other wants the script's words for a faulty disk (the disk is refused all the same,
+- The trials of the kept disk (`bin/lib/userkept.ae`, its sections 1 to 6, with `machine.ae` in the script's place): 29 of 30 pass; the other wants the script's words for a faulty disk (the disk is refused all the same,
   unchanged, no machine started). Its controls, section 7, patch the script's text and were not run.
 
 **What it costs.** Arbace's start is 2 s here, and `machine.ae` stays beside the running machine with about 1.1 GB, where the script holds next to nothing. `first` takes 40 s (the compiler loads), `image` 2 s, the
@@ -196,7 +196,7 @@ executable's disk 3 to 13 s on this host as it was busy, a `(keep)` about 1 s mo
 ## Its own kernel
 
 `bin/boot-user kernel` boots a second disk, which also holds the sources the running kernel was built of: the 2,939 files that Kbuild's own lists name for its 771 C units, 38 MB, and an
-index of the units, their options and their functions (`bin/lib/userkernel.py`). At the prompt, after `(load-file "/src/kernel.ae")`:
+index of the units, their options and their functions (`bin/lib/userkernel.ae`). At the prompt, after `(load-file "/src/kernel.ae")`:
 
 | | |
 |---|---|
@@ -397,7 +397,7 @@ Written 2026-12-28, judged in the machine on 2026-12-29: `klink` (686 s in all, 
     bin/boot-user tty                                         # takes that kernel by itself, where it is built
 
 `bin/own-kernel` makes it from its configuration file, no other program in the build (`plan/OWN.md`); it takes hours. The sessions and their records are those of gcc's kernel. Only
-answers that tell of the image itself differ: where a function stands, how large it is, who compiled the unit. `bin/lib/usersaid.py` holds each of those to the image's own symbols and objects and then puts the
+answers that tell of the image itself differ: where a function stands, how large it is, who compiled the unit. `bin/lib/usersaid.ae` holds each of those to the image's own symbols and objects and then puts the
 recorded answer in its place, and the judge compares the rest byte for byte. Its controls: `test/usersaid-test`, fourteen changes, each told. A unit without a compiler's name in it is Arbace's: gcc writes its own.
 Where our kernel has a function of ours that gcc's has not (`__ffs64` in `lib/clz_ctz`), its size is held to the host's own object of the recorded sum.
 
@@ -413,6 +413,6 @@ The machine's kernel has no KEXEC, so from it the prompt can't replace its own k
 
 ## What it does not do
 
-- Users and logins, a network that leaves the machine: none. A program started from the prompt gets no keys. (A second prompt, services and a network inside: `plan/SERVE.md`.)
+- Users and logins, a network that leaves the machine: none, but for one trial (`bin/boot-user internet`, `plan/SERVE.md`). A program started from the prompt gets no keys. (A second prompt, services and a network inside: `plan/SERVE.md`.)
 - The init waited for orphans by looking at `/proc` four times a second; since 2026-12-28 it looks when the kernel says that a child ended: over ten idle seconds not once.
 - The runtime writes a small cache at the root (`/.cache/arbace`), `HOME` being `/`.

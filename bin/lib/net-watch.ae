@@ -1,0 +1,107 @@
+;; bin/net-watch: runs a machine with a network and looks from the host at its sockets, all by the kernel's own files under /proc (its head says how it is asked).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns net-watch (:require [arbace.string :as str] [arbace.set :as set] [host]) (:import (java.nio.file Files)))
+
+(defn- text-or "The text of a file of /proc, or OTHER: what it tells of may be gone." [path other] (try (host/text path) (catch java.io.IOException _ other)))
+(defn- names-in "The names in a directory of /proc; none when it is gone." [dir] (seq (.list (host/file dir))))
+
+;; ---- the host's sockets
+(defn- place "0100007F:1F90 of the kernel's tables as 127.0.0.1:8000; an address of IPv6 as it stands." [s]
+  (let [[address port] (str/split s #":")] (str (if (= 8 (count address)) (str/join "." (reverse (map #(Long/parseLong (str/join %) 16) (partition 2 address)))) address) ":" (Long/parseLong port 16))))
+(defn- sockets-of-host "{NUMBER {:table :local :peer :state}} of all sockets of this host that have an address; its number is what tells a socket." []
+  (into {} (for [table ["tcp" "tcp6" "udp" "udp6" "raw" "raw6"] row (rest (host/lines (text-or (str "/proc/net/" table) "")))
+                 :let [[_ local peer state _ _ _ _ _ number] (re-seq #"\S+" row)] :when number]
+             [number {:table table :local local :peer peer :state state}])))
+(def listening "0A")
+(defn- listeners "[TABLE PLACE] of each that listens on this host." [sockets]
+  (set (for [{:keys [table local state]} (vals sockets) :when (and (str/starts-with? table "tcp") (= state listening))] [table (place local)])))
+
+;; ---- a program's
+(defn- family "The process PID and all that it started and they started." [pid]
+  (cons pid (mapcat family (for [thread (names-in (str "/proc/" pid "/task")) child (re-seq #"\d+" (text-or (str "/proc/" pid "/task/" thread "/children") ""))] child))))
+(defn- sockets-of "The numbers of all sockets that the process PID and its family have open." [pid]
+  (set (for [p (family (str pid)) fd (names-in (str "/proc/" p "/fd"))
+             :let [open (try (str (Files/readSymbolicLink (.toPath (host/file "/proc/" p "/fd/" fd)))) (catch java.io.IOException _ "")), [_ number] (re-matches #"socket:\[(\d+)\]" open)] :when number]
+         number)))
+
+;; ---- the judge
+(defn- wrong-socket "What is wrong with a socket of the machine's, nil when nothing is. ROW: its row of the tables, nil, or {:closed true} (look); LOG nil: it must have none." [number {:keys [table local peer state] :as row} log servers]
+  (cond (nil? log) (str "a socket, " (if table (str/join " " [table (place local) (place peer) (get {listening "listens" "01" "connected"} state state)]) (str "of no table (inode " number ")")))
+        (:closed row) nil
+        (nil? row) (str "a socket of no table (inode " number ")")
+        (not (#{"tcp" "udp"} table)) (str "a socket of " table)
+        (and (= table "tcp") (= state listening)) (str "it listens at " (place local))
+        :else (let [peer (place peer)] (when-not (or (and (= table "tcp") (log peer)) (servers peer) (= peer "0.0.0.0:0")) (str "a peer without a line: " peer)))))
+(defn judge "All that is wrong. SEEN: the machine's sockets, {NUMBER ROW}; BEFORE and AFTER: who listened on the host; LOG: the places that have a line, nil for a machine without a socket; SERVERS: those for names."
+  [seen before after log servers]
+  (concat (keep (fn [[number row]] (wrong-socket number row log servers)) (sort-by key seen))
+          (for [[table at] (sort (set/difference after before))] (str "the host listens at " table " " at ", which it did not before"))
+          (for [[table at] (sort (set/difference before after))] (str "the host listened at " table " " at " and does no more"))))
+(defn- places "The places that the log has as connected to: not those that it says were refused, before or at the last moment." [log]
+  (set (for [l (host/lines log) :let [[_ _ place how :as cells] (str/split l #"\t" -1)] :when (and (= 6 (count cells)) (not (re-find #"^(refused: |the policy forbade)" how)))] place)))
+
+(def ours "What this program itself has, from whoever called it: its standard input may be a socket, and the machine gets that too." (sockets-of (.pid (java.lang.ProcessHandle/current))))
+
+;; ---- one look
+(defn look
+  "The machine's sockets now, {NUMBER ROW}. OPEN gives their numbers and TABLES all rows, which takes some milliseconds more: one without a row may have been closed meanwhile, or not have had
+  its address yet, so it is looked for again. Closed by then it is {:closed true}, one that lived between two looks; open and still without a row, nil."
+  [open tables]
+  (loop [again 5, found {}]
+    (let [numbers (open), rows (if (seq numbers) (tables) {}), found (into (update-vals found #(or % {:closed true})) (for [n numbers] [n (or (rows n) (found n))]))]
+      (if (or (zero? again) (every? some? (vals found))) found (recur (dec again) found)))))
+
+;; ---- its controls
+(def controls "[WHAT, judge's five, must it be told]: the peer that the log has is 93.184.216.34:443, the server for names 10.0.0.1:53."
+  (let [ssh #{["tcp" "0.0.0.0:22"]}, log #{"93.184.216.34:443"}, servers #{"10.0.0.1:53"}, row (fn [peer & [state table]] {:table (or table "tcp") :local "0100000A:9C40" :peer peer :state (or state "01")}), good (row "22D8B85D:01BB")]
+    [["nothing" [{} ssh ssh nil #{}] false]
+     ["any socket, inside" [{"1" good} ssh ssh nil #{}] true]
+     ["one of no table, inside" [{"1" nil} ssh ssh nil #{}] true]
+     ["one closed at once, inside" [{"1" {:closed true}} ssh ssh nil #{}] true]
+     ["one closed at once" [{"1" {:closed true}} ssh ssh log servers] false]
+     ["one of no table" [{"1" nil} ssh ssh log servers] true]
+     ["a peer with its line" [{"1" good "2" (row "0100000A:0035" "01" "udp")} ssh ssh log servers] false]
+     ["a listener" [{"1" (row "00000000:0000" listening)} ssh ssh log servers] true]
+     ["a peer without a line" [{"1" (row "23D8B85D:01BB")} ssh ssh log servers] true]
+     ["the right peer by a datagram" [{"1" (row "22D8B85D:01BB" "07" "udp")} ssh ssh log servers] true]
+     ["one of IPv6" [{"1" (row "22D8B85D:01BB" "01" "tcp6")} ssh ssh log servers] true]
+     ["a listener more on the host" [{} ssh (conj ssh ["tcp" "127.0.0.1:8000"]) nil #{}] true]
+     ["one less" [{} ssh #{} nil #{}] true]]))
+(defn- log-read-right? "Whether of a log with refusals the places are those that were connected to." []
+  (let [line (fn [place how] (str "2026-12-31 08:00:00\tname.example\t" place "\t" how "\t0\t0\n"))]
+    (= #{"1.0.0.1:443" "1.0.0.4:443"}
+       (places (str (line "1.0.0.1:443" "ended") (line "1.0.0.2:443" "refused: a place that is not on the list") (line "1.0.0.3:443" "the policy forbade it at the last moment")
+                    (line "1.0.0.4:443" "refused by the other side") "a line of another kind\n")))))
+(defn- looks-right? "Whether a look tells one closed before its row was read, one whose row comes late, and one that never has a row." []
+  (let [turns (fn [all] (let [left (atom all)] (fn [] (let [now (first @left)] (when (next @left) (swap! left rest)) now)))), row {:table "tcp"}]
+    (and (= {} (look (turns [#{}]) (turns [nil])))
+         (= {"1" row "2" {:closed true}} (look (turns [#{"1" "2"} #{"1"}]) (turns [{"1" row}])))
+         (= {"1" row} (look (turns [#{"1"}]) (turns [{} {"1" row}])))
+         (= {"1" nil "2" row} (look (turns [#{"1" "2"}]) (turns [{"2" row}]))))))
+(defn- none-of-a-program-without? "Whether a program that has no socket is seen to have none." []
+  (let [sleeper (.start (ProcessBuilder. ^java.util.List ["sleep" "5"])), found (set/difference (sockets-of (.pid sleeper)) ours)] (.destroyForcibly sleeper) (.waitFor sleeper) (empty? found)))
+(defn- try-controls []
+  (let [all (concat (for [[what planted told] controls] [what (= told (boolean (seq (apply judge planted))))])
+                    [["the places of a log with refusals" (log-read-right?)] ["what a look tells" (looks-right?)] ["a program without a socket" (none-of-a-program-without?)]]), bad (map first (remove second all))]
+    (host/say (str "net-watch: " (if (seq bad) "FAIL" "ok") ": " (- (count all) (count bad)) " of " (count all) " as they must be" (str/join (map #(str "; not: " %) bad))))
+    (if (seq bad) 1 0)))
+
+;; ---- the machine
+(defn- watch "Looks at the process ten times a second until it ends: [LOOKS SEEN]. A socket keeps the last row it had." [^Process machine]
+  (loop [looks 0, seen {}]
+    (if-not (.isAlive machine) [looks seen]
+      (let [now (look #(set/difference (sockets-of (.pid machine)) ours) sockets-of-host), seen (into seen (for [[number row] now] [number (if (:table row) row (or (seen number) row))]))]
+        (Thread/sleep 100)
+        (recur (inc looks) seen)))))
+(defn- run "Runs CMD at this program's own terminal and files, and writes the REPORT; CMD's status, or 128 and the number of the signal that ended it." [report how cmd]
+  (let [before (listeners (sockets-of-host)), machine (try (.start (.inheritIO (ProcessBuilder. ^java.util.List (vec cmd)))) (catch java.io.IOException e (host/die (str "net-watch: " (ex-message e)))))
+        [looks seen] (watch machine), after (listeners (sockets-of-host)), inside (= how "inside"), log (when-not inside (if (.exists (host/file how)) (places (host/text how)) #{}))
+        servers (when-not inside (set (for [l (host/lines (host/text "/etc/resolv.conf")) :when (str/starts-with? l "nameserver ")] (str (second (re-seq #"\S+" l)) ":53")))), bad (judge seen before after log servers)]
+    (host/write! report (str (str/join (map #(str % "\n") bad)) (if (or (seq bad) (zero? looks)) "FAIL" "ok") ": " looks " looks at the machine from outside: " (count seen) " sockets of its own; " (count before)
+                             " listeners on this host before and " (count after) " after, " (when (not= before after) "not ") "the same ones\n"))
+    (.waitFor machine)))
+
+(let [[report how & cmd :as args] *command-line-args*]
+  (host/end (cond (= args ["--controls"]) (try-controls)
+                  (seq cmd) (run report how cmd)
+                  :else (do (host/warn "usage: bin/net-watch REPORT inside|LOG CMD... | --controls") 2))))

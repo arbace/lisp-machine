@@ -1,0 +1,488 @@
+;; The guest's TCP connections, ended here (RFC 9293), each with a connection of the outside behind it. A SYN of the guest's asks the policy, then a goroutine makes
+;; the outside's connection, and only when that stands is the SYN answered: a refusal stays a refusal. From then on bytes are moved, through a buffer each way: when
+;; one is full, that side waits, and nothing grows.
+;;
+;; This is the end that never begins: there is no code that sends a SYN without an ACK (wire.ae's door holds it to that). The wire loses nothing by itself,
+;; but the guest may: for want of memory, or of room in the card. So what was sent is kept until it is acknowledged, and sent again from there after a
+;; while. Of the options only the size of a segment is spoken.
+(in-ns 'go.kdvmm)
+
+(go/file "tcp.go"
+  :imports [[rand "crypto/rand"] [binary "encoding/binary"] [errors "errors"] [io "io"] [netip "net/netip"] [sync "sync"] [time "time"]])
+
+(go/const
+  [(values flagFIN flagSYN flagRST flagPSH flagACK) (values 1 2 4 8 16)]
+
+  [segmentMost 1460]
+  [room 65535] ; of each buffer: the most that a window without scaling can say
+  [mostFlows 256]
+  [burstMost 64] ; connections and questions for names that may go out at once, and then one each perToken: a loop in the guest is no flood outside
+  [perToken (/ time/Second 20)]
+  [mostConnections 100000] ; in a run: each has its line in the log, some 10 MB; then there are no more
+  [mostLive (* 4 mostFlows)] ; goroutines: a guest that gives up at once what it begins leaves the outside's part under way
+
+  [tickEach (* 100 time/Millisecond)]
+  [firstWait (* 200 time/Millisecond)] ; before something is sent again; then twice as long each time
+  [mostWait (* 10 time/Second)]
+  [mostTries 8]
+
+  [halfMost (* 4 time/Minute)] ; how long nothing may move on a connection that the guest has ended and the outside has not (RFC 5382, REQ-5: no less)
+  [halfEach (* 10 time/Second)])
+
+(go/var
+  [errRefused (errors/New "refused by the other side")]
+  [errForbidden (errors/New "the policy forbids it")]
+  [errReset (errors/New "reset by the other side")])
+
+(go/func firstNumber ^uint32 []
+  (let [^{:tag (array 4 byte)} b (zero (array 4 byte))]
+    (rand/Read (subslice b))
+    (.Uint32 binary/LittleEndian (subslice b))))
+
+(go/type pair
+  "pair names a connection: the guest's port, and the place it is with. The guest has one address.\n"
+  (struct
+    ^uint16 port
+    ^netip/AddrPort to))
+
+(go/type stage uint8)
+
+(go/const
+  [^stage dialling iota] ; the outside is asked
+  [answered] ; the SYN is answered, and that not acknowledged
+  [open])
+
+(go/type flow (struct
+    ^{:tag (* wire)} w
+    ^pair at
+    ^string name ; the policy's
+    ^time/Time began
+    ^time/Time alive ; when something last moved, for a connection that the guest has ended
+    ^stage stage
+    ^stream s
+    ^{:tag (slice byte)} syn ; the guest's first packet, for an ICMP answer to quote
+    ^cause cause
+    ^{:tag (* sync/Cond)} more ; something has changed that a goroutine of this connection may wait for
+    ^bool due ; in the wire's list
+    ^bool dead ; forgotten: its goroutines are to end
+    ^bool gated ; nothing goes out before the guest has named the server it wants (hello.ae)
+    ^{:tag (array 2 uint64)} moved ; bytes out and in
+
+    ;; towards the guest: down holds what is not acknowledged, from number una on; nxt is the next to be sent, top the highest ever sent
+    ^uint32 una ^uint32 nxt ^uint32 top
+    ^{:tag (slice byte)} down
+    ^bool downEnd ; the outside sends no more: a FIN stands behind down's last byte
+    ^bool downDone ; and is acknowledged
+    ^int size ; the largest segment the guest takes
+    ^int window
+    ^uint32 wl1 ^uint32 wl2 ; the numbers of the segment that said the window
+    ^time/Time deadline
+    ^time/Duration wait
+    ^int tries
+
+    ^{:tag uint32 :doc "from the guest\n"} rcv ; the next number expected
+    ^{:tag (slice byte)} up ; not yet with the outside
+    ^int busy ; bytes being written there
+    ^bool upEnd ; the guest sends no more
+    ^bool upDone ; and the outside was told
+    ^uint32 edge ; where the window ends that the guest was told of
+    ^bool ackDue))
+
+(go/func before
+  "before says whether number a comes before b.\n"
+  ^bool [^uint32 a ^uint32 b] (< (conv int32 (- a b)) 0))
+
+(go/method tcp
+  "tcp takes a segment of the guest's.\n"
+  ^bool [^{:tag (* wire)} w ^{:tag (slice byte)} ip ^netip/Addr to ^{:tag (slice byte)} b]
+  (let [be binary/BigEndian
+      (values head flags) (values (* (conv int (>> (aget b 12) 4)) 4) (aget b 13))]
+    (when (or (< head 20) (> head (len b)))
+      (return false))
+    (let [at (lit pair (.Uint16 be b) (netip/AddrPortFrom to (.Uint16 be (subslice b 2))))
+        (values seq ack data) (values (.Uint32 be (subslice b 4)) (.Uint32 be (subslice b 8)) (subslice b head))
+        f (aget (.-flows w) at)]
+      (when (and (!= f nil) (== (bit-and flags (bit-or flagSYN flagRST flagACK)) flagSYN) (!= (.-stage f) open) (!= (+ seq 1) (.-rcv f)))
+            ; the guest gave up and begins anew from the same port
+        (.kill f "begun anew" false)
+        (set! f nil))
+      (when (!= f nil)
+        (.input f seq ack flags (conv int (.Uint16 be (subslice b 14))) data)
+        (return true))
+      (when (!= (bit-and flags flagRST) 0)
+        (return false))
+      (when (or (!= (bit-and flags (bit-or flagSYN flagACK flagFIN)) flagSYN) (>= (len (.-flows w)) mostFlows) (>= (.-live w) mostLive))
+        (let [(values s a fl) (values ack (conv uint32 0) (conv byte flagRST))]
+          (when (== (bit-and flags flagACK) 0)
+            (set! (values s a fl) (values 0 (+ seq (conv uint32 (len data)) (conv uint32 (>> (bit-and flags flagSYN) 1)) (conv uint32 (bit-and flags flagFIN)))
+                                          (bit-or flagRST flagACK))))
+          (when (!= (bit-and flags flagSYN) 0)
+            (inc! (.-refused (.-counts w))))
+          (.segment w at s a fl 0 nil nil)
+          (.emit w 20 (addr (lit cause :kind "reset" :left 1)))
+          (return true)))
+      (let [name (.allows (.-policy w) (.-to at))]
+        (when (== name "")
+          (.refuse (.-policy w) "a place that is not on the list" "-" (.String (.-to at)))
+          (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
+          (return true))
+        (when (>= (.-connections (.-counts w)) mostConnections)
+          (.refuse (.-policy w) "the log is full: no more connections in this run" "-" "-")
+          (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
+          (return true))
+        (when (not (.spend w)) ; no answer: the guest asks again after a second
+          (return true))
+        (set! f (addr (lit flow :w w :at at :name name :gated (.tls (.-policy w) (.Port (.-to at))) :began ((.-now w))
+                           :syn (append (conv (slice byte) nil) (spread (subslice ip _ (min (len ip) (+ (* (conv int (bit-and (aget ip 0) 15)) 4) 8)))))
+                           :more (sync/NewCond (.-mu w)) :rcv (+ seq 1)
+                           :size (sizeOf (subslice b 20 head)) :window (conv int (.Uint16 be (subslice b 14))) :wl1 seq :wait firstWait)))
+        (set! (.-cause f) (lit cause :kind "flow" :flow f))
+        (aset (.-flows w) at f)
+        (inc! (.-connections (.-counts w)))
+        (.spawn w (.-dial f))
+        true))))
+
+(go/method spend
+  "spend takes one of the tokens without which nothing new goes out; false when there is none now.\n"
+  ^bool [^{:tag (* wire)} w]
+  (let [now ((.-now w))]
+    (when (.IsZero (.-filled w))
+      (set! (values (.-tokens w) (.-filled w)) (values (.-burst w) now)))
+    (when [n (conv int (/ (.Sub now (.-filled w)) perToken))] (> n 0)
+      (set! (values (.-tokens w) (.-filled w)) (values (min (.-burst w) (+ (.-tokens w) n)) (.Add (.-filled w) (* (conv time/Duration n) perToken)))))
+    (when (<= (.-tokens w) 0)
+      (inc! (.-refused (.-counts w)))
+      (.refuse (.-policy w) "too many at once: some are left unanswered" "-" "-")
+      (return false))
+    (dec! (.-tokens w))
+    true))
+
+(go/func sizeOf
+  "sizeOf is the largest segment that a SYN's options say, at most ours.\n"
+  ^int [^{:tag (slice byte)} o]
+  (while (and (> (len o) 0) (!= (aget o 0) 0))
+    (when (== (aget o 0) 1)
+      (set! o (subslice o 1))
+      (continue))
+    (when (or (< (len o) 2) (< (aget o 1) 2) (> (conv int (aget o 1)) (len o)))
+      (break))
+    (when (and (== (aget o 0) 2) (== (aget o 1) 4))
+      (when [n (conv int (.Uint16 binary/BigEndian (subslice o 2)))] (>= n 64)
+        (return (min n segmentMost))))
+    (set! o (subslice o (aget o 1))))
+  536)
+
+(go/method segment
+  "segment writes a TCP segment to the guest into the wire's buffer; its length is 20, the options' and the data's.\n"
+  ^int [^{:tag (* wire)} w ^pair at ^uint32 seq ^uint32 ack ^byte flags ^int window ^{:tag (slice byte)} options ^{:tag (slice byte)} data]
+  (let [be binary/BigEndian
+      head (+ 20 (len options))
+      n (+ head (len data))
+      b (.packet w protoTCP (.Addr (.-to at)) n)]
+    (.PutUint16 be b (.Port (.-to at)))
+    (.PutUint16 be (subslice b 2) (.-port at))
+    (.PutUint32 be (subslice b 4) seq)
+    (.PutUint32 be (subslice b 8) ack)
+    (set! (values (aget b 12) (aget b 13)) (values (<< (conv byte (/ head 4)) 4) flags))
+    (.PutUint16 be (subslice b 14) (conv uint16 window))
+    (.PutUint32 be (subslice b 16) 0)
+    (copy (subslice b 20) options)
+    (copy (subslice b head) data)
+    (.PutUint16 be (subslice b 16) (fold (sum (pseudo (subslice (.-buf w) etherLen) protoTCP n) b)))
+    n))
+
+(go/method want
+  "want puts the connection on the list of those that may have something to send.\n"
+  [^{:tag (* flow)} f]
+  (when (and (not (.-due f)) (not (.-dead f)))
+    (set! (.-due f) true)
+    (set! (.-due (.-w f)) (append (.-due (.-w f)) f))))
+
+(go/method free ^int [^{:tag (* flow)} f] (max 0 (- room (len (.-up f)) (.-busy f))))
+
+(go/method send
+  "send sends one segment of the connection; false when the guest has no room for it now.\n"
+  ^bool [^{:tag (* flow)} f ^uint32 seq ^byte flags ^{:tag (slice byte)} data]
+  (let [^{:tag (slice byte)} options (zero (slice byte))]
+    (when (!= (bit-and flags flagSYN) 0)
+      (set! options (lit (slice byte) 2 4 (>> segmentMost 8) (bit-and segmentMost 255))))
+    (let [free (.free f)]
+      (when (not (.emit (.-w f) (.segment (.-w f) (.-at f) seq (.-rcv f) (bit-or flags flagACK) free options data) (addr (.-cause f))))
+        (set! (.-stalled (.-w f)) true)
+        (return false))
+      (set! (values (.-edge f) (.-ackDue f)) (values (+ (.-rcv f) (conv uint32 free)) false))
+      true)))
+
+(go/method dial [^{:tag (* flow)} f]
+  (let [(values s err) (.dial (.-out (.-w f)) (.-to (.-at f)))]
+    (.Lock (.-mu (.-w f)))
+    (switch
+      (case [(.-dead f)] ; the guest didn't wait
+        (when (!= s nil)
+          (.spawn (.-w f) (.-Abort s))))
+      (case [(== err nil)]
+        (set! (values (.-s f) (.-stage f)) (values s answered))
+        (set! (.-una f) ((.-first (.-w f))))
+        (set! (values (.-nxt f) (.-top f) (.-deadline f)) (values (.-una f) (.-una f) (.Add ((.-now (.-w f))) (.-wait f))))
+        (.want f))
+      (case [(errors/Is err errRefused)]
+        (.kill f "refused by the other side" true))
+      (case [(errors/Is err errForbidden)]
+        (.unreachable (.-w f) (.-syn f) 13 (addr (.-cause f)))
+        (.kill f "the policy forbade it at the last moment" false))
+      (default
+        (.unreachable (.-w f) (.-syn f) 1 (addr (.-cause f)))
+        (.kill f "not reached" false)))
+    (.leave (.-w f))))
+
+(go/method kill
+  "kill forgets the connection; with reset both sides are told.\n"
+  [^{:tag (* flow)} f ^string how ^bool reset]
+  (when (.-dead f)
+    (return))
+  (when reset
+    (.send f (.-top f) flagRST nil))
+  (.forget f how)
+  (when (!= (.-s f) nil)
+    (.spawn (.-w f) (.-Abort (.-s f)))))
+
+(go/method forget [^{:tag (* flow)} f ^string how]
+  (set! (.-dead f) true)
+  (delete (.-flows (.-w f)) (.-at f))
+  (.ended (.-policy (.-w f)) (.-began f) (.-name f) (.String (.-to (.-at f))) how (.-moved f))
+  (.Broadcast (.-more f)))
+
+(go/method finish
+  "finish forgets the connection when both sides have ended and know it.\n"
+  [^{:tag (* flow)} f]
+  (when (and (not (.-dead f)) (.-upDone f) (.-downDone f))
+    (.forget f "ended")
+    (.spawn (.-w f) (fn [] (.Close (.-s f))))))
+
+(go/method input
+  "input takes a segment of a connection that is known.\n"
+  [^{:tag (* flow)} f ^uint32 seq ^uint32 ack ^byte flags ^int window ^{:tag (slice byte)} data]
+  (when (!= (bit-and flags flagRST) 0)
+    (when (or (== seq (.-rcv f)) (and (not (before seq (.-rcv f))) (before seq (.-edge f))))
+      (.kill f "reset by the guest" false))
+    (return))
+  (when (== (.-stage f) dialling) ; the SYN again: it is being seen to
+    (return))
+  (when (!= (bit-and flags flagSYN) 0)
+    (when (== (.-stage f) answered)
+      (set! (.-nxt f) (.-una f)))
+    (set! (.-ackDue f) (== (.-stage f) open))
+    (.want f)
+    (return))
+  (when (== (bit-and flags flagACK) 0)
+    (return))
+  (when (== (.-stage f) answered)
+    (when (!= ack (+ (.-una f) 1))
+      (.send f ack flagRST nil)
+      (return))
+    (set! (values (.-stage f) (.-una f) (.-nxt f) (.-top f) (.-wl2 f)) (values open ack ack ack ack))
+    (set! (values (.-tries f) (.-wait f)) (values 0 firstWait))
+    (.spawn (.-w f) (.-reader f))
+    (.spawn (.-w f) (.-writer f)))
+  (when (before (.-top f) ack) ; of what was never sent
+    (set! (.-ackDue f) true)
+    (.want f)
+    (return))
+  (when [n (conv int (- ack (.-una f)))] (before (.-una f) ack)
+    (when (> n (len (.-down f)))
+      (set! (values (.-downDone f) n) (values true (len (.-down f)))))
+    (set! (values (.-down f) (.-una f)) (values (subslice (.-down f) n) ack))
+    (when (before (.-nxt f) ack)
+      (set! (.-nxt f) ack))
+    (set! (values (.-tries f) (.-wait f) (.-deadline f)) (values 0 firstWait (.Add ((.-now (.-w f))) firstWait)))
+    (set! (.-alive f) ((.-now (.-w f))))
+    (.Broadcast (.-more f))
+    (.want f))
+  (when (and (not (before ack (.-una f))) (not (before (.-rcv f) seq)) (or (before (.-wl1 f) seq) (and (== (.-wl1 f) seq) (not (before ack (.-wl2 f))))))
+    (when (> window (.-window f))
+      (when (== (.-window f) 0) ; what was tried meanwhile was not taken
+        (set! (values (.-nxt f) (.-wait f) (.-deadline f)) (values (.-una f) firstWait (.Add ((.-now (.-w f))) firstWait))))
+      (.want f))
+    (set! (values (.-window f) (.-wl1 f) (.-wl2 f)) (values window seq ack)))
+  (when (or (> (len data) 0) (!= (bit-and flags flagFIN) 0))
+    (set! (.-ackDue f) true)
+    (.want f)
+    (when [old (- (.-rcv f) seq)] (before seq (.-rcv f)) ; some of it seen before
+      (when (and (>= (conv int64 old) (conv int64 (len data))) (or (.-upEnd f) (> (conv int64 old) (conv int64 (len data))) (== (bit-and flags flagFIN) 0)))
+        (return))
+      (set! (values data seq) (values (subslice data old) (.-rcv f))))
+    (when (or (!= seq (.-rcv f)) (.-upEnd f)) ; ahead: nothing is kept
+      (return))
+    (let [n (min (len data) (.free f))]
+      (set! (.-up f) (append (.-up f) (spread (subslice data _ n))))
+      (set! (.-rcv f) + (conv uint32 n))
+      (set! (aget (.-moved f) 0) + (conv uint64 n))
+      (when (and (== n (len data)) (!= (bit-and flags flagFIN) 0))
+        (inc! (.-rcv f))
+        (set! (values (.-upEnd f) (.-alive f)) (values true ((.-now (.-w f)))))
+        (.halfSoon (.-w f)))
+      (.Broadcast (.-more f))))
+  (.finish f))
+
+(go/method owes
+  "owes: something was sent and is not acknowledged, or waits for the guest's window.\n"
+  ^bool [^{:tag (* flow)} f]
+  (and (not (.-dead f)) (or (== (.-stage f) answered)
+                            (and (== (.-stage f) open) (or (!= (.-una f) (.-top f)) (> (len (.-down f)) 0) (and (.-downEnd f) (not (.-downDone f))))))))
+
+(go/method pump
+  "pump sends what can be sent now, and an acknowledgment when one is due.\n"
+  [^{:tag (* flow)} f]
+  (when (or (.-dead f) (== (.-stage f) dialling))
+    (return))
+  (when (== (.-stage f) answered)
+    (when (and (== (.-nxt f) (.-una f)) (.send f (.-una f) flagSYN nil))
+      (set! (values (.-nxt f) (.-top f)) (values (+ (.-una f) 1) (+ (.-una f) 1))))
+    (.tickSoon (.-w f))
+    (return))
+  (while true
+    (let [sent (conv int (- (.-nxt f) (.-una f)))
+        left (- (len (.-down f)) sent)
+        n (min left (.-size f) (- (.-window f) sent))]
+      (when (or (<= n 0) (and (< n (.-size f)) (< n left) (> sent 0))) ; (a small window: when it has grown)
+        (break))
+      (let [flags (conv byte 0)]
+        (when (== n left)
+          (set! flags flagPSH))
+        (when (not (.advance f flags (subslice (.-down f) sent (+ sent n)) n))
+          (return)))))
+  (when (and (.-downEnd f) (not (.-downDone f)) (== (conv int (- (.-nxt f) (.-una f))) (len (.-down f))) (not (.advance f flagFIN nil 1)))
+    (return))
+  (when (.-ackDue f)
+    (.send f (.-top f) 0 nil))
+  (when (.owes f)
+    (.tickSoon (.-w f))))
+
+(go/method advance
+  "advance sends the next n numbers.\n"
+  ^bool [^{:tag (* flow)} f ^byte flags ^{:tag (slice byte)} data ^int n]
+  (when (== (.-una f) (.-top f)) ; the first that waits for an answer
+    (set! (.-deadline f) (.Add ((.-now (.-w f))) (.-wait f))))
+  (when (not (.send f (.-nxt f) flags data))
+    (.tickSoon (.-w f))
+    (return false))
+  (set! (.-nxt f) + (conv uint32 n))
+  (when (before (.-top f) (.-nxt f))
+    (set! (.-top f) (.-nxt f)))
+  true)
+
+(go/method tickSoon [^{:tag (* wire)} w]
+  (when (not (.-ticking w))
+    (set! (.-ticking w) true)
+    ((.-after w) tickEach (.-tick w))))
+
+(go/method tick
+  "tick is the one timer of all connections, set only while one of them owes something.\n"
+  [^{:tag (* wire)} w]
+  (.Lock (.-mu w))
+  (set! (.-ticking w) false)
+  (let [now ((.-now w))]
+    (range [_ f (.-flows w)]
+      (when (not (.owes f))
+        (continue))
+      (.tickSoon w)
+      (when (not (.Before now (.-deadline f)))
+        (.again f now)))
+    (.leave w)))
+
+(go/method halfSoon [^{:tag (* wire)} w]
+  (when (not (.-halves w))
+    (set! (.-halves w) true)
+    ((.-after w) halfEach (.-half w))))
+
+(go/method half
+  "half is the slow timer, set only while the guest has ended a connection that still stands: an outside that never ends would hold it, and its place among mostFlows, for good.\n"
+  [^{:tag (* wire)} w]
+  (.Lock (.-mu w))
+  (set! (.-halves w) false)
+  (let [now ((.-now w))]
+    (range [_ f (.-flows w)]
+      (when (not (.-upEnd f))
+        (continue))
+      (when (>= (.Sub now (.-alive f)) halfMost)
+        (.kill f "ended by the guest, and the other side silent" true)
+        (continue))
+      (.halfSoon w))
+    (.leave w)))
+
+(go/method again
+  "again: the guest was silent for too long. What it has not acknowledged is sent once more, one byte when it has no window.\n"
+  [^{:tag (* flow)} f ^time/Time now]
+  (set! (.-deadline f) (.Add now (.-wait f)))
+  (set! (.-wait f) (min (* 2 (.-wait f)) mostWait))
+  (when (and (== (.-stage f) open) (== (.-window f) 0) (> (len (.-down f)) 0))
+    (when (and (.send f (.-una f) flagPSH (subslice (.-down f) _ 1)) (== (.-nxt f) (.-una f)))
+      (inc! (.-nxt f))
+      (when (before (.-top f) (.-nxt f))
+        (set! (.-top f) (.-nxt f))))
+    (return))
+  (when (== (.-una f) (.-top f)) ; nothing went out for want of room: refilled sends it
+    (.want f)
+    (return))
+  (when [(inc! (.-tries f))] (> (.-tries f) mostTries)
+    (.kill f "the guest answers no more" true)
+    (return))
+  (set! (.-nxt f) (.-una f))
+  (.want f))
+
+(go/method reader
+  "reader brings what the outside sends.\n"
+  [^{:tag (* flow)} f]
+  (let [b (make (slice byte) (<< 32 10))]
+    (while true
+      (let [(values n err) (.Read (.-s f) b)]
+        (.Lock (.-mu (.-w f)))
+        (while (and (not (.-dead f)) (> (+ (len (.-down f)) n) room))
+          (.Wait (.-more f)))
+        (when (.-dead f)
+          (.Unlock (.-mu (.-w f)))
+          (return))
+        (set! (.-down f) (append (.-down f) (spread (subslice b _ n))))
+        (set! (aget (.-moved f) 1) + (conv uint64 n))
+        (set! (.-alive f) ((.-now (.-w f))))
+        (.want f)
+        (cond (== err io/EOF)
+          (set! (.-downEnd f) true)
+          (!= err nil)
+          (.kill f "reset by the other side" true))
+        (.leave (.-w f))
+        (when (!= err nil)
+          (return))))))
+
+(go/method writer
+  "writer takes to the outside what the guest sends, and its end.\n"
+  [^{:tag (* flow)} f]
+  (when (and (.-gated f) (not (.vouched f)))
+    (return))
+  (while true
+    (.Lock (.-mu (.-w f)))
+    (while (and (not (.-dead f)) (== (len (.-up f)) 0) (not (.-upEnd f)))
+      (.Wait (.-more f)))
+    (when (.-dead f)
+      (.Unlock (.-mu (.-w f)))
+      (return))
+    (let [b (.-up f)]
+      (set! (values (.-up f) (.-busy f)) (values nil (len b)))
+      (.Unlock (.-mu (.-w f)))
+      (let [^error err (zero error)]
+        (if (> (len b) 0)
+          (set! (values _ err) (.Write (.-s f) b))
+          (set! err (.CloseWrite (.-s f))))
+        (.Lock (.-mu (.-w f)))
+        (set! (values (.-busy f) (.-alive f)) (values 0 ((.-now (.-w f)))))
+        (cond (!= err nil)
+          (.kill f "reset by the other side" true)
+          (== (len b) 0) (do
+            (set! (.-upDone f) true)
+            (.finish f))
+          (and (< (conv int (- (.-edge f) (.-rcv f))) (/ room 2)) (>= (.free f) (/ room 2))) (do ; the guest was told of less: the window is open again
+            (set! (.-ackDue f) true)
+            (.want f)))
+        (.leave (.-w f))
+        (when (or (!= err nil) (== (len b) 0))
+          (return))))))

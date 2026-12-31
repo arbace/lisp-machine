@@ -1,0 +1,232 @@
+(in-ns 'go.kdvmm)
+
+(go/file "cage_test.go"
+  :imports [[sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [netip "net/netip"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [runtime "runtime"]
+            [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [testing "testing"]])
+
+(go/const minus (bit-not (conv uintptr 0)))
+
+(go/var ^{:doc "What the cage forbids, each call in a form that could open nothing if there were no cage: a descriptor of -1, a family that isn't, a null pointer.\n"} cageRows (lit (slice (struct
+        ^string what
+        ^uintptr number
+        ^{:tag (array 5 uintptr)} args
+        ^bool killed)) ; else EACCES
+    (lit _ "listen" sysListen (lit (array 5 uintptr) minus 1) true)
+    (lit _ "accept" sysAccept (lit (array 5 uintptr) minus) true)
+    (lit _ "accept4" sysAccept4 (lit (array 5 uintptr) minus) true)
+    (lit _ "io_uring_setup" sysIoUringSetup (lit (array 5 uintptr)) true)
+    (lit _ "execve" sysExecve (lit (array 5 uintptr)) true)
+    (lit _ "execveat" sysExecveat (lit (array 5 uintptr) minus) true)
+    (lit _ "ptrace" sysPtrace (lit (array 5 uintptr) minus minus) true)
+    (lit _ "pidfd_getfd" sysPidfdGetfd (lit (array 5 uintptr) minus minus) true)
+    (lit _ "listen by x32's number" (bit-or x32Bit sysListen) (lit (array 5 uintptr) minus 1) true)
+    (lit _ "bind" sysBind (lit (array 5 uintptr) minus) false)
+    (lit _ "socketpair" sysSocketpair (lit (array 5 uintptr) 0x7fff 1) false)
+    (lit _ "socket" sysSocket (lit (array 5 uintptr) 0x7fff 1) false)))
+
+(go/func TestCageChild
+  "TestCageChild is the child of TestCage: it closes the cage or not, makes one call, on this thread or on one that was there before, and says what came of it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [w (strings/Fields (os/Getenv "CAGE_ROW"))] ; the row; the cage: none, inside, outside; the thread: this, other
+    (when (!= (len w) 3)
+      (.Skip t "TestCage's child"))
+    (let [(values i _) (strconv/Atoi (aget w 0))
+        (values ask said) (values (make (chan bool)) (make (chan syscall/Errno)))]
+      (go ((fn [] ; a thread of its own, there before the cage
+            (runtime/LockOSThread)
+            (<! ask)
+            (let [r (aget cageRows i)
+                (values _ _ e) (syscall/RawSyscall6 (.-number r) (aget (.-args r) 0) (aget (.-args r) 1) (aget (.-args r) 2) (aget (.-args r) 3)
+                                 (aget (.-args r) 4) 0)]
+              (>! said e)))))
+      (when (!= (aget w 1) "none")
+        (when [err (cage (== (aget w 1) "outside"))] (!= err nil)
+          (.Fatal t err)))
+      (when (== (aget w 2) "this")
+        (let [r (aget cageRows i)
+            (values _ _ e) (syscall/RawSyscall6 (.-number r) (aget (.-args r) 0) (aget (.-args r) 1) (aget (.-args r) 2) (aget (.-args r) 3)
+                             (aget (.-args r) 4) 0)]
+          (fmt/Printf "errno %d\n" (conv int e))
+          (return)))
+      (>! ask true)
+      (fmt/Printf "errno %d\n" (conv int (<! said))))))
+
+(go/func held
+  "held says whether the row's call was refused as it must be.\n"
+  ^bool [^{:tag (* testing/T)} t ^int i ^string cage ^string thread]
+  (let [c (exec/Command (aget os/Args 0) "-test.run=^TestCageChild$")]
+    (set! (.-Env c) (append (os/Environ) (fmt/Sprintf "CAGE_ROW=%d %s %s" i cage thread)))
+    (let [(values out err) (.Output c)
+        ^{:tag (* exec/ExitError)} x (zero (* exec/ExitError))]
+      (when (errors/As err (addr x))
+        (let [s (assert syscall/WaitStatus (.Sys x))]
+          (return (and (.-killed (aget cageRows i)) (.Signaled s) (== (.Signal s) syscall/SIGSYS)))))
+      (when (or (!= err nil) (not (strings/Contains (conv string out) "errno ")))
+        (.Fatalf t "%s: the child: %v %s" (.-what (aget cageRows i)) err out))
+      (and (not (.-killed (aget cageRows i))) (strings/Contains (conv string out) (fmt/Sprintf "errno %d\n" (conv int syscall/EACCES)))))))
+
+(go/func TestCage [^{:tag (* testing/T)} t]
+  (range [i r cageRows]
+    (range [_ mode (lit (slice string) "inside" "outside")]
+      (when (not (held t i mode "this"))
+        (.Errorf t "%s, %s: not held" (.-what r) mode)))
+    (when (not (held t i "inside" "other"))
+      (.Errorf t "%s: not held on a thread that was there before" (.-what r)))
+    (when (held t i "none" "this") ; the control
+      (.Errorf t "%s: held without a cage: this test tells nothing" (.-what r)))))
+
+(go/func verdict
+  "verdict runs the filter over one call, as the kernel does.\n"
+  ^uint32 [^{:tag (* testing/T)} t ^{:tag (slice bpf)} f ^uint32 arch ^uint32 number & ^{:tag (slice uint64)} args]
+  (let [word (fn ^uint32 [^uint32 at]
+        (switch
+          (case [(== at 0)]
+            (return number))
+          (case [(== at 4)]
+            (return arch))
+          (case [(and (>= at 16) (< (/ (conv int (- at 16)) 8) (len args)))]
+            (return (conv uint32 (>> (aget args (/ (- at 16) 8)) (* 8 (% at 8)))))))
+        0)
+      a (conv uint32 0)]
+    (for [i 0] (< i (len f)) (inc! i)
+      (let [jump (fn [^bool yes]
+            (if yes
+              (set! i + (conv int (.-jt (aget f i))))
+              (set! i + (conv int (.-jf (aget f i))))))]
+        (switch (.-code (aget f i))
+          (case [bpfLoad]
+            (set! a (word (.-k (aget f i)))))
+          (case [bpfMask]
+            (set! a bit-and (.-k (aget f i))))
+          (case [bpfEqual]
+            (jump (== a (.-k (aget f i)))))
+          (case [bpfAtLeast]
+            (jump (>= a (.-k (aget f i)))))
+          (case [bpfReturn]
+            (return (.-k (aget f i))))
+          (default
+            (.Fatalf t "instruction %#x" (.-code (aget f i)))))))
+    (.Fatal t "the filter has no end")
+    0))
+
+(go/func TestCageFilter
+  "The sockets that may be made are tried here alone, on the filter and not on the kernel, for there one would come to be.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values ^:const no ^:const x64) (values (bit-or seccompErrno (conv uint32 syscall/EACCES)) auditArchX8664)
+      (values in out) (values (cageFilter false) (cageFilter true))]
+    (range [_ c (lit (slice (struct
+              ^uint64 family ^uint64 kind ^uint64 proto
+              ^bool ok))
+          (lit _ 2 1 0 true) (lit _ 2 1 6 true) (lit _ 2 2 0 true) (lit _ 2 2 17 true) (lit _ 2 0x80801 6 true) (lit _ 2 0x80802 0 true)
+          (lit _ 2 1 17 false) (lit _ 2 2 6 false) (lit _ 2 2 1 false) (lit _ 2 1 132 false) (lit _ 2 1 262 false) (lit _ 2 3 1 false) (lit _ 2 3 6 false)
+          (lit _ 2 3 0 false) (lit _ 2 5 0 false)
+          (lit _ 10 1 0 false) (lit _ 10 2 0 false) (lit _ 1 1 0 false) (lit _ 16 3 0 false) (lit _ 17 3 0 false) (lit _ 40 1 0 false) (lit _ 0 1 0 false)
+          (lit _ 2 0x101 0 false))]
+      (let [want (conv uint32 no)]
+        (when (.-ok c)
+          (set! want seccompAllow))
+        (when [v (verdict t out x64 sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v want)
+          (.Errorf t "socket %+v: %#x" c v))
+        (when [v (verdict t in x64 sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v no)
+          (.Errorf t "socket %+v, inside: %#x" c v))))
+    (range [_ f (lit (slice (slice bpf)) in out)]
+      (for [n (conv uint32 0)] (< n 600) (inc! n)
+        (let [want (conv uint32 seccompAllow)]
+          (range [_ r cageRows]
+            (cond (and (== (.-number r) (conv uintptr n)) (.-killed r))
+              (set! want seccompKillProcess)
+              (== (.-number r) (conv uintptr n))
+              (set! want no)))
+          (when (slices/Contains (lit (slice uint32) 155 161 165 166 169 175 176 246 272 298 308 310 311 313 320 321 428 429 430 431 432 442) n)
+            (set! want seccompKillProcess)) ; what changes the host is tried here alone, on the filter: mount and its kin, modules, a kernel, namespaces, others' memory, bpf
+          (when [v (verdict t f x64 n 0x7fff)] (!= v want)
+            (.Errorf t "call %d: %#x" n v))
+          (when (or (!= (verdict t f 0x40000003 n) seccompKillProcess) (!= (verdict t f x64 (bit-or x32Bit n)) seccompKillProcess))
+            (.Errorf t "call %d by another architecture" n)))))))
+
+(go/func TestLastQuestion
+  "The real outside is asked here what it would do, never to do it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values p err) (newPolicy "name.example 443\n")]
+    (when (!= err nil)
+      (.Fatal t err))
+    (let [(values o ^:assign err) (outsideOf p "# servers\nsearch example.org\nnameserver 192.168.1.1\nnameserver fd00::1\noptions x\n")]
+      (when (!= err nil)
+        (.Fatal t err))
+      (.learn p "name.example" (lit (slice netip/Addr) (netip/MustParseAddr "93.184.216.34")))
+      (aset (.-learned p) (netip/MustParseAddr "192.168.1.2") (lit (slice string) "name.example"))
+      (range [_ c (lit (slice (struct
+                ^string network ^string address
+                ^bool ok))
+            (lit _ "tcp4" "93.184.216.34:443" true) (lit _ "udp4" "192.168.1.1:53" true) (lit _ "tcp4" "192.168.1.1:53" true)
+            (lit _ "udp4" "93.184.216.34:443" false) (lit _ "tcp4" "93.184.216.34:80" false) (lit _ "tcp4" "93.184.216.35:443" false)
+            (lit _ "tcp4" "192.168.1.2:443" false) (lit _ "tcp4" "127.0.0.1:443" false)
+            (lit _ "udp4" "192.168.1.1:54" false) (lit _ "udp4" "192.168.1.3:53" false) (lit _ "tcp6" "93.184.216.34:443" false)
+            (lit _ "udp6" "192.168.1.1:53" false) (lit _ "tcp4" "nonsense" false))]
+        (when [err (.control o (.-network c) (.-address c) nil)] (or (!= (== err nil) (.-ok c)) (and (!= err nil) (!= err errForbidden)))
+          (.Errorf t "%v: %v" c err)))
+      (when (or (== (.-Control (.-dialer o)) nil) (== (.-Timeout (.-dialer o)) 0))
+        (.Error t "the connections are made without the last question, or without an end"))
+      (when [(values _ err) (outsideOf p "nameserver fd00::1\n")] (== err nil)
+        (.Error t "no server, and taken"))
+      (when (!= outsideList "")
+        (.Error t "the outside is open in the tests' monitor")))))
+
+(go/func TestOutsideNames
+  "The list of the machine that has a real outside, and what must not come through beside it. No name is asked and nothing is connected to.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values text err) (os/ReadFile "outside.names")]
+    (when (!= err nil)
+      (.Fatal t err))
+    (let [taken (fn [^string s] :results [string error]
+            (let [file (filepath/Join (.TempDir t) "names")]
+              (when [err (os/WriteFile file (conv (slice byte) s) 8r600)] (!= err nil)
+                (.Fatal t err))
+              (outsideNames file)))
+        list (conv string text)]
+      ;; the list is taken by the monitor that was built for it, and by no other; and that one takes no other list
+      (when [(values _ err) (taken list)] (== err nil)
+        (.Error t "a closed monitor takes a list"))
+      (when [why (netRefusal "outside" "n" "l" false false)] (== why "")
+        (.Error t "a closed monitor takes -net outside"))
+      (set! outsideList (fmt/Sprintf "%x" (sha256/Sum256 text)))
+      (defer ((fn [] (set! outsideList ""))))
+      (when [(values s err) (taken list)] (or (!= err nil) (!= s list))
+        (.Error t "the list itself" err))
+      (when [why (netRefusal "outside" "n" "l" false false)] (!= why "")
+        (.Error t why))
+      (range [_ s (lit (slice string) "" (+ list "example.com 443\n") (strings/Replace list " 443" " 80" 1) (strings/Replace list "claude.com 443\n" "" 1))]
+        (when [(values _ err) (taken s)] (== err nil)
+          (.Errorf t "another list is taken: %q" s)))
+      ;; five names, by TLS
+      (let [(values p err) (newPolicy list)
+          (values a b) (values (netip/MustParseAddr "93.184.216.34") (netip/MustParseAddr "93.184.216.35"))]
+        (when (!= err nil)
+          (.Fatal t err))
+        (when (!= (len (.-names p)) 5)
+          (.Error t (.-names p)))
+        (range [_ n (lit (slice string) "downloads.claude.ai" "api.anthropic.com" "claude.ai" "claude.com" "platform.claude.com")]
+          (when (not (slices/Equal (aget (.-names p) n) (lit (slice uint16) 443)))
+            (.Error t n (aget (.-names p) n))))
+        (let [(values o err) (outsideOf p "nameserver 192.168.1.1\n")
+            asks (fn [^netip/Addr a ^uint16 port] :results [error] (.control o "tcp4" (.String (netip/AddrPortFrom a port)) nil))]
+          (when (!= err nil)
+            (.Fatal t err))
+          ;; a sixth name: no address of it is learned, and none can be connected to
+          (range [_ n (lit (slice string) "example.com" "www.claude.ai" "claude.ai.example.com" "xclaude.ai" "statsig.anthropic.com")]
+            (when (or (.listed p n) (!= (.learn p n (lit (slice netip/Addr) b)) nil) (== (asks b 443) nil))
+              (.Error t "a sixth name" n)))
+          ;; private addresses, this network's and the metadata's behind an allowed name, one open among them
+          (let [got (.learn p "claude.ai" (lit (slice netip/Addr) (netip/MustParseAddr "10.1.2.3") a (netip/MustParseAddr "127.0.0.1") (netip/MustParseAddr "169.254.169.254")
+                                               (netip/MustParseAddr "192.168.1.1")))]
+            (when (or (!= (len got) 1) (!= (aget got 0) a))
+              (.Error t "a private address behind an allowed name" got)))
+          (range [_ s (lit (slice string) "10.1.2.3" "127.0.0.1" "169.254.169.254" "192.168.1.1")]
+            (when (== (asks (netip/MustParseAddr s) 443) nil)
+              (.Error t s)))
+          ;; the one that is allowed; and what is refused stays so beside it, however often it is asked
+          (for [i 0] (< i 3) (inc! i)
+            (when [err (asks a 443)] (!= err nil)
+              (.Error t err))
+            (when (or (== (asks a 80) nil) (== (asks a 8443) nil) (== (asks b 443) nil))
+              (.Error t "refused, and then taken"))))))))

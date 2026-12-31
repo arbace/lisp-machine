@@ -1,0 +1,390 @@
+(in-ns 'go.kdvmm)
+
+(go/file "layers_test.go"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [rand "math/rand"] [os "os"] [filepath "path/filepath"]
+            [strings "strings"] [syscall "syscall"] [testing "testing"]])
+
+(go/type paper
+  "paper is a file on a host that may stop: what was written since the last Sync is on its disk in part, sector by sector.\n"
+  (struct
+    ^{:tag (slice byte)} was ^{:tag (slice byte)} now
+    ^{:tag (slice (array 2 int))} since ; sectors written since, from and to
+    ^int ops ; left until the host stops; negative: it doesn't
+    ^error err ; of the next Sync
+    ^int syncs))
+
+(go/var errStopped (errors/New "the host stopped"))
+
+(go/method step ^error [^{:tag (* paper)} p]
+  (when (== (.-ops p) 0)
+    (return errStopped))
+  (dec! (.-ops p))
+  nil)
+
+(go/method ReadAt [^{:tag (* paper)} p ^{:tag (slice byte)} b ^int64 off] :results [int error]
+  (when (or (< off 0) (> (+ off (conv int64 (len b))) (conv int64 (len (.-now p)))))
+    (return 0 (fmt/Errorf "%d bytes at %d of %d" (len b) off (len (.-now p)))))
+  (return (copy b (subslice (.-now p) off)) nil))
+
+(go/method WriteAt [^{:tag (* paper)} p ^{:tag (slice byte)} b ^int64 off] :results [int error]
+  (when (or (!= (% off 512) 0) (!= (% (len b) 512) 0) (< off 0) (> (+ off (conv int64 (len b))) (conv int64 (len (.-now p)))))
+    (return 0 (fmt/Errorf "%d bytes at %d of %d" (len b) off (len (.-now p)))))
+  (let [err (.step p)] ; the write under way when the host stops may be there as well
+    (set! (.-since p) (append (.-since p) (lit (array 2 int) (/ (conv int off) 512) (/ (+ (conv int off) (len b)) 512))))
+    (return (copy (subslice (.-now p) off) b) err)))
+
+(go/method Sync ^error [^{:tag (* paper)} p]
+  (when [err (.step p)] (!= err nil)
+    (return err))
+  (when [err (.-err p)] (!= err nil)
+    (set! (.-err p) nil)
+    (return err))
+  (inc! (.-syncs p))
+  (range [_ r (.-since p)]
+    (copy (subslice (.-was p) (* (aget r 0) 512) (* (aget r 1) 512)) (subslice (.-now p) (* (aget r 0) 512) (* (aget r 1) 512))))
+  (set! (.-since p) nil)
+  nil)
+
+(go/method stop
+  "stop is what the disk holds after: any of the sectors that were not waited for.\n"
+  ^{:tag (* paper)} [^{:tag (* paper)} p ^{:tag (* rand/Rand)} r]
+  (let [part (.Intn r 4)] ; none, all, or some
+    (range [_ w (.-since p)]
+      (for [s (aget w 0)] (< s (aget w 1)) (inc! s)
+        (when (or (== part 1) (and (> part 1) (== (.Intn r 2) 0)))
+          (copy (subslice (.-was p) (* s 512) (* (+ s 1) 512)) (subslice (.-now p) (* s 512))))))
+    (addr (lit paper :was (.-was p) :now (append (conv (slice byte) nil) (spread (.-was p))) :ops -1))))
+
+(go/func onPaper
+  "onPaper is an empty layer, on p when there is one.\n"
+  [^{:tag (* testing/T)} t ^uint64 n ^{:tag (* layer)} p] :results [(* layer) (* paper)]
+  (let [l (addr (lit layer :name "top"))]
+    (when [err (.newPage l n p)] (!= err nil)
+      (.Fatal t err))
+    (.shape l)
+    (let [b (make (slice byte) (+ (.-offset l) (* (.clusters l) cluster)))]
+      (copy b (subslice (.-page l)))
+      (let [f (addr (lit paper :was b :now (append (conv (slice byte) nil) (spread b)) :ops -1))]
+        (set! (.-f l) f)
+        (return l f)))))
+
+(go/func seal [^{:tag (* layer)} l ^string name] (set! (values (.-name l) (aget (.-page l) 24)) (values name 1)) (.sign l))
+
+(go/func TestLayersBytes [^{:tag (* testing/T)} t] ; against an array: random places and lengths, snapshots and joins between
+  (for [seed (conv int64 0)] (< seed 20) (inc! seed)
+    (let [r (rand/New (rand/NewSource seed))
+        size (* 512 (+ 400 (.Intn r 2000))) ; not always whole clusters
+        (values l _) (onPaper t (conv uint64 size) nil)
+        want (make (slice byte) size)]
+      (for [i 0] (< i 1500) (inc! i)
+        (let [off (* 512 (.Intn r (/ size 512)))
+            n (min (* 512 (+ 1 (.Intn r ^int (<< 1 (.Intn r 8))))) (- size off))
+            b (make (slice byte) n)]
+          (switch [k (.Intn r 100)]
+            (case [(< k 50)]
+              (when [err (.load l b (conv int64 off))] (or (!= err nil) (not (bytes/Equal b (subslice want off (+ off n)))))
+                (.Fatalf t "seed %d, step %d: %d bytes at %d are others (%v)" seed i n off err)))
+            (case [(< k 97)]
+              (.Read r b)
+              (when [err (.save l b (conv int64 off))] (!= err nil)
+                (.Fatal t err))
+              (copy (subslice want off) b))
+            (case [(and (== k 97) (!= (.-below l) nil))]
+              (when [err (.joinBelow l)] (!= err nil)
+                (.Fatal t err)))
+            (default
+              (seal l (fmt/Sprint "s" i))
+              (set! (values l _) (onPaper t (conv uint64 size) l))))))
+      (let [all (make (slice byte) size)]
+        (when [err (.load l all 0)] (or (!= err nil) (not (bytes/Equal all want)))
+          (.Fatalf t "seed %d: the whole is another (%v)" seed err))))))
+
+(go/func TestLayersStop
+  "TestLayersStop: the host stops at any moment, again and again on the same file. Each sector must then be what it was at the last flush that was answered, or
+something that was written to it since.\n"
+  [^{:tag (* testing/T)} t]
+  (let [^:const sectors (* 40 8)
+      stops 0]
+    (for [seed (conv int64 0)] (< seed 400) (inc! seed)
+      (let [r (rand/New (rand/NewSource seed))
+          (values base _) (onPaper t (* sectors 512) nil)
+          may (make (slice (slice uint64)) sectors) ; what each sector may hold: the first its last flushed
+          n (conv uint64 0)
+          put (fn ^error [^{:tag (* layer)} l]
+            (let [at (.Intn r sectors)
+                b (make (slice byte) (* 512 (min (+ 1 (.Intn r ^int (<< 1 (.Intn r 6)))) (- sectors at))))]
+              (for [i 0] (< i (len b)) (set! i + 512)
+                (inc! n)
+                (.PutUint64 binary/LittleEndian (subslice b i) n)
+                (.PutUint64 binary/LittleEndian (subslice b (+ i 504)) n)
+                (aset may (+ at (/ i 512)) (append (aget may (+ at (/ i 512))) n)))
+              (.save l b (* (conv int64 at) 512))))]
+        (range [i may]
+          (aset may i (lit (slice uint64) 0)))
+        (for [i 0] (< i 20) (inc! i)
+          (put base))
+        (let [flushed (fn []
+              (range [i may]
+                (aset may i (subslice (aget may i) (- (len (aget may i)) 1)))))]
+          (flushed)
+          (seal base "base")
+          (let [(values l f) (onPaper t (* sectors 512) base)]
+            (for [round 0] (< round 6) (inc! round)
+              (set! (.-ops f) (.Intn r 60))
+              (let [^error err (zero error)]
+                (while (== err nil)
+                  (if (> (.Intn r 6) 0)
+                    (set! err (put l))
+                    (when [(set! err (.sync l))] (== err nil)
+                      (flushed))))
+                (when (!= err errStopped)
+                  (.Fatal t err))
+                (inc! stops)
+                (set! f (.stop f r))
+                (when [(set! (values l err) (readLayer f "top"))] (!= err nil)
+                  (.Fatalf t "seed %d: %v" seed err))
+                (when [(set! err (.lay l base))] (!= err nil)
+                  (.Fatal t err))
+                (let [b (make (slice byte) 512)]
+                  (range [i may]
+                    (when [err (.load l b (* (conv int64 i) 512))] (!= err nil)
+                      (.Fatal t err))
+                    (let [(values got ok) (values (.Uint64 binary/LittleEndian b) false)]
+                      (range [_ v (aget may i)]
+                        (set! ok (or ok (== v got))))
+                      (when (or (not ok) (!= (.Uint64 binary/LittleEndian (subslice b 504)) got))
+                        (.Fatalf t "seed %d, stop %d: sector %d holds %d, and may hold %v" seed round i got (aget may i)))
+                      (aset may i (lit (slice uint64) got)))) ; the guest starts from there
+                  (when [err (.sync l)] (!= err nil)
+                    (.Fatal t err)))))))))
+    (.Logf t "%d stops" stops)))
+
+(go/func TestJoinStop [^{:tag (* testing/T)} t] ; the host stops while a layer is taken in: the disk is the same
+  (for [seed (conv int64 0)] (< seed 200) (inc! seed)
+    (let [r (rand/New (rand/NewSource seed))
+        ^{:tag (slice (* layer))} ls (zero (slice (* layer)))
+        ^{:tag (* layer)} l (zero (* layer))
+        ^{:tag (* paper)} f (zero (* paper))]
+      (for [i 0] (< i 3) (inc! i)
+        (when (!= l nil)
+          (seal l (fmt/Sprint "s" i))
+          (set! ls (append ls l)))
+        (set! (values l f) (onPaper t (* 30 cluster) l))
+        (for [j 0] (< j 8) (inc! j)
+          (let [b (make (slice byte) (* 512 (+ 1 (.Intn r 16))))]
+            (.Read r b)
+            (when [err (.save l b (bit-and-not (% (* (conv int64 (.Intn r (* 14 8))) 512 2) (conv int64 (- (* 30 cluster) (len b)))) 511))] (!= err nil)
+              (.Fatal t err))))
+        (.sync l))
+      (let [(values want got) (values (make (slice byte) (* 30 cluster)) (make (slice byte) (* 30 cluster)))]
+        (.load l want 0)
+        (set! (.-ops f) (.Intn r 25))
+        (let [err (.joinBelow l)
+            n 0]
+          (range [_ w (.-since f)] ; but for the first page, whose writing is one step here
+            (when (== (aget w 0) 0)
+              (set! n 8)))
+          (when (and (> n 0) (== (.Intn r 2) 0))
+            (copy (subslice (.-was f) _ cluster) (.-now f)))
+          (set! (.-since f) nil)
+          (when [(set! f (.stop f r))] (and (!= err nil) (!= err errStopped))
+            (.Fatal t err))
+          (when [(set! (values l err) (readLayer f "top"))] (!= err nil)
+            (.Fatal t err))
+          (let [below (aget (lit (map string (* layer)) ["s1" (aget ls 0)] ["s2" (aget ls 1)]) (.parent l))]
+            (when (== below nil)
+              (.Fatalf t "on %q" (.parent l)))
+            (when [err (.lay l below)] (!= err nil)
+              (.Fatal t err))
+            (when [(.load l got 0)] (not (bytes/Equal got want))
+              (.Fatalf t "seed %d: another disk after the stop, on %s" seed (.parent l)))))))))
+
+(go/func TestLayerFiles [^{:tag (* testing/T)} t]
+  (let [dir (.TempDir t)
+      in (fn ^string [^string n] (filepath/Join dir n))
+      top (in "disk")
+      ok (fn [& ^{:tag (slice string)} args]
+        (.Helper t)
+        (when [err (layersWord args)] (!= err nil)
+          (.Fatalf t "%v: %v" args err)))
+      no (fn [^string why & ^{:tag (slice string)} args]
+        (.Helper t)
+        (when [err (layersWord args)] (or (== err nil) (not (strings/Contains (.Error err) why)))
+          (.Errorf t "%v: %v, not %q" args err why)))
+      raw (bytes/Repeat (conv (slice byte) "0123456789abcdef") (* 5000 2))] ; 160,000 bytes: 39 clusters and a part
+    (set! raw (subslice raw _ (* 312 512)))
+    (clear (subslice raw 8192 40960))
+    (os/WriteFile (in "raw") raw 8r600)
+    (ok "from" top (in "raw"))
+    (let [same (fn [^{:tag (slice byte)} want]
+          (.Helper t)
+          (os/Remove (in "out"))
+          (ok "raw" top (in "out"))
+          (when [(values b _) (os/ReadFile (in "out"))] (not (bytes/Equal b want))
+            (.Fatal t "another disk")))]
+      (same raw)
+      (let [write (fn [^string text ^int at]
+            (.Helper t)
+            (let [(values l err) (openLayers top true)]
+              (when (!= err nil)
+                (.Fatal t err))
+              (defer (.close l))
+              (when [err (.save l (append (conv (slice byte) text) (spread (make (slice byte) (- 512 (len text))))) (conv int64 at))] (!= err nil)
+                (.Fatal t err))
+              (when [err (.sync l)] (!= err nil)
+                (.Fatal t err))))
+          with (fn ^{:tag (slice byte)} [^{:tag (slice byte)} b ^string text ^int at]
+            (set! b (append (conv (slice byte) nil) (spread b)))
+            (copy (subslice b at) (append (conv (slice byte) text) (spread (make (slice byte) (- 512 (len text))))))
+            b)]
+        (ok "snap" top "one")
+        (write "first" 512)
+        (let [one (with raw "first" 512)]
+          (same one)
+          (ok "snap" top "two")
+          (write "second" 159232)
+          (let [two (with one "second" 159232)]
+            (same two)
+            (let [(values s err) (stack top)]
+              (when [want "disk\twritten\t1 of 39 clusters\ntwo\tsealed\t1 of 39 clusters\none\tsealed\t31 of 39 clusters\n"] (or (!= err nil) (!= s want))
+                (.Errorf t "%q %v" s err))
+              (ok "join" top)
+              (same two)
+              (ok "back" top "two") ; the top was joined, the snapshot is as it was
+              (same one)
+              (ok "back" top "one")
+              (same raw)
+              (range [_ a (lit (slice (slice string)) (lit _ "already" "snap" top "one") (lit _ "without a path" "snap" top "a/b")
+                               (lit _ "without a path" "snap" top "disk") (lit _ "without a path" "snap" top "..")
+                               (lit _ "a snapshot itself" "snap" (in "two") "x")
+                    (lit _ "is sealed" "join" (in "two")) (lit _ "is sealed" "back" (in "two") "one") (lit _ "no such file" "back" top "three")
+                    (lit _ "no layer" "list" (in "raw")) (lit _ "already" "new" top "4096") (lit _ "of 100 bytes" "new" (in "odd") "100")
+                    (lit _ "how many" "new" (in "odd") "x") (lit _ "layers new" "neither"))]
+                (no (aget a 0) (spread (subslice a 1))))
+              (same raw)
+              ;; while a machine has it nothing else does
+              (let [(values l ^:assign err) (openLayers top true)]
+                (when (!= err nil)
+                  (.Fatal t err))
+                (range [_ a (lit (slice (slice string)) (lit _ "snap" top "x") (lit _ "back" top "one") (lit _ "join" top) (lit _ "raw" top (in "y"))
+                                 (lit _ "list" top))]
+                  (no "another program has it" (spread a)))
+                (if [(values two err) (openLayers (in "two") false)] (!= err nil)
+                  (.Error t "a snapshot can't be read by two:" err)
+                  (.close two))
+                (.close l)
+                ;; a snapshot that was stopped after each of its steps is finished by the same word
+                (os/Link top (in "half"))
+                (when [(values _ err) (openLayers top true)] (or (== err nil) (not (strings/Contains (.Error err) "not finished")))
+                  (.Error t "written with a snapshot half made:" err))
+                (no "already" "snap" top "one")
+                (ok "snap" top "half")
+                (same raw)
+                (os/Link top (in "half2"))
+                (when [(set! (values l err) (openLayers top false))] (!= err nil)
+                  (.Fatal t err))
+                (let [(values f ^:assign err) (openSame l top)]
+                  (when (!= err nil)
+                    (.Fatal t err))
+                  (aset (.-page l) 24 1)
+                  (.sign l)
+                  (.WriteAt f (subslice (.-page l)) 0)
+                  (.close l)
+                  (ok "snap" top "half2")
+                  (same raw)
+                  ;; what isn't the layer that was meant
+                  (let [(values b _) (os/ReadFile (in "half2"))]
+                    (os/WriteFile (in "keep") b 8r600)
+                    (range [what f (lit (map string (func [(slice byte)]))
+                          ["no layer" (fn [^{:tag (slice byte)} b] (set! (aget b 17) bit-xor 1))]
+                          ["is not the layer" (fn [^{:tag (slice byte)} b] (set! (aget b 330) bit-xor 1) (resign b))]
+                          ["is not the layer " (fn [^{:tag (slice byte)} b] (aset b 24 0) (resign b))]
+                          ["a layer of a disk of" (fn [^{:tag (slice byte)} b] (aset b 16 1) (resign b))])]
+                      (let [c (append (conv (slice byte) nil) (spread b))]
+                        (f c)
+                        (os/WriteFile (in "half2") c 8r600)
+                        (no (strings/TrimSpace what) "list" top)))
+                    (os/WriteFile (in "half2") b 8r600)
+                    (same raw)
+                    ;; a layer whose page names another place, or itself
+                    (range [_ n (lit (slice string) "../one" "/etc/passwd" "..")]
+                      (let [(values c _) (os/ReadFile top)]
+                        (clear (subslice c 32 288))
+                        (aset c 28 (conv byte (len n)))
+                        (copy (subslice c 32) n)
+                        (resign c)
+                        (os/WriteFile (in "evil") c 8r600)
+                        (no "as the layer below" "list" (in "evil"))))
+                    ;; no file
+                    (os/Symlink top (in "link"))
+                    (syscall/Mkfifo (in "pipe") 8r600)
+                    (range [_ n (lit (slice string) "link" "pipe" ".")]
+                      (when [(values s err) (openInFile (in n))] (== err nil)
+                        (.Errorf t "%s is taken as a disk: %v" n s)))
+                    (when [(values _ err) (openInFile "/dev/null")] (or (== err nil) (not (strings/Contains (.Error err) "a device")))
+                      (.Error t "a device is taken as a disk" err))
+                    (when [(values es _) (filepath/Glob (in "*.new"))] (!= (len es) 0)
+                      (.Error t "left:" es))))))))))))
+
+(go/func resign [^{:tag (slice byte)} b]
+  (let [^layer l (zero layer)]
+    (copy (subslice (.-page l)) b)
+    (.sign l)
+    (copy b (subslice (.-page l)))))
+
+(go/func TestInFile [^{:tag (* testing/T)} t]
+  (let [name (filepath/Join (.TempDir t) "disk")]
+    (when [err (os/WriteFile name (bytes/Repeat (conv (slice byte) "0123456789abcdef") 128) 8r600)] (!= err nil)
+      (.Fatal t err))
+    (let [(values s err) (openInFile name)]
+      (when (!= err nil)
+        (.Fatal t err))
+      (when [(values _ err) (openInFile name)] (or (== err nil) (not (strings/Contains (.Error err) "another program")))
+        (.Error t "two machines on one disk:" err))
+      (let [(values d mem _) (rig false)]
+        (set! (values (.-data d) (.-s d)) (values nil s))
+        (let [flush (fn ^byte []
+              (desc mem 0 0x4000 16 1 1)
+              (desc mem 1 0x6000 1 2 0)
+              (when [err (ask d mem 4 0)] (!= err nil)
+                (.Fatal t err))
+              (aget mem 0x6000))
+            at (fn ^byte [^uint32 kind ^uint64 sector ^uint16 device]
+              (chain mem 512 device)
+              (when [err (ask d mem kind sector)] (!= err nil)
+                (.Fatal t err))
+              (aget mem 0x6000))]
+          (.write d 0x14 0)
+          (when [f (.read d 0x10 4)] (or (!= f (bit-or featFlush featSegMax)) (!= (.read d 0x100 4) 4) (!= (.read d 0x10c 4) diskPieces))
+            (.Errorf t "features %#x, %d sectors, %d pieces" f (.read d 0x100 4) (.read d 0x10c 4)))
+          (copy (subslice mem 0x5000) "written")
+          (when (or (!= (at 1 3 0) 0) (!= (flush) 0))
+            (.Error t "not written"))
+          (when [(values b _) (os/ReadFile name)] (or (!= (len b) 2048) (!= (conv string (subslice b 1536 1543)) "written")
+                                                      (!= (conv string (subslice b _ 16)) "0123456789abcdef"))
+            (.Error t "the file is another"))
+          (when (or (!= (at 0 1 2) 0) (!= (conv string (subslice mem 0x5000 0x5010)) "0123456789abcdef") (!= (at 1 4 0) 1) (!= (at 0 (<< 1 54) 2) 1))
+            (.Error t "read, or past the end"))
+          (os/Truncate name 512)
+          (when (or (!= (at 0 2 2) 1) (!= (at 0 0 2) 0))
+            (.Error t "what this host can't read"))
+          ;; a flush that failed: the guest is told, and nothing more is written, though the next would succeed
+          (let [p (addr (lit paper :was (make (slice byte) 2048) :now (make (slice byte) 2048) :ops -1))]
+            (set! (.-s d) (addr (lit inFile p 2048)))
+            (when (or (!= (at 1 0 0) 0) (!= (.-syncs p) 0) (!= (flush) 0) (!= (.-syncs p) 1))
+              (.Error t "a flush doesn't wait for the disk"))
+            (set! (.-err p) syscall/EIO)
+            (when (or (!= (flush) 1) (!= (flush) 1) (!= (at 1 0 0) 1) (!= (at 0 0 2) 0) (!= (.-syncs p) 1))
+              (.Error t "after a flush that failed"))))))))
+
+(go/func TestDiskRefusal [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct
+            ^string disk ^string file ^string layers
+            ^bool ro
+            ^string out ^string keep
+            ^bool refused))
+        (lit _ "" "" "" false "" "" false) (lit _ "a" "" "" true "b" "c" false) (lit _ "" "a" "" false "" "" false) (lit _ "" "" "a" false "" "" false)
+        (lit _ "a" "b" "" false "" "" true) (lit _ "" "a" "b" false "" "" true)
+        (lit _ "" "a" "" true "" "" true) (lit _ "" "a" "" false "b" "" true) (lit _ "" "" "a" false "" "c" true))]
+    (when [why (diskRefusal (.-disk c) (.-file c) (.-layers c) (.-ro c) (.-out c) (.-keep c))] (!= (!= why "") (.-refused c))
+      (.Errorf t "%+v: %q" c why))))

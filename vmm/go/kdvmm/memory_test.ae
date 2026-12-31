@@ -1,0 +1,64 @@
+(in-ns 'go.kdvmm)
+
+(go/file "memory_test.go"
+  :imports [[reflect "reflect"] [testing "testing"]])
+
+(go/func TestMemory [^{:tag (* testing/T)} t]
+  (let [(values ^:const mib ^:const gib) (values (<< 1 20) (<< 1 30))]
+    (range [_ m (lit (slice int) -1 0 1 (+ mostMiB 1))]
+      (when (== (memRefusal m) "")
+        (.Errorf t "%d MiB taken" m)))
+    (range [_ m (lit (slice int) 2 128 3328 3329 6144 mostMiB)]
+      (when [why (memRefusal m)] (!= why "")
+        (.Error t why)))
+    (let [first (lit (slice e820Entry) (lit _ 0 0x9fc00 1) (lit _ 0x9fc00 0x400 2) (lit _ 0xf0000 0x10000 2))]
+      (range [_ c (lit (slice (struct
+                ^uint64 size
+                ^bool setup
+                ^{:tag (slice memRegion)} slots
+                ^{:tag (slice e820Entry)} ram
+                ^{:tag (slice uint64)} is ^{:tag (slice uint64)} isnt)) ; the first and the last byte of what is memory, and what is none
+            (lit _ (* 128 mib) false (lit (slice memRegion) (lit _ :Size (* 128 mib))) (lit (slice e820Entry) (lit _ (* 1 mib) (* 127 mib) 1))
+                 (lit (slice uint64) 0 (- (* 128 mib) 1)) (lit (slice uint64) (* 128 mib) (* 4 gib)))
+            (lit _ (* 3328 mib) false (lit (slice memRegion) (lit _ :Size (* 3328 mib))) (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1))
+                 (lit (slice uint64) (- 0xd0000000 1)) (lit (slice uint64) 0xd0000000 (* 4 gib)))
+            (lit _ (* 3329 mib) false (lit (slice memRegion) (lit _ :Size (* 3328 mib)) (lit _ :Slot 1 :GPA (* 4 gib) :Size mib))
+                 (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1) (lit _ (* 4 gib) mib 1))
+              (lit (slice uint64) (- 0xd0000000 1) (* 4 gib) (- (+ (* 4 gib) mib) 1))
+              (lit (slice uint64) 0xd0000000 0xd0002000 0xfee00000 (- (* 4 gib) 1) (+ (* 4 gib) mib)))
+            (lit _ (* 6 gib) true (lit (slice memRegion) (lit _ :Size 0xa0000) (lit _ :Slot 1 :GPA 0xc0000 :Size (- (* 3328 mib) 0xc0000))
+                                       (lit _ :Slot 2 :GPA (* 4 gib) :Size (- (* 6 gib) (* 3328 mib))))
+              (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1) (lit _ (* 4 gib) (- (* 6 gib) (* 3328 mib)) 1))
+              (lit (slice uint64) (- 0xd0000000 1) (* 4 gib) (- (* 10 gib) (* 3328 mib) 1))
+              (lit (slice uint64) 0xd0000000 (- (* 4 gib) 1) (- (* 10 gib) (* 3328 mib)))))]
+        (when [s (slots (.-size c) (.-setup c))] (not (reflect/DeepEqual s (.-slots c)))
+          (.Errorf t "%d MiB: KVM is told %+v" (/ (.-size c) mib) s))
+        (let [es (memoryMap (.-size c))]
+          (when (not (reflect/DeepEqual es (append (append (conv (slice e820Entry) nil) (spread first)) (spread (.-ram c)))))
+            (.Errorf t "%d MiB: the kernel is told %+v" (/ (.-size c) mib) es))
+          (let [page (make (slice byte) 4096)]
+            (when [(putMap page es)] (or (!= (conv int (aget page 0x1e8)) (len es)) (!= (aget page (+ 0x2d0 (* 20 (- (len es) 1)) 16)) 1))
+              (.Error t "the zero page"))
+            (let [(values mem err) (newMemory (.-size c))]
+              (when (!= err nil)
+                (.Fatal t err))
+              (range [_ a (.-is c)] ; and it is there
+                (if [(values b ok) (ram mem a 1)] (not ok)
+                  (.Errorf t "%d MiB: %#x is no memory" (/ (.-size c) mib) a)
+                  (when [(inc! (aget b 0))] (!= (aget mem a) 1)
+                    (.Errorf t "%#x is another place" a)))
+                (when [(values _ ok) (ram mem (+ a 1) 0)] (not ok)
+                  (.Errorf t "no empty piece behind %#x" a)))
+              (range [_ a (.-isnt c)]
+                (range [_ n (lit (slice uint64) 1 8 4096 (* 5 gib) (- (<< 1 64) 1))]
+                  (when [(values _ ok) (ram mem a n)] ok
+                    (.Errorf t "%d MiB: %d bytes at %#x are memory" (/ (.-size c) mib) n a)))
+                (when [(values _ ok) (ram mem (- a 1) 2)] (and ok (!= a (* 4 gib)))
+                  (.Errorf t "%d MiB: two bytes over the edge at %#x" (/ (.-size c) mib) a)))))))
+      (let [(values mem err) (newMemory (* 4 gib))]
+        (when (!= err nil)
+          (.Fatal t err))
+        (range [_ c (lit (slice (array 2 uint64)) (lit _ 0 (- (* 5 gib) 1)) (lit _ 0xcffff000 4097) (lit _ 0xffffffff 2)
+                         (lit _ (- (+ (* 4 gib) (* 768 mib)) 1) 2) (lit _ (<< 1 63) (<< 1 63)))]
+          (when [(values _ ok) (ram mem (aget c 0) (aget c 1))] ok
+            (.Errorf t "%d bytes at %#x are memory" (aget c 1) (aget c 0))))))))

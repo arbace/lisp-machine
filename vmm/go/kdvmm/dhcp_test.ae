@@ -1,0 +1,87 @@
+(in-ns 'go.kdvmm)
+
+(go/file "dhcp_test.go"
+  :imports [[binary "encoding/binary"] [testing "testing"]])
+
+(go/func leaseAsk
+  "leaseAsk is a client's message: its kind, its number, whether it can hear only what goes to everybody, and more options.\n"
+  ^{:tag (slice byte)} [^byte kind ^uint32 id ^bool all & ^{:tag (slice byte)} more]
+  (let [m (make (slice byte) 240)]
+    (copy m (lit (slice byte) 1 1 6))
+    (.PutUint32 binary/BigEndian (subslice m 4) id)
+    (when all
+      (aset m 10 0x80))
+    (copy (subslice m 28) (subslice guestMAC))
+    (.PutUint32 binary/BigEndian (subslice m 236) 0x63825363)
+    (set! m (append (append (append m 0 53 1 kind) (spread more)) 255))
+    (let [f (udp everybody 68 67 m)]
+      (copy f (byte-string 0xff 0xff 0xff 0xff 0xff 0xff))
+      (clear (subslice f 26 30)) ; from no address
+      (resum f))))
+
+(go/func TestLease [^{:tag (* testing/T)} t]
+  (let [b (newLab t)
+      ask (fn [^string what ^{:tag (slice byte)} f] :results [byte (map byte (slice byte)) (slice byte)]
+        (.Helper t)
+        (.give b f)
+        (let [r (.next b what)]
+          (when (or (!= (aget r 23) 17) (!= (conv string (subslice r 34 38)) "\u0000C\u0000D") (!= (len r) (+ 14 20 8 leaseLen)))
+            (.Fatalf t "%s: %x" what r))
+          (let [(values o ok) (options (subslice r (+ 42 240)))]
+            (when (or (not ok) (!= (len (aget o 53)) 1) (!= (conv string (aget o 54)) "\n\u0000\u0002\u0002") (!= (aget r 42) 2)
+                      (!= (conv string (subslice r 70 76)) (conv string (subslice guestMAC))))
+              (.Fatalf t "%s: %x" what r))
+            (return (aget (aget o 53) 0) o r))))
+      no (fn [^string what ^{:tag (slice byte)} f]
+        (.Helper t)
+        (let [n (.-dropped (.-counts (.-w b)))]
+          (.give b f)
+          (when [g (.take b)] (or (!= (len g) 0) (!= (.-dropped (.-counts (.-w b))) (+ n 1)))
+            (.Errorf t "%s: answered or not counted: %x" what g))))
+      (values mine all) (values (conv string "\n\u0000\u0002\u000f") (byte-string 0xff 0xff 0xff 0xff))]
+    (range [_ c (lit (slice (struct
+              ^string what
+              ^{:tag (slice byte)} f
+              ^byte kind
+              ^string your
+              ^string to))
+          (lit _ "who gives" (leaseAsk 1 7 false) 2 mine mine) (lit _ "who gives, all" (leaseAsk 1 7 true) 2 mine all)
+          (lit _ "another wished" (leaseAsk 1 7 false 50 4 10 0 2 99) 2 mine mine)
+          (lit _ "taken" (leaseAsk 3 7 false 50 4 10 0 2 15 54 4 10 0 2 2) 5 mine mine) (lit _ "taken again" (leaseAsk 3 7 false 50 4 10 0 2 15) 5 mine mine)
+          (lit _ "another's address" (leaseAsk 3 7 false 50 4 10 0 2 16) 6 "\u0000\u0000\u0000\u0000" all)
+          (lit _ "none named" (leaseAsk 3 7 false) 6 "\u0000\u0000\u0000\u0000" all)
+          (lit _ "told only" (leaseAsk 8 7 false) 5 "\u0000\u0000\u0000\u0000" mine))]
+      (let [(values kind o r) (ask (.-what c) (.-f c))]
+        (when (or (!= kind (.-kind c)) (!= (conv string (subslice r (+ 42 16) (+ 42 20))) (.-your c)) (!= (conv string (subslice r 30 34)) (.-to c))
+                  (!= (conv string (subslice r 46 50)) "\u0000\u0000\u0000\u0007"))
+          (.Errorf t "%s: kind %d, %x" (.-what c) kind r))
+        (when [good (and (== (conv string (aget o 1)) (byte-string 0xff 0xff 0xff "\u0000")) (== (conv string (aget o 3)) "\n\u0000\u0002\u0002")
+                         (== (conv string (aget o 6)) "\n\u0000\u0002\u0003"))] (!= good (!= kind 6))
+          (.Errorf t "%s: %v" (.-what c) o))
+        (when [lasts (== (conv string (aget o 51)) (byte-string "\u0000\u0001Q" 0x80))] (!= lasts (== (.-your c) mine))
+          (.Errorf t "%s: for how long: %v" (.-what c) (aget o 51)))))
+    (let [renew (leaseAsk 3 9 false)] ; of one that has it, to the gateway alone
+      (copy renew (subslice gateMAC))
+      (copy (subslice renew 26) (.AsSlice guestIP))
+      (copy (subslice renew 30) (.AsSlice gateIP))
+      (copy (subslice renew (+ 42 12)) (.AsSlice guestIP))
+      (when [(values kind _ _) (ask "renewed" (resum renew))] (!= kind 5)
+        (.Errorf t "renewed: %d" kind))
+      (range [_ k (lit (slice byte) 4 7)]
+        (when [(.give b (leaseAsk k 7 false))] (!= (len (.take b)) 0)
+          (.Error t "given back, and answered")))
+      (let [set (fn ^{:tag (slice byte)} [^int at ^byte v] (let [f (leaseAsk 1 7 false)] (aset f at v) (resum f)))]
+        (no "another's offer taken" (leaseAsk 3 7 false 50 4 10 0 2 15 54 4 10 0 2 9))
+        (no "an answer" (set 42 2))
+        (no "another card's" (set (+ 42 28) 1))
+        (no "no DHCP" (set (+ 42 236) 1))
+        (no "from another address" (set 26 9))
+        (no "to another" (set 30 9))
+        (no "another card meant" (set 5 9))
+        (no "another port" (set 37 66))
+        (no "an option that leaves" (set (+ 42 240 2) 200))
+        (no "no kind" (set (+ 42 240 1) 52))
+        (no "without an end" (leaseAsk 1 7 false 99 1))
+        (when (!= (.-leases (.-counts (.-w b))) 9)
+          (.Error t (.-leases (.-counts (.-w b))) "leases"))
+        (.over b)))))

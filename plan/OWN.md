@@ -13,7 +13,7 @@ trap, by name, in `arch/x86/kernel/fpu/signal`, `fs/proc/array`, `kernel/sched/b
 | asked | the answer |
 |---|---|
 | the boot under `kdvmm`, against gcc's kernel (`ref/boot-b4.txt`) | 124 of 130 lines byte for byte, 6 in classes (the clock, the sizes of memory), 0 problems |
-| the same, entered at the setup part in real mode, with a BIOS that answers (`vmm/setup.go`) | the same numbers: the setup part's 20 units ran |
+| the same, entered at the setup part in real mode, with a BIOS that answers (`vmm/go/kdvmm/setup.ae`) | the same numbers: the setup part's 20 units ran |
 | the control: `lib/sort.c` compiled the same way with one branch turned, the rest of the build taken as it is | the judge refuses it: the kernel stops in its first moments, 0 of 130 lines (`results/k3/b4-own-fault.*`) |
 | the control: the same build without our compiler | refused before a file was made: 812 files are gcc's to make |
 | the vDSO, called in that kernel (`bin/vdso-check`) | clock_gettime of eight clocks, gettimeofday, time, clock_getres, getcpu and getrandom agree with the system calls, with kvm-clock and with the processor's clock; at every instruction stepped its table (`.eh_frame`) says rightly how to get out, in 18 of its 22 functions. The other four weren't called. gcc's kernel passes too; `b4-native-1`, whose vDSO has no such table, fails |
@@ -36,7 +36,7 @@ objtool's own stay in the store, and `results/k3/b4-own-window.edn` has their si
 The 7 are calls of `has_zero` (2), `prep_zero_mask` (2), `zero_bytemask` (1) and `compat_ptr` (2), in `strncpy_from_user`, `strnlen_user` and `copy_compat_iovec_from_user`. Each is 6 to 13 instructions of
 arithmetic that call nothing, so the window is open for that much longer. C marks them `inline`, not `always_inline`; gcc writes them in place, we call them. Of the other 66 calls, 53 are of such small
 functions too, 10 of functions gcc's kernel also has, 3 of our compiler's own `memmove`: all of them run with the window closed. None is of a function that C marks `always_inline`, and none is a checker's.
-What the second walk takes for granted: that nothing but its own code writes the places off `%rbp` in which our compiler keeps values. `bin/window-check --controls` has seven small texts it must tell apart.
+What the second walk takes for granted: that nothing but its own code writes the places off `%rbp` in which our compiler keeps values. `bin/window-check --controls` has ten small texts it must tell apart.
 
 **What stays outside**: `bin/lib/kernel-build` of Arbace, which starts the build, is a shell script that uses the host's `find`, `sha256sum` and `cp`; the list of started programs is the build driver's own and doesn't have
 those. And `.config` was written from its fragment by the kernel's `conf`, compiled by gcc. One thing is left as it is: the file `orc_hash.h` holds the SHA-1 of an empty text, as in the builds by make, where the script that

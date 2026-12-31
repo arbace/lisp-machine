@@ -1,0 +1,736 @@
+;; kdvmm: the monitor, what the kernel sees as its machine.
+;;
+;; It boots a bzImage on /dev/kvm by Linux's 32-bit boot protocol (Documentation/arch/x86/boot.rst) and writes the guest's
+;; serial transcript to stdout, byte for byte as the guest sent it (CR LF line ends included). The machine:
+;;
+;;   - one vCPU with KVM's supported CPUID, the host thread's APIC ID zeroed in leaves 1, 0xb, 0x1f and 0x8000001e (else the
+;;     kernel reports "[Firmware Bug]: CPU 0: APIC ID mismatch" with the host CPU's number, which varies from run to run);
+;;   - KVM's in-kernel irqchip and PIT;
+;;   - -mem MiB of memory (128 by default) with an e820 map of four entries, five when some of it is above 4 GiB (memory.ae);
+;;   - a 16550A at 0x3f8, emulated in the exit loop: polled, no interrupts, LSR always ready, the FIFO reported, loopback
+;;     honoured; the other I/O ports read as 0xff, unbacked MMIO reads as all ones;
+;;   - the bzImage's protected-mode part at 1 MiB, the zero page at 0x7000 with the setup header copied, type_of_loader 0xff,
+;;     the command line at 0x20000, flat __BOOT_CS/__BOOT_DS segments in a GDT at 0x500, %esi the zero page.
+;;
+;; With -initrd FILE the machine has an initial RAM disk, as a loader gives it: FILE's bytes page-aligned at the end of memory, named
+;; by the zero page's ramdisk_image and ramdisk_size. With -irq the 16550A raises its interrupts (below), nothing typed: a kernel
+;; whose programs write to /dev/console sends their bytes from the transmitter's interrupt, and without it they wait for ever.
+;;
+;; With -disk FILE it has a disk, virtio's on its MMIO transport (disk.ae), and with -disk2 FILE a second that is only read; with -disk-file or -disk-layers in
+;; place of -disk it lasts (store.ae, layers.ae; `kdvmm layers` makes snapshots, without a machine). With -ps2 FILE it has a keyboard and a mouse at an 8042, moved by FILE's
+;; script (i8042.ae). With -rtc it has a CMOS clock that stands still (rtc.ae), with -acpi ACPI's tables and a power switch (acpi.ae). With -cpuid FILE its processor
+;; is what FILE says, as Arbace's x86-64 machine is told it (cpuid.ae).
+;;
+;; With -net inside it has a network card (nic.ae), behind which this program itself is the network: a gateway, a name server (wire.ae), the other end of its connections
+;; (tcp.ae), and an outside that is invented (inside.ae). A real one (outside.ae) is closed but in the monitor of one command. Which places may be connected to is a
+;; list (policy.ae), and nothing comes in: the program gives up the calls for it first (cage.ae).
+;;
+;; With -setup the kernel is entered at its setup part, in real mode, and a small BIOS answers it (setup.ae).
+;;
+;; It stops at the panic's end marker ("---[ end Kernel panic", once its line is complete: exit 0, "panic end marker"), at the
+;; kernel's last word when it halts ("reboot: System halted", or the same after a power-off it has no means for: exit 0, "system
+;; halted"; the guest then waits in HLT with its interrupts off, inside KVM), at a HLT exit (3), at any other exit (4), or at the
+;; -timeout (124), the last two with where the guest stands (rip.ae). On stderr it reports one line: why it stopped, the nanoseconds from
+;; KVM_CREATE_VM to the stop ("elapsed_ns N", the judge's bound for the kvm-clock sched offset), and the exits by reason.
+;;
+;; With -type TEXT -after LINE the machine has a keyboard: once a line holding LINE has gone out whole, TEXT is received by the
+;; 16550A, which then (and only with this option or -irq) raises its interrupts, IRQ 4, as the real one does: received data, the transmitter
+;; empty. The bytes arrive in the exit that ended the line, so at the same place of the guest's run every time. TEXT is a Go string's
+;; inside (\r, \x03); U+2407 in it is a break.
+;;
+;; With -session FILE a session is typed, a line at each prompt; with -tty a person types it (session.ae).
+;;
+;; With -trace LIST -hits FILE it also reports which listed addresses of the kernel's text the boot runs (trace.ae).
+;;
+;; Built by TamaGo's go1.27.1 with CGO_ENABLED=0 (bin/kdvmm), never the host's go.
+(in-ns 'go.kdvmm)
+
+(go/file "main.go"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [flag "flag"] [fmt "fmt"] [os "os"] [signal "os/signal"] [strconv "strconv"] [sync "sync"]
+            [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+(go/const
+  "KVM's ioctls (linux/kvm.h) and exit reasons.\n"
+  [kvmCreateVM 0xAE01]
+  [kvmGetVcpuMmapSize 0xAE04]
+  [kvmGetSupportedCPUID 0xC008AE05]
+  [kvmCreateVCPU 0xAE41]
+  [kvmSetUserMemoryRegion 0x4020AE46]
+  [kvmSetTSSAddr 0xAE47]
+  [kvmSetIdentityMapAddr 0x4008AE48]
+  [kvmCreateIRQChip 0xAE60]
+  [kvmIRQLine 0x4008AE61]
+  [kvmCreatePIT2 0x4040AE77]
+  [kvmRun 0xAE80]
+  [kvmGetRegs 0x8090AE81]
+  [kvmSetRegs 0x4090AE82]
+  [kvmGetSregs 0x8138AE83]
+  [kvmSetSregs 0x4138AE84]
+  [kvmSetCPUID2 0x4008AE90]
+
+  [exitIO 2]
+  [exitHLT 5]
+  [exitMMIO 6])
+
+(go/const
+  "The guest's physical layout.\n"
+  [kernelAddr 0x100000] ; the protected-mode kernel
+  [zeroPage 0x7000] ; struct boot_params
+  [cmdlineAddr 0x20000]
+  [gdtAddr 0x500]
+  [tssAddr 0xfffbd000]
+  [idmapAddr 0xfffbc000]
+  [uartBase 0x3f8])
+
+(go/type segment (struct
+    ^uint64 Base
+    ^uint32 Limit
+    ^uint16 Selector
+    ^uint8 Type ^uint8 Present ^uint8 DPL ^uint8 DB ^uint8 S ^uint8 L ^uint8 G ^uint8 AVL ^uint8 Unusable ^uint8 Pad))
+
+(go/type dtable (struct
+    ^uint64 Base
+    ^uint16 Limit
+    ^{:tag (array 3 uint16)} Pad))
+
+(go/type sregs (struct
+    ^segment CS ^segment DS ^segment ES ^segment FS ^segment GS ^segment SS ^segment TR ^segment LDT
+    ^dtable GDT ^dtable IDT
+    ^uint64 CR0 ^uint64 CR2 ^uint64 CR3 ^uint64 CR4 ^uint64 CR8 ^uint64 EFER ^uint64 APICBase
+    ^{:tag (array 4 uint64)} IntBitmap))
+
+(go/type regs (struct
+    ^uint64 RAX ^uint64 RBX ^uint64 RCX ^uint64 RDX ^uint64 RSI ^uint64 RDI ^uint64 RSP ^uint64 RBP
+    ^uint64 R8 ^uint64 R9 ^uint64 R10 ^uint64 R11 ^uint64 R12 ^uint64 R13 ^uint64 R14 ^uint64 R15 ^uint64 RIP ^uint64 RFLAGS))
+
+(go/type memRegion (struct
+    ^uint32 Slot ^uint32 Flags
+    ^uint64 GPA ^uint64 Size ^uint64 UserAddr))
+
+(go/func ioctl [^uintptr fd ^uintptr req ^uintptr arg] :results [uintptr error]
+  (let [(values r _ e) (syscall/Syscall syscall/SYS_IOCTL fd req arg)]
+    (when (!= e 0)
+      (return r e))
+    (return r nil)))
+
+(go/func fail [^string format & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ "kdvmm: " format "\n") (spread a))
+  (os/Exit 1))
+
+(go/func must ^uintptr [^uintptr fd ^uintptr req ^uintptr arg ^string what]
+  (let [(values r err) (ioctl fd req arg)]
+    (while (== err syscall/EINTR) ; a signal of Go's own runtime came first (seen of KVM_CREATE_VM on a loaded host): nothing was done
+      (set! (values r err) (ioctl fd req arg)))
+    (when (!= err nil)
+      (fail "%s: %v" what err))
+    r))
+
+(go/type uart
+  "uart is a 16550A, enough for the 8250 driver's autoconfiguration and the polled console.\n"
+  (struct
+    ^uint8 ier ^uint8 lcr ^uint8 mcr ^uint8 scr ^uint8 fcr ^uint8 dll ^uint8 dlm
+    ^bytes/Buffer out
+
+    ^{:tag bool :doc "the keyboard's (-type): the interrupts, and what is received; the zero values are the polled console's\n"} irqs
+    ^{:tag (slice rune)} in ; not read yet; brk is a break
+    ^bool thri ; the transmitter's empty interrupt, pending
+    ^bool level ; the line, as KVM has it
+    ^{:tag (func [^bool level])} line))
+
+(go/const brk \␇)
+
+(go/method pending
+  "pending is the IIR's identification of the highest interrupt, 1 when there is none.\n"
+  ^uint8 [^{:tag (* uart)} u]
+  (switch
+    (case [(and (!= (bit-and (.-ier u) 4) 0) (> (len (.-in u)) 0) (== (aget (.-in u) 0) brk))]
+      (return 6))
+    (case [(and (!= (bit-and (.-ier u) 1) 0) (> (len (.-in u)) 0))]
+      (return 4))
+    (case [(and (!= (bit-and (.-ier u) 2) 0) (.-thri u))]
+      (return 2)))
+  1)
+
+(go/method drive
+  "drive sets the interrupt line from the state; MCR's OUT2 gates it, as on a PC.\n"
+  [^{:tag (* uart)} u]
+  (when (not (.-irqs u))
+    (return))
+  (when [l (and (!= (.pending u) 1) (== (bit-and (.-mcr u) 0x18) 8))] (!= l (.-level u))
+    (set! (.-level u) l)
+    ((.-line u) l)))
+
+(go/method read ^uint8 [^{:tag (* uart)} u ^uint16 off]
+  (let [dlab (!= (bit-and (.-lcr u) 0x80) 0)]
+    (switch off
+      (case [0] ; RBR: nothing received
+        (when dlab
+          (return (.-dll u)))
+        (when (> (len (.-in u)) 0)
+          (let [c (aget (.-in u) 0)]
+            (set! (.-in u) (subslice (.-in u) 1))
+            (when (!= c brk)
+              (return (conv uint8 c)))))
+        (return 0))
+      (case [1]
+        (when dlab
+          (return (.-dlm u)))
+        (return (.-ier u)))
+      (case [2] ; IIR: no interrupt pending, the FIFO when enabled
+        (let [id (conv uint8 1)]
+          (when (.-irqs u)
+            (when [(set! id (.pending u))] (== id 2)
+              (set! (.-thri u) false)))
+          (when (!= (bit-and (.-fcr u) 1) 0)
+            (return (bit-or 0xc0 id)))
+          (return id)))
+      (case [3]
+        (return (.-lcr u)))
+      (case [4]
+        (return (.-mcr u)))
+      (case [5] ; LSR: THR and transmitter empty; data ready, a break
+        (when (> (len (.-in u)) 0)
+          (when (== (aget (.-in u) 0) brk)
+            (return 0x71))
+          (return 0x61))
+        (return 0x60))
+      (case [6] ; MSR: loopback maps MCR's outputs, else CTS, DSR and DCD
+        (when (!= (bit-and (.-mcr u) 0x10) 0)
+          (let [^uint8 s (zero uint8)]
+            (when (!= (bit-and (.-mcr u) 1) 0)
+              (set! s bit-or 0x20))
+            (when (!= (bit-and (.-mcr u) 2) 0)
+              (set! s bit-or 0x10))
+            (when (!= (bit-and (.-mcr u) 4) 0)
+              (set! s bit-or 0x40))
+            (when (!= (bit-and (.-mcr u) 8) 0)
+              (set! s bit-or 0x80))
+            (return s)))
+        (return 0xb0))
+      (case [7]
+        (return (.-scr u))))
+    0xff))
+
+(go/method write [^{:tag (* uart)} u ^uint16 off ^uint8 v]
+  (let [dlab (!= (bit-and (.-lcr u) 0x80) 0)]
+    (switch off
+      (case [0]
+        (if dlab
+          (set! (.-dll u) v)
+          (do
+            (set! (.-thri u) true) ; sent at once: empty again
+            (when (== (bit-and (.-mcr u) 0x10) 0) ; in loopback the byte goes nowhere
+              (.WriteByte (.-out u) v)))))
+      (case [1]
+        (if dlab
+          (set! (.-dlm u) v)
+          (do
+            (when (and (!= (bit-and v 2) 0) (== (bit-and (.-ier u) 2) 0))
+              (set! (.-thri u) true))
+            (set! (.-ier u) (bit-and v 0x0f)))))
+      (case [2]
+        (set! (.-fcr u) v))
+      (case [3]
+        (set! (.-lcr u) v))
+      (case [4]
+        (set! (.-mcr u) v))
+      (case [7]
+        (set! (.-scr u) v)))))
+
+(go/var
+  "The transcript is written once, by whichever of the exit loop and the timeout stops first.\n"
+  [^sync/Mutex stopMu]
+  [^time/Time started]
+  [^{:tag (* disk)} drive] ; -disk's, or nil
+  [^{:tag (* disk)} drive2] ; -disk2's, or nil
+  [^{:tag (* nic)} ether] ; -net's, or nil
+  [^string driveOut] ; -disk-out's file
+  [^{:tag (* i8042)} hands] ; -ps2's, or nil
+  [^{:tag (* session)} typing] ; -session's, or nil
+  [^{:tag (* tracer)} trace] ; -trace's, or nil (trace.ae)
+  [^{:tag (* bios)} firmware]) ; -setup's, or nil (setup.ae)
+
+(go/func stop [^{:tag (* uart)} u ^int code ^string why ^{:tag (map uint32 int)} exits]
+  (.Lock stopMu)
+  (when (!= trace nil)
+    (.close trace))
+  (show u)
+  (let [(values elapsed about) (values (.Nanoseconds (time/Since started)) "")]
+    (when (!= drive nil)
+      (set! about (fmt/Sprintf "; disk read %d written %d flushed %d" (aget (.-requests drive) 0) (aget (.-requests drive) 1) (aget (.-requests drive) 2)))
+      (when (!= (.-keep drive) nil)
+        (set! about + (fmt/Sprintf " kept_ms %v" (.-kept drive))))
+      (when (and (!= (.-s drive) nil) (not (.-broken drive))) ; the end is no pulled plug: what was written lasts, flushed or not
+        (when [err (.sync (.-s drive))] (!= err nil)
+          (.failed drive "flushed" err)))
+      (when (!= driveOut "")
+        (signal/Ignore syscall/SIGHUP syscall/SIGTERM) ; the terminal may go now: the disk is written to its end
+        (when [err (os/WriteFile driveOut (.-data drive) 8r644)] (!= err nil)
+          (fail "%v" err))))
+    (when (!= drive2 nil)
+      (set! about + (fmt/Sprintf "; second disk read %d refused %d" (aget (.-requests drive2) 0) (.-refused drive2))))
+    (when (!= ether nil)
+      (set! about + (.about (.-wire ether))))
+    (when (> above 0)
+      (set! about + (fmt/Sprintf "; pieces above 4 GiB %d" above)))
+    (when (!= firmware nil)
+      (set! about + (+ "; bios " (.about firmware))))
+    (when (!= typing nil)
+      (set! about + (fmt/Sprintf "; typed_ms %v left %d" (.-at typing) (len (.-lines typing)))))
+    (when (!= hands nil)
+      (set! about + (fmt/Sprintf "; ps2 given %d unattended %d left %d lights %d rate %d resolution %d" (.-given hands) (.-unattended hands)
+                                 (len (.-script hands))
+          (.-leds (.-k hands)) (.-rate (.-m hands)) (.-res (.-m hands)))))
+    (fmt/Fprintf os/Stderr "kdvmm: %s; elapsed_ns %d%s; exits %v\n" why elapsed about exits)
+    (os/Exit code)))
+
+(go/func irqLine
+  "irqLine is an interrupt's line into the irqchip.\n"
+  ^{:tag (func [^bool level])} [^uintptr vm ^uint32 n]
+  (fn [^bool level] ; struct kvm_irq_level: the line, its level
+    (let [l (lit (array 2 uint32) n 0)]
+      (when level
+        (aset l 1 1))
+      (must vm kvmIRQLine (conv uintptr (conv unsafe/Pointer (addr l))) "KVM_IRQ_LINE"))))
+
+(go/func newNet
+  "newNet is -net's card and all that is behind it, and closes the cage. It is the last thing made before the guest runs.\n"
+  ^{:tag (* nic)} [^string mode ^string names ^string log ^{:tag (slice byte)} mem ^uintptr vm ^{:tag (func [error])} end]
+  (let [^outside o (zero outside)
+      ^{:tag (* policy)} p (zero (* policy))]
+    (if (== mode "inside")
+      (set! (values o p) (newInside))
+      (let [(values list err) (outsideNames names)]
+        (when (!= err nil)
+          (fail "-net-names: %v" err))
+        (when [(set! (values p err) (newPolicy list))] (!= err nil)
+          (fail "-net-names %s: %v" names err))
+        (when [(set! (values o err) (newOutside p))] (!= err nil)
+          (fail "-net outside: %v" err))))
+    (when (!= log "") ; one machine at a time has it
+      (let [(values f err) (os/OpenFile log (bit-or os/O_CREATE os/O_APPEND os/O_WRONLY) 8r600)]
+        (when (!= err nil)
+          (fail "-net-log: %v" err))
+        (when [err (syscall/Flock (conv int (.Fd f)) (bit-or syscall/LOCK_EX syscall/LOCK_NB))] (!= err nil)
+          (fail "-net-log %s: another machine has a network with this log: %v" log err))
+        (set! (.-say p) (fn [^string l] (fmt/Fprintln f l)))))
+    (let [n (addr (lit nic :mmio (lit mmio :mem mem :line (irqLine vm nicIRQ))))]
+      (set! (.-wire n) (newWire (addr stopMu) n o p end))
+      (when [err (cage (!= mode "inside"))] (!= err nil)
+        (fail "-net: %v" err))
+      n)))
+
+(go/func netRefusal
+  "netRefusal says why -net can't be had as asked, \"\" when it can.\n"
+  ^string [^string mode ^string names ^string log ^bool keep ^bool clock]
+  (switch
+    (case [(and (== mode "") (or (!= names "") (!= log "")))]
+      (return "-net-names and -net-log are -net's"))
+    (case [(== mode "")]
+      (return ""))
+    (case [(and (!= mode "inside") (!= mode "outside"))]
+      (return (fmt/Sprintf "-net %s: inside or outside" mode)))
+    (case [keep]
+      (return "-disk-keep with -net: it starts a program, which a machine with a network may not"))
+    (case [(and (== mode "inside") (!= names ""))]
+      (return "-net-names with -net inside: the invented outside has names of its own"))
+    (case [(and (== mode "outside") (== outsideList ""))]
+      (return "-net outside: closed in this monitor; -net inside has an invented one"))
+    (case [(and (== mode "outside") clock)]
+      (return "-rtc with -net outside: a clock that stands still breaks certificates"))
+    (case [(and (== mode "outside") (or (== names "") (== log "")))]
+      (return "-net outside without -net-names and -net-log")))
+  "")
+
+(go/func begins
+  "begins says whether what follows the transcript so far would begin a line of the kernel's: at the line's start, or behind the time
+the kernel puts there, \"[    1.555787] \".\n"
+  ^bool [^{:tag (slice byte)} out]
+  (let [l (subslice out (+ (bytes/LastIndexByte out \newline) 1))]
+    (or (== (len l) 0) (and (== (aget l 0) \[) (bytes/HasSuffix l (conv (slice byte) "] "))
+                            (== (len (bytes/Trim (subslice l 1 (- (len l) 2)) " .0123456789")) 0)))))
+
+(go/func readImage
+  "readImage is the kernel's file; what is no bzImage is refused.\n"
+  ^{:tag (slice byte)} [^string file]
+  (let [(values img err) (os/ReadFile file)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (when (or (< (len img) 0x264) (!= (conv string (subslice img 0x202 0x206)) "HdrS"))
+      (fail "%s: not a bzImage" file))
+    img))
+
+(go/func newMachine
+  "newMachine is KVM's machine with its interrupt controllers, its timer and SIZE bytes of memory. The clock of the report begins here.\n"
+  [^uint64 size ^bool setup] :results [^uintptr kvm ^uintptr vm ^{:tag (slice byte)} mem]
+  (let [(values fd err) (syscall/Open "/dev/kvm" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (!= err nil)
+      (fail "/dev/kvm: %v" err))
+    (set! kvm (conv uintptr fd))
+    (set! vm (must kvm kvmCreateVM 0 "KVM_CREATE_VM"))
+    (set! started (time/Now))
+    (must vm kvmSetTSSAddr tssAddr "KVM_SET_TSS_ADDR")
+    (let [idmap (conv uint64 idmapAddr)
+        ^{:tag (array 64 byte)} pit (zero (array 64 byte))] ; struct kvm_pit_config, flags 0
+      (must vm kvmSetIdentityMapAddr (conv uintptr (conv unsafe/Pointer (addr idmap))) "KVM_SET_IDENTITY_MAP_ADDR")
+      (must vm kvmCreateIRQChip 0 "KVM_CREATE_IRQCHIP")
+      (must vm kvmCreatePIT2 (conv uintptr (conv unsafe/Pointer (addr (aget pit 0)))) "KVM_CREATE_PIT2"))
+    (set! (values mem err) (newMemory size))
+    (when (!= err nil)
+      (fail "mmap: %v" err))
+    (let [regions (slots size setup)]
+      (range [i regions]
+        (set! (.-UserAddr (aget regions i)) (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget mem (.-GPA (aget regions i))))))))
+        (must vm kvmSetUserMemoryRegion (conv uintptr (conv unsafe/Pointer (addr (aget regions i)))) "KVM_SET_USER_MEMORY_REGION")))
+    (return)))
+
+(go/func loadKernel
+  "loadKernel lays the image into the guest's memory as a boot loader does: the protected-mode part at 1 MiB, the zero page, the command line, the
+initial RAM disk's file when there is one, and a GDT. It tells how many setup sectors the image has, the memory map, and where the RAM disk is (at, size).\n"
+  [^{:tag (slice byte)} mem ^{:tag (slice byte)} img ^uint64 size ^string cmdline ^string initrd]
+  :results [^int sects ^{:tag (slice e820Entry)} e820 ^{:tag (array 2 uint32)} ramdisk]
+  (let [le binary/LittleEndian
+      page (subslice mem zeroPage)
+      hdrEnd (+ 0x202 (conv int (aget img 0x201)))]
+    (set! sects (conv int (aget img 0x1f1)))
+    (when (== sects 0)
+      (set! sects 4))
+    (copy (subslice mem kernelAddr) (subslice img (* (+ sects 1) 512)))
+
+    ;; The zero page: the setup header copied, then the loader's fields.
+    (copy (subslice page 0x1f1) (subslice img 0x1f1 hdrEnd))
+    (.PutUint16 le (subslice page 0x1fa) 0xffff) ; vid_mode: normal
+    (aset page 0x210 0xff) ; type_of_loader: undefined
+    (set! (aget page 0x211) bit-or (bit-or 0x01 0x80)) ; loadflags: LOADED_HIGH, CAN_USE_HEAP
+    (.PutUint16 le (subslice page 0x224) 0xfe00) ; heap_end_ptr
+    (copy (subslice mem cmdlineAddr) (+ cmdline "\u0000"))
+    (.PutUint32 le (subslice page 0x228) cmdlineAddr) ; cmd_line_ptr
+    (when (!= initrd "")
+      (set! ramdisk (loadRamdisk mem img size initrd)))
+    (set! e820 (memoryMap size))
+    (putMap page e820)
+
+    ;; The GDT: null, null, __BOOT_CS (0x10), __BOOT_DS (0x18), flat 4 GiB.
+    (.PutUint64 le (subslice mem (+ gdtAddr 0x10)) 0x00cf9b000000ffff)
+    (.PutUint64 le (subslice mem (+ gdtAddr 0x18)) 0x00cf93000000ffff)
+    (return)))
+
+(go/func loadRamdisk
+  "loadRamdisk puts the file at the end of memory's first piece, or below the kernel's initrd_addr_max when there is more, and well above where the kernel
+unpacks itself; the zero page names the place. It returns the place and the size.\n"
+  ^{:tag (array 2 uint32)} [^{:tag (slice byte)} mem ^{:tag (slice byte)} img ^uint64 size ^string file]
+  (let [le binary/LittleEndian
+      (values low _) (span size)
+      (values disk err) (os/ReadFile file)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (let [at (bit-and-not (- (min low (+ (conv uint64 (.Uint32 le (subslice img 0x22c))) 1)) (conv uint64 (len disk))) 4095)]
+      (when (or (== (len disk) 0) (> (conv uint64 (len disk)) (/ low 2)))
+        (fail "%s: %d bytes do not fit as an initial RAM disk" file (len disk)))
+      (copy (subslice mem at) disk)
+      (.PutUint32 le (subslice mem (+ zeroPage 0x218)) (conv uint32 at)) ; ramdisk_image
+      (.PutUint32 le (subslice mem (+ zeroPage 0x21c)) (conv uint32 (len disk))) ; ramdisk_size
+      (lit (array 2 uint32) (conv uint32 at) (conv uint32 (len disk))))))
+
+(go/func setCPUID
+  "setCPUID tells the vCPU its CPUID: the rows of the file ROWS, or, when that is \"\", what KVM supports, the APIC ID zeroed.\n"
+  [^uintptr kvm ^uintptr vcpu ^string rows]
+  (let [^:const nent 256
+      le binary/LittleEndian
+      cpuid (make (slice byte) (+ 8 (* nent 40)))]
+    (.PutUint32 le cpuid nent)
+    (must kvm kvmGetSupportedCPUID (conv uintptr (conv unsafe/Pointer (addr (aget cpuid 0)))) "KVM_GET_SUPPORTED_CPUID")
+    (for [i 0] (< i (conv int (.Uint32 le cpuid))) (inc! i)
+      (let [e (subslice cpuid (+ 8 (* 40 i)))] ; struct kvm_cpuid_entry2: function, index, flags, eax, ebx, ecx, edx
+        (switch (.Uint32 le e)
+          (case [1] ; EBX[31:24], the initial APIC ID
+            (.PutUint32 le (subslice e 16) (bit-and (.Uint32 le (subslice e 16)) 0x00ffffff)))
+          (case [0xb 0x1f] ; EDX, the x2APIC ID
+            (.PutUint32 le (subslice e 28) 0))
+          (case [0x8000001e] ; EAX, the extended APIC ID
+            (.PutUint32 le (subslice e 12) 0)))))
+    (when (!= rows "")
+      (set! cpuid (readCPUID rows)))
+    (must vcpu kvmSetCPUID2 (conv uintptr (conv unsafe/Pointer (addr (aget cpuid 0)))) "KVM_SET_CPUID2")))
+
+(go/func mapRun
+  "mapRun is the vCPU's struct kvm_run, in which KVM says why it came back.\n"
+  ^{:tag (slice byte)} [^uintptr kvm ^uintptr vcpu]
+  (let [size (must kvm kvmGetVcpuMmapSize 0 "KVM_GET_VCPU_MMAP_SIZE")
+      (values run err) (syscall/Mmap (conv int vcpu) 0 (conv int size) (bit-or syscall/PROT_READ syscall/PROT_WRITE) syscall/MAP_SHARED)]
+    (when (!= err nil)
+      (fail "mmap kvm_run: %v" err))
+    run))
+
+(go/func enterKernel
+  "enterKernel puts the vCPU at the kernel's 32-bit entry, in protected mode, paging off. It returns the segments as they were at the reset.\n"
+  ^sregs [^uintptr vcpu]
+  (let [^sregs s (zero sregs)]
+    (must vcpu kvmGetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_GET_SREGS")
+    (let [reset s
+        code (lit segment :Limit 0xffffffff :Selector 0x10 :Type 0xb :Present 1 :DB 1 :S 1 :G 1)
+        data (lit segment :Limit 0xffffffff :Selector 0x18 :Type 0x3 :Present 1 :DB 1 :S 1 :G 1)
+        r (lit regs :RIP kernelAddr :RSI zeroPage :RFLAGS 2)]
+      (set! (.-CS s) code)
+      (set! (values (.-DS s) (.-ES s) (.-FS s) (.-GS s) (.-SS s)) (values data data data data data))
+      (set! (.-GDT s) (lit dtable :Base gdtAddr :Limit 0x1f))
+      (set! (.-CR0 s) (bit-or (bit-and-not (.-CR0 s) 0x80000000) 1)) ; PE, not PG
+      (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr s))) "KVM_SET_SREGS")
+      (must vcpu kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS")
+      reset)))
+
+(go/type machine
+  "machine is what runs: what the exit loop needs of it. The devices that stop has to report on are variables of the package.\n"
+  (struct
+    ^uintptr vcpu
+    ^{:tag (slice byte)} run ; its struct kvm_run
+    ^{:tag (slice byte)} mem
+    ^{:tag (* uart)} u
+    ^{:tag (slice rune)} keys ; -type's, until they are typed
+    ^string after ; and the line that they wait for
+    ^bool live ; -tty
+    ^{:tag (* rtc)} clock ; -rtc's, or nil
+    ^{:tag (* acpi)} firm ; -acpi's, or nil
+    ^{:tag (* kicker)} kick
+    ^{:tag (* ender)} ends
+    ^{:tag (map uint32 int)} exits)) ; how many there were of each kind
+
+(go/method end
+  "end stops the program from within an exit.\n"
+  [^{:tag (* machine)} m ^int code ^string why]
+  (.Unlock stopMu)
+  (stop (.-u m) code why (.-exits m)))
+
+(go/method loop
+  "loop runs the guest and serves each exit before its next instruction. It doesn't come back: stop ends the program.\n"
+  [^{:tag (* machine)} m]
+  (while true
+    (when [(values _ err) (ioctl (.-vcpu m) kvmRun 0)] (!= err nil)
+      (when (or (== err syscall/EINTR) (== err syscall/EAGAIN))
+        (when (.Load (.-asked (.-kick m)))
+          (stop (.-u m) 124 (+ "timeout" (where (.-vcpu m) (.-mem m))) (.-exits m)))
+        (continue))
+      (stop (.-u m) 4 (fmt/Sprintf "KVM_RUN: %v" err) (.-exits m)))
+    (let [reason (.Uint32 binary/LittleEndian (subslice (.-run m) 8))]
+      (.Lock stopMu)
+      (inc! (aget (.-exits m) reason))
+      (switch reason
+        (case [exitIO]
+          (.ports m))
+        (case [exitMMIO]
+          (.registers m))
+        (case [exitDebug]
+          (let [why "a debug exit with no -trace"]
+            (when (!= trace nil)
+              (set! why (.exit trace (.-run m))))
+            (when (!= why "")
+              (.end m 4 why))))
+        (case [exitHLT]
+          (.end m 3 "HLT"))
+        (default
+          (.end m 4 (fmt/Sprintf "exit %d%s" reason (where (.-vcpu m) (.-mem m))))))
+      (.Unlock stopMu))))
+
+(go/method ports
+  "ports serves an exit for I/O ports, struct kvm_run's io: direction, size, port, count, data_offset. Then what the guest has sent is looked at.\n"
+  [^{:tag (* machine)} m]
+  (let [(values le run) (values binary/LittleEndian (.-run m))
+      (values dir sz port) (values (aget run 32) (aget run 33) (.Uint16 le (subslice run 34)))
+      (values count off) (values (.Uint32 le (subslice run 36)) (.Uint64 le (subslice run 40)))]
+    (for [i (conv uint32 0)] (< i count) (inc! i)
+      (let [at (+ off (* (conv uint64 i) (conv uint64 sz)))]
+        (.port m port (== dir 1) (subslice run at (+ at (conv uint64 sz))))))
+    (.sent m)))
+
+(go/method port
+  "port is one access: the bytes P go to the port, or come from it.\n"
+  [^{:tag (* machine)} m ^uint16 port ^bool out ^{:tag (slice byte)} p]
+  (let [(values u clock firm) (values (.-u m) (.-clock m) (.-firm m))]
+    (switch
+      (case [(and (== port biosPort) out (!= firmware nil))]
+        (when [(values ok err) (.answer firmware)] (or (!= err nil) (not ok))
+          (.end m 4 (fmt/Sprintf "a BIOS's port written from outside it (%v)%s" err (where (.-vcpu m) (.-mem m))))))
+      (case [(and (>= port uartBase) (< port (+ uartBase 8)))]
+        (if out
+          (.write u (- port uartBase) (aget p 0))
+          (aset p 0 (.read u (- port uartBase)))))
+      (case [(and (!= firm nil) (.has firm port))]
+        (cond (not out)
+          (.read firm port p)
+          (.write firm port p)
+          (.end m 0 "powered off")))
+      (case [(and (!= clock nil) (or (== port 0x70) (== port 0x71)) (== (len p) 1))]
+        (if out
+          (.write clock port (aget p 0))
+          (aset p 0 (.read clock port))))
+      (case [(and (!= hands nil) (or (== port 0x60) (== port 0x64)) (== (len p) 1))]
+        (if out
+          (when [err (.write hands port (aget p 0))] (!= err nil)
+            (.end m 4 (+ "i8042: " (.Error err))))
+          (aset p 0 (.read hands port))))
+      (case [(not out)] ; nobody's
+        (range [j p]
+          (aset p j 0xff))))))
+
+(go/method sent
+  "sent looks at the transcript after the guest has written: what is typed at that point, and whether it was the guest's last word.\n"
+  [^{:tag (* machine)} m]
+  (let [u (.-u m)
+      out (.Bytes (.-out u))]
+    (when (!= (.-keys m) nil)
+      (when [i (bytes/Index out (conv (slice byte) (.-after m)))] (and (>= i 0) (>= (bytes/IndexByte (subslice out i) \newline) 0))
+        (set! (values (.-in u) (.-keys m)) (values (append (.-in u) (spread (.-keys m))) nil))))
+    (when (!= typing nil)
+      (set! (.-in u) (append (.-in u) (spread (.next typing out)))))
+    (when (.-live m)
+      (show u))
+    (when (!= hands nil)
+      (.give hands out))
+    (.drive u)
+    (when [why (.next (.-ends m) out)] (!= why "")
+      (.end m 0 why))))
+
+(go/method registers
+  "registers serves an exit for memory that isn't there, struct kvm_run's mmio: address, data, length, whether it writes. It is a device's, or nobody's:
+that reads as all ones, and a write is ignored.\n"
+  [^{:tag (* machine)} m]
+  (let [(values le run) (values binary/LittleEndian (.-run m))
+      (values at b) (values (.Uint64 le (subslice run 32)) (subslice run (+ 32 8) (+ 32 16)))
+      n (conv int (.Uint32 le (subslice run (+ 32 16))))
+      writes (!= (aget run (+ 32 8 8 4)) 0)
+      ^registers d (zero registers)
+      what "disk: "]
+    (switch
+      (case [(and (>= at diskAddr) (< at disk2Addr) (!= drive nil))]
+        (set! d drive))
+      (case [(and (>= at disk2Addr) (< at nicAddr) (!= drive2 nil))]
+        (set! d drive2))
+      (case [(and (>= at nicAddr) (< at (+ nicAddr 0x1000)) (!= ether nil))]
+        (set! (values d what) (values ether "network: "))))
+    (switch
+      (case [(and (!= d nil) writes)]
+        (when [err (.write d (bit-and at 0xfff) (.Uint32 le b))] (!= err nil)
+          (.end m 4 (+ what (.Error err)))))
+      (case [(!= d nil)]
+        (clear b)
+        (.PutUint32 le b (.read d (bit-and at 0xfff) (min n 4))))
+      (case [(not writes)]
+        (range [j b]
+          (aset b j 0xff))))))
+
+(go/func main []
+  (when (and (> (len os/Args) 1) (== (aget os/Args 1) "layers")) ; no machine
+    (when [err (layersWord (subslice os/Args 2))] (!= err nil)
+      (fail "%v" err))
+    (return))
+  (let [memMiB (flag/Int "mem" 128 "guest memory in MiB")
+      cmdline (flag/String "cmdline" "console=ttyS0" "kernel command line")
+      timeout (flag/Duration "timeout" (* 30 time/Second) "wall-clock limit")
+      list (flag/String "trace" "" "the executed set: a list of kernel text addresses, each reported when first run (trace.ae)")
+      hits (flag/String "hits" "" "-trace's report")
+      typed (flag/String "type" "" "what is typed on the serial line, and its interrupts with it (a Go string's inside)")
+      after (flag/String "after" "" "-type's moment: the end of the first line that holds this")
+      initrd (flag/String "initrd" "" "the initial RAM disk's file")
+      irq (flag/Bool "irq" false "the serial line's interrupts, with nothing typed")
+      diskFile (flag/String "disk" "" "a disk's file, read and never written (disk.ae)")
+      diskOut (flag/String "disk-out" "" "where -disk's disk is kept as the guest left it")
+      diskKeep (flag/String "disk-keep" "" "a shell's command: at the guest's flush of a clean disk -disk-out's file is written and the command run, before the answer (disk.ae)")
+      diskDMA (flag/Bool "disk-dma" false "-disk's disk offers requests of many pieces and addresses made by the DMA layer")
+      diskRO (flag/Bool "disk-ro" false "-disk's disk refuses to be written")
+      disk2File (flag/String "disk2" "" "a second disk's file, behind -disk's, that is only read: mapped, never copied or written")
+      diskIn (flag/String "disk-file" "" "a disk's file, read and written in place (store.ae)")
+      diskLayers (flag/String "disk-layers" "" "a disk in layers, by its top's file (layers.ae)")
+      ps2 (flag/String "ps2" "" "a keyboard and a mouse, and the script of what they do (i8042.ae)")
+      rows (flag/String "cpuid" "" "the processor's CPUID, a row a line, instead of all that KVM supports (cpuid.ae)")
+      talk (flag/String "session" "" "what is typed on the serial line, a line at each prompt (session.ae)")
+      prompt (flag/String "prompt" "=> " "-session's prompt: the end of what the guest sent when it waits for a line")
+      live (flag/Bool "tty" false "standard input is typed on the serial line, and the transcript written as it comes; Ctrl-] ends")
+      cmos (flag/Bool "rtc" false "a CMOS clock that stands still (rtc.ae)")
+      setup (flag/Bool "setup" false "the kernel is entered at its setup part, in real mode, with a small BIOS (setup.ae)")
+      tables (flag/String "acpi" "" "ACPI's tables and registers: full (a PC's) or reduced (acpi.ae)")
+      network (flag/String "net" "" "a network card: inside, with an outside invented in this program; outside, closed but in the monitor of bin/kdvmm --outside (nic.ae)")
+      netNames (flag/String "net-names" "" "-net outside's list of the places that may be connected to, NAME PORT a line (policy.ae)")
+      netLog (flag/String "net-log" "" "where -net says its connections, a line each, and what it refused")]
+    (flag/Parse)
+    (when [why (memRefusal @memMiB)] (!= why "")
+      (fail "%s" why))
+    (when [why (diskRefusal @diskFile @diskIn @diskLayers @diskRO @diskOut @diskKeep)] (!= why "")
+      (fail "%s" why))
+    (let [first (+ @diskFile @diskIn @diskLayers)]
+      (when [why (netRefusal @network @netNames @netLog (!= @diskKeep "") @cmos)] (!= why "")
+        (fail "%s" why))
+      (when (!= @network "") ; the card's place and interrupt
+        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 nicAddr) nicIRQ @cmdline)))
+      (when (!= @disk2File "") ; named behind the first, so the guest finds it second
+        (when (== first "")
+          (fail "-disk2 without -disk"))
+        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 disk2Addr) disk2IRQ @cmdline)))
+      (when (!= first "") ; the device's place and interrupt
+        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 diskAddr) diskIRQ @cmdline)))
+      (when (!= (flag/NArg) 1)
+        (fmt/Fprintln os/Stderr "usage: kdvmm [-mem MiB] [-cmdline S] [-timeout D] [-initrd FILE] [-disk FILE [-disk-ro] [-disk-dma] [-disk-out FILE [-disk-keep COMMAND]] [-disk2 FILE]] [-net inside [-net-log FILE]] [-irq] [-ps2 SCRIPT] [-rtc] [-acpi full|reduced] [-setup] [-cpuid FILE] [-type TEXT -after LINE] [-session FILE [-prompt TEXT]] [-tty] bzImage")
+        (os/Exit 2))
+      (let [size (<< (conv uint64 @memMiB) 20)
+          img (readImage (flag/Arg 0))
+          (values kvm vm mem) (newMachine size @setup)
+          (values sects e820 ramdisk) (loadKernel mem img size @cmdline @initrd)
+          vcpu (must vm kvmCreateVCPU 0 "KVM_CREATE_VCPU")]
+        (setCPUID kvm vcpu @rows)
+        (let [u (addr (lit uart))
+            run (mapRun kvm vcpu)
+            reset (enterKernel vcpu)
+            m (addr (lit machine :vcpu vcpu :run run :mem mem :u u :after @after :live @live :exits (lit (map uint32 int))))
+            ^error err (zero error)]
+          (when @setup ; the same machine, entered before its setup: what stands above in the zero page is the setup's to say
+            (clear (subslice mem zeroPage (+ zeroPage 4096)))
+            (when [(set! (values firmware err) (newBIOS mem img sects e820 cmdlineAddr ramdisk))] (!= err nil)
+              (fail "%v" err))
+            (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr reset))) "KVM_SET_SREGS")
+            (.start firmware vcpu run))
+          (when (!= @list "")
+            (set! trace (newTracer @list @hits vcpu mem)))
+
+          ;; what is typed on the serial line, and by whom
+          (when (!= @typed "")
+            (let [(values t err) (strconv/Unquote (+ "\"" @typed "\""))]
+              (when (or (!= err nil) (== @after ""))
+                (fail "-type %s -after %q: %v" @typed @after err))
+              (set! (.-keys m) (conv (slice rune) t))))
+          (when (!= @talk "")
+            (when [(set! (values typing err) (newSession @talk @prompt))] (!= err nil)
+              (fail "-session: %v" err)))
+          (when (or @irq (!= (.-keys m) nil) (!= typing nil) @live)
+            (set! (.-irqs u) true)
+            (set! (.-line u) (irqLine vm 4)))
+
+          ;; the devices
+          (when (!= @diskFile "")
+            (set! (values drive driveOut) (values (newDisk @diskFile @diskRO @diskDMA mem (irqLine vm diskIRQ)) @diskOut))
+            (when (!= @diskKeep "")
+              (when (== driveOut "")
+                (fail "-disk-keep without -disk-out: no file to write"))
+              (set! (.-keep drive) (.keeper drive driveOut @diskKeep))))
+          (when (or (!= @diskIn "") (!= @diskLayers ""))
+            (set! drive (newLasting @diskIn @diskLayers @diskDMA mem (irqLine vm diskIRQ))))
+          (when (!= @disk2File "")
+            (set! drive2 (newDisk2 @disk2File mem (irqLine vm disk2IRQ))))
+          (when (!= @ps2 "")
+            (set! hands (newI8042 @ps2 (irqLine vm 1) (irqLine vm 12))))
+          (when @cmos
+            (set! (.-clock m) (newRTC)))
+          (when (!= @tables "")
+            (when [(set! (values (.-firm m) err) (newACPI mem @tables @cmos (irqLine vm acpiIRQ)))] (!= err nil)
+              (fail "%v" err)))
+          (when @live
+            (go (typist u)))
+
+          (let [k (newKicker)]
+            (set! (values (.-kick m) (.-ends m)) (values k (newEnder)))
+            (go ((fn []
+                  (time/Sleep @timeout)
+                  (.kick k) ; the vCPU's thread stops, with where the guest stands (rip.ae)
+                  (time/Sleep time/Second)
+                  (stop u 124 "timeout" nil)))))
+          (when (!= @network "")
+            (set! ether (newNet @network @netNames @netLog mem vm (fn [^error err] (stop u 4 (+ "network: " (.Error err)) nil)))))
+          (.loop m))))))

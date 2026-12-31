@@ -1,11 +1,11 @@
-;; K3's boot record (bin/own-kernel): the VMM's run of the build results/k3/build-b4-own.edn.
+;; A boot of a kernel by Arbace's own tools (bin/own-kernel boot): the monitor's run of the build results/k3/build-b4-own.edn.
 {:tree "k3/b4-own" :boot 1 :build "results/k3/build-b4-own.edn" :transcript "results/k3/b4-own-setup.txt"
  :bzImage-sha256 "967d437391a372183456dd63c55d9c180276444e4ae8acaddc1cf17b25735b56"
- :vmm {:source "vmm/" :build "fcc8a729b7224298b0d13c1af5ab934b27ef7e27911e8445fe9909e3d307bf85 go1.27.1"}
+ :vmm {:source "vmm/" :build "99210e572e12fe0a321a890533566f7637d5031cbdb668626c4254ce617e7fa4 go1.27.1"}
  :cmdline "console=ttyS0 rdinit=/init initramfs_async=0" :irq true :initrd {:source "init/" :source-sha256 "51609f59002ff483aae53411aaa892b7f742085596c71590d7cf247cc0887eee"
           :archive-sha256 "faa370dac4325891a16471bdbdfb255a9a6f4a6e1b140a247da8f1aee8b8fb21"
           :program-sha256 "3d479869b7118fa78aa24fa3faf6c3b29404aac207427b6955816d3a0051445b"}
  :disk {:image-sha256 "6e08242097168dab8057feca5fb10784da1565182f0a1301f0c434cd59270665" :after "clean, by e2fsck -fn"} :entry "the setup part, in real mode" :mem-mib 128
- :stop "system halted" :elapsed-ns 865462515 :exits {2 17712 6 1178}
- :lines 130 :bytes 8972 :sha256 "2cb5c5e5c197f5661ba468e0dac86e4bfe51c3b9a90379b62af76cb1cd16564b"
+ :stop "system halted" :elapsed-ns 839670775 :exits {2 17712 6 1181}
+ :lines 130 :bytes 8972 :sha256 "7d80463a0fcbea00adabb1225a98b4d2bd313890e8b9988a852cfc2e86c1a70e"
  :host {:cpu "AMD EPYC 7763 64-Core Processor" :kernel "7.3.11-0-virt"}}

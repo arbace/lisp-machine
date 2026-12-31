@@ -1,6 +1,6 @@
 ;; The prompt's own kernel (plan/USER.md): of the kernel that runs, every C unit, its functions and where they stand in memory, and any function
 ;; as Arbace's forms, as C and as the Rust of Arbace's c2r, read at this prompt from the sources the kernel was built of (the disk's /src, made by
-;; bin/lib/userkernel.py; none of it is in this repository). (load-file "/src/kernel.ae"), then for one:
+;; bin/lib/userkernel.ae; none of it is in this repository). (load-file "/src/kernel.ae"), then for one:
 ;;   (units "lib/h")  (unit "lib/hexdump")  (where "hex_to_bin")  (running)  (look "hex_to_bin")  (made "lib/bcd")
 (ns kernel (:require [arbace.string :as str]) (:import (java.io File)))
 

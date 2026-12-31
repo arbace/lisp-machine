@@ -1,0 +1,47 @@
+;; usermods.ae SAID OUT RECORD KO...: a session of `bin/boot-user module` on a kernel whose three modules aren't the record's (KERNEL=FILE KO=DIR). The bytes
+;; that each module KO takes in the kernel, which (modules) says at the prompt, must be what follows from the file itself; then they are written to OUT as RECORD has
+;; them. All else goes to OUT as it was said, for the judge of sessions to see. Status 1 when a size said is another one: OUT has that as it was said.
+(doseq [f ["host" "elf"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns usermods (:require [arbace.string :as str] [host] [elf]))
+
+(defn- up "N, made a multiple of TO." [n to] (* to (quot (+ n (dec to)) to)))
+
+(defn- stays? "Whether a section is still there when the module has been loaded and begun." [s]
+  (and (elf/has? s :alloc)
+       (not-any? #(str/starts-with? (:name s) %) [".init" ".modinfo" "__versions" ".data..percpu"])
+       (not (#{"__version_ext_crcs" "__version_ext_names"} (:name s)))))
+
+(defn- area "Which of the four areas a section is laid in." [s]
+  (cond (elf/has? s :exec) :code
+        (#{".data..ro_after_init" "__jump_table" ".static_call_sites"} (:name s)) :written-at-the-start
+        (elf/has? s :write) :data
+        :else :never-written))
+
+(defn- kept-names
+  "What the names kept for kallsyms add to the data behind its SIZE bytes: an entry of 24 bytes, the name with its zero and a letter for its kind, for each symbol
+  of a section that stays; the first is empty. (From 0xff00 on the number of a section is none: a constant, or common to all.)"
+  [size b sections]
+  (let [names (cons "" (for [{:keys [name section]} (elf/symbols b sections) :when (and (< 0 section 0xff00) (stays? (nth sections section)))] name))]
+    (+ (up size 8) (reduce + (map #(+ 24 (count %) 1 1) names)))))
+
+(defn taken "The bytes the module of the file KO takes in the kernel: each area takes whole pages." [ko]
+  (let [b (host/bytes-of ko), sections (elf/sections b)
+        areas (reduce (fn [m s] (update m (area s) #(+ (up (or % 0) (max 1 (:align s))) (:size s)))) {:data 0} (filter stays? sections))]
+    (reduce + (map #(up % 4096) (vals (update areas :data kept-names b sections))))))
+
+(defn- held
+  "The session SAID with the size of the module KO put as the RECORD has it: [session nil], or [session why not]."
+  [said record ko]
+  (let [nm (str/replace ko #".*/|\.ko$" "")
+        size (re-pattern (str "(?<=\\[\"" (java.util.regex.Pattern/quote nm) "\" )\\d+"))
+        recorded (re-find size record), got (re-seq size said), want (taken ko)]
+    (if (and recorded got (every? #{(str want)} got))
+      [(str/replace said size recorded) nil]
+      [said (str "FAIL: usermods: " nm " takes " (if got (str/join " " got) "no") " bytes, said the kernel; its file says " want)])))
+
+(let [[said out record & kos] *command-line-args*, record (host/text record)
+      [session faults] (reduce (fn [[session faults] ko] (let [[session why] (held session record ko)] [session (cond-> faults why (conj why))])) [(host/text said) []] kos)]
+  (run! host/say faults)
+  (host/write! out session)
+  (when (empty? faults) (host/say (str "ok: usermods: the " (count kos) " modules take what their files say")))
+  (host/end (if (seq faults) 1 0)))

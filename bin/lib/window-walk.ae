@@ -1,0 +1,277 @@
+;; The window in which the kernel may touch a program's memory (the instruction stac opens it, clac closes it), in one object: is it opened once, closed once and left by nothing
+;; but its end? Each function is walked along its paths, first as objtool does, every branch both ways: plain. A function with something to tell is then walked again with what is
+;; known: a branch goes only where the values that the path itself has written down let it. Which of them may be used is said by names:
+;;   thread  a constant that the next thing done asks for        goto   a 0 or 1 that tells which way an `asm goto` went
+;;   const   any other constant, however far back                 sym    the answer to a question asked before of the same value
+;; What isn't known goes both ways: a fault's handler may find any register changed, a call the memory made on the stack. A place off %rbp, where the compiler keeps a value, is
+;; written by nothing else: true while no function takes the address of one, and a function that does is told.
+;; window-check.ae asks it, by `walks`.
+(doseq [f ["host" "object-code"]] (when-not (find-ns (symbol f)) (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae"))))
+(ns window-walk (:require [arbace.string :as str] [object-code :as object]))
+
+(def most-steps "A walk that is longer is given up, and says so." 600000)
+(def may-be-called "What objtool lets be called in the open window."
+  #"(__(kasan|kcsan|asan|tsan|msan|ubsan|sanitizer)\w*|kasan_\w*|kcsan_\w*|kmsan_(copy_to_user|disable_current|enable_current|report|unpoison_entry_regs|unpoison_memory)|__stack_chk_fail|copy_mc_\w*|copy_to_nontemporal|csum_partial_copy_generic|ftrace_likely_update|rep_(movs|stos)_alternative)")
+(defn- may-be-called? [function] (boolean (re-matches may-be-called (or function ""))))
+(def never-return #{"__stack_chk_fail" "do_exit" "panic" "make_task_dead" "__noreturn"})
+(def changed-by-calls ["rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10" "r11"])
+
+(def registers "{NAME [WHOLE-REGISTER BITS]}"
+  (into {} (for [[whole & parts] (concat [["rax" "eax" "ax" "al"] ["rbx" "ebx" "bx" "bl"] ["rcx" "ecx" "cx" "cl"] ["rdx" "edx" "dx" "dl"]
+                                          ["rsi" "esi" "si" "sil"] ["rdi" "edi" "di" "dil"] ["rbp" "ebp" "bp" "bpl"] ["rsp" "esp" "sp" "spl"]]
+                                         (for [n (range 8 16)] (map #(str "r" n %) ["" "d" "w" "b"])))
+                 [nm bits] (map vector (cons whole parts) [64 32 16 8])]
+             [nm [whole bits]])))
+(defn- register "[WHOLE BITS] of the operand %eax, nil of another." [arg] (when (str/starts-with? arg "%") (registers (subs arg 1))))
+(defn- constant? [arg] (or (str/starts-with? arg "$") (= arg "?")))
+(defn- number "Of 0x10 or -0x10, 0 of nothing." [s]
+  (cond (nil? s) 0, (str/starts-with? s "-") (- (number (subs s 1))), (str/starts-with? s "0x") (Long/parseUnsignedLong (subs s 2) 16), :else (Long/parseLong s)))
+
+;; ---- numbers of so many bits, in a long
+(defn- cut [n bits] (if (= bits 64) n (bit-and n (dec (bit-shift-left 1 bits)))))
+(defn- signed [n bits] (let [by (- 64 bits)] (bit-shift-right (bit-shift-left n by) by)))
+(defn- below? [a b] (neg? (Long/compareUnsigned a b)))
+
+;; ---- what a path knows
+;; :open  is the window open;  :at {PLACE VALUE}  a PLACE is a register's name, [:slot OFFSET] off %rbp or [:area BASE OFFSET] in memory made on the stack; memory has [VALUE BITS]
+;; :flags what the next branch asks: [:zero VALUE] is it 0, [:test A B BITS], [:compare A B BITS], [:result N BITS] of a sum;  :facts {SYMBOL true-when-it-is-0}
+;; A VALUE: [:constant N], [:answer 0-or-1] in the low byte, [:symbol WHERE BITS] whatever the instruction WHERE gave, [:pointer BASE OFFSET] into such an area, [:unaligned BASE] before it is one.
+(def nothing-known {:at {} :flags nil :facts {}})
+(defn- held-at "The value that a place's entry has." [place entry] (if (vector? place) (first entry) entry))
+(defn- forget-if [state gone?] (update state :at #(reduce-kv (fn [m place entry] (if (gone? place entry) (dissoc m place) m)) % %)))
+(defn- forget-areas [state] (forget-if state (fn [place _] (and (vector? place) (= :area (first place))))))
+(defn- forget-registers [state names] (update state :at #(apply dissoc % names)))
+(defn- in-handler "What the handler of a fault may count on." [state] (assoc (forget-if state (fn [place _] (string? place))) :flags nil))
+
+(defn- fresh "[STATE SYMBOL] for what the instruction at WHERE gives now: what it gave before is another value." [state where bits]
+  [(-> state (forget-if (fn [place entry] (let [[kind w] (held-at place entry)] (and (= kind :symbol) (= w where))))) (update :facts dissoc where)) [:symbol where bits]])
+
+(defn- memory "The place in memory that an operand names, nil when it isn't one we follow." [state arg]
+  (when-let [[_ offset base] (re-matches #"(-?0x[0-9a-f]+|-?\d+)?\(%(\w+)\)" arg)]
+    (if (= base "rbp") [:slot (number offset)]
+      (let [[kind area at] (get-in state [:at base])] (when (= kind :pointer) [:area area (+ at (number offset))])))))
+
+(defn- value "What the operand ARG is known to be, read BITS wide." [state arg bits]
+  (cond (= arg "?") nil
+        (str/starts-with? arg "$") (when (re-matches #"\$(-?0x[0-9a-f]+|-?\d+)" arg) [:constant (cut (number (subs arg 1)) bits)])
+        :else (let [[whole] (register arg), [kind x y :as v] (if (str/starts-with? arg "%") (get-in state [:at whole])
+                                                               (let [[v written] (get-in state [:at (memory state arg)])] (when (and v (<= bits written)) v)))]
+                (case kind
+                  :constant [:constant (cut x bits)]
+                  :answer (when (= bits 8) [:constant x])
+                  :symbol (when (>= bits y) v) ; (a part of it may be 0 when it isn't)
+                  (:pointer :unaligned) (when (= bits 64) v)
+                  nil))))
+
+(defn- write "ARG has the value V now, written BITS wide; nil: nobody knows." [state arg v bits]
+  (if (str/starts-with? arg "%")
+    (if-let [[whole] (register arg)] (if (and v (>= bits 32)) (assoc-in state [:at whole] v) (update state :at dissoc whole)) state)
+    (if-let [place (memory state arg)]
+      (let [state (forget-if state (fn [p _] (and (vector? p) (= (pop p) (pop place)) (< (Math/abs (long (- (peek p) (peek place)))) 8))))] (if v (assoc-in state [:at place] [v bits]) state))
+      (if (re-find #"^-?\w*\(%rbp" arg) state (forget-areas state)))))
+
+(defn- bits-of "How wide an instruction works: by its last register, or its last letter." [{:keys [op args]}]
+  (or (some #(second (register %)) (reverse args)) ({\b 8 \w 16 \l 32 \q 64} (last op)) 64))
+
+;; ---- what an instruction does to that
+(defn- answer "Whether the condition CC (e, ne, l ...) holds after what the path did last; nil: unknown." [{:keys [flags facts]} cc]
+  (let [[asked a b bits] flags, zero (fn [z] (case cc ("e" "z") z ("ne" "nz") (not z) nil))]
+    (case asked
+      nil nil
+      :zero (case (first a) :symbol (let [z (facts (second a))] (when (some? z) (zero z))) (zero false)) ; (a pointer into the stack is never 0)
+      :result (case cc "s" (neg? (signed a b)) "ns" (not (neg? (signed a b))) (zero (zero? a)))
+      :test (let [n (cut (bit-and a b) bits), s (signed n bits)]
+              (case cc ("s" "l") (neg? s) ("ns" "ge") (not (neg? s)) "le" (<= s 0) "g" (pos? s) "a" (not (zero? n)) "be" (zero? n) "b" false "ae" true (zero (zero? n))))
+      :compare (let [a (cut a bits), b (cut b bits), sa (signed a bits), sb (signed b bits), d (signed (unchecked-subtract b a) bits)] ; (B to A, as they stand)
+                 (case cc "l" (< sb sa) "ge" (>= sb sa) "le" (<= sb sa) "g" (> sb sa) "a" (below? a b) "be" (not (below? a b)) "b" (below? b a) "ae" (not (below? b a))
+                       "s" (neg? d) "ns" (not (neg? d)) (zero (= a b)))))))
+
+(defn- learnt "The path that a branch on CC took, or didn't: it knows the answer from now on." [{[asked v] :flags :as state} cc taken]
+  (if (and (= asked :zero) (= :symbol (first v)) (#{"e" "z" "ne" "nz"} cc)) (assoc-in state [:facts (second v)] (= (boolean (#{"e" "z"} cc)) taken)) state))
+
+(defn- compared [state {:keys [op args] :as i}]
+  (let [bits (bits-of i), [x y] args, [ka a :as va] (value state x bits), [kb b :as vb] (value state y bits), test? (str/starts-with? op "test")]
+    (assoc state :flags (cond (and (= ka kb :constant)) [(if test? :test :compare) a b bits]
+                              (and test? (= x y) va) [:zero va]
+                              (and (not test?) (= va [:constant 0]) (= kb :symbol)) [:zero vb]))))
+
+(defn- moved [state {:keys [op args text] :as i} where usable?]
+  (let [[from to] args, bits (bits-of i), widens (re-matches #"mov([sz])(.).*" op), read (if widens ({\b 8 \w 16 \l 32} (first (nth widens 2)) 32) bits), to-register (str/starts-with? to "%")]
+    (if (and (str/starts-with? from "$") (not to-register) (not (usable? where))) (write state to nil bits)
+      (let [[kind n :as v] (when-not (re-find #"%[gf]s" text) (value state from read))
+            v (cond (and (= kind :constant) (= "s" (second widens))) [:constant (cut (signed n read) bits)] (and (= kind :pointer) (not= read 64)) nil :else v)
+            [state v] (if (and (nil? v) to-register (>= bits 32)) (fresh state where read) [state v])
+            place (when-not (register from) (memory state from))
+            state (if (and place (= :symbol (first v)) (not (get-in state [:at place]))) (assoc-in state [:at place] [v read]) state)] ; what was loaded is known to be there, too
+        (write state to v bits)))))
+
+(defn- address "lea." [state {[from to] :args} where]
+  (let [[_ offset base] (re-matches #"(-?0x[0-9a-f]+)?\(%(\w+)\)" from), [kind area at] (get-in state [:at base])
+        [state v] (cond (and (= base "rsp") (= offset "0xf")) [state [:unaligned where]] ; (the next instruction rounds it down)
+                        (= kind :pointer) [state [:pointer area (+ at (number offset))]]
+                        :else (fresh state where 64))]
+    (write state to v 64)))
+
+(defn- computed "x OP y for two constants, nil when it isn't worth knowing: a counter is not counted out." [op x y bits]
+  (let [by (bit-and y (if (= bits 64) 63 31)), near #(when (<= -4 (signed % bits) 4) %)]
+    (some-> (case op "add" (near (unchecked-add x y)) "sub" (near (unchecked-subtract x y)) "and" (bit-and x y) "or" (bit-or x y) "xor" (bit-xor x y)
+                  "shl" (bit-shift-left x by) "shr" (unsigned-bit-shift-right x by) "sar" (bit-shift-right (signed x bits) by) nil)
+            (cut bits))))
+(defn- calculated [state {[from to] :args :as i} op where]
+  (let [bits (bits-of i), logic (#{"and" "or" "xor"} op), flags (fn [state [kind n :as v]] (assoc state :flags (case kind :constant (if logic [:test n n bits] [:result n bits]) :symbol [:zero v] nil)))]
+    (if (and (= op "xor") (= from to)) (-> state (write to [:constant 0] bits) (flags [:constant 0]))
+      (let [[ka a] (value state from bits), [kb b at] (value state to bits)
+            v (cond (= ka kb :constant) (some->> (computed op b a bits) (vector :constant))
+                    (and (= ka :constant) (= kb :pointer) (#{"add" "sub"} op)) [:pointer b ((if (= op "add") + -) at a)]
+                    (and (= ka :constant) (= kb :unaligned) (= op "and") (= a -16)) [:pointer b 0]
+                    (and (= op "and") (= ka :constant) (zero? a)) [:constant 0])
+            [state v] (if (and (nil? v) (register to) (>= bits 32)) (fresh state where bits) [state v])]
+        (-> state (flags v) (write to v bits))))))
+
+(def runs-through "The instructions that go through memory by %rsi and %rdi, %rcx times behind a rep." #"((movs|cmps|stos|lods|scas)[bwlq]?)")
+(def leaves-flags #"(cmov|push|pop|xchg|bswap|nop|prefetch|mov|rdtsc|rdpmc|cpuid|stos|lods|not|lfence|mfence|sfence|pause|cld).*")
+(defn- another "Any other instruction: what it may write isn't known." [state {:keys [op args] :as i}]
+  (let [bits (bits-of i)
+        state (reduce (fn [state arg] (if (constant? arg) state (write state arg nil bits))) state args)]
+    (cond-> state
+      (not (re-matches leaves-flags op)) (assoc :flags nil)
+      (re-matches runs-through op) (-> (forget-registers ["rax" "rcx" "rsi" "rdi"]) forget-areas)
+      (re-matches #"(cmpxchg|i?div|i?mul|rdtsc|cpuid|xadd|xchg|cltd|cqto|cwtl|cltq).*" op) (forget-registers ["rax" "rbx" "rcx" "rdx"]))))
+
+(defn- step "STATE after the instruction I at WHERE; (USABLE? where) says whether a constant written to memory there may be known." [state {:keys [op args target] :as i} where usable?]
+  (let [i (if target (assoc i :args (mapv #(if (= % "$0x0") "?" %) args)) i), two (= 2 (count args)), [kind n] (get-in state [:at "rax"])]
+    (cond (re-matches runs-through op) (another state i)
+          (and (= op "cltq") (= kind :constant)) (assoc-in state [:at "rax"] [:constant (signed n 32)])
+          (and two (re-matches #"(cmp|test)[bwlq]?" op)) (compared state i)
+          (re-matches #"set[a-z]+" op) (let [known (answer state (subs op 3)), arg (first args), state (write state arg nil 8)]
+                                         (if (and (some? known) (register arg)) (assoc-in state [:at (first (register arg))] [:answer (if known 1 0)]) state))
+          (and two (re-matches #"mov([bwlq]|abs|[sz][bwl][wlq])?" op)) (moved state i where usable?)
+          (= op "lea") (address state i where)
+          :else (if-let [[_ calculation] (when two (re-matches #"(add|sub|and|or|xor|shl|shr|sar|imul)[bwlq]?" op))] (calculated state i calculation where) (another state i)))))
+
+;; ---- which constants written to memory may be known
+(defn- asked-next? "Is what is written at WHERE asked by the next thing done, but for jumps, copies and widenings?" [{:keys [code swaps labels]} where]
+  (let [slot (last (:args (code where)))]
+    (loop [place (:next (code where)), copies #{}, asked false, left 12]
+      (let [{:keys [op args text target next] :as i} (code place), copy? #(contains? copies (first (register %)))]
+        (cond (or (nil? i) (zero? left) (swaps place) (labels place)) false
+              (= op "jmp") (if-let [[_ to] (and (not target) (re-find #"^([0-9a-f]+) <" text))] (recur [(first place) (Long/parseLong to 16)] copies asked (dec left)) false)
+              (str/starts-with? op "j") asked
+              (and (str/starts-with? op "mov") (= 2 (count args)) (register (second args)) (or (= slot (first args)) (copy? (first args)))) (recur next (conj copies (first (register (second args)))) asked (dec left))
+              (and (re-find #"^(test|cmp)" op) (some copy? args)) (recur next copies true (dec left))
+              (and asked (str/starts-with? op "set")) (recur next (conj copies (first (register (first args)))) false (dec left))
+              (and (= op "mov") (str/starts-with? (first args) "$")) (recur next copies asked (dec left))
+              :else false)))))
+(defn- usable "(fn [where]) for the names in KNOWN." [{:keys [code faults] :as object} known]
+  (let [handlers (set (vals faults))]
+    (memoize (fn [where]
+               (if (known "thread") (asked-next? object where)
+                 (let [{next :next} (code where), {:keys [op] behind :next} (code next)]
+                   (boolean (known (if (or (handlers where) (and (= op "jmp") (handlers behind))) "goto" "const")))))))))
+
+;; ---- what may still be asked, so that paths that differ in nothing else are one
+(defn- target-of "Where a jump or a call goes, nil when that isn't in this object." [{:keys [place-of]} [section] {:keys [text target]}]
+  (if target (when-let [[section offset] (place-of target)] [section (+ offset 4)]) ; (a relocation counts from the end of its four bytes)
+    (when-let [[_ to] (re-find #"^([0-9a-f]+) <" text)] [section (Long/parseLong to 16)])))
+(defn- reads "The registers and slots an operand depends on." [arg]
+  (if-let [[whole] (register arg)] #{whole}
+    (if-let [[_ offset] (re-matches #"(-?0x[0-9a-f]+|-?\d+)?\(%rbp\)" arg)] #{[:slot (number offset)]} (if (constant? arg) #{} (set (keep #(first (registers (second %))) (re-seq #"%(\w+)" arg)))))))
+
+(defn- ways "{PLACE #{PLACE}}: where each instruction of FUNCTION may go on, those put in the place of others among them." [{:keys [code functions swaps faults labels] :as object} [section begin :as function]]
+  (let [inside (fn [section from to] (take-while some? (iterate #(let [[_ o :as n] (:next (code %))] (when (and n (< o to) (code n)) n)) (when (and (< from to) (code [section from])) [section from]))))
+        own (filter #(and (= section (first %)) (<= begin (second %) (+ begin (:size (functions function)) -1))) (keys code))
+        behind (into {} (for [p own, {[s at] :to :keys [old new]} (swaps p), q (inside s at (+ at new)) :let [[_ o :as n] (:next (code q))]] [q (if (< o (+ at new)) n [(first p) (+ (second p) old)])]))]
+    (into {} (for [p (concat own (keys behind)) :let [{:keys [op next] :as i} (code p)]]
+               [p (set (remove nil? (concat (when (or (behind p) (labels p) (not (#{"jmp" "ret" "retq" "ud2"} op))) [(or (behind p) next)])
+                                            (when (str/starts-with? op "j") [(target-of object p i)])
+                                            (for [{:keys [to old new]} (swaps p)] (if (zero? new) [(first p) (+ (second p) old)] to))
+                                            [(faults p) (labels p)])))]))))
+
+(defn- needed-before "What is needed before I, given what is needed behind it; ASKED: a condition is asked right behind it." [{:keys [op args]} behind asked]
+  (let [[from to] args, two (and (= 2 (count args)) (not (str/starts-with? op "j")))]
+    (cond (str/starts-with? op "call") (reduce disj behind changed-by-calls)
+          (not two) behind
+          (re-find #"^(cmp|test)" op) (into behind (concat (reads from) (reads to)))
+          (or (str/starts-with? op "mov") (= op "lea")) (let [written (when (or (str/starts-with? to "%") (str/includes? to "(%rbp)")) (reads to))]
+                                                          (cond (nil? written) (into behind (concat (reads from) (reads to)))
+                                                                (some behind written) (into (reduce disj behind written) (reads from))
+                                                                :else behind))
+          (or asked (some behind (reads to)) (str/includes? to "(")) (into behind (concat (reads from) (reads to)))
+          :else behind)))
+(defn- needed "{PLACE #{register or slot}}: what a later question may depend on, before each instruction of FUNCTION." [{:keys [code] :as object} function]
+  (let [ways (ways object function), places (sort-by second > (keys ways)), from (reduce (fn [m [p to]] (reduce #(update %1 %2 (fnil conj []) p) m to)) {} ways)
+        asks (set (filter (fn [p] (some #(re-find #"^(set|j(?!mp))" (:op (code %) "")) (ways p))) places))]
+    (loop [todo (vec (reverse places)), waiting (set places), needed {}]
+      (if (empty? todo) needed
+        (let [p (peek todo), before (needed-before (code p) (reduce into #{} (map needed (ways p))) (asks p)), todo (pop todo), waiting (disj waiting p)]
+          (if (= before (needed p #{})) (recur todo waiting needed)
+            (let [again (remove waiting (from p))] (recur (into todo again) (into waiting again) (assoc needed p before)))))))))
+
+(defn- pruned "STATE without what nobody asks any more." [{:keys [flags] :as state} needed]
+  (if (nil? needed) state
+    (let [{:keys [at] :as state} (forget-if state (fn [place _] (and (or (string? place) (= :slot (first place))) (not (needed place)))))
+          symbols (into #{} (keep (fn [[kind where]] (when (= kind :symbol) where))) (cons (when (= :zero (first flags)) (second flags)) (map (fn [[p e]] (held-at p e)) at)))]
+      (update state :facts #(reduce (fn [m s] (if (symbols s) m (dissoc m s))) % (keys %))))))
+
+;; ---- the walk
+(defn- called "The name of what a jump or call reaches: the relocation's symbol, or the function of this object." [{:keys [functions] :as object} where {:keys [text target] :as i}]
+  (let [symbol (object/symbol-of target)]
+    (cond (or (str/starts-with? text "*") (str/starts-with? (or symbol "") "__x86_indirect")) "{dynamic}"
+          (and symbol (not (#{".text" ".noinstr.text"} symbol))) symbol
+          :else (:name (functions (target-of object where i))))))
+
+(defn- walk
+  "{:found #{[SECTION OFFSET SENTENCE]} :ended whether every path was walked} of FUNCTION from the offset BEGIN. KNOWN: nil for the plain walk, or the names of what may be known.
+  A path in the code that is put in the place of other code has :until, its end, and :then, where it goes on."
+  [{:keys [code functions owner swaps faults labels] :as object} [home :as function] begin known]
+  (let [nm (:name (functions function)), excused (may-be-called? nm), usable? (when known (usable object known)), needed (if known (needed object function) {}), learn (if (and known (known "sym")) learnt (fn [state _ _] state))]
+    (loop [[path & others] (list {:place [home begin] :state (assoc nothing-known :open excused)}), seen (transient #{}), steps 0, found #{}]
+      (if (nil? path) {:found found :ended true}
+        (let [{[section offset :as place] :place :keys [state until then]} path]
+          (if (and until (>= offset until)) (recur (cons {:place then :state state} others) seen steps found)
+            (let [{:keys [op text target next] :as i} (code place), state (if known state (assoc nothing-known :open (:open state))), path (assoc path :state state)]
+              (cond
+                (or (nil? i) (and (= section home) (not= function (owner place))) (contains? seen path)) (recur others seen steps found)
+                (= steps most-steps) {:found found :ended false}
+                :else
+                (let [on (fn [state] (assoc path :place next :state state)), open (:open state), say (fn [& words] (conj found [section offset (str/join words)]))
+                      instead (for [{[s at :as to] :to :keys [old new]} (swaps place) :let [behind [section (+ offset old)]]]
+                                (if (zero? new) {:place behind :state state} {:place to :state state :until (+ at new) :then behind}))
+                      others (concat (when-let [handler (faults place)] [{:place handler :state (in-handler state)}]) instead (when-let [to (labels place)] [{:place to :state state}]) others)
+                      seen (conj! seen path), steps (inc steps)
+                      window? (some #(#{"stac" "clac"} (:op (code (:to %)))) (swaps place))] ; (then what stands here is only room for it)
+                  (cond
+                    window? (recur others seen steps found)
+                    (and (labels place) (= op "jmp")) (recur (cons (on state) others) seen steps found)
+                    (= op "stac") (recur (cons (on (assoc state :open true)) others) seen steps (if open (say "opened when open") found))
+                    (= op "clac") (recur (cons (on (assoc state :open false)) others) seen steps (if open found (say "closed when closed")))
+                    (or (#{"ret" "retq"} op) (and (= op "jmp") (= "__x86_return_thunk" (object/symbol-of target)))) (recur others seen steps (if (and open (not excused)) (say "left open at a return") found))
+                    (str/starts-with? op "j")
+                    (if (str/starts-with? text "*") (recur others seen steps found)
+                      (let [cc (when (not= op "jmp") (subs op 1)), goes (cond (nil? cc) true known (answer state cc)), [s o :as to] (target-of object place i)
+                            out (or (nil? to) (and (= s home) (not= function (owner to)))), taken (if (and cc (nil? goes)) (learn state cc true) state), passed (if (nil? goes) (learn state cc false) state)
+                            there (when-not (or out (false? goes)) [(if (and until (= s section) (< o until)) (assoc path :place to :state taken) {:place to :state taken})])]
+                        (recur (concat (when-not (true? goes) [(on passed)]) there others) seen steps
+                               (if (and out open (not (false? goes))) (say "a call while open: " (or (object/symbol-of target) (:name (functions to)) "a place unknown")) found))))
+                    (str/starts-with? op "call")
+                    (let [callee (called object place i)]
+                      (recur (if (never-return callee) others (cons (on (assoc (forget-areas (forget-registers state changed-by-calls)) :flags nil)) others)) seen steps
+                             (if (and open (not (may-be-called? callee))) (say "a call while open: " (or callee "a place unknown")) found)))
+                    (#{"ud2" "hlt" "int3"} op) (recur others seen steps found)
+                    :else (recur (cons (on (if known (pruned (step state i place usable?) (needed next)) state)) others) seen steps found)))))))))))
+
+(defn- takes-slot? "Does FUNCTION take the address of a place off %rbp?" [{:keys [code owner]} function]
+  (some (fn [[place {:keys [op text]}]] (and (= op "lea") (str/includes? text "(%rbp)") (= function (owner place)))) code))
+
+(defn walks
+  "What the walks of the object FILE find: {:plain #{[FUNCTION PLACE SENTENCE]}} of every function, a place like .text+0x1f, and under each of KNOWNS, lists like \"thread,sym\", what is
+  left of it when so much may be known. :trouble tells why one can't be believed. BEGIN: {FUNCTION OFFSET}, where the second walk of one begins."
+  [file knowns begin]
+  (let [{:keys [functions code] :as object} (object/read-object file), sections (set (map first (keys code))), nm #(:name (functions %))
+        rows (fn [walked] (set (for [[f {:keys [found]}] walked, [section offset sentence] found] [(nm f) (str section "+0x" (format "%x" offset)) sentence])))
+        given-up (fn [walked] (for [[f {:keys [ended]}] walked :when (not ended)] (str (nm f) ": too many paths")))
+        plain (for [f (sort (filter #(sections (first %)) (keys functions)))] [f (walk object f (second f) nil)]), told (map first (filter #(seq (:found (second %))) plain))
+        known (for [k knowns] [k (doall (for [f told] [f (walk object f (get begin (nm f) (second f)) (set (str/split k #",")))]))])]
+    (into {:plain (rows plain)
+           :trouble (concat (given-up plain) (for [f told :when (takes-slot? object f)] (str (nm f) ": address of a slot taken")) (mapcat (comp given-up second) known))}
+          (for [[k walked] known] [k (rows walked)]))))

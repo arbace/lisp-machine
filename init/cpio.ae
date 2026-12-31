@@ -1,6 +1,6 @@
 ;; The initramfs, in Arbace: an uncompressed newc archive (the kernel's Documentation/driver-api/early-userspace/buffer-format.rst), made from a tree of
-;; disk.ae's nodes. `tree` gives init/mktree.py's bytes for the same files (every entry root's, at time 0, in the order of a walk: a directory's names by
-;; their bytes, then the directories among them), `alone` init/mkcpio.py's (/init alone, padded to a sector).
+;; disk.ae's nodes. `tree`: every entry root's, at time 0, in the order of a walk (a directory's names by their bytes, then the directories among them), so that the same
+;; files give the same bytes; `alone`: a file as /init alone, padded to a sector. bin/lib/archive.ae makes them of the host's files.
 (ns cpio
   (:import (java.io BufferedOutputStream File FileOutputStream OutputStream)))
 (when-not (find-ns 'disk) (load-file (str (or (.getParent (File. ^String *file*)) ".") "/disk.ae")))
@@ -21,7 +21,7 @@
       (when-not (= (long size) (long @done)) (throw (ex-info (str "cpio: " name " is " size " bytes and handed out " @done) {})))
       (+ h (long size) (long (pad! out size 4))))))
 
-(defn- kind-mode "The mode mktree.py gives: a directory's 0755, a link's 0777, of a file's bits those of 0755." [{:keys [type mode]} path]
+(defn- kind-mode "The mode an entry gets: a directory's 0755, a link's 0777, of a file's bits those of 0755." [{:keys [type mode]} path]
   (case type
     :dir 040755
     :link 0120777
@@ -29,7 +29,7 @@
     (throw (ex-info (str "cpio: " path " is no file, directory or link") {}))))
 
 (defn- walk
-  "[NAME NODE] of everything under the directory node D, in mktree.py's order: all of a directory's names, then each directory's own."
+  "[NAME NODE] of everything under the directory node D: all of a directory's names, then each directory's own."
   [d prefix]
   (let [names (disk/by-bytes (keys (:entries d)))]
     (concat (for [n names] [(str prefix n) (get (:entries d) n)])

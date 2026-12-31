@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/judge-boot REF.txt RESULT.txt | --controls [b4] | --records [b4]: the boot judge (bin/lib/judge_boot.py, test/classes-k0.edn).
+# bin/judge-boot REF.txt RESULT.txt | --controls [b4] | --records [b4]: the boot judge (bin/lib/boot-judge.ae, test/classes-k0.edn).
 #   REF.txt RESULT.txt  a transcript against the reference, each with its boot record beside it (X.edn) and the build record
 #                       that names: byte for byte but the recorded classes, each classed number checked against its own
 #                       source (the clock, the image's symbols, the host). Exit 0 pass, 1 fail.
@@ -9,7 +9,7 @@
 #   --controls b4       the same for the machine's kernel, which has a disk and runs a first program (its own class in test/classes-b2.edn)
 #   --records [b4]      the committed records of one of the two against the pins and their transcripts
 # The controls' records in ref/k0/ and ref/b4/ (another path, a crossed line, a mutant, a changed disk) are history: the script here makes the two references alone.
-# Light: reads ref/ and test/ only.
+# Light: reads ref/, test/, pin/ and results/k3/ only. The judge is Arbace: it needs its stage 0 (ARBACE_EXE names another executable).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-exec python3 -I "$repo/bin/lib/judge_boot.py" "$@"
+exec "$repo/bin/lib/tool" judge-boot "$@"

@@ -1,0 +1,34 @@
+;; units.ae OUT SRC FILE (bin/gcc-kernel b4 units): what vmlinux is made of, read from what Kbuild wrote down in the build tree OUT of the sources SRC.
+;; FILE gets a line a unit: C or S, its source (@out/ for one that the build made), and for a C unit the SHA-256 of its text after gcc's preprocessor, made
+;; by the unit's own command. The text itself is digested, not kept.
+(doseq [f ["host" "kbuild"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns units (:require [arbace.string :as str] [host] [kbuild]))
+
+(defn- made-by "The unit whose object the archive holds as OBJECT: {:kind :source :object :command}, the source a path from SRC, or behind @out/." [out src object]
+  (let [command (kbuild/command (kbuild/record out object)), from (re-find #"\S+$" command)]
+    (if-let [kind ({"c" "C" "S" "S"} (second (re-find #"\.(c|S)$" from)))]
+      {:kind kind :object object :command command :source (if (str/starts-with? from (str src "/")) (host/relative from src) (str "@out/" from))}
+      ;; NAME.pi.o is made of NAME.o by objcopy, which prefixes its names: the unit is NAME's
+      (let [plain (str/replace object ".pi.o" ".o")]
+        (when (= plain object) (host/die (str "units: " object ": neither C nor assembler: " command)))
+        (update (made-by out src plain) :kind str " .pi")))))
+
+(defn- units "The units of vmlinux.a, in its order." [out src]
+  (for [object (str/split-lines (host/out-of {} "ar" "t" (str out "/vmlinux.a")))]
+    (made-by out src (if (str/starts-with? object "/") (host/relative object out) object))))
+
+(defn- digest "The SHA-256 of a C unit's text: its command run once more, for the preprocessor alone." [out {:keys [command object source]}]
+  (let [ask (-> command (str/replace #" -Wp,-MMD,\S+" "") (str/replace (str " -c -o " object " ") " -E "))
+        {:keys [exit err] text :out} (host/run {:in out :raw true} "sh" "-c" ask)]
+    (if (zero? exit) (host/sha256 text) (host/die (str "units: " source ": gcc -E: " err)))))
+
+(let [[out src file] *command-line-args*, src (host/real src) ; (as the commands of a build name it, where the store's is a link)
+      us (vec (units out src)), c? #(str/starts-with? (:kind %) "C"), cs (filter c? us)
+      text (zipmap (map :source cs) (host/at-once 8 #(digest out %) cs))
+      many (fn [kind] (count (filter #(= kind (:kind %)) us)))]
+  (host/write! file
+    (str ";; vmlinux's units of the reference build (bin/gcc-kernel units), in the archive's order: C or S (.pi: position-independent, its names\n"
+         ";; prefixed), the source (@out/: the build made it), and for C the SHA-256 of its gcc -E text by its own command\n"
+         (str/join (for [{:keys [kind source]} us] (str kind "\t" source "\t" (text source "-") "\n")))))
+  (host/say (str "units: " (count us) ": " (many "C") " C and " (many "C .pi") " .pi, " (many "S") " S and " (many "S .pi") " .pi"))
+  (host/end 0))

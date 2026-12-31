@@ -1,5 +1,5 @@
 #!/bin/bash
-# test/older-user-test: the older init.ae that bin/lib/userkept.py puts on a disk (test/older-user.ae) is the one its digest names (test/older-user.txt);
+# test/older-user-test: the older init.ae that bin/lib/userkept.ae puts on a disk (test/older-user.ae) is the one its digest names (test/older-user.txt);
 # the control: a copy with one byte more is refused by the same question.
 set -euo pipefail
 cd "$(dirname "$0")/.."

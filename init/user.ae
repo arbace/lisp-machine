@@ -1,5 +1,5 @@
 ;; The first program's one file (plan/USER.md): Arbace as process 1. The kernel starts `/arbace /init.ae`; this mounts, reaps, and gives a prompt.
-;; `noreap` behind it leaves the reaping out, `nonet` the network inside (the controls); `own` says who built the kernel. No program but /arbace is on the disk. Its words for files, processes, the machine and the
+;; `noreap` behind it leaves the reaping out, `nonet` the network inside (the controls); `outside` sets the network card up; `own` says who built the kernel. No program but /arbace is on the disk. Its words for files, processes, the machine and the
 ;; editor are in files of their own beside it, words.ae and editor.ae; so are the terminal with its two prompts (prompt.ae), the services (serve.ae) and the network inside (net.ae).
 (ns init
   (:refer-clojure :exclude [keep])                       ; the word (keep) below; with arguments it is the language's
@@ -125,6 +125,32 @@
       (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr s) (conv uintptr syscall/SIOCSIFFLAGS) (conv uintptr (conv unsafe/Pointer (addr (aget r 0)))))]
         (return (conv int e2))))))
 
+;; ---- the network card (word `outside`): the monitor's own small network is behind it, at the addresses that vmm/go/kdvmm/wire.ae has
+(go/func ask-net
+  "ask-net makes one request of the kernel's network with the bytes of its structure; 0, or the error's number.\n"
+  ^int [^int s ^uintptr request ^{:tag (slice byte)} r]
+  (let [(values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr s) request (conv uintptr (conv unsafe/Pointer (addr (aget r 0)))))]
+    (return (conv int e))))
+(go/func Ether
+  "Ether gives eth0 its address, 10.0.2.15 of a network of 24 bits, sets it up and takes 10.0.2.2 as the way to all others; 0, or the error's number.\n"
+  ^int []
+  (let [(values s e) (syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0)]
+    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
+    (defer (syscall/Close s))
+    (let [a (make (slice byte) 40) m (make (slice byte) 40) f (make (slice byte) 40) r (make (slice byte) 120)] ; struct ifreq, the name and an address; struct rtentry
+      (copy a "eth0") (copy m "eth0") (copy f "eth0")
+      (copy (subslice a 16) (lit (slice byte) 2 0 0 0 10 0 2 15))
+      (copy (subslice m 16) (lit (slice byte) 2 0 0 0 255 255 255 0))
+      (set! (aget f 16) syscall/IFF_UP)
+      (set! (aget r 8) 2)                                 ; to all
+      (copy (subslice r 24) (lit (slice byte) 2 0 0 0 10 0 2 2))
+      (set! (aget r 40) 2)
+      (set! (aget r 56) (bit-or syscall/RTF_UP syscall/RTF_GATEWAY))
+      (let [e1 (ask-net s (conv uintptr syscall/SIOCSIFADDR) a)] (when (!= e1 0) (return e1)))
+      (let [e2 (ask-net s (conv uintptr syscall/SIOCSIFNETMASK) m)] (when (!= e2 0) (return e2)))
+      (let [e3 (ask-net s (conv uintptr syscall/SIOCSIFFLAGS) f)] (when (!= e3 0) (return e3)))
+      (return (ask-net s (conv uintptr syscall/SIOCADDRT) r)))))
+
 (in-ns 'init)
 (load-file (str (or (.getParent (File. ^String *file*)) ".") "/prompt.ae"))
 (doseq [f ["serve.ae" "net.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
@@ -150,6 +176,9 @@
   (when-not (some #{"noreap"} *command-line-args*) (reaper))
   (when (and (.exists (File. "/proc/net/dev")) (not (some #{"nonet"} *command-line-args*)))
     (let [e (go.disk/Loopback)] (when-not (zero? e) (println "init: lo stays down, error" e))))
+  (when (some #{"outside"} *command-line-args*)
+    (let [e (go.disk/Ether)]
+      (if (zero? e) (do (.mkdirs (File. "/etc")) (spit "/etc/resolv.conf" "nameserver 10.0.2.3\n")) (println "init: eth0 stays down, error" e))))
   (reset! at-end #(reset! serve/over true))
   (serve/begin-all))
 (println (str "init: process " (sc/Getpid) " is Arbace " (:describe (read-string (str (System/getProperty "arbace.version")))) ", on Linux "
@@ -158,7 +187,7 @@
 (in-ns 'user)
 (ns-unmap 'user 'keep)
 (refer 'init)
-(refer 'serve :only '[services serve start log]) (refer 'net :only '[fetch net ports])
+(refer 'serve :only '[services serve start log]) (refer 'net :only '[digest fetch lookup net ports trust])
 (refer 'words :only (into '[help draw add!] (for [[_ vs] @words/words v vs :when (= "words" (str (:ns (meta v))))] (:name (meta v)))))
 (let [e (go.term/Raw)] (when-not (zero? e) (println "init: the terminal keeps its own ways, error" e)))
 (#'init/prompt-thread *ns*)

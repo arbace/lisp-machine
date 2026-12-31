@@ -1,0 +1,39 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (mapv (juxt :name :up) (net))
+[["lo" true] ["eth0" true]]
+user=> (defn why [f] (try (f) (catch Exception e (or (:arbace.tls/error (ex-data e)) (.getSimpleName (class e))))))
+#'user/why
+user=> (import '(java.net InetAddress InetSocketAddress Socket))
+java.net.Socket
+user=> (defn to [host port] (with-open [c (Socket.)] (.connect c (InetSocketAddress. (InetAddress/getByName host) (int port)) 20000) :connected))
+#'user/to
+user=> (why #(lookup "example.com"))
+"UnknownHostException"
+user=> (why #(fetch "https://example.com/"))
+"UnknownHostException"
+user=> (pos? (count (lookup "downloads.claude.ai")))
+true
+user=> (why #(to "downloads.claude.ai" 80))
+"NoRouteToHostException"
+user=> (why #(to "192.0.2.77" 443))
+"NoRouteToHostException"
+user=> (why #(to "10.0.2.2" 443))
+"NoRouteToHostException"
+user=> (why #(to "169.254.169.254" 80))
+"NoRouteToHostException"
+user=> (def manifest (fetch "https://downloads.claude.ai/claude-code-releases/2.1.358/manifest.json"))
+#'user/manifest
+user=> (second (re-find #"\"version\"\s*:\s*\"([^\"]+)\"" manifest))
+"2.1.358"
+user=> (second (re-find #"(?s)\"linux-x64-musl\"\s*:\s*\{.*?\"checksum\"\s*:\s*\"([0-9a-f]{64})\"" manifest))
+"ef4c574a90b1cfe128cd39f4a607567fad10312e130db64057e9a60ed3c4c3ac"
+user=> (why #(to "downloads.claude.ai" 80))
+"NoRouteToHostException"
+user=> (why #(lookup "example.com"))
+"UnknownHostException"
+user=> (ports)
+[]
+user=> (count (re-seq #"(?m)^ *\d+: \S+ \S+ 01 " (slurp "/proc/net/tcp")))
+0
+user=> (halt)
+init: the end

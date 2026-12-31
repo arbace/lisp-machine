@@ -1,0 +1,105 @@
+;; bin/window-check: a cause for each of objtool's warnings about the window to a program's memory (its head says how it is asked). window-walk.ae walks the objects; what this has to
+;; add is what the warnings are held to, and how they are told apart: by which of them a walk that knows more doesn't give.
+(doseq [f ["host" "object-code" "window-walk"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns window-check (:require [arbace.string :as str] [host] [window-walk :as window]))
+
+(defn- fail [& words] (host/die (apply str "window-check: " words)))
+(defn- result "A file of the record NAME." [nm ending] (str host/repo "/results/k3/" nm "-window." ending))
+(defn- warnings "The file of objtool's words." [nm] (str (System/getenv "LISPM_WORK") "/said/" nm "-window.said"))
+(defn- digest [path] (host/sha256 (host/bytes-of path)))
+(defn- there? [path] (.exists (host/file path)))
+
+(def begins-ahead "Too many paths before the only window of this one: begun just ahead of it, with nothing known. {OBJECT FUNCTION}" {"fs/select.o" "do_sys_poll"})
+(def asked-next "a constant asked by the next thing done")
+(def asked-again "a constant or an answer from further back asked again")
+(def so-it-is "so it is: a call in the open window")
+
+(defn- walked "The walks of an object, or the end where one can't be believed." [object nm knowns begin]
+  (let [{:keys [trouble] :as found} (window/walks object knowns begin)] (when (seq trouble) (fail nm ": " (first trouble))) found))
+(defn- plain-name "Without the number that gcc gives a copy of a function." [s] (str/replace s #"\.constprop\.\d+" ""))
+
+(defn- in-our-words "A sentence of the tool's, told by its first word." [sentence]
+  (if-let [[_ f] (re-find #"^call to (.+?)\(\)" sentence)] (str "a call while open: " f)
+    (or ({"recursive" "opened when open" "redundant" "closed when closed" "return" "left open at a return"} (re-find #"\S+" sentence)) (fail "a sentence of objtool's that is new here: " sentence))))
+(defn- said "How often objtool warns of what: {[OBJECT FUNCTION SENTENCE] TIMES}; in the code that takes other code's place it names no function." [text]
+  (frequencies (for [line (host/lines text) :let [[object _ _ place sentence] (str/split line #": " 5)]]
+                 [object (if (str/starts-with? place ".") "" (str/replace place #"\+[^+]*$" "")) (plain-name (in-our-words sentence))])))
+
+(defn- ahead "Where the one-turn loop round the first window of FUNCTION is entered: the last `movq $0` to the stack before mask_user_address." [object function]
+  (loop [[line & lines] (host/lines (host/out-of {} "objdump" "-d" "--no-show-raw-insn" (str "--disassemble=" function) object)), at nil]
+    (if (nil? line) (fail function " has no mask_user_address in " object)
+      (let [[_ offset op args] (re-find #"^\s*([0-9a-f]+):\t(\S+)\s*(.*)" line)]
+        (cond (and op (str/includes? args "mask_user_address")) {function (or at (fail function " has no constant written ahead of its window"))}
+              (and (= op "movq") (str/starts-with? args "$0x0,-")) (recur lines (Long/parseLong offset 16))
+              :else (recur lines at))))))
+
+(defn- callee "Whose a called function is; nothing for a sentence that is no call. THEIRS: the names in the reference's kernel." [sentence theirs]
+  (if-let [[_ f] (re-matches #"a call while open: (.+)" sentence)]
+    (cond (str/starts-with? f "rt.") "our compiler's own" (theirs f) "a function of gcc's kernel too" :else "a small function gcc writes in its caller") ""))
+
+(defn- rows "[OBJECT FUNCTION PLACE SENTENCE CAUSE CALLEE] of every warning in an object." [build theirs object]
+  (let [file (str build "/" object), {:keys [plain] near "thread" all "goto,const,sym"} (walked file object ["thread" "goto,const,sym"] (some->> (begins-ahead object) (ahead file)))]
+    (when-not (every? plain all) (fail object ": the second walk finds what the first does not"))
+    (for [[function place sentence :as w] (sort-by (fn [[function place sentence]] (let [[_ section offset] (re-matches #"(.*)\+0x(.*)" place)] [function section (Long/parseLong offset 16) sentence])) plain)]
+      [object function place sentence (cond (all w) so-it-is (near w) asked-again :else asked-next) (callee (plain-name sentence) theirs)])))
+
+(defn- line [cells] (str "| " (str/join " | " cells) " |"))
+(defn- told "The table of causes, as plan/OWN.md has it." [nm rows]
+  (let [kind (fn [[_ _ _ sentence]] (if (str/starts-with? sentence "a call") "a call" sentence)), kinds (sort (set (map kind rows))), times (frequencies (map (juxt #(nth % 4) kind) rows))]
+    (host/say (line (concat ["cause"] kinds ["all"])))
+    (doseq [cause [asked-next asked-again so-it-is] :let [ns (map #(times [cause %] 0) kinds)]] (host/say (line (concat [cause] ns [(reduce + ns)]))))
+    (doseq [[[cause callee] n] (sort (frequencies (keep (fn [[_ _ _ _ cause callee]] (when (seq callee) [cause callee])) rows)))] (host/say (str "called: " cause ": " callee ": " n)))
+    (host/say (str "window-check: " nm ": " (count rows) " warnings in " (count (set (map (partial take 2) rows))) " functions, as objtool gave them"))))
+
+(defn- check [nm build reference]
+  (when-not (there? (warnings nm)) (fail "not here: " (warnings nm) ": objtool's warnings of that build"))
+  (let [said (said (host/text (warnings nm))), theirs (set (map #(last (re-seq #"\S+" %)) (host/lines (host/out-of {} "nm" (str reference "/vmlinux")))))
+        rows (doall (mapcat (partial rows build theirs) (sort (set (map first (keys said)))))), ours (frequencies (for [[object function place sentence] rows] [object (if (str/starts-with? place ".alt") "" function) (plain-name sentence)]))]
+    (when-not (= ours said)
+      (fail "not what objtool gave, [object function sentence] and how often, ours and its: " (pr-str (take 5 (for [k (sort (set (concat (keys ours) (keys said)))) :when (not= (ours k 0) (said k 0))] [k (ours k 0) (said k 0)])))))
+    (host/write! (result nm "tsv") (str "# bin/window-check: what objtool warns of in the window to a program's memory, in our words, and the cause of each\n" (str/join (map #(str (str/join "\t" %) "\n") rows))))
+    (host/write! (result nm "edn")
+                 (str ";; bin/window-check: said: objtool's warnings, word for word, in the store (work/VERSION/said/" nm "-window.said); table: " nm "-window.tsv\n{:warnings " (count rows)
+                      (str/join (for [[k f] [["said" (warnings nm)] ["table" (result nm "tsv")]]] (str "\n :" k " {:bytes " (.length (host/file f)) " :sha256 " (host/quoted (digest f)) "}"))) "}\n"))
+    (told nm rows)
+    0))
+
+(defn- held [nm]
+  (let [record (read-string (host/text (result nm "edn"))), file (warnings nm)]
+    (cond (not= (digest (result nm "tsv")) (:sha256 (:table record))) (do (host/say (str "window-check: results/k3/" nm "-window.tsv is not the recorded table")) 1)
+          (not (there? file)) (do (host/say (str "window-check: the table is the recorded one; not here, so not compared: " file)) 2)
+          (not= (digest file) (:sha256 (:said record))) (do (host/say (str "window-check: not the recorded warnings: " file)) 1)
+          :else (do (host/say "window-check: the table and the warnings in the store are the recorded ones") 0))))
+
+;; ---- small functions of our own
+(defn- window-instruction "stac or clac as the kernel has it: room for three bytes, into which the kernel puts the instruction when it starts." [op]
+  (str "\n661: nop;nop;nop\n662:\n.pushsection .altinstructions,\"a\"\n.long 661b-.\n.long 663f-.\n.long 0\n.byte 3,3\n.popsection\n.pushsection .altinstr_replacement,\"ax\"\n663: " op "\n.popsection\n"))
+(defn- ask "Is what lies off %rbp 0? Then to TO." [register to] (str "mov -8(%rbp)," register "; test " register "," register "; je " to "\n"))
+(def controls "[NAME TEXT, does the walk with what is known warn, does the plain one]"
+  [["one_turn" (str "movq $0,-8(%rbp); jmp 2f\n1: <stac> movq $1,-8(%rbp)\n2: " (ask "%r8" "1b") "<clac>") false true]
+   ["same_question" (str "mov %rdi,-8(%rbp)\n" (ask "%rax" "1f") "<stac>1: " (ask "%r9" "2f") "<clac>2:") false true]
+   ["a_call" "<stac> call other\n<clac>" true true]
+   ["another_question" "test %rdi,%rdi; je 1f\n<stac>1: test %rsi,%rsi; je 2f\n<clac>2:" true true]
+   ["changed_between" (str "mov %rdi,-8(%rbp)\n" (ask "%rax" "1f") "<stac>1: mov %rsi,-8(%rbp)\n" (ask "%r9" "2f") "<clac>2:") true true]
+   ["less_of_it" (str "mov %rdi,-8(%rbp)\n" (ask "%rax" "1f") "<stac>1: mov -8(%rbp),%r9; test %r9b,%r9b; je 2f\n<clac>2:") true true]
+   ["after_a_fault" "<stac> xor %ecx,%ecx\n3: mov %rax,(%rdi)\n4: test %ecx,%ecx; jne 5f\n<clac>5:\n.pushsection __ex_table,\"a\"\n.long 3b-.\n.long 4b-.\n.long 0\n.popsection" true true]
+   ;; what an instruction writes without naming it
+   ["counted_down" "<stac> mov $8,%ecx; rep movsb; test %rcx,%rcx; jne 1f\nleave; ret\n1: <clac>" true true]
+   ["exchanged" "<stac> xor %eax,%eax; lock cmpxchg %ecx,(%rdx); test %eax,%eax; je 1f\nleave; ret\n1: <clac>" true true]
+   ["with_a_borrow" "<stac> xor %eax,%eax; sbb %rdx,%rbx; jne 1f\n<clac>1:" true true]])
+(defn- function [[nm text]]
+  (str ".type " nm ",@function\n" nm ": push %rbp; mov %rsp,%rbp\n" (str/replace text #"<(stac|clac)>" (comp window-instruction second)) "\nleave\nret\n.size " nm ",.-" nm "\n"))
+(defn- try-controls []
+  (let [at (java.io.File/createTempFile "window-check" ".s"), object (str at ".o")
+        found (try (host/write! (str at) (str ".text\n" (str/join (map function controls)))) (host/out-of {} "as" "-o" object (str at)) (walked object "the controls" ["goto,const,sym"] {})
+                   (finally (.delete at) (.delete (host/file object))))
+        right (for [[nm _ known plain] controls :let [warns? (fn [walk] (boolean (some #(= nm (first %)) (found walk)))), got [(warns? "goto,const,sym") (warns? :plain)], ok (= got [known plain]), word {true "warns" false "is silent"}]]
+                (do (host/say (str (if ok "ok" "WRONG") ": " nm ": the walk with what is known " (word (first got)) ", the plain one " (word (second got)))) ok)), n (count (filter true? right))]
+    (host/say (str "window-check --controls: " n " of " (count controls) " as they must be"))
+    (if (= n (count controls)) 0 1)))
+
+(let [[a b c :as args] *command-line-args*]
+  (host/end (cond (= args ["--controls"]) (try-controls)
+                  (and (= a "--held") (= 2 (count args))) (held b)
+                  (= 3 (count args)) (check a b c)
+                  :else (do (host/warn "bin/window-check NAME BUILD REFERENCE | --held NAME | --controls") 2))))

@@ -1,1 +1,1 @@
-the trial against ref/boot-b4.txt: 124 of 130 lines byte for byte, 6 in classes (each checked against its source), 0 problems
+results/k3/b4-own-setup.txt against ref/boot-b4.txt: 124 of 130 lines byte for byte, 6 in classes (each checked against its source), 0 problems

@@ -1,0 +1,17 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11-0-virt
+user=> (filterv #(= "/" (:at %)) (mounts))
+[{:at "/", :kind "ext4", :what "/dev/vda"}]
+user=> (slurp "/note")
+"before"
+user=> (import '(java.nio.file Files) '(java.security MessageDigest) '(java.util Arrays))
+java.util.Arrays
+user=> (defn sum [f] (apply str (map #(format "%02x" %) (.digest (MessageDigest/getInstance "SHA-256") (Files/readAllBytes (.toPath (java.io.File. f)))))))
+#'user/sum
+user=> (when (.exists (java.io.File. "/big")) (sum "/big"))
+"f802a29024f69c7f1b402110e4756dc80f7e232a5f720a5ec22639112bc6b5e5"
+user=> (rm "/big")
+1
+user=> (spit "/note" (str (slurp "/note") ", after"))
+nil
+user=> (halt)
+init: the end

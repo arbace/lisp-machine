@@ -1,0 +1,45 @@
+(in-ns 'go.kdvmm)
+
+(go/file "session_test.go"
+  :imports [[os "os"] [filepath "path/filepath"] [testing "testing"]])
+
+(go/func TestSession [^{:tag (* testing/T)} t]
+  (let [f (filepath/Join (.TempDir t) "s")]
+    (when [err (os/WriteFile f (conv (slice byte) "# a remark\n(+ 1 2)\n\n(halt)\n") 8r644)] (!= err nil)
+      (.Fatal t err))
+    (let [(values s err) (newSession f "=> ")]
+      (when (!= err nil)
+        (.Fatal t err))
+      (range [_ c (lit (slice (struct ^string out ^string want))
+            (lit _ "boot\n" "")
+            (lit _ "boot\nuser=> " "(+ 1 2)\r")
+            (lit _ "boot\nuser=> " "") ; the same prompt is answered once
+            (lit _ "boot\nuser=> (+ 1 2)\r\n" "")
+            (lit _ "boot\nuser=> (+ 1 2)\r\n3\r\nuser=> " "(halt)\r")
+            (lit _ "boot\nuser=> (+ 1 2)\r\n3\r\nuser=> (halt)\r\nuser=> " ""))]
+        (when [got (conv string (.next s (conv (slice byte) (.-out c))))] (!= got (.-want c))
+          (.Errorf t "after %q: %q, not %q" (.-out c) got (.-want c))))
+      (when [(values _ err) (newSession (+ f "x") "=> ")] (== err nil)
+        (.Error t "a session that isn't there was taken")))))
+
+(go/func TestSessionKeys [^{:tag (* testing/T)} t]
+  (let [f (filepath/Join (.TempDir t) "s")
+      write (fn [^string text]
+        (when [err (os/WriteFile f (conv (slice byte) text) 8r644)] (!= err nil)
+          (.Fatal t err)))]
+    (write "(edit)\n#keys \"\\x1b[1;1H\" \"a\\x11\"\n(halt)\n")
+    (let [(values s err) (newSession f "=> ")]
+      (when (!= err nil)
+        (.Fatal t err))
+      (range [_ c (lit (slice (struct ^string out ^string want))
+            (lit _ "=> " "(edit)\r")
+            (lit _ "=> (edit)\r\n=> " "") ; a prompt is not what the keys wait for
+            (lit _ "=> (edit)\r\n\u001b[1;1H" "a\u0011")
+            (lit _ "=> (edit)\r\n\u001b[1;1Ha\u001b[1;1H" "") ; nor the screen what a line does
+            (lit _ "=> (edit)\r\n\u001b[1;1Ha=> " "(halt)\r"))]
+        (when [got (conv string (.next s (conv (slice byte) (.-out c))))] (!= got (.-want c))
+          (.Errorf t "after %q: %q, not %q" (.-out c) got (.-want c))))
+      (range [_ bad (lit (slice string) "#keys \"x\"\n" "#keys x y\n" "#keys \"\" \"y\"\n")]
+        (write bad)
+        (when [(values _ err) (newSession f "=> ")] (== err nil)
+          (.Errorf t "taken: %q" bad))))))

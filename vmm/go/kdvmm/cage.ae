@@ -1,0 +1,85 @@
+;; The cage (-net): before the guest's first instruction this program gives up, for good and for every thread of now and later, the system calls by which something
+;; could come in: seccomp's filter (seccomp(2)), which needs no root, only the promise never to gain rights (PR_SET_NO_NEW_PRIVS).
+;;
+;; It says what is forbidden and allows the rest, so it holds for Go's executable of this program and for Arbace that runs its forms. To listen, to accept,
+;; io_uring (a ring can do both), another program, another's sockets or memory, and what changes the host (mounts, namespaces, modules, bpf, a new kernel) end the process; bind is answered with an error, for Go's net tries it
+;; once, to learn what the kernel can, and takes the refusal well. Sockets: none with the invented outside; with the real one, IPv4's TCP and UDP.
+;; What an address says can't be seen here, for it stands behind a pointer: that is the policy's.
+(in-ns 'go.kdvmm)
+
+(go/file "cage.go"
+  :imports [[fmt "fmt"] [runtime "runtime"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/const
+  "x86-64's numbers\n"
+  [(values sysSocket sysAccept sysBind sysListen sysSocketpair) (values 41 43 49 50 53)]
+  [(values sysExecve sysPtrace sysAccept4 sysExecveat) (values 59 101 288 322)]
+  [(values sysPrctl sysSeccomp sysIoUringSetup sysPidfdGetfd) (values 157 317 425 438)]
+  [(values sysPivotRoot sysChroot sysMount sysUmount2 sysReboot) (values 155 161 165 166 169)]
+  [(values sysInitModule sysDeleteModule sysFinitModule sysKexecLoad sysKexecFileLoad) (values 175 176 313 246 320)]
+  [(values sysUnshare sysSetns sysPerfEventOpen sysProcessVmReadv sysProcessVmWritev sysBpf) (values 272 308 298 310 311 321)]
+  [(values sysOpenTree sysMoveMount sysFsopen sysFsconfig sysFsmount sysMountSetattr) (values 428 429 430 431 432 442)]
+
+  [prSetNoNewPrivs 38]
+  [seccompModeFilter 1]
+  [seccompTsync 1] ; every thread, not only this one
+  [seccompKillProcess 0x80000000]
+  [seccompErrno 0x00050000]
+  [seccompAllow 0x7fff0000]
+  [auditArchX8664 0xc000003e]
+  [x32Bit 0x40000000]
+  [(values bpfLoad bpfReturn) (values 0x20 0x06)] ; a word of what is asked; the verdict
+  [(values bpfEqual bpfAtLeast bpfMask) (values 0x15 0x35 0x54)]) ; jumps, and an AND
+
+(go/type bpf
+  "bpf is one instruction of the filter: struct sock_filter.\n"
+  (struct
+    ^uint16 code
+    ^uint8 jt ^uint8 jf
+    ^uint32 k))
+
+(go/func cageFilter
+  "cageFilter is the filter: with sockets, IPv4's TCP and UDP may be made.\n"
+  ^{:tag (slice bpf)} [^bool sockets]
+  (let [(values ^:const number ^:const arch ^:const arg0) (values 0 4 16)
+        ; struct seccomp_data; its arguments are 64 bits wide, and the kernel takes an int of each
+      (values kill no) (values (lit bpf bpfReturn 0 0 seccompKillProcess) (lit bpf bpfReturn 0 0 (bit-or seccompErrno (conv uint32 syscall/EACCES))))
+      f (lit (slice bpf) (lit _ bpfLoad 0 0 arch) (lit _ bpfEqual 1 0 auditArchX8664) kill (lit _ bpfLoad 0 0 number) (lit _ bpfAtLeast 0 1 x32Bit) kill)]
+    (range [_ n (lit (slice uint32) sysListen sysAccept sysAccept4 sysIoUringSetup sysExecve sysExecveat sysPtrace sysPidfdGetfd
+                                             sysPivotRoot sysChroot sysMount sysUmount2 sysReboot sysInitModule sysDeleteModule sysFinitModule sysKexecLoad
+                                             sysKexecFileLoad sysUnshare sysSetns sysPerfEventOpen sysProcessVmReadv sysProcessVmWritev sysBpf sysOpenTree
+                                             sysMoveMount sysFsopen sysFsconfig sysFsmount sysMountSetattr)]
+      (set! f (append f (lit bpf bpfEqual 0 1 n) kill)))
+    (range [_ n (lit (slice uint32) sysBind sysSocketpair)]
+      (set! f (append f (lit bpf bpfEqual 0 1 n) no)))
+    (let [allow (lit bpf bpfReturn 0 0 seccompAllow)]
+      (when (not sockets)
+        (return (append f (lit bpf bpfEqual 0 1 sysSocket) no allow)))
+      (append f (lit bpf bpfEqual 1 0 sysSocket) allow
+        (lit bpf bpfLoad 0 0 arg0) (lit bpf bpfEqual 1 0 syscall/AF_INET) no
+        (lit bpf bpfLoad 0 0 (+ arg0 8)) (lit bpf bpfMask 0 0 (bit-not (conv uint32 (bit-or syscall/SOCK_NONBLOCK syscall/SOCK_CLOEXEC))))
+        (lit bpf bpfEqual 2 0 syscall/SOCK_STREAM) (lit bpf bpfEqual 4 0 syscall/SOCK_DGRAM) no
+        (lit bpf bpfLoad 0 0 (+ arg0 16)) (lit bpf bpfEqual 4 0 0) (lit bpf bpfEqual 3 4 syscall/IPPROTO_TCP)
+        (lit bpf bpfLoad 0 0 (+ arg0 16)) (lit bpf bpfEqual 1 0 0) (lit bpf bpfEqual 0 1 syscall/IPPROTO_UDP)
+        allow no))))
+
+(go/func cage
+  "cage puts the filter on this program. It is never taken off.\n"
+  ^error [^bool sockets]
+  (let [f (cageFilter sockets)
+      prog (lit (struct ; struct sock_fprog
+          ^uint16 n
+          ^{:tag (array 3 uint16)} _
+          ^{:tag (* bpf)} f)
+        :n (conv uint16 (len f)) :f (addr (aget f 0)))]
+    (runtime/LockOSThread) ; both calls are of one thread; the second gives the promise to the others too
+    (defer (runtime/UnlockOSThread))
+    (when [(values _ _ e) (syscall/RawSyscall6 sysPrctl prSetNoNewPrivs 1 0 0 0 0)] (!= e 0)
+      (return (fmt/Errorf "PR_SET_NO_NEW_PRIVS: %v" e)))
+    (let [(values r _ e) (syscall/RawSyscall sysSeccomp seccompModeFilter seccompTsync (conv uintptr (conv unsafe/Pointer (addr prog))))]
+      (runtime/KeepAlive f)
+      (when (!= e 0)
+        (return (fmt/Errorf "seccomp: %v" e)))
+      (when (!= r 0)
+        (return (fmt/Errorf "seccomp: thread %d can't take the filter" r)))
+      nil)))

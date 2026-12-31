@@ -1,0 +1,83 @@
+;; The plug pulled N times (bin/boot-user plug): is what a machine said it had written there in the next one?
+;; userplug.ae N DIR TOP KDVMM CMD...   CMD starts a machine on the layered disk TOP with -tty. At its prompt files are written, and `synced K` is said when sync(2) has come back behind the
+;; K-th. At a moment drawn by lot the monitor is killed (SIGKILL). Then a copy of the disk, its journal replayed by e2fsck, has no fault, and the next machine, which replays the journal
+;; itself, finds each file up to K whole. Files older than the last eight turns are deleted, so that the disk never fills. The draw's number is SEED (1).
+;; Exit 0 when all held; DIR/plug.txt has what the machines said, the last one's only.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns userplug (:require [arbace.string :as str] [host]))
+
+(def times (parse-long (first *command-line-args*)))
+(let [[directory layered monitor & words] (rest *command-line-args*)] (def dir directory) (def top layered) (def kdvmm monitor) (def start-words (vec words)))
+(def draw (java.util.Random. (parse-long (or (System/getenv "SEED") "1"))))
+(def running "The machine's process, while there is one: a trial that fails leaves none behind." (atom nil))
+(defn- fail [& words] (some-> ^Process @running .destroyForcibly) (host/die (str "FAIL: plug: " (str/join words))))
+(def definitions "Typed at every prompt first: what the I-th file holds, where it lies, which of some aren't whole, and the writing from the I-th on until the plug is pulled."
+  ["(defn body [i] (let [b (byte-array (+ 1000 (rem (* i 7919) 300000)) (byte (rem i 127))) h (.getBytes (str \"file \" i \"\\n\"))] (System/arraycopy h 0 b 0 (alength h)) b))"
+   "(defn place [i] (java.io.File. (str \"/p/\" i)))"
+   "(defn faults [ks] (vec (remove (fn [i] (and (.exists (place i)) (java.util.Arrays/equals ^bytes (body i) (java.nio.file.Files/readAllBytes (.toPath (place i)))))) ks)))"
+   "(defn fill [i] (loop [i i] (with-open [o (java.io.FileOutputStream. (place i))] (.write o (body i))) (when (zero? (rem i 3)) (go.syscall/Sync) (println (str \"synced \" i \".\"))) (recur (inc i))))"])
+
+;; ---- a machine: its process, and what it said so far
+(defn- machine "A machine started anew; :said grows as it speaks." []
+  (let [process (.start (doto (ProcessBuilder. ^java.util.List start-words) (.redirectError (host/file dir "/plug.err")))), said (atom "")]
+    (reset! running process)
+    {:process process :said said
+     :listener (future (with-open [log (java.io.FileOutputStream. (host/file dir "/plug.txt"))]
+                         (let [in (.getInputStream process), part (byte-array 65536)]
+                           (loop [n (.read in part)] (when (pos? n) (.write log part 0 n) (.flush log) (swap! said str (String. part 0 n "ISO-8859-1")) (recur (.read in part)))))))}))
+(defn- end-of "Waits for its end and its last word." [{:keys [^Process process listener]}] (.waitFor process) @listener)
+
+(defn- until "Waits until PATTERN is in what it says from the place FROM on." [{:keys [^Process process said listener]} pattern from]
+  (let [limit (+ (System/currentTimeMillis) 120000)]
+    (loop []
+      (let [over (or (> (System/currentTimeMillis) limit) (and (not (.isAlive process)) (realized? listener)))] ; (asked before the look, so that a last word counts)
+        (when-not (re-find pattern (subs @said from))
+          (when over (fail (host/shown (str pattern)) " did not come; the machine " (if (.isAlive process) "is still running" (str "ended " (.exitValue process)))))
+          (Thread/sleep 5) (recur))))))
+
+(defn- type! [{:keys [^Process process]} line] (doto (.getOutputStream process) (.write ^bytes (host/latin-bytes (str line "\r"))) .flush))
+(defn- say "Types a line and gives what comes between it and the next prompt." [{:keys [said] :as m} line]
+  (let [from (count @said)] (type! m line) (until m #"\nuser=> $" from) (subs @said from)))
+
+;; ---- one turn
+(defn- tool "Runs a program of the host's that must end with one of the statuses OK." [ok & words]
+  (let [{:keys [exit out err]} (apply host/run {} words)] (when-not (ok exit) (fail (str/join " " words) ": exit " exit "\n" out err))))
+(defn- disk-holds! "No fault in the disk as it lies there now; after a pulled plug its journal is replayed first." [pulled]
+  (let [raw (str dir "/plug.raw")]
+    (.delete (host/file raw))
+    (tool #{0} kdvmm "layers" "raw" top raw)
+    (when pulled (tool #{0 1} "e2fsck" "-p" raw))
+    (tool #{0} "e2fsck" "-fn" raw)
+    (.delete (host/file raw))))
+
+(defn- begun "The next machine at its prompt, with the definitions typed; :replayed when it replayed the disk's journal. DONE: the files [FROM TO) that must be whole in it, a pair for each time." [turn done]
+  (let [m (machine), _ (until m #"user=> $" 0), replayed (str/includes? @(:said m) "recovery complete")]
+    (doseq [d definitions] (say m d))
+    (if (empty? done) (say m "(.mkdirs (java.io.File. \"/p\"))")
+      (let [answer (say m (str "[:faults (faults (concat " (str/join " " (for [[from to] (take-last 8 done)] (str "(range " from " " to ")"))) "))]"))]
+        (when-not (str/includes? (subs answer (inc (or (str/index-of answer "\n") -1))) "[:faults []]") (fail "after " turn " times: " answer))
+        (say m (str "(run! (fn [^java.io.File f] (when (< (parse-long (.getName f)) " (ffirst (take-last 8 done)) ") (.delete f))) (.listFiles (java.io.File. \"/p\")))"))))
+    (assoc m :replayed replayed)))
+
+(defn- pulled "Files from the FIRST on are written in the machine M, and it is killed at some moment: the last file a sync came back behind." [{:keys [said ^Process process] :as m} first]
+  (let [from (count @said)]
+    (type! m (str "(fill " first ")"))
+    (until m #"\nsynced \d+\." from)
+    (Thread/sleep (long (* 2000 (.nextDouble draw))))
+    (.destroyForcibly process)
+    (end-of m)
+    (apply max (map #(parse-long (second %)) (re-seq #"\nsynced (\d+)\." (subs @said from))))))
+
+(defn- halted! [m]
+  (type! m "(halt)") (end-of m)
+  (when-not (re-find #"(?m)^kdvmm: (system halted|powered off);" (host/text (str dir "/plug.err"))) (fail "the last machine did not halt")))
+
+(loop [turn 0, first 100, done [], replays 0]
+  (let [m (begun turn done), replays (if (:replayed m) (inc replays) replays)]
+    (if (< turn times)
+      (let [last (pulled m first)] (disk-holds! true) (recur (inc turn) (+ last 1100) (conj done [first (inc last)]) replays))
+      (do (halted! m) (disk-holds! false)
+          (when-not (= replays times) (fail replays " replays seen for " times))
+          (host/say (str "ok: plug: pulled " times " times while files were written: " (reduce + (for [[from to] done] (- to from))) " files that a sync had come back behind, each whole in the next machine; "
+                         "its journal replayed each time by the machine and by e2fsck, no fault"))))))
+(host/end 0)

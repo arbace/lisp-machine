@@ -1,0 +1,9 @@
+#!/bin/bash
+# bin/net-watch REPORT inside|LOG CMD...: runs CMD, a machine with a network (bin/kdvmm ... -net ...), and looks from outside, ten times a second, at the sockets that it and the programs it
+# started have, and at who listens on this host, before and after. REPORT gets what was seen, its last line `ok: ...` or `FAIL: ...`; the exit is CMD's.
+# With `inside` (-net inside) it must have no socket of any kind. With LOG, the log of the real outside: none that listens, and each peer has its line there, and not as refused, or is a server of resolv.conf.
+# bin/net-watch --controls: the judge alone, over what is planted: a socket, one that listens, a peer without a line, a listener more on the host; each must be told.
+# What lives between two looks is not seen, and one that is closed before its row was read is told with `inside` alone: for that there is strace. (bin/lib/net-watch.ae)
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+exec "$repo/bin/lib/tool" net-watch "$@"

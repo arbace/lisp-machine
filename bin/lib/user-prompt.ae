@@ -1,0 +1,110 @@
+;; bin/user-prompt: the two prompts on one line, tried at a pseudo-terminal (its head says how it is asked). `trial` types what a person would and waits for what that person would see.
+(doseq [f ["host" "terminal"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns user-prompt (:require [arbace.string :as str] [host] [go.terminal :as terminal]) (:import (java.nio.file Files) (java.nio.file.attribute FileAttribute)))
+
+(def arbace "The executable that runs this." (.get (.command (.info (java.lang.ProcessHandle/current)))))
+(defn- now [] (System/currentTimeMillis))
+(defn- fail "Ends a trial." [& why] (throw (ex-info (apply str why) {:seen true})))
+
+;; ---- a prompt at its terminal
+(defn- start "Starts one in the directory AT, with words.ae, editor.ae and prompt.ae of the directory INIT." [init at]
+  (let [[ours its] (or (terminal/Open 24 100) (host/die "user-prompt: no pseudo-terminal here"))
+        words ["/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" at arbace (str host/repo "/init/prompt-check.ae") "cols=100" "rows=24"]
+        environment (for [[k v] (merge (into {} (System/getenv)) {"PROMPT_INIT" init "WORDS_TRIAL" at "GOMEMLIMIT" "700MiB" "TERM" "xterm"})] (str k "=" v)), pid (terminal/Start its (str/join "\u0000" words) (str/join "\u0000" environment))]
+    (terminal/Close its)
+    (when (neg? pid) (host/die (str "user-prompt: " arbace " can't be started")))
+    {:ours ours :pid pid :unread (atom "")}))
+(defn- stop [{:keys [ours pid]}] (terminal/Kill pid) (terminal/Close ours) (while (neg? (terminal/Ended pid)) (Thread/sleep 5)))
+(defn- press [{:keys [ours]} keys] (terminal/Say ours keys))
+(defn- enter [line keys] (press line (str keys "\r")))
+(defn- hear "Takes what the terminal has, after a short wait where it has nothing: false at its end." [{:keys [ours unread]}]
+  (let [s (terminal/Hear ours)] (case s "\u0100" false "" (do (Thread/sleep 5) true) (do (swap! unread str s) true))))
+(defn- tail [s] (host/shown (subs s (max 0 (- (count s) 400)))))
+
+(defn- see "Waits, a minute at most, until TEXT is there: all that came up to its end, which is read then." [{:keys [unread] :as line} text]
+  (let [end (+ (now) 60000)]
+    (loop []
+      (if-let [at (str/index-of @unread text)]
+        (let [seen (subs @unread 0 (+ at (count text)))] (swap! unread subs (count seen)) seen)
+        (cond (> (now) end) (fail "no " (host/shown text) " in " (tail @unread))
+              (hear line) (recur)
+              :else (fail "ended; no " (host/shown text) " in " (tail @unread)))))))
+(defn- see-for "All that comes in so many milliseconds." [{:keys [unread] :as line} ms]
+  (let [end (+ (now) ms)] (while (and (< (now) end) (hear line))) (first (reset-vals! unread ""))))
+(defn- with "What was SEEN, which must have TEXT in it." [text seen] (when-not (str/includes? seen text) (fail "no " (host/shown text) " in " (tail seen))) seen)
+(defn- without "What was SEEN, which must not have TEXT in it." [text seen] (when (str/includes? seen text) (fail (host/shown text) " in " (tail seen))) seen)
+(defn- begun "Waits until the line that was typed last, which ends with TEXT, is there, and its form runs." [line text] (see line text) (Thread/sleep 300))
+
+(def other "Ctrl-X: the other prompt." "\u0018")
+(def interrupt "Ctrl-C." "\u0003")
+(def leave "Ctrl-Q, in the editor." "\u0011")
+(def save "Ctrl-S, there." "\u0013")
+(def first-prompt "user=> ")
+(def second-prompt "2 user=> ")
+(def drawn-for-itself "What a program says that takes the whole screen." "\u001b[?1049h")
+(def given-back "And when it gives it back." "\u001b[?1049l")
+
+(defn- sleeper "A form that waits a minute, and gives NAME when it is interrupted." [nm] (str "(try (Thread/sleep 60000) (catch InterruptedException _ " nm "))"))
+
+(defn- trial "Types and reads through all that must hold; SAY gets a line for each. The files are INIT's, the directory AT its own." [init at say]
+  (let [line (start init at)]
+    (try
+      (see line first-prompt)
+      (enter line "(def x 41)") (see line "#'user/x") (see line first-prompt)
+      (press line other) (with "second prompt" (see line second-prompt))
+      (enter line "(inc x)") (see line "42\r\n") (see line second-prompt)
+      (say "what is defined at one prompt is there at the other")
+
+      (press line "(+ 1") (see line "(+ 1") (press line other) (see line (str "\r" first-prompt))
+      (enter line "(do (Thread/sleep 1500) (println \"la\" \"te\") :over)") (begun line ":over)")
+      (press line other) (see line (str second-prompt "(+ 1")) (enter line " 1)") (see line "2\r\n")
+      (say "a line half typed is there on return, and one prompt evaluates while a form runs at the other")
+
+      (without "la te" (see-for line 2500))
+      (press line other) (with "la te\r\n:over\r\n" (see line first-prompt))
+      (say "what the other wrote meanwhile comes when it is in front, and not before")
+
+      (enter line (sleeper :one)) (begun line ":one))") (press line other) (see line second-prompt)
+      (enter line (sleeper :two)) (begun line ":two))") (press line interrupt) (see line ":two\r\n") (see line second-prompt)
+      (press line other) (without ":one" (see-for line 1000)) (press line interrupt) (see line ":one\r\n") (see line first-prompt)
+      (say "Ctrl-C is for the prompt in front")
+
+      (enter line "(edit \"note.ae\")") (see line "note.ae") (see-for line 1000) (press line "(+ 40 2)") (see line "1:9 ") (see-for line 300)
+      (press line other) (with given-back (see line second-prompt)) (enter line "x") (see line "41\r\n") (see line second-prompt)
+      (press line other) (with "(+ 40 2)" (str/replace (str (see line drawn-for-itself) (see-for line 1000)) #"\x1b\[\d*m" "")) ; (its colours left out)
+      (press line save) (see line "saved") (press line leave) (see line first-prompt)
+      (when-not (= "(+ 40 2)" (str/trim (host/text (str at "/note.ae")))) (fail "what the editor saved is not what was typed"))
+      (say "an editor left for the other prompt is drawn again, its text there")
+
+      (enter line "(while true)") (begun line "true)") (press line interrupt) (see line "behind this new prompt") (see line first-prompt) (enter line "x") (see line "41\r\n")
+      (press line other) (see line second-prompt) (enter line "(count (str x))") (see line "2\r\n")
+      (say "a form that heeds no Ctrl-C is left behind, and both prompts go on")
+      (finally (stop line)))))
+
+(defn- in-a-directory "(F DIR) in a directory of its own, which is gone after it." [f]
+  (let [at (str (Files/createTempDirectory "user-prompt." (make-array FileAttribute 0)))]
+    (try (f at) (finally (run! #(.delete ^java.io.File %) (.listFiles (host/file at))) (.delete (host/file at))))))
+(defn- why-not "Nil when the trial of INIT's files holds, else what was seen." [init say]
+  (try (in-a-directory #(trial init % say)) nil (catch Exception e (if (:seen (ex-data e)) (ex-message e) (throw e)))))
+
+(def controls "[WHAT, TEXT of init/prompt.ae, what stands there instead]"
+  [["what a prompt writes behind the other is lost" "(.append b s)" "nil"]
+   ["Ctrl-C is for the first prompt alone" "(.interrupt t)" "(.interrupt ^Thread @(:asker (first terminals)))"]
+   ["the line of the prompt that comes back is not drawn" "(char 0xE000))" "(char 0))"]])
+(def init (str host/repo "/init"))
+(defn- told? "Is the fault told?" [[_ from to]]
+  (in-a-directory
+    (fn [copy]
+      (doseq [f ["words.ae" "editor.ae" "prompt.ae"]] (host/copy! (str init "/" f) (str copy "/" f)))
+      (let [text (host/text (str copy "/prompt.ae")), [before behind & more] (str/split text (re-pattern (java.util.regex.Pattern/quote from)) -1)]
+        (when (or (nil? behind) more) (host/die (str "user-prompt: init/prompt.ae hasn't once: " from)))
+        (host/write! (str copy "/prompt.ae") (str before to behind)))
+      (some? (why-not copy (constantly nil))))))
+
+(host/end
+  (case (vec *command-line-args*)
+    [] (if-let [why (why-not init #(host/say (str "ok: user-prompt: " %)))] (do (host/say (str "FAIL: user-prompt: " why)) 1) 0)
+    ["--controls"] (let [all (host/at-once 3 told? controls)] ; (a trial that fails waits a minute for what doesn't come: all three at once)
+                     (doseq [[[what] told] (map vector controls all)] (host/say (str (if told "ok" "FAIL") ": control: " what ": " (if told "told" "not told"))))
+                     (if (every? true? all) 0 1))
+    (do (host/warn "usage: bin/user-prompt [--controls]") 2)))

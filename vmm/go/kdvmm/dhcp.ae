@@ -1,0 +1,102 @@
+;; The guest's address by asking for it (DHCP, RFC 2131 and 2132): the same one always, 10.0.2.15, for the guest's own card alone, with the way out, the name server and a day's
+;; time. Our own first program sets it without asking (init/user.ae); Alpine's udhcpc asks.
+(in-ns 'go.kdvmm)
+
+(go/file "dhcp.go"
+  :imports [[binary "encoding/binary"] [netip "net/netip"]])
+
+(go/const
+  [leaseLen 300] ; the shortest that BOOTP's older clients take
+
+  [(values dhcpDiscover dhcpOffer dhcpRequest dhcpDecline dhcpAck dhcpNak dhcpRelease dhcpInform) (values 1 2 3 4 5 6 7 8)])
+
+(go/var everybody (netip/AddrFrom4 (lit (array 4 byte) 255 255 255 255)))
+
+(go/func asksLease
+  "asksLease says whether a packet whose header is good goes from a client's port to a server's: it may come from no address, and go to everybody.\n"
+  ^bool [^{:tag (slice byte)} ip ^{:tag (slice byte)} body ^netip/Addr to]
+  (let [from (netip/AddrFrom4 (conv (array 4 byte) (subslice ip 12 16)))]
+    (and (== (aget ip 9) protoUDP) (>= (len body) 8) (== (conv string (subslice body _ 4)) (byte-string 0 68 0 67)) ; from port 68 to port 67
+         (or (== from guestIP) (== from (netip/IPv4Unspecified))) (or (== to everybody) (== to gateIP)))))
+
+(go/func options
+  "options reads a message's: the first of each kind; false when they don't end.\n"
+  [^{:tag (slice byte)} b] :results [(map byte (slice byte)) bool]
+  (let [os (lit (map byte (slice byte)))]
+    (while (> (len b) 0)
+      (let [k (aget b 0)]
+        (set! b (subslice b 1))
+        (when (== k 255)
+          (return os true))
+        (when (== k 0)
+          (continue))
+        (when (or (== (len b) 0) (< (len b) (+ 1 (conv int (aget b 0)))))
+          (return nil false))
+        (let [n (conv int (aget b 0))]
+          (when [(values _ ok) (aget os k)] (not ok)
+            (aset os k (subslice b 1 (+ 1 n))))
+          (set! b (subslice b (+ 1 n))))))
+    (return nil false)))
+
+(go/method lease
+  "lease answers a client's message m, or not.\n"
+  ^bool [^{:tag (* wire)} w ^{:tag (slice byte)} m]
+  (let [be binary/BigEndian]
+    (when (or (< (len m) 241) (!= (conv string (subslice m _ 3)) "\u0001\u0001\u0006") (!= (conv (array 6 byte) (subslice m 28 34)) guestMAC)
+              (!= (.Uint32 be (subslice m 236)) 0x63825363))
+      (return false))
+    (let [(values os ok) (options (subslice m 240))]
+      (when (or (not ok) (!= (len (aget os 53)) 1))
+        (return false))
+      (let [(values gate mine) (values (.As4 gateIP) (.As4 guestIP))]
+        (when [(values s ok) (aget os 54)] (and ok (!= (conv string s) (conv string (subslice gate)))) ; it has taken another's offer, and there is none
+          (return false))
+        (let [(values want given) (values (aget os 50) (conv (array 4 byte) (subslice m 12 16)))]
+          (when (!= given (lit (array 4 byte)))
+            (set! want (subslice given)))
+          (let [kind (conv byte 0)]
+            (switch (aget (aget os 53) 0)
+              (case [dhcpDiscover]
+                (set! kind dhcpOffer))
+              (case [dhcpInform]
+                (set! kind dhcpAck))
+              (case [dhcpRequest]
+                (set! kind dhcpNak)
+                (when (== (conv string want) (conv string (subslice mine)))
+                  (set! kind dhcpAck)))
+              (default ; given back, or refused: nothing is kept of it here
+                (return true)))
+            (let [all (or (== kind dhcpNak) (!= (bit-and (aget m 10) 0x80) 0)) ; told by the address of everybody; the frame is the guest's card's all the same
+                asked (append (conv (slice byte) nil) (spread (subslice m _ 44)))
+                informed (== (aget (aget os 53) 0) dhcpInform)
+                u (.packet w protoUDP gateIP (+ 8 leaseLen))]
+              (when [ip (subslice (.-buf w) etherLen)] all
+                (copy (subslice ip 16) (lit (slice byte) 255 255 255 255))
+                (set! (values (aget ip 10) (aget ip 11)) (values 0 0))
+                (.PutUint16 be (subslice ip 10) (fold (sum 0 (subslice ip _ 20)))))
+              (clear u)
+              (copy u (lit (slice byte) 0 67 0 68 0 0))
+              (.PutUint16 be (subslice u 4) (+ 8 leaseLen))
+              (let [r (subslice u 8)]
+                (copy r (lit (slice byte) 2 1 6 0))
+                (copy (subslice r 4 8) (subslice asked 4 8)) ; its number for this
+                (copy (subslice r 10 12) (subslice asked 10 12)) ; and its flags
+                (copy (subslice r 28 44) (subslice asked 28 44))
+                (.PutUint32 be (subslice r 236) 0x63825363)
+                (let [o (append (subslice r 240 240) 53 1 kind 54 4 (aget gate 0) (aget gate 1) (aget gate 2) (aget gate 3))]
+                  (when (!= kind dhcpNak)
+                    (let [dns (.As4 nameIP)]
+                      (when (not informed)
+                        (copy (subslice r 16) (subslice mine))
+                        (set! o (append o 51 4 0 1 0x51 0x80)))
+                      (copy (subslice r 12 16) (subslice asked 12 16))
+                      (set! o (append o 1 4 255 255 255 0 3 4 (aget gate 0) (aget gate 1) (aget gate 2) (aget gate 3) 6 4 (aget dns 0) (aget dns 1)
+                                      (aget dns 2) (aget dns 3)))))
+                  (set! o (append o 255))
+                  (let [s (fold (sum (pseudo (subslice (.-buf w) etherLen) protoUDP (len u)) u))]
+                    (when (== s 0)
+                      (set! s 0xffff))
+                    (.PutUint16 be (subslice u 6) s)
+                    (inc! (.-leases (.-counts w)))
+                    (.emit w (len u) (addr (lit cause :kind "lease" :left 1)))
+                    true))))))))))

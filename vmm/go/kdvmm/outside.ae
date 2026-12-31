@@ -1,0 +1,97 @@
+;; The real outside (-net outside): the only file that imports net, and all it can do is resolve a name and make a connection. It is closed: main refuses the mode
+;; in every executable but the one that bin/kdvmm --outside links for one list of names, vmm/outside.names, and that one takes no other list.
+;;
+;; A connection is made to an address, never to a name, so what was allowed is what is connected to; and control, which the kernel's connect is behind,
+;; asks the policy a second time, of the address that is really taken. Names are asked of the servers in the host's resolv.conf and of nobody else.
+;; One thing passes control by: where a name has several addresses Go's resolver connects a datagram socket to each, port 53, to learn by which way it would go, and
+;; closes it. Nothing is sent on it; bin/lib/net-calls.ae holds that.
+(in-ns 'go.kdvmm)
+
+(go/file "outside.go"
+  :imports [[context "context"] [sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [net "net"] [netip "net/netip"] [os "os"] [strings "strings"] [syscall "syscall"]
+            [time "time"]])
+
+(go/var ^{:doc "outsideList is the SHA-256 of the list that -net outside may be started with; \"\": with none, the outside is closed. No source sets it: the
+linker does, for bin/kdvmm --outside.\n"} outsideList "")
+
+(go/func outsideNames
+  "outsideNames is the text of the list, which must be the one that this executable is for.\n"
+  [^string file] :results [string error]
+  (let [(values list err) (os/ReadFile file)]
+    (when (!= err nil)
+      (return "" err))
+    (when (!= (fmt/Sprintf "%x" (sha256/Sum256 list)) outsideList) ; (which none is when it is "")
+      (return "" (fmt/Errorf "%s is not the list that this monitor was built for" file)))
+    (return (conv string list) nil)))
+
+(go/type realOutside (struct
+    ^{:tag (* policy)} policy
+    ^{:tag (slice netip/AddrPort)} servers
+    ^net/Dialer dialer))
+
+(go/func newOutside
+  "newOutside reads what it needs of the host, its own addresses among it, before the cage closes.\n"
+  [^{:tag (* policy)} p] :results [(* realOutside) error]
+  (let [(values conf err) (os/ReadFile "/etc/resolv.conf")]
+    (when (!= err nil)
+      (return nil err))
+    (let [(values mine ^:assign err) (net/InterfaceAddrs)]
+      (when (!= err nil)
+        (return nil err))
+      (range [_ a mine]
+        (let [(values n err) (netip/ParsePrefix (.String a))]
+          (when (!= err nil)
+            (return nil err))
+          (set! (.-mine p) (append (.-mine p) (.Unmap (.Addr n))))))
+      (outsideOf p (conv string conf)))))
+
+(go/func outsideOf [^{:tag (* policy)} p ^string conf] :results [(* realOutside) error]
+  (let [o (addr (lit realOutside :policy p :servers (serversOf conf)))]
+    (when (== (len (.-servers o)) 0)
+      (return nil (fmt/Errorf "resolv.conf names no server that is reached by IPv4")))
+    (set! (.-dialer o) (lit net/Dialer :Timeout (* 30 time/Second) :Control (.-control o)))
+    (return o nil)))
+
+(go/func serversOf [^string conf] :results [^{:tag (slice netip/AddrPort)} out]
+  (range [_ l (strings/Split conf "\n")]
+    (when [w (strings/Fields l)] (and (> (len w) 1) (== (aget w 0) "nameserver"))
+      (when [(values a err) (netip/ParseAddr (aget w 1))] (and (== err nil) (.Is4 a))
+        (set! out (append out (netip/AddrPortFrom a 53))))))
+  out)
+
+(go/method control
+  "control stands between a socket and its connect: the last question.\n"
+  ^error [^{:tag (* realOutside)} o ^string network ^string address ^syscall/RawConn _]
+  (let [(values to err) (netip/ParseAddrPort address)]
+    (when (!= err nil)
+      (return errForbidden))
+    (range [_ s (.-servers o)]
+      (when (and (== to s) (or (== network "udp4") (== network "tcp4")))
+        (return nil)))
+    (when (or (!= network "tcp4") (== (.allows (.-policy o) to) ""))
+      (return errForbidden))
+    nil))
+
+(go/method resolve [^{:tag (* realOutside)} o ^string name] :results [(slice netip/Addr) error]
+  (let [r (lit net/Resolver :PreferGo true :Dial (fn [^context/Context c ^string network ^string address] :results [net/Conn error]
+          (.DialContext (.-dialer o) c (+ (strings/TrimRight network "46") "4") address)))
+      (values c cancel) (context/WithTimeout (context/Background) (* 10 time/Second))]
+    (defer (cancel))
+    (.LookupNetIP r c "ip4" (+ name ".")))) ; (as it stands, without the host's own domains behind it)
+
+(go/method dial [^{:tag (* realOutside)} o ^netip/AddrPort to] :results [stream error]
+  (let [(values c err) (.DialContext (.-dialer o) (context/Background) "tcp4" (.String to))]
+    (switch
+      (case [(errors/Is err errForbidden)]
+        (return nil errForbidden))
+      (case [(errors/Is err syscall/ECONNREFUSED)]
+        (return nil errRefused))
+      (case [(!= err nil)]
+        (return nil err)))
+    (return (lit socket (assert (* net/TCPConn) c)) nil)))
+
+(go/type socket (struct (* net/TCPConn)))
+
+(go/method Abort [^socket s]
+  (.SetLinger s 0)
+  (.Close s))

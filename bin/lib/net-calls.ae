@@ -1,0 +1,113 @@
+;; What a monitor with a real outside asked of the kernel, held to the list (bin/boot-user internet): each call of its strace that has to do with a network.
+;;   arbace bin/lib/net-calls.ae TRACE LOG NAMES RESOLV      TRACE of strace -f -x -s 600 -e trace=%network,write,writev,close,io_uring_setup; LOG of -net-log; vmm/outside.names; /etc/resolv.conf
+;;   arbace bin/lib/net-calls.ae --controls                  the judge alone, over traces that are planted: no socket is opened
+;; Allowed is: a question for a listed name, to a server of RESOLV; a connection by TCP to a place that LOG has under a listed name and its port, and not as refused; and Go's look at a
+;; route, a datagram socket connected to an address on which nothing is ever sent. The kernel's own table of addresses is read through one netlink socket before that. All else is told.
+(ns net-calls (:require [arbace.string :as str]))
+
+(defn calls "The calls of a trace in their order, [CALL ARGS RESULT]. One that another thread's line cut in two is one again, at its beginning." [lines]
+  (let [ends (volatile! {})] ; read from the end: what a call came back with is known when its beginning comes
+    (reverse
+     (keep (fn [l]
+             (when-let [[_ pid more] (re-matches #"(\d+) +(.*)" l)]
+               (or (when-let [[_ call end] (re-matches #"<\.\.\. (\w+) resumed>(.*)" more)] (vswap! ends assoc [pid call] end) nil)
+                   (when-let [[_ call args] (re-matches #"(\w+)\((.*) <unfinished \.\.\.>" more)]
+                     (let [end (get @ends [pid call] "")] (vswap! ends dissoc [pid call]) [call args (second (re-find #"= (.*)$" end))]))
+                   (when-let [[_ call args result] (re-matches #"(\w+)\((.*)\) += (.*)" more)] [call args result]))))
+           (reverse lines)))))
+
+(defn text "The bytes of the first string in ARGS, as numbers; nil when there is none." [args]
+  (when-let [[_ s] (re-find #"\"((?:[^\"\\]|\\.)*)\"" args)]
+    (loop [s s out []]
+      (if (empty? s) out
+          (if-let [[all h] (re-find #"^\\x([0-9a-f]{2})" s)] (recur (subs s (count all)) (conj out (Long/parseLong h 16)))
+                  (if-let [[all o] (re-find #"^\\([0-7]{1,3})" s)] (recur (subs s (count all)) (conj out (Long/parseLong o 8)))
+                          (if (str/starts-with? s "\\") (recur (subs s 2) (conj out (long (get {\n 10 \t 9 \r 13 \f 12 \v 11} (nth s 1) (int (nth s 1))))))
+                              (recur (subs s 1) (conj out (long (int (first s))))))))))))
+
+(defn asked "The name that a DNS question asks for, small letters; nil when these bytes are no such question." [bs stream]
+  (let [bs (vec (if stream (drop 2 bs) bs))]
+    (when (and (> (count bs) 12) (zero? (bit-and (bs 2) 0xf8)) (= [0 1] (subvec bs 4 6)))
+      (loop [i 12 out []]
+        (let [n (get bs i)]
+          (cond (or (nil? n) (> n 63) (> (+ i 1 n) (count bs))) nil
+                (zero? n) (when (seq out) (str/lower-case (str/join "." out)))
+                :else (recur (+ i 1 n) (conj out (apply str (map char (subvec bs (inc i) (+ i 1 n)))))))))))) 
+
+(defn judge "What is wrong, and what was seen: {:bad [...] :names #{...} :places [...] :routes N}." [trace log names resolv]
+  (let [listed (into #{} (keep #(let [w (str/split (str/trim (str/replace % #"#.*" "")) #"\s+")] (when (= 2 (count w)) w))) (str/split-lines names))
+        hosts (into #{} (map first) listed)
+        servers (into #{} (keep #(second (re-matches #"nameserver\s+(\S+)\s*" %))) (str/split-lines resolv))
+        places (into #{} (keep #(let [[_ name place how :as w] (str/split % #"\t")]
+                                  (when (and (= 6 (count w)) (not (re-find #"^(refused: |the policy forbade)" how)) (listed [name (last (str/split place #":"))])) place)))
+                     (str/split-lines log))]
+    (loop [cs (calls (str/split-lines trace)) fds {} seen {:bad [] :names #{} :places [] :routes 0}]
+      (if-let [[[call args result] & cs] (seq cs)]
+        (let [fd (second (re-find #"^(\d+)" args)), s (fds fd), failed (or (nil? result) (str/starts-with? result "-1")), wrong #(update seen :bad conj (str % ": " call "(" (subs args 0 (min 160 (count args))) ") = " result))]
+          (case call
+            "socket" (let [[_ family kind] (re-find #"^(\w+), (\w+)" args) n (second (re-find #"^(\d+)" (or result "")))]
+                       (cond failed (recur cs fds seen)
+                             (or (and (= "AF_INET" family) (#{"SOCK_STREAM" "SOCK_DGRAM"} kind)) (and (= "AF_NETLINK" family) (str/ends-with? args "NETLINK_ROUTE")))
+                             (recur cs (assoc fds n {:family family :kind kind}) seen)
+                             :else (recur cs fds (wrong "a socket of another kind"))))
+            "close" (recur cs (dissoc fds fd) seen)
+            "connect" (let [[_ port a] (re-find #"sa_family=AF_INET, sin_port=htons\((\d+)\), sin_addr=inet_addr\(\"([0-9.]+)\"\)" args), place (str a ":" port), stream (= "SOCK_STREAM" (:kind s))]
+                        (cond (nil? s) (recur cs fds (wrong "a connection of a socket that nobody made"))
+                              (nil? a) (recur cs fds (wrong "a connection to what is no IPv4 place"))
+                              (and (= "53" port) (servers a)) (recur cs (assoc fds fd (assoc s :to :server)) seen)
+                              (and stream (places place)) (recur cs (assoc fds fd (assoc s :to :place)) (update seen :places conj place))
+                              (and (not stream) (= "53" port)) (recur cs (assoc fds fd (assoc s :to :route)) (update seen :routes inc))
+                              :else (recur cs fds (wrong "a place that is not the list's"))))
+            ("write" "writev" "sendto" "sendmsg" "sendmmsg")
+            (cond (nil? s) (recur cs fds (if (str/starts-with? call "send") (wrong "bytes on a socket that nobody made") seen))
+                  (= "AF_NETLINK" (:family s)) (recur cs fds seen)
+                  (and (str/starts-with? call "send") (re-find #"sa_family=" args)) (recur cs fds (wrong "bytes to a place named with them"))
+                  (= :place (:to s)) (recur cs fds seen)
+                  (= :server (:to s)) (let [n (when (= "write" call) (asked (text args) (= "SOCK_STREAM" (:kind s))))]
+                                        (recur cs fds (if (hosts n) (update seen :names conj n) (wrong (str "a question for " (or n "nothing that can be read"))))))
+                  (= :route (:to s)) (recur cs fds (wrong "bytes on a socket that only looks at a route"))
+                  :else (recur cs fds (wrong "bytes on a socket without a place")))
+            "bind" (recur cs fds (if (or failed (= "AF_NETLINK" (:family s))) seen (wrong "bound")))
+            ("listen" "accept" "accept4" "socketpair" "io_uring_setup") (recur cs fds (wrong "a call by which something could come in"))
+            (recur cs fds seen)))
+        seen))))
+
+(def lab "A machine as it should be: the names, the servers, its log and its trace. The addresses are those of documentation."
+  {:names "# five\ngood.example 443\nother.example 443\n" :resolv "# x\nnameserver 192.0.2.53\nnameserver fd00::1\n"
+   :log "2026-12-31 08:00:00\tgood.example\t198.51.100.7:443\tended\t300\t4000\n2026-12-31 08:00:01\t-\t198.51.100.7:80\trefused: a place that is not on the list\t0\t0\n2026-12-31 08:00:02\t-\t198.51.100.9:443\trefused: a place that is not on the list\t0\t0\n"
+   :trace ["7 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 3" "7 bind(3, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0" "7 sendto(3, \"\\x11\", 17, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 17" "7 close(3) = 0"
+           "7 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = -1 EACCES (Permission denied)"
+           "7 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP <unfinished ...>" "8 write(1, \"boot\\r\\n\", 6) = 6" "7 <... socket resumed>) = 9"
+           "7 connect(9, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"192.0.2.53\")}, 16) = 0"
+           "7 write(9, \"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x04\\x67\\x6f\\x6f\\x64\\x07\\x65\\x78\\x61\\x6d\\x70\\x6c\\x65\\x00\\x00\\x01\\x00\\x01\", 30) = 30" "7 close(9) = 0"
+           "7 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 9" "7 connect(9, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"198.51.100.7\")}, 16) = 0" "7 close(9) = 0"
+           "8 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 9" "8 connect(9, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr(\"198.51.100.7\")}, 16) = -1 EINPROGRESS (Operation now in progress)"
+           "8 write(9, \"\\x16\\x03\\x01\", 3) = 3" "8 close(9) = 0" "8 +++ exited with 0 +++"]})
+(defn of [m] (judge (str/join "\n" (:trace m)) (:log m) (:names m) (:resolv m)))
+(defn swap "The lab with the text A of its trace's lines B instead, in the first line that has it." [a b]
+  (let [[x [l & y]] (split-with #(not (str/includes? % a)) (:trace lab))] (assert l a) (assoc lab :trace (concat x [(str/replace l a b)] y))))
+(defn more "The lab with these lines at its end." [& ls] (update lab :trace concat ls))
+(def tcp "9 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5")
+(defn to [a port] (str "9 connect(5, {sa_family=AF_INET, sin_port=htons(" port "), sin_addr=inet_addr(\"" a "\")}, 16) = 0"))
+(def controls
+  [["a sixth name asked for" (swap "\\x67\\x6f\\x6f\\x64" "\\x65\\x76\\x69\\x6c")] ["a question that can't be read" (swap "\\x12\\x34\\x01\\x00\\x00\\x01" "\\x12\\x34\\x01\\x00\\x00\\x02")] ["another server for names, asked" (swap "192.0.2.53" "192.0.2.54")]
+   ["port 80 of an allowed name" (more tcp (to "198.51.100.7" 80))] ["an address without a line" (more tcp (to "198.51.100.8" 443))] ["a private address" (more tcp (to "10.0.0.1" 443))] ["this host" (more tcp (to "127.0.0.1" 443))]
+   ["a second connection, to a place that was refused" (more tcp (to "198.51.100.9" 443))] ["a line under a name that is not listed" (update lab :log str/replace "good.example" "evil.example")]
+   ["a line under an allowed name, by port 80" (-> (more tcp (to "198.51.100.7" 80)) (update :log str/replace "-\t198.51.100.7:80\trefused: a place that is not on the list" "good.example\t198.51.100.7:80\tended"))]
+   ["the place forbidden at the last moment" (update lab :log str/replace "\tended" "\tthe policy forbade it at the last moment")]
+   ["bytes on a look at a route" (let [[a b] (split-at 13 (:trace lab))] (assoc lab :trace (concat a ["7 write(9, \"x\", 1) = 1"] b)))] ["a datagram to the right place" (more (str/replace tcp "STREAM" "DGRAM") (to "198.51.100.7" 443))]
+   ["a datagram that names its place" (more (str/replace tcp "STREAM" "DGRAM") "9 sendto(5, \"x\", 1, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"192.0.2.53\")}, 16) = 1")]
+   ["IPv6" (more "9 socket(AF_INET6, SOCK_STREAM, IPPROTO_IP) = 5")] ["a socket of this host's" (more "9 socket(AF_UNIX, SOCK_STREAM, 0) = 5")] ["a raw one" (more "9 socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) = 5")]
+   ["bound" (more tcp "9 bind(5, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr(\"0.0.0.0\")}, 16) = 0")] ["listen" (more "9 listen(5, 128) = 0")] ["accept" (more "9 accept4(5, NULL, NULL, 0) = 6")] ["a ring" (more "9 io_uring_setup(8, {}) = 5")]
+   ["a socket that came from elsewhere" (more (to "198.51.100.7" 443))] ["a call cut in two" (more tcp (str (subs (to "198.51.100.8" 443) 0 (- (count (to "198.51.100.8" 443)) 5)) " <unfinished ...>") "8 close(77) = 0" "9 <... connect resumed>) = 0")]])
+
+(if (= ["--controls"] *command-line-args*)
+  (let [good (of lab), untold (for [[what m] controls :when (empty? (:bad (of m)))] what), fine (= good {:bad [] :names #{"good.example"} :places ["198.51.100.7:443"] :routes 1})]
+    (when-not fine (println "net-calls: the lab itself:" (pr-str good)))
+    (doseq [u untold] (println "net-calls: not told:" u))
+    (println (str "net-calls: " (if (and fine (empty? untold)) "ok" "FAIL") ": a machine as it should be passes, " (- (count controls) (count untold)) " of " (count controls) " planted faults told"))
+    (System/exit (if (and fine (empty? untold)) 0 1)))
+  (let [[trace log names resolv] *command-line-args*, {:keys [bad places routes] asked :names} (apply judge (map slurp [trace log names resolv])), ok (and (empty? bad) (seq places) (seq asked))]
+    (doseq [b bad] (println b))
+    (println (str (if ok "ok" "FAIL") ": the monitor's calls: names asked for: " (str/join ", " (sort asked)) "; connections: " (count places) ", each to the list's; looks at a route: " routes (when-not (empty? bad) (str "; " (count bad) " told"))))
+    (System/exit (if ok 0 1))))
