@@ -46,28 +46,33 @@ kdvmm's own standard input are typed as they come, and what the guest sends is w
     (set! (values (.-lines s) (.-seen s)) (values (subslice (.-lines s) 1) (len out)))
     (conv (slice rune) (.-keys l))))
 
+(go/type serial
+  "serial is a machine's serial line as who sits at it has it; the device behind it is the program's own. A machine that waits for an interrupt has to
+hear of what is typed: that is typed's work, for only the program knows what its machine waits in.\n"
+  (interface
+    (said ^{:tag (slice byte)} []) ; all that the guest has sent; asked under the program's lock
+    (typed [^{:tag (slice byte)} b]) ; b is there to be received, and the machine wakes for it; takes the lock itself
+    (left []))) ; the person has gone, and the machine ends; takes the lock itself
+
 (go/var ^int shown) ; with -tty: how much of the transcript is written out
 
 (go/func show
   "show writes out what is new of the transcript.\n"
-  [^{:tag (* uart)} u]
-  (when [b (.Bytes (.-out u))] (> (len b) shown)
+  [^serial l]
+  (when [b (.said l)] (> (len b) shown)
     (.Write os/Stdout (subslice b shown))
     (set! shown (len b))))
 
 (go/func typist
-  "typist types standard input on the serial line, from a goroutine of its own.\n"
-  [^{:tag (* uart)} u]
+  "typist types standard input on the serial line, from a goroutine of its own, until Ctrl-] or the input's end.\n"
+  [^serial l]
   (let [b (make (slice byte) 256)]
     (while true
-      (let [(values n err) (.Read os/Stdin b)]
-        (.Lock stopMu)
-        (range [_ c (subslice b _ n)]
-          (when (== c 0x1d)
-            (.Unlock stopMu)
-            (stop u 0 "left by Ctrl-]" nil))
-          (set! (.-in u) (append (.-in u) (conv rune c))))
-        (.drive u)
-        (.Unlock stopMu)
+      (let [(values n err) (.Read os/Stdin b)
+          (values keys _ gone) (bytes/Cut (subslice b _ n) (lit (slice byte) 0x1d))]
+        (.typed l keys)
+        (when gone
+          (.left l)
+          (return))
         (when (!= err nil)
           (return))))))

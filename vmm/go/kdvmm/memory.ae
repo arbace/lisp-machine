@@ -1,24 +1,10 @@
-;; The guest's memory (-mem MIB). Up to 3,328 MiB it is one piece from 0. What is more begins at 4 GiB, as on a PC: below that stand the devices' registers
-;; (0xd0000000 on), the interrupt controllers' and KVM's own pages. Here too it is one slice, whose index is the guest's address less the one that memory
-;; begins at (0 on a PC, the base of others), so the hole is in it, as addresses that nothing can be read from or written to. What an address from the guest
-;; leads to is asked of ram and of nobody else: it refuses what lies below the base, in the hole or past the end.
-;;
-;; Of a PC alone are the numbers below, newMemory, and what follows ram.
+;; The guest's memory: one slice, whose index is the guest's address less the one that memory begins at (0 on a PC, the base of others). A hole is in it, as
+;; addresses that nothing can be read from or written to. What an address from the guest leads to is asked of ram and of nobody else: it refuses what lies
+;; below the base, in the hole or past the end. How much there is, and where, is the program's: a PC's is pcmemory.ae.
 (in-ns 'go.kdvmm)
 
 (go/file "memory.go"
-  :imports [[binary "encoding/binary"] [fmt "fmt"] [syscall "syscall"]])
-
-(go/const
-  [lowMost 0xd0000000] ; where the hole begins, with the devices' registers
-  [highAddr (<< 1 32)] ; and where it ends
-  [mostMiB (<< 1 20)]) ; 1 TiB: a number of the command line, not more than the processor's addresses
-
-(go/var
-  "Where the devices stand, and their interrupts.\n"
-  [diskPlace (lit place lowMost 5)]
-  [disk2Place (lit place (+ lowMost 0x1000) 6)]
-  [nicPlace (lit place (+ lowMost 0x2000) 10)])
+  :imports [[fmt "fmt"] [syscall "syscall"]])
 
 (go/type memory
   "memory is the guest's memory: its bytes from the guest's address base on, and the hole in them, from low to high, by the guest's addresses too; both 0 when
@@ -27,26 +13,6 @@ there is none.\n"
     ^{:tag (slice byte)} b
     ^uint64 base
     ^uint64 low ^uint64 high))
-
-(go/func memRefusal
-  "memRefusal says why a guest can't have so much memory; \"\" when it can.\n"
-  ^string [^int mib]
-  (when (or (< mib 2) (> mib mostMiB))
-    (return (fmt/Sprintf "-mem %d: 2 to %d MiB" mib mostMiB)))
-  "")
-
-(go/func span
-  "span is where a guest with SIZE bytes of memory has them: the end of the first piece, and the end of all.\n"
-  [^uint64 size] :results [^uint64 low ^uint64 end]
-  (when (<= size lowMost)
-    (return size size))
-  (return lowMost (- (+ highAddr size) lowMost)))
-
-(go/func newMemory
-  "newMemory is a PC's memory of SIZE bytes.\n"
-  [^uint64 size] :results [memory error]
-  (let [(values _ end) (span size)]
-    (return (mapMemory 0 end lowMost highAddr))))
 
 (go/func mapMemory
   "mapMemory maps the guest's memory from BASE to END, with a hole from LOW to HIGH; there is none when HIGH is 0, or when memory ends before it. Only what the
@@ -57,7 +23,7 @@ guest touches is taken from this host. END is an address too, so none in memory 
   (when (or (>= base end) (> (- end base) (<< 1 62)) (!= (bit-and (bit-or base low high) 0x3fff) 0) (and (> high 0) (or (< low base) (>= low high) (> high end))))
     (return (lit memory) (fmt/Errorf "no memory from %#x to %#x with a hole from %#x to %#x" base end low high)))
   (let [(values b err) (syscall/Mmap -1 0 (conv int (- end base)) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
-                         (bit-or syscall/MAP_PRIVATE syscall/MAP_ANONYMOUS syscall/MAP_NORESERVE))]
+                         (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
     (when (and (== err nil) (> high 0))
       (set! err (syscall/Mprotect (subslice b (- low base) (- high base)) syscall/PROT_NONE)))
     (return (lit memory b base low high) err)))
@@ -74,36 +40,3 @@ is added to an address before it is known that the sum lies in memory.\n"
 (go/method end
   "end is the guest's address behind the last byte.\n"
   ^uint64 [^memory m] (+ (.-base m) (conv uint64 (len (.-b m)))))
-
-(go/func slots
-  "slots are the pieces that KVM is told of. A machine that is entered at its setup has no memory where a display's would be (setup.ae).\n"
-  ^{:tag (slice memRegion)} [^uint64 size ^bool setup]
-  (let [(values low end) (span size)
-      rs (lit (slice memRegion) (lit _ :GPA 0 :Size low))]
-    (when setup
-      (set! rs (lit (slice memRegion) (lit _ :GPA 0 :Size holeAddr) (lit _ :GPA holeEnd :Size (- low holeEnd)))))
-    (when (> end low)
-      (set! rs (append rs (lit memRegion :GPA highAddr :Size (- end highAddr)))))
-    (range [i rs]
-      (set! (.-Slot (aget rs i)) (conv uint32 i)))
-    rs))
-
-(go/func memoryMap
-  "memoryMap is the list that the kernel is given: low memory, the EBDA, the BIOS area, the rest above 1 MiB, and what lies above 4 GiB.\n"
-  ^{:tag (slice e820Entry)} [^uint64 size]
-  (let [(values low end) (span size)
-      es (lit (slice e820Entry) (lit _ 0 0x9fc00 1) (lit _ 0x9fc00 0x400 2) (lit _ 0xf0000 0x10000 2) (lit _ kernelAddr (- low kernelAddr) 1))]
-    (when (> end low)
-      (set! es (append es (lit e820Entry highAddr (- end highAddr) 1))))
-    es))
-
-(go/func putMap
-  "putMap writes it into the zero page.\n"
-  [^{:tag (slice byte)} page ^{:tag (slice e820Entry)} es]
-  (let [le binary/LittleEndian]
-    (range [i e es]
-      (let [o (+ 0x2d0 (* 20 i))]
-        (.PutUint64 le (subslice page o) (.-addr e))
-        (.PutUint64 le (subslice page (+ o 8)) (.-size e))
-        (.PutUint32 le (subslice page (+ o 16)) (.-typ e))))
-    (aset page 0x1e8 (conv byte (len es)))))

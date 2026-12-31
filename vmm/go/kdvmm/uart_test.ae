@@ -1,0 +1,29 @@
+(in-ns 'go.kdvmm)
+
+(go/file "uart_test.go"
+  :imports [[testing "testing"]])
+
+(go/func TestTyped
+  "What is typed raises the interrupt that a waiting processor wakes for, once until it is received, and comes byte for byte.\n"
+  [^{:tag (* testing/T)} t]
+  (let [raised 0
+      u (addr (lit uart :irqs true :ier 1 :mcr 8 :line (fn [^bool l]
+              (when l
+                (inc! raised)))))]
+    (.typed u nil)
+    (when (!= raised 0)
+      (.Error t "an interrupt for nothing"))
+    (.typed u (conv (slice byte) "a\u00e9"))
+    (.typed u (conv (slice byte) "\r"))
+    (when (!= raised 1)
+      (.Errorf t "raised %d times" raised))
+    (range [_ want (conv (slice byte) "a\u00e9\r")]
+      (when [got (.read u 0)] (!= got want)
+        (.Errorf t "received %#x, not %#x" got want)))
+    (.drive u) ; as the port's exit does
+    (.typed u (conv (slice byte) "b"))
+    (when (!= raised 2)
+      (.Errorf t "raised %d times after all was received" raised))
+    (.WriteString (.-out u) "=> ")
+    (when [got (conv string (.said u))] (!= got "=> ")
+      (.Errorf t "said %q" got))))

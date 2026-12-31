@@ -1,0 +1,76 @@
+(in-ns 'go.kdvmm)
+
+(go/file "pcmemory_test.go"
+  :imports [[fmt "fmt"] [reflect "reflect"] [strings "strings"] [testing "testing"]])
+
+(go/func TestMemory [^{:tag (* testing/T)} t]
+  (let [(values ^:const mib ^:const gib) (values (<< 1 20) (<< 1 30))]
+    (range [_ m (lit (slice int) -1 0 1 (+ mostMiB 1))]
+      (when (== (memRefusal m) "")
+        (.Errorf t "%d MiB taken" m)))
+    (range [_ m (lit (slice int) 2 128 3328 3329 6144 mostMiB)]
+      (when [why (memRefusal m)] (!= why "")
+        (.Error t why)))
+    (let [first (lit (slice e820Entry) (lit _ 0 0x9fc00 1) (lit _ 0x9fc00 0x400 2) (lit _ 0xf0000 0x10000 2))]
+      (range [_ c (lit (slice (struct
+                ^uint64 size
+                ^bool setup
+                ^{:tag (slice memRegion)} slots
+                ^{:tag (slice e820Entry)} ram
+                ^{:tag (slice uint64)} is ^{:tag (slice uint64)} isnt)) ; the first and the last byte of what is memory, and what is none
+            (lit _ (* 128 mib) false (lit (slice memRegion) (lit _ :Size (* 128 mib))) (lit (slice e820Entry) (lit _ (* 1 mib) (* 127 mib) 1))
+                 (lit (slice uint64) 0 (- (* 128 mib) 1)) (lit (slice uint64) (* 128 mib) (* 4 gib)))
+            (lit _ (* 3328 mib) false (lit (slice memRegion) (lit _ :Size (* 3328 mib))) (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1))
+                 (lit (slice uint64) (- 0xd0000000 1)) (lit (slice uint64) 0xd0000000 (* 4 gib)))
+            (lit _ (* 3329 mib) false (lit (slice memRegion) (lit _ :Size (* 3328 mib)) (lit _ :Slot 1 :GPA (* 4 gib) :Size mib))
+                 (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1) (lit _ (* 4 gib) mib 1))
+              (lit (slice uint64) (- 0xd0000000 1) (* 4 gib) (- (+ (* 4 gib) mib) 1))
+              (lit (slice uint64) 0xd0000000 0xd0002000 0xfee00000 (- (* 4 gib) 1) (+ (* 4 gib) mib)))
+            (lit _ (* 6 gib) true (lit (slice memRegion) (lit _ :Size 0xa0000) (lit _ :Slot 1 :GPA 0xc0000 :Size (- (* 3328 mib) 0xc0000))
+                                       (lit _ :Slot 2 :GPA (* 4 gib) :Size (- (* 6 gib) (* 3328 mib))))
+              (lit (slice e820Entry) (lit _ (* 1 mib) (* 3327 mib) 1) (lit _ (* 4 gib) (- (* 6 gib) (* 3328 mib)) 1))
+              (lit (slice uint64) (- 0xd0000000 1) (* 4 gib) (- (* 10 gib) (* 3328 mib) 1))
+              (lit (slice uint64) 0xd0000000 (- (* 4 gib) 1) (- (* 10 gib) (* 3328 mib)))))]
+        (when [s (slots (.-size c) (.-setup c))] (not (reflect/DeepEqual s (.-slots c)))
+          (.Errorf t "%d MiB: KVM is told %+v" (/ (.-size c) mib) s))
+        (let [es (memoryMap (.-size c))]
+          (when (not (reflect/DeepEqual es (append (append (conv (slice e820Entry) nil) (spread first)) (spread (.-ram c)))))
+            (.Errorf t "%d MiB: the kernel is told %+v" (/ (.-size c) mib) es))
+          (let [page (make (slice byte) 4096)]
+            (when [(putMap page es)] (or (!= (conv int (aget page 0x1e8)) (len es)) (!= (aget page (+ 0x2d0 (* 20 (- (len es) 1)) 16)) 1))
+              (.Error t "the zero page"))
+            (let [(values mem err) (newMemory (.-size c))]
+              (when (!= err nil)
+                (.Fatal t err))
+              (edges t (fmt/Sprintf "%d MiB" (/ (.-size c) mib)) mem (.-is c) (.-isnt c)))))) ; and it is there
+      (let [(values mem err) (newMemory (* 4 gib))]
+        (when (!= err nil)
+          (.Fatal t err))
+        (range [_ c (lit (slice (array 2 uint64)) (lit _ 0 (- (* 5 gib) 1)) (lit _ 0xcffff000 4097) (lit _ 0xffffffff 2)
+                         (lit _ (- (+ (* 4 gib) (* 768 mib)) 1) 2) (lit _ (<< 1 63) (<< 1 63)))]
+          (when [(values _ ok) (ram mem (aget c 0) (aget c 1))] ok
+            (.Errorf t "%d bytes at %#x are memory" (aget c 1) (aget c 0))))))))
+
+(go/func TestPlaces
+  "Where a PC's devices are: what the kernel is told of each, the page that is its own, and that its interrupt is the one it was told.\n"
+  [^{:tag (* testing/T)} t]
+  (let [places (lit (slice place) diskPlace disk2Place nicPlace)]
+    (range [i want (lit (slice string) "virtio_mmio.device=4K@0xd0000000:5" "virtio_mmio.device=4K@0xd0001000:6" "virtio_mmio.device=4K@0xd0002000:10")]
+      (let [p (aget places i)
+          raised (lit (map uint32 int))
+          lines (fn ^{:tag (func [bool])} [^uint32 irq]
+            (fn [^bool l]
+              (when l
+                (inc! (aget raised irq)))))
+          (values r mem _) (rig false)
+          d (addr (lit disk :mmio (newMMIO (.-mem r) p lines) :vring (.-vring r) :data (.-data r)))]
+        (when [got (.words p)] (!= got want)
+          (.Errorf t "%s, not %s" got want))
+        (range [j q places]
+          (when (or (!= (.has (.-place d) (.-at q)) (== i j)) (!= (.has (.-place d) (+ (.-at q) 0xfff)) (== i j)))
+            (.Errorf t "%s has the registers at %#x, or hasn't its own" want (.-at q))))
+        (when (or (.has p (- (.-at p) 1)) (.has p (+ (.-at p) 0x1000)) (.has p (bit-and (.-at p) 0xffff)))
+          (.Errorf t "%s has more than a page" want))
+        (chain mem 512 2)
+        (when [err (ask d mem 0 1)] (or (!= err nil) (!= (len raised) 1) (not (strings/HasSuffix want (fmt/Sprintf ":%d" (.-irq p)))) (!= (aget raised (.-irq p)) 1))
+          (.Errorf t "%s: raised %v, %v" want raised err))))))

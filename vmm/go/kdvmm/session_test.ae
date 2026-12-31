@@ -1,7 +1,7 @@
 (in-ns 'go.kdvmm)
 
 (go/file "session_test.go"
-  :imports [[os "os"] [filepath "path/filepath"] [testing "testing"]])
+  :imports [[io "io"] [os "os"] [filepath "path/filepath"] [testing "testing"]])
 
 (go/func TestSession [^{:tag (* testing/T)} t]
   (let [f (filepath/Join (.TempDir t) "s")]
@@ -43,3 +43,35 @@
         (write bad)
         (when [(values _ err) (newSession f "=> ")] (== err nil)
           (.Errorf t "taken: %q" bad))))))
+
+(go/type sitter (struct ^string out ^string in ^int gone)) ; a serial line that notes what comes
+
+(go/method said ^{:tag (slice byte)} [^{:tag (* sitter)} s] (conv (slice byte) (.-out s)))
+(go/method typed [^{:tag (* sitter)} s ^{:tag (slice byte)} b] (set! (.-in s) + (conv string b)))
+(go/method left [^{:tag (* sitter)} s] (inc! (.-gone s)))
+
+(go/func TestSitter "With -tty: what is typed up to Ctrl-] or the end, and what the guest sends, once.\n" [^{:tag (* testing/T)} t]
+  (let [(values in out was) (values os/Stdin os/Stdout shown)]
+    (defer ((fn [] (set! (values os/Stdin os/Stdout shown) (values in out was)))))
+    (range [_ c (lit (slice (struct ^string keys ^string in ^int gone)) (lit _ "ab\r" "ab\r" 0) (lit _ "ab\u001dcd" "ab" 1) (lit _ "\u001d" "" 1))]
+      (let [(values r w err) (os/Pipe)
+          s (addr (lit sitter))]
+        (when (!= err nil)
+          (.Fatal t err))
+        (.WriteString w (.-keys c))
+        (.Close w)
+        (set! os/Stdin r)
+        (typist s)
+        (when (or (!= (.-in s) (.-in c)) (!= (.-gone s) (.-gone c)))
+          (.Errorf t "%q: typed %q, left %d times" (.-keys c) (.-in s) (.-gone s)))))
+    (let [(values r w err) (os/Pipe)
+        s (addr (lit sitter))]
+      (when (!= err nil)
+        (.Fatal t err))
+      (set! (values os/Stdout shown) (values w 0))
+      (range [_ more (lit (slice string) "boot\n" "" "=> ")]
+        (set! (.-out s) + more)
+        (show s))
+      (.Close w)
+      (when [(values b err) (io/ReadAll r)] (or (!= err nil) (!= (conv string b) "boot\n=> "))
+        (.Errorf t "written out: %q, %v" b err)))))

@@ -38,10 +38,8 @@
 (go/method size ^uint64 [^{:tag (* inFile)} s] (.-n s))
 
 (go/type hostFile
-  "hostFile is an open file whose Sync is fdatasync.\n"
+  "hostFile is an open file. On Linux its Sync is fdatasync (datasync.ae); elsewhere it is the file's own, which on macOS asks for F_FULLFSYNC.\n"
   (struct (* os/File)))
-
-(go/method Sync ^error [^hostFile f] (syscall/Fdatasync (conv int (.Fd f))))
 
 (go/func openAlone
   "openAlone opens a regular file, never a device or a link, and holds it: for writing nobody else may have it, for reading nobody may write it.\n"

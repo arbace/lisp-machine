@@ -1,0 +1,8 @@
+;; A flush on Linux: what was written lasts, and the file's times may not.
+(in-ns 'go.kdvmm)
+
+(go/file "datasync.go"
+  :build ["//go:build linux"]
+  :imports [[syscall "syscall"]])
+
+(go/method Sync ^error [^hostFile f] (syscall/Fdatasync (conv int (.Fd f))))

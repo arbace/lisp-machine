@@ -1,0 +1,17 @@
+;; The 16550A (main.ae) as the serial line that session.ae shows and types on.
+(in-ns 'go.kdvmm)
+
+(go/file "uart.go")
+
+(go/method said ^{:tag (slice byte)} [^{:tag (* uart)} u] (.Bytes (.-out u)))
+
+(go/method typed
+  "typed wakes a processor that waits by the interrupt's line alone: KVM_RUN waits in the kernel.\n"
+  [^{:tag (* uart)} u ^{:tag (slice byte)} b]
+  (.Lock stopMu)
+  (defer (.Unlock stopMu))
+  (range [_ c b]
+    (set! (.-in u) (append (.-in u) (conv rune c))))
+  (.drive u))
+
+(go/method left [^{:tag (* uart)} u] (stop u 0 "left by Ctrl-]" nil))

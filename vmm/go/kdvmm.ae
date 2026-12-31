@@ -3,12 +3,13 @@
 
 (go/package main
   :path "kdvmm"
-  :files ["acpi.go" "cage.go" "cpuid.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "i8042.go" "inside.go" "layers.go" "main.go" "memory.go" "nic.go" "outside.go"
-          "policy.go" "rip.go" "rtc.go" "secret.go" "session.go" "setup.go" "store.go" "tcp.go" "trace.go" "virtio.go" "wire.go"])
+  :files ["acpi.go" "cage.go" "cpuid.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "i8042.go" "inside.go" "layers.go" "main.go" "memory.go" "nic.go" "outside.go"
+          "pcmemory.go" "policy.go" "rip.go" "rtc.go" "secret.go" "session.go" "setup.go" "store.go" "tcp.go" "trace.go" "uart.go" "virtio.go" "wire.go"])
 
 (load "kdvmm/acpi")
 (load "kdvmm/cage")
 (load "kdvmm/cpuid")
+(load "kdvmm/datasync")
 (load "kdvmm/dhcp")
 (load "kdvmm/disk")
 (load "kdvmm/ends")
@@ -20,6 +21,7 @@
 (load "kdvmm/memory")
 (load "kdvmm/nic")
 (load "kdvmm/outside")
+(load "kdvmm/pcmemory")
 (load "kdvmm/policy")
 (load "kdvmm/rip")
 (load "kdvmm/rtc")
@@ -29,5 +31,6 @@
 (load "kdvmm/store")
 (load "kdvmm/tcp")
 (load "kdvmm/trace")
+(load "kdvmm/uart")
 (load "kdvmm/virtio")
 (load "kdvmm/wire")

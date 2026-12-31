@@ -75,11 +75,11 @@
    ["the BIOS's list written into the hole" "setup.go" "ram(b.mem, addr, n)" "ram(memory{b: b.mem.b}, addr, n)"]
    ["a guest's stack anywhere, for the BIOS" "setup.go" "flags := b.guests(ss+(r.RSP+4)&0xffff, 1)" "flags := b.mem.b[ss+(r.RSP+4)&0xffff:]"]
    ["a place for the BIOS's list anywhere" "setup.go" "p := b.guests(es+r.RDI&0xffff, 20)" "p := b.mem.b[es+r.RDI&0xffff:]"]
-   ["two disks with each other's interrupts" "memory.go" "place{lowMost, 5}\n\tdisk2Place = place{lowMost + 0x1000, 6}" "place{lowMost, 6}\n\tdisk2Place = place{lowMost + 0x1000, 5}"]
+   ["two disks with each other's interrupts" "pcmemory.go" "place{lowMost, 5}\n\tdisk2Place = place{lowMost + 0x1000, 6}" "place{lowMost, 6}\n\tdisk2Place = place{lowMost + 0x1000, 5}"]
    ["another interrupt than its place's" "virtio.go" "line: lines(p.irq)" "line: lines(p.irq ^ 3)"]
-   ["KVM not told of the memory above 4 GiB" "memory.go" "\tif end > low {\n\t\trs = " "\tif end > low && false {\n\t\trs = "]
-   ["the kernel not told of it" "memory.go" "\tif end > low {\n\t\tes = " "\tif end > low && false {\n\t\tes = "]
-   ["the memory beside the hole counted twice" "memory.go" "return lowMost, highAddr + size - lowMost" "return lowMost, highAddr + size"]
+   ["KVM not told of the memory above 4 GiB" "pcmemory.go" "\tif end > low {\n\t\trs = " "\tif end > low && false {\n\t\trs = "]
+   ["the kernel not told of it" "pcmemory.go" "\tif end > low {\n\t\tes = " "\tif end > low && false {\n\t\tes = "]
+   ["the memory beside the hole counted twice" "pcmemory.go" "return lowMost, highAddr + size - lowMost" "return lowMost, highAddr + size"]
    ["the bitmap before the data" "layers.go" "func (l *layer) sync() error {\n\tif err := l.f.Sync(); err != nil {\n\t\treturn err\n\t}\n" "func (l *layer) sync() error {\n"]
    ["the bitmap not waited for" "layers.go" "\tif err := l.f.Sync(); err != nil {\n\t\treturn err\n\t}\n\tclear(l.dirty)\n" "\tclear(l.dirty)\n"]
    ["an address given to another card" "dhcp.go" " || [6]byte(m[28:34]) != guestMAC || " " || "]
@@ -98,7 +98,10 @@
    ["a flush that waits for nothing" "store.go" "return s.f.Sync()" "return nil"]
    ["written after a flush that failed" "disk.go" " || kind == 1 && d.broken {" " {"]
    ["a flush that failed told as done" "disk.go" "status, d.broken = d.failed(\"flushed\", err), true" "d.broken = d.failed(\"flushed\", err) == 9"]
-   ["an interrupt that nobody wants" "virtio.go" "atomic.LoadUint32(word(avail))&1 == 0" "atomic.LoadUint32(word(avail))&1 <= 1"]])
+   ["an interrupt that nobody wants" "virtio.go" "atomic.LoadUint32(word(avail))&1 == 0" "atomic.LoadUint32(word(avail))&1 <= 1"]
+   ["what is typed raises no interrupt" "uart.go" "\tu.drive()\n" ""]
+   ["Ctrl-] typed to the guest" "session.go" "[]byte{0x1d})" "[]byte{0x1d, 0x1d})"]
+   ["what the guest sent written out again" "session.go" "\t\tshown = len(b)\n" ""]])
 
 (def go "Go's compiler, TamaGo's, by bin/lib/store.bash." (System/getenv "LISPM_GO"))
 (def settings "Its environment: nothing of the host's, nothing fetched." ["CGO_ENABLED=0" "GOFLAGS=" "GOTOOLCHAIN=local" "GOPROXY=off" (str "GOCACHE=" (System/getenv "LISPM_STORE") "/gocache")])

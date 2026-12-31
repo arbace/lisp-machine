@@ -86,16 +86,3 @@ from 0x10000 (received) and 0x20000 (sent) on.\n"
       (.write n 0x70 0) ; a reset: nothing is written any more
       (when [(values ok err) (.put n f)] (or ok (!= err nil))
         (.Error t "written after a reset" err)))))
-
-(go/func TestNetRefusal [^{:tag (* testing/T)} t]
-  (range [_ c (lit (slice (struct
-            ^string mode ^string names ^string log
-            ^bool keep ^bool clock
-            ^string why))
-        (lit _ "" "" "" true true "") (lit _ "inside" "" "" false true "") (lit _ "inside" "" "log" false false "")
-        (lit _ "" "names" "" false false "are -net's") (lit _ "" "" "log" false false "are -net's") (lit _ "tap" "" "" false false "inside or outside")
-        (lit _ "inside" "" "" true false "starts a program") (lit _ "inside" "names" "" false false "names of its own")
-        (lit _ "outside" "names" "log" false false "closed in this monitor"))]
-    (when [why (netRefusal (.-mode c) (.-names c) (.-log c) (.-keep c) (.-clock c))]
-          (or (!= (== why "") (== (.-why c) "")) (not (strings/Contains why (.-why c))))
-      (.Errorf t "%+v: %q" c why))))
