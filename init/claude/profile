@@ -6,3 +6,7 @@ export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUD
 PS1='\u:\w\$ '
 # a window that has changed: size
 size() { eval "$(resize)"; }
+# Arbace's prompt in the shell's place, where the machine was started with lispm.shell=arbace: (sh "claude") there, or (sh) for this shell; (halt) ends it
+set -- $LISPM_SHELL; unset LISPM_SHELL
+[ "$1" != arbace ] || exec /arbace /usr/lib/lispm/init.ae "rows=$2" "cols=$3"
+set --

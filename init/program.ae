@@ -1,0 +1,110 @@
+;; A program with the terminal, started at the prompt (plan/CLAUDE.md): (sh "claude"). It has a terminal of its own (init/pty.ae); the prompt alone reads the keys and hands them on as bytes, and what the
+;; program writes comes to the line as the bytes it wrote. So Ctrl-X goes to the other prompt while it runs, and Ctrl-Z back to this one. Loaded behind prompt.ae, only where there is a shell.
+(load-file (str (or (.getParent (File. ^String *file*)) ".") "/pty.ae"))
+(in-ns 'init)
+
+;; ---- what a program has told the terminal: undone when its screen goes away, said again when it comes back
+(def ^:private begun-as "What is on without being asked for." #{"25" "7"})
+(defn- heed
+  "The terminal's state after the text S: a map with :part, an order not whole yet, :set, what each of DEC's modes was set to, :keyboard, the orders about how keys are sent, and :told, whether there was any order. SEEN is the state before."
+  [{:keys [part] :as seen} s]
+  (if (and (= "" part) (not (str/includes? s "\u001b"))) seen
+    (let [seen (assoc seen :told true), s (str part s), part (or (re-find #"\u001b(?:\[[?>=<]?[\d;]{0,40})?$" s) "")]
+      (reduce (fn [st [order kind numbers end]]
+                (cond (and (= "?" kind) (#{"h" "l"} end)) (reduce #(assoc-in %1 [:set %2] end) st (re-seq #"\d+" numbers))
+                      (and (= ">" kind) (= "u" end)) (assoc-in st [:keyboard :pushed] order)
+                      (and (= "<" kind) (= "u" end)) (update st :keyboard dissoc :pushed)
+                      (and (= ">" kind) (= "m" end)) (if (re-matches #"4;[1-9]" numbers) (assoc-in st [:keyboard :other] order) (update st :keyboard dissoc :other))
+                      :else st))
+              (assoc seen :part part) (re-seq #"\u001b\[([?><])([\d;]*)([hlum])" s)))))
+(def ^:private screens #{"1049" "1047" "47"})
+(defn- changed "The modes that aren't as they began." [st] (filter (fn [[n v]] (not= v (if (begun-as n) "h" "l"))) (:set st)))
+(defn- whole? "Whether the program has the other screen, which is drawn anew." [st] (boolean (some (comp screens key) (changed st))))
+(defn- undone "What takes back all that ST says: colours, modes, the keyboard's, the screen, and the part of it that scrolls; nothing after a program that gave no order." [st]
+  (when (:told st) (let [ms (sort-by (comp some? screens key) (changed st))]
+    (str "\u001b[0m\u001b>" (when (:pushed (:keyboard st)) "\u001b[<u") (when (:other (:keyboard st)) "\u001b[>4m")
+         (apply str (for [[n v] ms] (str "\u001b[?" n (if (= v "h") "l" "h")))) "\u001b7\u001b[r\u001b8"))))
+(defn- again "What says it once more, the screen first and empty." [st]
+  (str (apply str (for [[n v] (sort-by (comp nil? screens key) (changed st))] (str "\u001b[?" n v (when (screens n) "\u001b[H\u001b[2J")))) (:pushed (:keyboard st)) (:other (:keyboard st))))
+
+;; ---- the programs
+(def ^:private programs "Those that run or are stopped, by number." (atom (sorted-map)))
+(def ^:private told? "Whether the keys were told of." (atom false))
+(def ^:private watched
+  "What the shell does with a program: it gives it the terminal as a job of its own, for a program that Ctrl-Z is to stop needs somebody above it; when it is stopped it stops itself, which is seen here."
+  "set -m; (eval \"$1\"); s=$?; while [ $s = 148 ] || [ $s = 147 ]; do kill -STOP $$; fg > /dev/null; s=$?; done; exit $s")
+(defn- daemon! [nm f] (doto (Thread. nil f nm) (.setDaemon true) (.start)))
+
+(defn- written "What the program P wrote: to the line, or kept while the other prompt is in front." [{:keys [n state ^StringBuilder kept]} s]
+  (locking line
+    (swap! state heed s)
+    (if (= n (:n @(:program @front))) (go.term/Put s)
+      (do (.append kept ^String s) (when (< (* 2 most) (.length kept)) (.delete kept 0 (- (.length kept) most)))))))
+(defn- hears "Takes what the program writes until its terminal is gone, or a fifth of a second after its end: a child left behind may keep the terminal for as long as it likes." [{:keys [ours over] :as p}]
+  (loop []
+    (when-not (let [t @over] (and t (< (+ t 200) (System/currentTimeMillis))))
+      (let [s (if (go.terminal/Wait ours 50) (go.terminal/Hear ours) "")]
+        (when-not (= s "\u0100") (when-not (= "" s) (written p s)) (recur))))))
+(defn- types "Hands the keys on, as fast as the program takes them." [{:keys [ours over ^java.util.concurrent.LinkedBlockingQueue typed]}]
+  (loop [s ""]
+    (when-not @over
+      (if (= "" s) (recur (or (.poll typed 100 java.util.concurrent.TimeUnit/MILLISECONDS) ""))
+        (let [n (go.terminal/Put ours (subs s 0 (min 1024 (count s))) 100)] (when-not (neg? n) (recur (subs s n))))))))
+
+(defn- size! "The program's terminal is so large; where it was as large before, it is made one line less for a moment, and so the program draws itself anew." [{:keys [ours size]} r c]
+  (let [[r0 c0 :as old] @size, r (or r r0), c (or c c0)]
+    (when (= old [r c]) (go.terminal/Sized ours (max 1 (dec r)) c) (Thread/sleep 60))
+    (reset! size [r c]) (go.terminal/Sized ours r c)))
+(defn- asked "The terminal's rows and columns, the cursor left where it is." [] (show "\u001b7") (let [w (window)] (show "\u001b8") w))
+
+(defn- attend
+  "Gives the terminal to the program P until it ends, which is its status, or is stopped: :stopped."
+  [{:keys [n ^java.util.concurrent.LinkedBlockingQueue events state ^StringBuilder kept] :as p}]
+  (let [t *terminal*, front? #(identical? t @front)
+        p (assoc p :t t)
+        p (assoc p :keys (fn [s] (.put ^java.util.concurrent.LinkedBlockingQueue (:typed p) s)) :sized (fn [r c] (size! p r c))
+                   :leaves #(str (undone @state))
+                   :returns #(let [s (str kept)] (.setLength kept 0) (str (again @state) (when-not (whole? @state) s))))]
+    (swap! programs assoc n p)
+    (locking line (reset! (:program t) p) (when (front?) (.flush System/out) (go.term/Plain true) (go.term/Put ((:returns p)))))
+    ((:go p) p)
+    (let [e (loop [] (or (try (.take events) (catch InterruptedException _ nil)) (recur)))]
+      (when-not (= e :stopped) (reset! (:over p) (System/currentTimeMillis)) (doseq [^Thread th @(:threads p)] (.join th)) (go.terminal/Close (:ours p)) (swap! programs dissoc n))
+      (locking line
+        (if (front?) (do (go.term/Put (str (undone @state))) (go.term/Plain false))
+          (let [s (str kept)] (.setLength kept 0) (when-not (whole? @state) (.append ^StringBuilder (:behind t) (str/replace (String. (.getBytes s "ISO-8859-1") "UTF-8") "\r\n" "\n")))))
+        (reset! (:program t) nil))
+      (when (and (front?) (= e :stopped)) (show "\n\u001b[J"))      ; what stood below its cursor
+      (let [^StringBuilder b (:behind t)] (locking line (when (and (front?) (pos? (.length b))) (.print System/out (str b)) (.flush System/out) (.setLength b 0))))
+      (when (= e :stopped) (show ";; stopped: (fg) goes on with it\n"))
+      e)))
+
+(defn sh
+  "Runs COMMAND, a line for the shell, with the terminal to itself: (sh \"claude\"); its exit status, when it has ended. Without COMMAND a shell. Ctrl-X goes to the other prompt and back meanwhile, twice at once it is
+  the program's; Ctrl-Z stops the program and comes back here, where (jobs) names it and (fg) goes on with it."
+  ([] (sh nil))
+  ([command]
+   (when-not (.canExecute (File. "/bin/sh")) (throw (ex-info "there is no shell here: /bin/sh" {})))
+   (let [[r c] (asked), [ours its] (or (go.terminal/Open r c) (throw (ex-info "there is no terminal to give: /dev/ptmx, /dev/pts" {})))
+         own (System/getenv "SHELL"), own (if (and own (re-find #"/(ba|a)?sh$" own)) own "/bin/sh")
+         pid (go.terminal/Start its (str/join "\u0000" (if command ["/bin/sh" "-c" watched "sh" command] [own "-i"]))
+               (str/join "\u0000" (for [[k v] (System/getenv)] (str k "=" v))))]
+     (go.terminal/Close its)
+     (when (neg? pid) (go.terminal/Close ours) (throw (ex-info "the shell can't be started" {})))
+     (when (compare-and-set! told? false true) (show ";; Ctrl-X: the other prompt and back; twice at once: one for the program. Ctrl-Z: back to this prompt\n"))
+     (let [events (java.util.concurrent.LinkedBlockingQueue.), over (atom nil), threads (atom nil), typed (java.util.concurrent.LinkedBlockingQueue.)
+           n (inc (reduce max 0 (keys @programs)))
+           begin (fn [p] (when (compare-and-set! threads nil [])
+                           (reset! threads [(daemon! (str "program " n) #(hears p)) (daemon! (str "keys of " n) #(types p))])
+                           (daemon! (str "end of " n) #(loop [] (let [e (go.terminal/Next pid)] (if (= -1 e) (do (.put events :stopped) (recur)) (.put events e)))))))]
+       (attend {:n n :pid pid :what (or command own) :ours ours :state (atom {:part "" :set {} :keyboard {}}) :size (atom [r c]) :kept (StringBuilder.) :events events :over over :threads threads :typed typed :go begin})))))
+
+(defn jobs "The programs that (sh) started and that haven't ended." []
+  (with-meta (vec (for [[n {:keys [what t] :as p}] @programs] {:n n :state (if (= n (:n @(:program t))) "runs" "stopped") :what what})) {:words/columns [:n :state :what]}))
+(defn fg "Goes on with the program that was stopped last, or with number N of (jobs), and gives it the terminal: as (sh)."
+  ([] (if-let [n (:n (last (filter #(= "stopped" (:state %)) (jobs))))] (fg n) (throw (ex-info "nothing is stopped" {}))))
+  ([n] (let [p (or (get @programs n) (throw (ex-info (str "no program " n ": (jobs)") {})))]
+         (when (= n (:n @(:program (:t p)))) (throw (ex-info (str n " runs at the other prompt: Ctrl-X") {})))
+         (let [[r c] (asked)] (reset! (:size p) [r c]) (go.terminal/Sized (:ours p) r c))
+         (attend (assoc p :go (fn [p] (go.terminal/Continue (:pid p))))))))
+(words/add! "what runs" #'sh #'jobs #'fg)

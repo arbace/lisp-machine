@@ -153,6 +153,7 @@
 
 (in-ns 'init)
 (load-file (str (or (.getParent (File. ^String *file*)) ".") "/prompt.ae"))
+(let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/program.ae"))] (when (.exists f) (load-file (str f)))) ; (sh): on a disk that has a shell
 (doseq [f ["serve.ae" "net.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
 (defn settle "Waits until process 1 has no running child but the services, then a second more."
   [] (while (let [own (set (map :pid (serve/services)))] (some #(and (= 1 (:parent %)) (not= "Z" (:state %)) (not (own (:pid %)))) (all))) (Thread/sleep 100)) (Thread/sleep 1000))

@@ -9,6 +9,7 @@
 #   person [FILE]            you at the console WITH THE INTERNET, the same five names; FILE is the store's kept/claude.img, which stays. bin/net-watch looks on; nothing that you type or see is
 #                            written down here. bin/boot-user claude is this
 #   reset [FILE]             that disk deleted, and with it a sign-in, the settings and all work on it
+# GUEST_SHELL=arbace, for session and tty: the console's shell is Arbace's prompt, (sh "claude") starts the program from it (init/program.ae). A disk made before that has bash alone.
 # USER_MEM: 4096 MiB. CPUS: 1 processor, up to 4. TERM and the window go in as they are on this terminal. Alpine's configuration of the kernel by gcc (bin/gcc-kernel alp config build disk-modules).
 set -euo pipefail
 export LC_ALL=C
@@ -38,6 +39,7 @@ disk() { # disk PROGRAM: the tree, then the ext4 of it
     mkdir -p "$t/home/lisp/.local/share/claude/versions"; cp --reflink=auto "$1" "$t/home/lisp/.local/share/claude/versions/"
     ln -s "/home/lisp/.local/share/claude/versions/${1##*/}" "$t/home/lisp/.local/bin/claude"
   fi
+  mkdir -p "$t/usr/lib/lispm"; install -m 644 "$repo/init/"{words,editor,prompt,program,pty,serve,net}.ae "$t/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$t/usr/lib/lispm/init.ae"
   chown -hR 1000:1000 "$t/home/lisp"; chmod 700 "$t/home/lisp"
   mke2fs -q -t ext4 -L claude -m 1 -d "$t" "$disk" "${DISK_MIB:-8192}M" && chmod 600 "$disk" && rm -r "$t"
   ls -ls "$disk"
@@ -61,6 +63,7 @@ machine() { # machine WORDS OPTION...: the kernel's words of ours, the monitor's
   "${monitor[@]}" -mem "$mem" -cpus "${CPUS:-1}" -disk-file "$disk" "${second[@]}" -acpi full -initrd "$ram" -cmdline "console=ttyS0 quiet $words" "$@" "$img"
 }
 
+shell=${GUEST_SHELL:-} prompt='lisp:~$ '; case $shell in '') ;; arbace) shell=lispm.shell=arbace prompt='user=> ' ;; *) echo "boot-claude: GUEST_SHELL=$shell: arbace or nothing" >&2; exit 2 ;; esac
 cards=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
 online() { # online LOG: the monitor that has a real outside, once all that watches it has told its planted faults
   local open log=$1 all=$1.source key
@@ -117,7 +120,7 @@ END
   disk) disk "$@" ;;
   session)
     name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; initrd "$ram"; st=0
-    machine "lispm.term=${GUEST_TERM:-dumb}" -timeout "${TIMEOUT:-300s}" -session "$repo/init/claude/$name.session" -prompt 'lisp:~$ ' > "$dir/$name.txt" 2> "$dir/$name.err" || st=$?
+    machine "lispm.term=${GUEST_TERM:-dumb} $shell" -timeout "${TIMEOUT:-300s}" -session "$repo/init/claude/$name.session" -prompt "$prompt" > "$dir/$name.txt" 2> "$dir/$name.err" || st=$?
     cat "$dir/$name.err"
     grep -qE '^kdvmm: (system halted|powered off);' "$dir/$name.err" || { echo "FAIL: $name: the machine did not halt (kdvmm $st): $dir/$name.txt"; exit 1; }
     e2fsck -fn "$disk" > "$dir/$name.fsck" 2>&1 || { echo "FAIL: $name: the disk has faults: $dir/$name.fsck"; exit 1; }
@@ -126,7 +129,7 @@ END
     ram=${disk%/*}/claude.cpio; initrd "$ram"
     old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
     trap 'stty "$old"' EXIT; stty raw -echo
-    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols" -timeout 24h -tty 2> "$disk.err" || true
+    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" -timeout 24h -tty 2> "$disk.err" || true
     stty "$old"; echo; cat "$disk.err" ;;
   *) echo "boot-claude: $step is no step" >&2; exit 2 ;;
 esac

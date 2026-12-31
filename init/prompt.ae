@@ -1,7 +1,7 @@
 ;; The prompt's terminal (plan/USER.md, plan/SERVE.md): a line is edited here, in Arbace, and not by the kernel; so the arrows, the lines typed before, Tab and Ctrl-C work. One line, two prompts:
 ;; Ctrl-X exchanges them. Loaded by the first program (init/user.ae) into its own namespace, behind the words and the editor; nothing here changes a system, and bin/user-prompt tries it on a host.
 (ns go.term (:require [arbace.go :as go]))
-(go/file "term.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+(go/file "term.go" :imports [[syscall "syscall"] [time "time"] [unsafe "unsafe"]])
 
 (go/func Raw
   "Raw has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number.\n"
@@ -16,12 +16,52 @@
     (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCSETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
       (return (conv int e2)))))
 
+(go/func Plain
+  "Plain has the line write what it is given as it is, as a program's own terminal has it ready; or, when it is false, a line's end as CR LF. What was written before goes out first.\n"
+  [^bool plain]
+  (let [t (addr (lit syscall/Termios))
+        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer t)))]
+    (when (!= e 0) (return))
+    (set! (.-Oflag t) (bit-or (.-Oflag t) syscall/OPOST))
+    (when plain (set! (.-Oflag t) (bit-and-not (.-Oflag t) syscall/OPOST)))
+    (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 0x5403 (conv uintptr (conv unsafe/Pointer t)))))
+
+(go/func Keys "Keys waits for keys and is their bytes, each a rune; \"\\u0100\", which no byte is, when the line is gone.\n"
+  ^string []
+  (let [b (make (slice byte) 4096)]
+    (while true
+      (let [(values n e) (syscall/Read 0 b)]
+        (when (== e syscall/EINTR) (continue))
+        (when (or (!= e nil) (<= n 0)) (return "\u0100"))
+        (let [r (make (slice rune) n)]
+          (range [i c (subslice b 0 n)] (aset r i (conv rune c)))
+          (return (conv string r)))))))
+
+(go/func Soon "Soon is whether keys come within ms milliseconds.\n"
+  ^bool [^int ms]
+  (let [p (addr (lit (array 1 uint64) (<< 1 32))) ; struct pollfd: 0, POLLIN
+        end (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
+    (while true
+      (let [left (max 0 (.Milliseconds (time/Until end)))
+            (values n _ e) (syscall/Syscall syscall/SYS_POLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr left))]
+        (when (!= e syscall/EINTR) (return (== n 1))))))) ; (a signal is no answer)
+
+(go/func Put "Put writes text, whose runes are bytes, to the line: all of it.\n"
+  [^string text]
+  (let [b (make (slice byte) 0 (len text))]
+    (range [_ r text] (set! b (append b (conv byte r))))
+    (while (> (len b) 0)
+      (let [(values n e) (syscall/Write 1 b)]
+        (when (and (!= e nil) (!= e syscall/EINTR) (!= e syscall/EAGAIN)) (return))
+        (when (> n 0) (set! b (subslice b n)))))))
+
 (in-ns 'init)
 (defn- terminal
   "A prompt's side of the one line: :typed the keys not taken yet; :editing whether a line is being edited, for then Ctrl-C is a key as any other; :turn how many lines were asked for, for a Ctrl-C belongs to its line;
-  :asker the thread whose prompt it is; :shown what stands before the line; :here the prompt's namespace; :history; :behind what it wrote while the other was in front; :full whether the editor has the screen."
+  :asker the thread whose prompt it is; :shown what stands before the line; :here the prompt's namespace; :history; :behind what it wrote while the other was in front; :full whether the editor has the screen;
+  :program the program that has the terminal, or nil: a map with :keys, which takes bytes as a string, :leaves and :returns, what to write when the screen goes to the other prompt and when it comes back, and :sized."
   [n]
-  {:n n :typed (java.util.concurrent.LinkedBlockingQueue.) :editing (atom false) :turn (atom 0) :asker (atom nil) :shown (atom "") :here (atom nil) :history (atom []) :behind (StringBuilder.) :full (atom false)})
+  {:n n :typed (java.util.concurrent.LinkedBlockingQueue.) :editing (atom false) :turn (atom 0) :asker (atom nil) :shown (atom "") :here (atom nil) :history (atom []) :behind (StringBuilder.) :full (atom false) :program (atom nil)})
 (def ^:private terminals [(terminal 1) (terminal 2)])
 (def ^:private front "The one that has the keys and the screen; Ctrl-X exchanges them." (atom (first terminals)))
 (def ^:private ^:dynamic *terminal* "The one of the prompt that runs here." (first terminals))
@@ -32,10 +72,10 @@
 
 (def ^:private most "How much of what a prompt writes behind the other is kept." 65536)
 (def ^:private line "Held by whoever writes to the line, or changes who is in front." (Object.))
-(defn- out! "The text S to the line, or kept while the other prompt is in front; not kept of an editor, which is drawn anew." [t ^String s]
+(defn- out! "The text S to the line, or kept while the other prompt is in front or a program has the terminal; not kept of an editor, which is drawn anew." [t ^String s]
   (locking line
     (when-let [[_ on] (last (re-seq #"\u001b\[\?1049([hl])" s))] (reset! (:full t) (= on "h")))
-    (cond (identical? t @front) (do (.print System/out s) (.flush System/out))
+    (cond (and (identical? t @front) (nil? @(:program t))) (do (.print System/out s) (.flush System/out))
           (not @(:full t)) (let [^StringBuilder b (:behind t)] (.append b s) (when (< (* 2 most) (.length b)) (.delete b 0 (- (.length b) most)))))))
 (defn- writer "What a prompt's *out* and *err* are." [t]
   (java.io.PrintWriter.
@@ -167,26 +207,53 @@
 (defn- exchange "The other prompt in front: what it wrote meanwhile, and the line or the editor it was left with; at the first time it begins." []
   (let [was @front, t (first (remove #(identical? was %) terminals)), new? (nil? @(:asker t))]
     (locking line
-      (.print System/out (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n"))
+      (if-let [p @(:program was)]
+        (do (go.term/Put ((:leaves p))) (go.term/Plain false) (.print System/out "\n\u001b[J"))
+        (.print System/out (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n")))
       (reset! front t)
       (let [^StringBuilder b (:behind t)]
+        (when-let [p @(:program t)] (.flush System/out) (go.term/Plain true) (go.term/Put ((:returns p))))
         (when new? (.print System/out ";; a second prompt in the same world; Ctrl-X goes back\n"))
-        (.print System/out (str b)) (.setLength b 0)
+        (when-not @(:program t) (.print System/out (str b)) (.setLength b 0))
         (when @(:full t) (.print System/out "\u001b[?1049h\u001b[?2004h")))
       (.flush System/out))
-    (cond new? (binding [*terminal* t] (prompt-thread (find-ns 'user)))
+    (cond @(:program t) nil                                            ; `measured`, by the thread of the keys
+          new? (binding [*terminal* t] (prompt-thread (find-ns 'user)))
           @(:full t) (.put ^java.util.concurrent.LinkedBlockingQueue (:typed t) (char 12))             ; the editor's Ctrl-L: all of it, by the window's size now
           @(:editing t) (.put ^java.util.concurrent.LinkedBlockingQueue (:typed t) (char 0xE000)))))
 
-(defn- console "The keys, taken as they come, for ever." []
-  (let [r (java.io.InputStreamReader. System/in "UTF-8")]
-    (loop []
-      (let [k (.read r)]
-        (when (neg? k) (throw (java.io.EOFException. "the console is gone")))
-        (if (= k 24) (when-not @ending (exchange))
-          (binding [*terminal* @front]
-            (if (and (= k 3) (not @(:editing *terminal*))) (when-not @ending (ctrl-c)) (.put (typed) (char k)))))
-        (recur)))))
+(defn- pressed "One key for the prompt in front." [c]
+  (if (= c \u0018) (when-not @ending (exchange))
+    (binding [*terminal* @front]
+      (if (and (= c \u0003) (not @(:editing *terminal*))) (when-not @ending (ctrl-c)) (.put (typed) c)))))
+(defn- bytes-of "How many bytes the character has in UTF-8 that begins with the byte C." [c] (let [k (int c)] (cond (< k 0xC0) 1 (< k 0xE0) 2 (< k 0xF0) 3 :else 4)))
+(defn- keys! "The bytes of the next keys; none is the line's end." [] (let [s (go.term/Keys)] (when (= s "\u0100") (throw (java.io.EOFException. "the console is gone"))) s))
+(defn- measured "Asks the terminal for its size and tells the program P; the keys that came with the answer." [p]
+  (go.term/Put "\u001b7\u001b[999;999H\u001b[6n\u001b8")
+  (loop [s ""]
+    (if-let [[answer r c] (re-find #"\u001b\[(\d+);(\d+)R" s)]
+      (do ((:sized p) (parse-long r) (parse-long c)) (str/replace-first s answer ""))
+      (if (go.term/Soon 500) (recur (str s (keys!))) (do ((:sized p) nil nil) s)))))
+
+(defn- console
+  "The keys, taken as they come, for ever: characters for a prompt, bytes for a program. Ctrl-X exchanges the prompts; while a program has the terminal, a second one within a third of a second makes it one Ctrl-X for the program." []
+  (loop [s (keys!)]
+    (recur
+      (cond
+        (= "" s) (keys!)
+        @(:program @front)
+        (let [p @(:program @front), at (.indexOf ^String s "\u0018")]
+          (cond (nil? p) s
+                (neg? at) (do ((:keys p) s) "")
+                (pos? at) (do ((:keys p) (subs s 0 at)) (subs s at))
+                (and (= 1 (count s)) (go.term/Soon 330)) (str s (keys!))
+                (.startsWith ^String s "\u0018\u0018") (do ((:keys p) "\u0018") (subs s 2))
+                :else (do (when-not @ending (exchange)) (if-let [q @(:program @front)] (str (subs s 1) (measured q)) (subs s 1)))))
+        :else
+        (let [n (bytes-of (first s))]
+          (cond (< (count s) n) (str s (keys!))
+                (= 1 n) (do (pressed (first s)) (if (and (= \u0018 (first s)) @(:program @front)) (str (measured @(:program @front)) (subs s 1)) (subs s 1)))
+                :else (do (run! pressed (String. (.getBytes ^String (subs s 0 n) "ISO-8859-1") "UTF-8")) (subs s n))))))))
 
 ;; ---- the editor's terminal: the same keys, and the whole screen
 (def rows (or (some #(some-> (re-matches #"rows=(\d+)" %) second parse-long) *command-line-args*) 24))

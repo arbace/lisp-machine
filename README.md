@@ -37,7 +37,7 @@ Type `(help)`; `(halt)` ends it. What to type next: [plan/TRY.md](plan/TRY.md). 
 
 | | today | how |
 |---|---|---|
-| **held in forms** | <!-- numbers:forms -->82.6 % of the 1,226,813 bytes<!-- /numbers --> of this repository's code; the rest is shell and a little C. The userland, the monitor, the judges and most of the tests are forms; the commands themselves, the largest of them `bin/boot-user`, are shell. Not counted: the kernel; Arbace itself | `bin/numbers` |
+| **held in forms** | <!-- numbers:forms -->82.9 % of the 1,250,190 bytes<!-- /numbers --> of this repository's code; the rest is shell and a little C. The userland, the monitor, the judges and most of the tests are forms; the commands themselves, the largest of them `bin/boot-user`, are shell. Not counted: the kernel; Arbace itself | `bin/numbers` |
 | **faithful to Alpine** | the kernel: Alpine's version and patches, not its configuration. Alpine's own OpenRC, started on the kernel by our compiler, comes to the halt with the lines it has on gcc's, but for clock and sizes ([plan/OWN.md](plan/OWN.md)). Of busybox's 309 commands none has been compared: nine have a word of the same name here, which answers with data, by design | a comparison command by command is to come |
 | **speed against the original** | <!-- numbers:speed -->24 short lines at the prompt take 1.20 times as long on the machine's own kernel as on gcc's of the same source and configuration<!-- /numbers -->. Alpine's own programs: not measured | `bin/prompt-speed`; the first goal is below |
 
@@ -114,7 +114,7 @@ Each judge has controls: things with one fault put in that it must refuse. `make
 
 | | |
 |---|---|
-| `init/` | the userland, Arbace's forms: `user.ae` (the start), `prompt.ae`, `words.ae`, `editor.ae`, `serve.ae`, `net.ae`, `web.ae`, `kernel.ae`, `module.ae`, `klink.ae`, `kexec.ae`, `inside.ae`, `disk.ae`, `diskfs.ae`; `*.session` is what is typed; the first program is `first.c` |
+| `init/` | the userland, Arbace's forms: `user.ae` (the start), `prompt.ae`, `program.ae`, `pty.ae`, `words.ae`, `editor.ae`, `serve.ae`, `net.ae`, `web.ae`, `kernel.ae`, `module.ae`, `klink.ae`, `kexec.ae`, `inside.ae`, `disk.ae`, `diskfs.ae`; `*.session` is what is typed; the first program is `first.c` |
 | `bin/` | `boot-user` (the machine), `own-kernel`, `gcc-kernel`, `kdvmm` (the monitor), `fetch`, `judge-boot`, `prompt-speed`, `check`, `numbers`; each says at its head what it does |
 | `vmm/` | the monitor, `go/`, in Arbace's Go forms and its tests ([how to change it](plan/MONITOR.md)) |
 | `pin/`, `ref/`, `results/`, `test/` | what is fetched, by digest; the references; the records; the checks |

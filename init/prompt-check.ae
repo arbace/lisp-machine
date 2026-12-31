@@ -1,8 +1,9 @@
 ;; The prompt's terminal (init/prompt.ae) at a pseudo-terminal of a host, for bin/user-prompt: the first program's own loop, with nothing of init/user.ae, which no host loads.
 (ns init (:require [arbace.string :as str] [arbace.main :as main]) (:import (java.io File)))
-(doseq [f ["words.ae" "editor.ae" "prompt.ae"]] (load-file (str (System/getenv "PROMPT_INIT") "/" f)))
+(doseq [f ["words.ae" "editor.ae" "prompt.ae" "program.ae"]] (load-file (str (System/getenv "PROMPT_INIT") "/" f)))
 (in-ns 'user)
 (refer 'words :only '[edit show draw])
+(refer 'init :only '[sh jobs fg])
 (let [e (go.term/Raw)] (when-not (zero? e) (println "no terminal:" e) (System/exit 2)))
 (#'init/prompt-thread *ns*)
 (try (#'init/console) (catch java.io.EOFException _ (System/exit 0)))

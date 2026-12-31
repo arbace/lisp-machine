@@ -1,0 +1,9 @@
+;; claude from Arbace's prompt, no network
+(sh "id; tty; stty size")
+(sh "claude --version")
+(sh "claude --help | head -3")
+(sh "claude -p hello < /dev/null 2>&1 | head -3; exit 5")
+(jobs)
+(+ 40 2)
+(map :name (ls))
+(halt)

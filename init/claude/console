@@ -4,4 +4,6 @@ word() { sed -n "s/.*\\blispm\\.$1=\\([A-Za-z0-9._-]*\\).*/\\1/p" /proc/cmdline;
 rows=$(word rows) cols=$(word cols); stty sane rows "${rows:-24}" cols "${cols:-80}" iutf8
 export TERM="$(word term)" COLORTERM="$(word color)"; [ -n "$TERM" ] || TERM=dumb
 [ -n "$COLORTERM" ] || unset COLORTERM
+# lispm.shell=arbace: that user's shell is Arbace's prompt (~/.profile); without the word it is bash
+LISPM_SHELL=$(word shell); [ -z "$LISPM_SHELL" ] || export LISPM_SHELL="$LISPM_SHELL ${rows:-24} ${cols:-80}"
 login -p -f lisp
