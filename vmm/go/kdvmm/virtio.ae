@@ -23,13 +23,31 @@
     ^uint64 desc ^uint64 avail ^uint64 used
     ^uint16 seen))
 
+(go/type place
+  "place is where a device's registers stand, a page of the guest's addresses, and the number of its interrupt.\n"
+  (struct
+    ^uint64 at
+    ^uint32 irq))
+
+(go/method has ^bool [^place p ^uint64 addr] (== (bit-and-not addr 0xfff) (.-at p)))
+
+(go/method words
+  "words tell a Linux of the device on its command line.\n"
+  ^string [^place p] (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d" (.-at p) (.-irq p)))
+
 (go/type mmio
   "mmio is the registers all devices have.\n"
   (struct
-    ^{:tag (slice byte)} mem
+    ^memory mem
+    ^place place
     ^{:tag (func [^bool level])} line
     ^uint32 devSel ^uint32 drvSel ^uint32 ringAt
     ^uint32 status ^uint32 isr))
+
+(go/func newMMIO
+  "newMMIO is a device's registers at P, with the interrupt of that place: LINES has each one's line, by its number.\n"
+  ^mmio [^memory mem ^place p ^{:tag (func [^uint32 irq] [(func [^bool level])])} lines]
+  (lit mmio :mem mem :place p :line (lines (.-irq p))))
 
 (go/type device
   "device is what is one device's own.\n"
@@ -152,7 +170,7 @@
   "word is the flags (low) and the index (high) of a ring, as one.\n"
   ^{:tag (* uint32)} [^{:tag (slice byte)} ring] (conv (* uint32) (conv unsafe/Pointer (addr (aget ring 0)))))
 
-(go/var ^int above) ; the pieces of the guest's requests that lay above 4 GiB, for the report
+(go/var ^int above) ; the pieces of the guest's requests that lay above memory's hole (4 GiB on a PC), for the report
 
 (go/type piece (struct
     ^{:tag (slice byte)} b
@@ -181,7 +199,7 @@
               (values b err) (.at m (.Uint64 le e) (conv uint64 (.Uint32 le (subslice e 8))))]
             (when (!= err nil)
               (return 0 nil err))
-            (when (>= (.Uint64 le e) highAddr)
+            (when [high (.-high (.-mem m))] (and (> high 0) (>= (.Uint64 le e) high))
               (inc! above))
             (let [flags (.Uint16 le (subslice e 12))]
               (when (!= (bit-and flags 4) 0)

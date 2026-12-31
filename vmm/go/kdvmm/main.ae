@@ -295,7 +295,7 @@
 
 (go/func newNet
   "newNet is -net's card and all that is behind it, and closes the cage. It is the last thing made before the guest runs.\n"
-  ^{:tag (* nic)} [^string mode ^string names ^string log ^{:tag (slice byte)} mem ^uintptr vm ^{:tag (func [error])} end]
+  ^{:tag (* nic)} [^string mode ^string names ^string log ^mmio m ^{:tag (func [error])} end]
   (let [^outside o (zero outside)
       ^{:tag (* policy)} p (zero (* policy))]
     (if (== mode "inside")
@@ -314,7 +314,7 @@
         (when [err (syscall/Flock (conv int (.Fd f)) (bit-or syscall/LOCK_EX syscall/LOCK_NB))] (!= err nil)
           (fail "-net-log %s: another machine has a network with this log: %v" log err))
         (set! (.-say p) (fn [^string l] (fmt/Fprintln f l)))))
-    (let [n (addr (lit nic :mmio (lit mmio :mem mem :line (irqLine vm nicIRQ))))]
+    (let [n (addr (lit nic :mmio m))]
       (set! (.-wire n) (newWire (addr stopMu) n o p end))
       (when [err (cage (!= mode "inside"))] (!= err nil)
         (fail "-net: %v" err))
@@ -362,7 +362,7 @@ the kernel puts there, \"[    1.555787] \".\n"
 
 (go/func newMachine
   "newMachine is KVM's machine with its interrupt controllers, its timer and SIZE bytes of memory. The clock of the report begins here.\n"
-  [^uint64 size ^bool setup] :results [^uintptr kvm ^uintptr vm ^{:tag (slice byte)} mem]
+  [^uint64 size ^bool setup] :results [^uintptr kvm ^uintptr vm ^memory mem]
   (let [(values fd err) (syscall/Open "/dev/kvm" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
     (when (!= err nil)
       (fail "/dev/kvm: %v" err))
@@ -380,7 +380,7 @@ the kernel puts there, \"[    1.555787] \".\n"
       (fail "mmap: %v" err))
     (let [regions (slots size setup)]
       (range [i regions]
-        (set! (.-UserAddr (aget regions i)) (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget mem (.-GPA (aget regions i))))))))
+        (set! (.-UserAddr (aget regions i)) (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-b mem) (.-GPA (aget regions i))))))))
         (must vm kvmSetUserMemoryRegion (conv uintptr (conv unsafe/Pointer (addr (aget regions i)))) "KVM_SET_USER_MEMORY_REGION")))
     (return)))
 
@@ -484,7 +484,7 @@ unpacks itself; the zero page names the place. It returns the place and the size
   (struct
     ^uintptr vcpu
     ^{:tag (slice byte)} run ; its struct kvm_run
-    ^{:tag (slice byte)} mem
+    ^memory mem
     ^{:tag (* uart)} u
     ^{:tag (slice rune)} keys ; -type's, until they are typed
     ^string after ; and the line that they wait for
@@ -601,11 +601,11 @@ that reads as all ones, and a write is ignored.\n"
       ^registers d (zero registers)
       what "disk: "]
     (switch
-      (case [(and (>= at diskAddr) (< at disk2Addr) (!= drive nil))]
+      (case [(and (!= drive nil) (.has (.-place drive) at))]
         (set! d drive))
-      (case [(and (>= at disk2Addr) (< at nicAddr) (!= drive2 nil))]
+      (case [(and (!= drive2 nil) (.has (.-place drive2) at))]
         (set! d drive2))
-      (case [(and (>= at nicAddr) (< at (+ nicAddr 0x1000)) (!= ether nil))]
+      (case [(and (!= ether nil) (.has (.-place ether) at))]
         (set! (values d what) (values ether "network: "))))
     (switch
       (case [(and (!= d nil) writes)]
@@ -660,35 +660,36 @@ that reads as all ones, and a write is ignored.\n"
       (when [why (netRefusal @network @netNames @netLog (!= @diskKeep "") @cmos)] (!= why "")
         (fail "%s" why))
       (when (!= @network "") ; the card's place and interrupt
-        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 nicAddr) nicIRQ @cmdline)))
+        (set! @cmdline (+ (.words nicPlace) " " @cmdline)))
       (when (!= @disk2File "") ; named behind the first, so the guest finds it second
         (when (== first "")
           (fail "-disk2 without -disk"))
-        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 disk2Addr) disk2IRQ @cmdline)))
+        (set! @cmdline (+ (.words disk2Place) " " @cmdline)))
       (when (!= first "") ; the device's place and interrupt
-        (set! @cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 diskAddr) diskIRQ @cmdline)))
+        (set! @cmdline (+ (.words diskPlace) " " @cmdline)))
       (when (!= (flag/NArg) 1)
         (fmt/Fprintln os/Stderr "usage: kdvmm [-mem MiB] [-cmdline S] [-timeout D] [-initrd FILE] [-disk FILE [-disk-ro] [-disk-dma] [-disk-out FILE [-disk-keep COMMAND]] [-disk2 FILE]] [-net inside [-net-log FILE]] [-irq] [-ps2 SCRIPT] [-rtc] [-acpi full|reduced] [-setup] [-cpuid FILE] [-type TEXT -after LINE] [-session FILE [-prompt TEXT]] [-tty] bzImage")
         (os/Exit 2))
       (let [size (<< (conv uint64 @memMiB) 20)
           img (readImage (flag/Arg 0))
           (values kvm vm mem) (newMachine size @setup)
-          (values sects e820 ramdisk) (loadKernel mem img size @cmdline @initrd)
+          (values sects e820 ramdisk) (loadKernel (.-b mem) img size @cmdline @initrd)
           vcpu (must vm kvmCreateVCPU 0 "KVM_CREATE_VCPU")]
         (setCPUID kvm vcpu @rows)
         (let [u (addr (lit uart))
             run (mapRun kvm vcpu)
             reset (enterKernel vcpu)
             m (addr (lit machine :vcpu vcpu :run run :mem mem :u u :after @after :live @live :exits (lit (map uint32 int))))
+            device (fn ^mmio [^place p] (newMMIO mem p (fn ^{:tag (func [bool])} [^uint32 irq] (irqLine vm irq))))
             ^error err (zero error)]
           (when @setup ; the same machine, entered before its setup: what stands above in the zero page is the setup's to say
-            (clear (subslice mem zeroPage (+ zeroPage 4096)))
+            (clear (subslice (.-b mem) zeroPage (+ zeroPage 4096)))
             (when [(set! (values firmware err) (newBIOS mem img sects e820 cmdlineAddr ramdisk))] (!= err nil)
               (fail "%v" err))
             (must vcpu kvmSetSregs (conv uintptr (conv unsafe/Pointer (addr reset))) "KVM_SET_SREGS")
             (.start firmware vcpu))
           (when (!= @list "")
-            (set! trace (newTracer @list @hits vcpu mem)))
+            (set! trace (newTracer @list @hits vcpu (.-b mem))))
 
           ;; what is typed on the serial line, and by whom
           (when (!= @typed "")
@@ -705,21 +706,21 @@ that reads as all ones, and a write is ignored.\n"
 
           ;; the devices
           (when (!= @diskFile "")
-            (set! (values drive driveOut) (values (newDisk @diskFile @diskRO @diskDMA mem (irqLine vm diskIRQ)) @diskOut))
+            (set! (values drive driveOut) (values (newDisk @diskFile @diskRO @diskDMA (device diskPlace)) @diskOut))
             (when (!= @diskKeep "")
               (when (== driveOut "")
                 (fail "-disk-keep without -disk-out: no file to write"))
               (set! (.-keep drive) (.keeper drive driveOut @diskKeep))))
           (when (or (!= @diskIn "") (!= @diskLayers ""))
-            (set! drive (newLasting @diskIn @diskLayers @diskDMA mem (irqLine vm diskIRQ))))
+            (set! drive (newLasting @diskIn @diskLayers @diskDMA (device diskPlace))))
           (when (!= @disk2File "")
-            (set! drive2 (newDisk2 @disk2File mem (irqLine vm disk2IRQ))))
+            (set! drive2 (newDisk2 @disk2File (device disk2Place))))
           (when (!= @ps2 "")
             (set! hands (newI8042 @ps2 (irqLine vm 1) (irqLine vm 12))))
           (when @cmos
             (set! (.-clock m) (newRTC)))
           (when (!= @tables "")
-            (when [(set! (values (.-firm m) err) (newACPI mem @tables @cmos (irqLine vm acpiIRQ)))] (!= err nil)
+            (when [(set! (values (.-firm m) err) (newACPI (.-b mem) @tables @cmos (irqLine vm acpiIRQ)))] (!= err nil)
               (fail "%v" err)))
           (when @live
             (go (typist u)))
@@ -732,5 +733,5 @@ that reads as all ones, and a write is ignored.\n"
                   (time/Sleep time/Second)
                   (stop u 124 "timeout" nil)))))
           (when (!= @network "")
-            (set! ether (newNet @network @netNames @netLog mem vm (fn [^error err] (stop u 4 (+ "network: " (.Error err)) nil)))))
+            (set! ether (newNet @network @netNames @netLog (device nicPlace) (fn [^error err] (stop u 4 (+ "network: " (.Error err)) nil)))))
           (.loop m))))))

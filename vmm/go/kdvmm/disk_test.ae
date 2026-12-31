@@ -3,21 +3,24 @@
 (go/file "disk_test.go"
   :imports [[binary "encoding/binary"] [os "os"] [strings "strings"] [testing "testing"]])
 
+(go/var ^uint64 rigBase) ; where the memory of a guest by hand begins: 0, a PC's; TestAtBase has the same tests at another (memory_test.ae)
+
 (go/func rig
   "A guest's side by hand: memory with a table at 0x1000, the rings at 0x2000 and 0x3000, a header at 0x4000, data at 0x5000, a status at 0x6000.\n"
   [^bool ro] :results [(* disk) (slice byte) (* int)]
   (let [(values mem raised) (values (make (slice byte) 0x8000) 0)
-      d (addr (lit disk :mem mem :data (conv (slice byte) (strings/Repeat "0123456789abcdef" 128)) :ro ro :line (fn [^bool l]
+      d (addr (lit disk :mem (lit memory :b mem :base rigBase) :data (conv (slice byte) (strings/Repeat "0123456789abcdef" 128)) :ro ro :line (fn [^bool l]
             (when l
               (inc! raised)))))]
-    (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x38 8) (lit _ 0x80 0x1000) (lit _ 0x90 0x2000) (lit _ 0xa0 0x3000) (lit _ 0x44 1))]
+    (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x38 8) (lit _ 0x80 (conv uint32 (+ rigBase 0x1000))) (lit _ 0x90 (conv uint32 (+ rigBase 0x2000)))
+                     (lit _ 0xa0 (conv uint32 (+ rigBase 0x3000))) (lit _ 0x44 1))]
       (when [err (.write d (conv uint64 (aget w 0)) (aget w 1))] (!= err nil)
         (panic err)))
     (return d mem (addr raised))))
 
 (go/func desc [^{:tag (slice byte)} mem ^int i ^uint64 addr ^uint32 n ^uint16 flags ^uint16 next]
   (let [(values e le) (values (subslice mem (+ 0x1000 (* 16 i))) binary/LittleEndian)]
-    (.PutUint64 le e addr)
+    (.PutUint64 le e (+ rigBase addr))
     (.PutUint32 le (subslice e 8) n)
     (.PutUint16 le (subslice e 12) flags)
     (.PutUint16 le (subslice e 14) next)))
@@ -104,7 +107,7 @@
     (when [err (os/WriteFile file (conv (slice byte) was) 8r600)] (!= err nil)
       (.Fatal t err))
     (let [(values r mem _) (rig false)
-        d (newDisk2 file mem (fn [bool]))]
+        d (newDisk2 file (.-mmio r))]
       (set! (values (.-num d) (.-ready d) (.-desc d) (.-avail d) (.-used d)) (values (.-num r) (.-ready r) (.-desc r) (.-avail r) (.-used r)))
       (when (== (bit-and (.features d) featRO) 0)
         (.Error t "it doesn't say that it is only read"))

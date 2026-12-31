@@ -1,15 +1,32 @@
 ;; The guest's memory (-mem MIB). Up to 3,328 MiB it is one piece from 0. What is more begins at 4 GiB, as on a PC: below that stand the devices' registers
-;; (0xd0000000 on), the interrupt controllers' and KVM's own pages. Here too it is one slice whose index is the guest's address, so the hole is in it, as
-;; addresses that nothing can be read from or written to; what an address from the guest leads to is asked of ram, which refuses the hole by name.
+;; (0xd0000000 on), the interrupt controllers' and KVM's own pages. Here too it is one slice, whose index is the guest's address less the one that memory
+;; begins at (0 on a PC, the base of others), so the hole is in it, as addresses that nothing can be read from or written to. What an address from the guest
+;; leads to is asked of ram and of nobody else: it refuses what lies below the base, in the hole or past the end.
+;;
+;; Of a PC alone are the numbers below, newMemory, and what follows ram.
 (in-ns 'go.kdvmm)
 
 (go/file "memory.go"
   :imports [[binary "encoding/binary"] [fmt "fmt"] [syscall "syscall"]])
 
 (go/const
-  [lowMost diskAddr] ; where the hole begins
+  [lowMost 0xd0000000] ; where the hole begins, with the devices' registers
   [highAddr (<< 1 32)] ; and where it ends
   [mostMiB (<< 1 20)]) ; 1 TiB: a number of the command line, not more than the processor's addresses
+
+(go/var
+  "Where the devices stand, and their interrupts.\n"
+  [diskPlace (lit place lowMost 5)]
+  [disk2Place (lit place (+ lowMost 0x1000) 6)]
+  [nicPlace (lit place (+ lowMost 0x2000) 10)])
+
+(go/type memory
+  "memory is the guest's memory: its bytes from the guest's address base on, and the hole in them, from low to high, by the guest's addresses too; both 0 when
+there is none.\n"
+  (struct
+    ^{:tag (slice byte)} b
+    ^uint64 base
+    ^uint64 low ^uint64 high))
 
 (go/func memRefusal
   "memRefusal says why a guest can't have so much memory; \"\" when it can.\n"
@@ -26,22 +43,37 @@
   (return lowMost (- (+ highAddr size) lowMost)))
 
 (go/func newMemory
-  "newMemory maps it; only what the guest touches is taken from this host.\n"
-  [^uint64 size] :results [(slice byte) error]
-  (let [(values low end) (span size)
-      (values mem err) (syscall/Mmap -1 0 (conv int end) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
+  "newMemory is a PC's memory of SIZE bytes.\n"
+  [^uint64 size] :results [memory error]
+  (let [(values _ end) (span size)]
+    (return (mapMemory 0 end lowMost highAddr))))
+
+(go/func mapMemory
+  "mapMemory maps the guest's memory from BASE to END, with a hole from LOW to HIGH; there is none when HIGH is 0, or when memory ends before it. Only what the
+guest touches is taken from this host. END is an address too, so none in memory wraps: ram counts on it.\n"
+  [^uint64 base ^uint64 end ^uint64 low ^uint64 high] :results [memory error]
+  (when (or (== high 0) (>= low end))
+    (set! (values low high) (values 0 0)))
+  (when (or (>= base end) (> (- end base) (<< 1 62)) (!= (bit-and (bit-or base low high) 0x3fff) 0) (and (> high 0) (or (< low base) (>= low high) (> high end))))
+    (return (lit memory) (fmt/Errorf "no memory from %#x to %#x with a hole from %#x to %#x" base end low high)))
+  (let [(values b err) (syscall/Mmap -1 0 (conv int (- end base)) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
                          (bit-or syscall/MAP_PRIVATE syscall/MAP_ANONYMOUS syscall/MAP_NORESERVE))]
-    (when (and (== err nil) (< low end))
-      (set! err (syscall/Mprotect (subslice mem lowMost highAddr) syscall/PROT_NONE)))
-    (return mem err)))
+    (when (and (== err nil) (> high 0))
+      (set! err (syscall/Mprotect (subslice b (- low base) (- high base)) syscall/PROT_NONE)))
+    (return (lit memory b base low high) err)))
 
 (go/func ram
-  "ram is the N bytes of memory from ADDR on; false when some of them are none.\n"
-  [^{:tag (slice byte)} mem ^uint64 addr ^uint64 n] :results [(slice byte) bool]
-  (let [size (conv uint64 (len mem))]
-    (when (or (> addr size) (> n (- size addr)) (and (> size highAddr) (< addr highAddr) (> (+ addr n) lowMost)))
+  "ram is the N bytes of memory from ADDR on; false when some of them are none. An address below the base is, less the base, one far past the end; and nothing
+is added to an address before it is known that the sum lies in memory.\n"
+  [^memory m ^uint64 addr ^uint64 n] :results [(slice byte) bool]
+  (let [(values at size) (values (- addr (.-base m)) (conv uint64 (len (.-b m))))]
+    (when (or (> at size) (> n (- size at)) (and (< addr (.-high m)) (> (+ addr n) (.-low m))))
       (return nil false))
-    (return (subslice mem addr (+ addr n)) true)))
+    (return (subslice (.-b m) at (+ at n)) true)))
+
+(go/method end
+  "end is the guest's address behind the last byte.\n"
+  ^uint64 [^memory m] (+ (.-base m) (conv uint64 (len (.-b m)))))
 
 (go/func slots
   "slots are the pieces that KVM is told of. A machine that is entered at its setup has no memory where a display's would be (setup.ae).\n"

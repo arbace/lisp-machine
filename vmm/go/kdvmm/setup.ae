@@ -23,17 +23,18 @@
     ^uint32 typ))
 
 (go/type bios (struct
-    ^{:tag (slice byte)} mem
+    ^memory mem
     ^{:tag (slice e820Entry)} e820
     ^uintptr vcpu
-    ^{:tag (map string int)} asked)) ; each call, by its interrupt and AH (AX, for 15h), how often
+    ^{:tag (map string int)} asked ; each call, by its interrupt and AH (AX, for 15h), how often
+    ^error wrong)) ; an address that the guest gave and that is no memory
 
 (go/func newBIOS
-  "newBIOS puts the setup of the image IMG and the vectors into MEM, and the loader's fields into the setup's header: the zero page's, which
+  "newBIOS puts the setup of the image IMG and the vectors into the GUEST's memory, and the loader's fields into the setup's header: the zero page's, which
 the setup copies from there. LINE and DISK are where the command line and the RAM disk are (at, size).\n"
-  [^{:tag (slice byte)} mem ^{:tag (slice byte)} img ^int sects ^{:tag (slice e820Entry)} e820 ^uint32 line ^{:tag (array 2 uint32)} disk] :results
+  [^memory guest ^{:tag (slice byte)} img ^int sects ^{:tag (slice e820Entry)} e820 ^uint32 line ^{:tag (array 2 uint32)} disk] :results
   [(* bios) error]
-  (let [le binary/LittleEndian
+  (let [(values le mem) (values binary/LittleEndian (.-b guest)) ; (from 0 on, and the places are constants)
       n (* (+ sects 1) 512)]
     (when (or (> n (- setupStack 0x1000)) (> n (len img)))
       (return nil (fmt/Errorf "a setup part of %d bytes" n)))
@@ -51,7 +52,7 @@ the setup copies from there. LINE and DISK are where the command line and the RA
       (range [i 256]
         (copy (subslice mem (+ biosAddr (* 4 i))) (lit (slice byte) 0xe6 biosPort 0xcf 0xf4))
         (.PutUint32 le (subslice mem (* 4 i)) (bit-or (<< 0xf000 16) (conv uint32 (+ (- biosAddr 0xf0000) (* 4 i))))))
-      (return (addr (lit bios :mem mem :e820 e820 :asked (lit (map string int)))) nil))))
+      (return (addr (lit bios :mem guest :e820 e820 :asked (lit (map string int)))) nil))))
 
 (go/method start
   "start sets the processor at the setup's entry, 512 bytes into it.\n"
@@ -82,11 +83,29 @@ the setup copies from there. LINE and DISK are where the command line and the RA
       (let [at (+ (.-Base (.-CS s)) (.-RIP r))]
         (when (or (!= (bit-and (.-CR0 s) 1) 0) (< at biosAddr) (>= at (+ biosAddr (* 4 256))) (!= (% at 4) 2))
           (return false nil))
-        (let [carry (.call b (/ (conv int (- at biosAddr)) 4) (addr r) (.-Base (.-ES s)))
-            flags (subslice (.-mem b) (+ (.-Base (.-SS s)) (bit-and (+ (.-RSP r) 4) 0xffff)))] ; the caller's, on its stack
-          (aset flags 0 (bit-or (bit-and-not (aget flags 0) 1) carry))
-          (must (.-vcpu b) kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS")
-          (return true nil))))))
+        (when [err (.reply b (/ (conv int (- at biosAddr)) 4) (addr r) (.-Base (.-ES s)) (.-Base (.-SS s)))] (!= err nil)
+          (return false err))
+        (must (.-vcpu b) kvmSetRegs (conv uintptr (conv unsafe/Pointer (addr r))) "KVM_SET_REGS")
+        (return true nil)))))
+
+(go/method reply
+  "reply answers the interrupt N and leaves the carry in the caller's flags, on its stack. ES and SS are the segments' bases, the guest's to choose as the
+offsets are: one that leads to no memory is an error.\n"
+  ^error [^{:tag (* bios)} b ^int n ^{:tag (* regs)} r ^uint64 es ^uint64 ss]
+  (let [carry (.call b n r es)
+      flags (.guests b (+ ss (bit-and (+ (.-RSP r) 4) 0xffff)) 1)]
+    (aset flags 0 (bit-or (bit-and-not (aget flags 0) 1) carry))
+    (.-wrong b)))
+
+(go/method guests
+  "guests is N bytes at an address that the guest gave; where none are, the first such address is kept in wrong, and what is written goes nowhere.\n"
+  ^{:tag (slice byte)} [^{:tag (* bios)} b ^uint64 addr ^uint64 n]
+  (let [(values p ok) (ram (.-mem b) addr n)]
+    (when (not ok)
+      (when (== (.-wrong b) nil)
+        (set! (.-wrong b) (fmt/Errorf "%d bytes at %#x are no memory" n addr)))
+      (return (make (slice byte) n)))
+    p))
 
 (go/func low [^{:tag (* uint64)} x ^uint64 v] (set! @x (bit-or (bit-and-not @x 0xffff) (bit-and v 0xffff))))
 
@@ -119,7 +138,7 @@ the setup copies from there. LINE and DISK are where the command line and the RA
           (let [i (conv int (bit-and (.-RBX r) 0xffffffff))]
             (when (or (>= i (len (.-e820 b))) (< (bit-and (.-RCX r) 0xffffffff) 20))
               (break))
-            (let [p (subslice (.-mem b) (+ es (bit-and (.-RDI r) 0xffff)))]
+            (let [p (.guests b (+ es (bit-and (.-RDI r) 0xffff)) 20)]
               (.PutUint64 le p (.-addr (aget (.-e820 b) i)))
               (.PutUint64 le (subslice p 8) (.-size (aget (.-e820 b) i)))
               (.PutUint32 le (subslice p 16) (.-typ (aget (.-e820 b) i)))

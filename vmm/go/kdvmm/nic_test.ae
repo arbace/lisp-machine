@@ -8,15 +8,15 @@
 from 0x10000 (received) and 0x20000 (sent) on.\n"
   [^{:tag (* testing/T)} t] :results [(* nic) (slice byte) (* int) (* lab)]
   (let [(values mem raised) (values (make (slice byte) 0x30000) (new int))
-      n (addr (lit nic :mmio (lit mmio :mem mem :line (fn [^bool l]
+      n (addr (lit nic :mmio (lit mmio :mem (lit memory :b mem :base rigBase) :line (fn [^bool l]
               (when l
                 (inc! @raised))))))
       b (newLab t)]
     (set! (.-wire n) (newWire (addr (lit sync/Mutex)) n b (.-policy b) (fn [^error err] (.Error t err))))
     (.write n 0x70 4)
     (for [q (conv uint32 0)] (< q 2) (inc! q)
-      (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x30 q) (lit _ 0x38 8) (lit _ 0x80 (+ 0x1000 (* 0x3000 q))) (lit _ 0x90 (+ 0x2000 (* 0x3000 q)))
-                       (lit _ 0xa0 (+ 0x3000 (* 0x3000 q))) (lit _ 0x44 1))]
+      (range [_ w (lit (slice (array 2 uint32)) (lit _ 0x30 q) (lit _ 0x38 8) (lit _ 0x80 (+ (conv uint32 rigBase) 0x1000 (* 0x3000 q)))
+                       (lit _ 0x90 (+ (conv uint32 rigBase) 0x2000 (* 0x3000 q))) (lit _ 0xa0 (+ (conv uint32 rigBase) 0x3000 (* 0x3000 q))) (lit _ 0x44 1))]
         (when [err (.write n (conv uint64 (aget w 0)) (aget w 1))] (!= err nil)
           (.Fatal t err))))
     (return n mem raised b)))
@@ -24,7 +24,7 @@ from 0x10000 (received) and 0x20000 (sent) on.\n"
 (go/func post
   "post puts descriptors of the queue into its ring, a chain of the given lengths, and notifies.\n"
   ^error [^{:tag (* nic)} n ^{:tag (slice byte)} mem ^uint32 q ^uint16 flags & ^{:tag (slice uint32)} lens]
-  (let [(values le base at) (values binary/LittleEndian (conv uint32 (+ 0x1000 (* 0x3000 q))) (conv uint64 (+ 0x10000 (* 0x10000 q))))]
+  (let [(values le base at) (values binary/LittleEndian (conv uint32 (+ 0x1000 (* 0x3000 q))) (+ rigBase (conv uint64 (+ 0x10000 (* 0x10000 q)))))]
     (range [i l lens]
       (let [(values e f) (values (subslice mem (+ base (* 16 (conv uint32 i)))) flags)]
         (when (< i (- (len lens) 1))

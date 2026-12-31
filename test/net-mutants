@@ -1,5 +1,5 @@
 #!/bin/bash
-# test/net-mutants [WORD]: the monitor's network, its memory and its lasting disk (vmm/go/kdvmm/{virtio,nic,wire,dhcp,tcp,policy,inside,secret,outside,hello,cage,memory,store,layers,disk}.ae)
+# test/net-mutants [WORD]: the monitor's network, its memory and its lasting disk (vmm/go/kdvmm/{virtio,nic,wire,dhcp,tcp,policy,inside,secret,outside,hello,cage,memory,setup,store,layers,disk}.ae)
 # with one fault put in at a time, in the Go text that is printed from them (bin/kdvmm --go): `go test` must fail for each, and pass without any (test/net-mutants.ae). WORD: only the
 # faults whose name holds it. Some eight minutes, by TamaGo's Go (LISPM_GO, bin/lib/store.bash). No guest, and no socket: the tests open none.
 set -euo pipefail

@@ -41,7 +41,7 @@ own preemption signal, whose handler ignores one it did not ask for.\n"
 
 (go/func where
   "where is \" at rip X\" and the stack's text-looking words, innermost first.\n"
-  ^string [^uintptr vcpu ^{:tag (slice byte)} mem]
+  ^string [^uintptr vcpu ^memory mem]
   (let [^regs r (zero regs)]
     (when [(values _ err) (ioctl vcpu kvmGetRegs (conv uintptr (conv unsafe/Pointer (addr r))))] (!= err nil)
       (return ""))
@@ -54,6 +54,6 @@ own preemption signal, whose handler ignores one it did not ask for.\n"
           (let [(values word ok) (ram mem (aget t 1) 8)]
             (when (not ok)
               (break))
-            (when [v (.Uint64 binary/LittleEndian word)] (and (>= v (+ kernelMap kernelAddr)) (< v (+ kernelMap (conv uint64 (len mem)))))
+            (when [v (.Uint64 binary/LittleEndian word)] (and (>= v (+ kernelMap kernelAddr)) (< v (+ kernelMap (.end mem))))
               (set! st (append st (fmt/Sprintf "%#x" v)))))))
       (fmt/Sprintf " at rip %#x, stack [%s]" (.-RIP r) (strings/Join st " ")))))

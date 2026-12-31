@@ -9,8 +9,6 @@
   :imports [[binary "encoding/binary"] [fmt "fmt"]])
 
 (go/const
-  [nicAddr (+ disk2Addr 0x1000)]
-  [nicIRQ 10]
   [nicQueue 256]
   [nicHead 12] ; struct virtio_net_hdr_v1, all zeros but the number of buffers, 1, of what is received
 

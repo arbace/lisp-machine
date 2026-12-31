@@ -38,6 +38,7 @@ The last form of a function is what it returns; `(return ...)` leaves it before.
 
 - **A declaration opens a `let`** that reaches to the end of the block. A long function with many of them drifts to the right: cut it into functions.
 - **A new file** is named twice in `vmm/go/kdvmm.ae`, in `:files` and in a `load` (`test/forms-test` holds that).
-- **A device's rule**: what comes from the guest is never believed; what it does wrong ends the run by name, with exit 4.
+- **A device's rule**: what comes from the guest is never believed; what it does wrong ends the run by name, with exit 4. An address of the guest's is no index: `ram` (`memory.ae`) gives the bytes that are there,
+  or says that none are.
 - **The tests** stand beside what they test, `*_test.ae`, and are in no list: `bin/kdvmm --test` takes all there are, `bin/kdvmm --test -run TestWindow` the one of that name.
-  `test/net-mutants` puts 85 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.
+  `test/net-mutants` puts 95 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.
