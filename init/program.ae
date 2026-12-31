@@ -17,13 +17,15 @@
                       (and (= ">" kind) (= "m" end)) (if (re-matches #"4;[1-9]" numbers) (assoc-in st [:keyboard :other] order) (update st :keyboard dissoc :other))
                       :else st))
               (assoc seen :part part) (re-seq #"\u001b\[([?><])([\d;]*)([hlum])" s)))))
+(def ^:private told-size "Asks the terminal to tell the window's size, now and at each change: DEC's mode 2048." "\u001b[?2048h")
+(def ^:private untold-size "\u001b[?2048l")
 (def ^:private screens #{"1049" "1047" "47"})
 (defn- changed "The modes that aren't as they began." [st] (filter (fn [[n v]] (not= v (if (begun-as n) "h" "l"))) (:set st)))
 (defn- whole? "Whether the program has the other screen, which is drawn anew." [st] (boolean (some (comp screens key) (changed st))))
 (defn- undone "What takes back all that ST says: colours, modes, the keyboard's, the screen, and the part of it that scrolls; nothing after a program that gave no order." [st]
   (when (:told st) (let [ms (sort-by (comp some? screens key) (changed st))]
     (str "\u001b[0m\u001b>" (when (:pushed (:keyboard st)) "\u001b[<u") (when (:other (:keyboard st)) "\u001b[>4m")
-         (apply str (for [[n v] ms] (str "\u001b[?" n (if (= v "h") "l" "h")))) "\u001b7\u001b[r\u001b8"))))
+         (apply str (for [[n v] ms] (str "\u001b[?" n (if (= v "h") "l" "h")))) "\u001b7\u001b[r\u001b8\u001b[J"))))      ; and nothing stays below the cursor
 (defn- again "What says it once more, the screen first and empty." [st]
   (str (apply str (for [[n v] (sort-by (comp nil? screens key) (changed st))] (str "\u001b[?" n v (when (screens n) "\u001b[H\u001b[2J")))) (:pushed (:keyboard st)) (:other (:keyboard st))))
 
@@ -63,17 +65,18 @@
   (let [t *terminal*, front? #(identical? t @front)
         p (assoc p :t t)
         p (assoc p :keys (fn [s] (.put ^java.util.concurrent.LinkedBlockingQueue (:typed p) s)) :sized (fn [r c] (size! p r c))
-                   :leaves #(str (undone @state))
-                   :returns #(let [s (str kept)] (.setLength kept 0) (str (again @state) (when-not (whole? @state) s))))]
+                   :leaves #(str untold-size (undone @state))
+                   :returns #(let [s (str kept)] (.setLength kept 0) (str told-size (again @state) (when-not (whole? @state) s))))]
     (swap! programs assoc n p)
     (locking line (reset! (:program t) p) (when (front?) (.flush System/out) (go.term/Plain true) (go.term/Put ((:returns p)))))
     ((:go p) p)
     (let [e (loop [] (or (try (.take events) (catch InterruptedException _ nil)) (recur)))]
       (when-not (= e :stopped) (reset! (:over p) (System/currentTimeMillis)) (doseq [^Thread th @(:threads p)] (.join th)) (go.terminal/Close (:ours p)) (swap! programs dissoc n))
       (locking line
-        (if (front?) (do (go.term/Put (str (undone @state))) (go.term/Plain false))
+        (if (front?) (do (go.term/Put (str untold-size (undone @state))) (go.term/Plain false))
           (let [s (str kept)] (.setLength kept 0) (when-not (whole? @state) (.append ^StringBuilder (:behind t) (str/replace (String. (.getBytes s "ISO-8859-1") "UTF-8") "\r\n" "\n")))))
         (reset! (:program t) nil))
+      (when (front?) (forget!))
       (when (and (front?) (= e :stopped)) (show "\n\u001b[J"))      ; what stood below its cursor
       (let [^StringBuilder b (:behind t)] (locking line (when (and (front?) (pos? (.length b))) (.print System/out (str b)) (.flush System/out) (.setLength b 0))))
       (when (= e :stopped) (show ";; stopped: (fg) goes on with it\n"))

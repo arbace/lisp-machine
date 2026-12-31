@@ -39,14 +39,20 @@ With `GUEST_SHELL=arbace` (the kernel's word `lispm.shell=arbace`) the user `lis
 | Ctrl-Z | stops the program and gives the prompt back; `(fg)` |
 | all others, Ctrl-C among them | the program's |
 
+What you type while a program leaves the screen, at its end, at Ctrl-Z and at Ctrl-X, is lost. A terminal answers questions that a program puts to it, and such an answer, coming after the program has gone, would be typed at Arbace's prompt and evaluated. So the prompt asks one more, for the cursor's
+place, and drops all keys that come before the answer; where a terminal gives none, after half a second.
+
 The first of these is said once, before the first program. How it is done (`init/program.ae`, `init/pty.ae`): the prompt alone reads the console. The program gets a pseudo-terminal, and a shell above it that gives it the terminal as a job; for a program
 at the head of a session Linux ignores Ctrl-Z. What it writes goes to the line as the bytes it wrote. What it switched on (the other screen, pasting, the mouse, the keyboard's ways, a hidden cursor) is noted, undone when the prompt comes back, and said again on return.
 When the program ends, a child that it leaves behind doesn't hold the prompt: its terminal is closed after a fifth of a second.
 
 Tried on 2026-12-31, without a network, on a disk of its own: `init/claude/arbace.session`; and the program's screen at 34 lines of 110, by a script that reads the screen as a terminal would show it: umlauts, arrows, Ctrl-X to the other prompt and back to the same screen, Ctrl-X
-twice, Ctrl-Z, `(jobs)`, `(fg)`, Ctrl-C twice, `(halt)`. On a host: `bin/user-prompt`, with ten planted faults (`--controls`).
+twice, Ctrl-Z, `(jobs)`, `(fg)`, Ctrl-C twice, `(halt)`. On a host: `bin/user-prompt`, with thirteen planted faults (`--controls`).
 
-Not there yet: the words that change files, `(mkdir "w")` or `(rm "x")`, refuse here, for they act only where Arbace is process 1; `(sh "mkdir w")` does it. And a window made larger while the program is in front is noticed at the next Ctrl-X or `(fg)`.
+Not there yet: the words that change files, `(mkdir "w")` or `(rm "x")`, refuse here, for they act only where Arbace is process 1; `(sh "mkdir w")` does it.
+
+A window that changes its size: a serial line has no word for it, so the prompt asks for it as programs ask a terminal, by DEC's mode 2048 (`ESC [ ? 2048 h`), while a program is in front. The monitor, which sits at the host's terminal, answers with `-tty`: `ESC [ 48 ; lines ; columns ; ...t`, once and at
+each change, and the program is told as on any terminal (SIGWINCH). A guest that doesn't ask, bash among them, is told nothing: `size` there.
 
 ## The sign-in
 

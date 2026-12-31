@@ -69,7 +69,7 @@ The monitor for arm64 is a program of its own. What isn't a PC's in this one, it
 flush for Linux, and twelve of their tests. Each program lists and loads them where they lie, `(load "../../go/kdvmm/disk")` from `vmm/arm64/go/`. Such a file belongs to whichever package loads it.
 Arbace's printer and `bin/kdvmm --forms` go by the package's head and pass over an `in-ns`; a `(require 'go.vmm64)` at Arbace's prompt doesn't, and with one would put the declarations into `go.kdvmm`. No name is exported for it, and nothing moved.
 
-The shared files take from their program: `fail`, `started`. That is `(fail format ...)`, which ends the program before there is a guest, and the time of the start. And the program gives `show` and `typist` its serial line as a `serial` (`session.ae`): `said`, `typed`, `left`. A machine that waits is woken in `typed`
+The shared files take from their program: `fail`, `started`. That is `(fail format ...)`, which ends the program before there is a guest, and the time of the start. And the program gives `show`, `typist` and `windows` (with a terminal, the window's size for a guest that asks) its serial line as a `serial` (`session.ae`): `said`, `typed`, `left`. A machine that waits is woken in `typed`
 and `left`: here by the interrupt's line, for KVM waits in the kernel (`uart.ae`); a machine that waits in Go changes the state under its lock, then puts a token into a channel of one place, and kicks its processor. The
 devices get their memory (`mapMemory`), place and interrupt line as arguments. `test/shared-test` holds all this with a small program, `test/shared/go/`, whose guests' memory begins at 0x40000000.
 

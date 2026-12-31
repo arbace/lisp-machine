@@ -59,7 +59,7 @@
 (defn- terminal
   "A prompt's side of the one line: :typed the keys not taken yet; :editing whether a line is being edited, for then Ctrl-C is a key as any other; :turn how many lines were asked for, for a Ctrl-C belongs to its line;
   :asker the thread whose prompt it is; :shown what stands before the line; :here the prompt's namespace; :history; :behind what it wrote while the other was in front; :full whether the editor has the screen;
-  :program the program that has the terminal, or nil: a map with :keys, which takes bytes as a string, :leaves and :returns, what to write when the screen goes to the other prompt and when it comes back, and :sized."
+  :program the program that has the terminal, or nil: a map with :keys, which takes bytes as a string, :leaves and :returns, what to write when the screen goes to the other prompt and when it comes back, :size and :sized."
   [n]
   {:n n :typed (java.util.concurrent.LinkedBlockingQueue.) :editing (atom false) :turn (atom 0) :asker (atom nil) :shown (atom "") :here (atom nil) :history (atom []) :behind (StringBuilder.) :full (atom false) :program (atom nil)})
 (def ^:private terminals [(terminal 1) (terminal 2)])
@@ -204,11 +204,30 @@
                                 (if-let [ps (seq (keys @words/unsaved))] (str "init: not saved, and kept: " (str/join " " (sort ps)) "; (edit) opens it\n") "")) (prompt-thread @(:here *terminal*)))))
       (.setDaemon true) (.start))))
 
+(defn- keys! "The bytes of the next keys; none is the line's end." [] (let [s (go.term/Keys)] (when (= s "\u0100") (throw (java.io.EOFException. "the console is gone"))) s))
+
+;; ---- a program leaves the screen: what a terminal still answers it is not to be typed at the prompt, where it would be evaluated
+(def ^:private dropping "Set while the keys are to be dropped: :over, a promise of the end of it, and :begun, whether any came." (atom nil))
+(def ^:private where "Asks the terminal for the cursor's place; it answers in the order that it was asked." "\u001b[6n")
+(defn- settled
+  "Drops the keys S and all that come before the terminal's answer to `where`, and behind that what comes without a pause of 50 ms, for the program may have asked the same. A terminal that gives none is waited for half a
+  second, one that doesn't stop five. For the thread of the keys."
+  [s]
+  (let [now #(System/currentTimeMillis), end (+ (now) 500)]
+    (loop [s s]
+      (if (re-find #"\u001b\[\d+;\d+R" s)
+        (let [end (+ (now) 5000)] (while (and (< (now) end) (go.term/Soon 50)) (keys!)))
+        (let [left (- end (now))] (when (and (pos? left) (go.term/Soon left)) (recur (str s (keys!)))))))))
+(defn- forget! "The same for another thread: returns when it is done." []
+  (let [d {:over (promise) :begun (atom false)}]
+    (reset! dropping d) (go.term/Put where)
+    (when (= :none (deref (:over d) 500 :none)) (if @(:begun d) (deref (:over d) 6000 nil) (compare-and-set! dropping d nil)))))
+
 (defn- exchange "The other prompt in front: what it wrote meanwhile, and the line or the editor it was left with; at the first time it begins." []
   (let [was @front, t (first (remove #(identical? was %) terminals)), new? (nil? @(:asker t))]
     (locking line
       (if-let [p @(:program was)]
-        (do (go.term/Put ((:leaves p))) (go.term/Plain false) (.print System/out "\n\u001b[J"))
+        (do (go.term/Put ((:leaves p))) (go.term/Plain false) (.print System/out "\n\u001b[J") (.flush System/out) (go.term/Put where) (settled ""))
         (.print System/out (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n")))
       (reset! front t)
       (let [^StringBuilder b (:behind t)]
@@ -227,7 +246,7 @@
     (binding [*terminal* @front]
       (if (and (= c \u0003) (not @(:editing *terminal*))) (when-not @ending (ctrl-c)) (.put (typed) c)))))
 (defn- bytes-of "How many bytes the character has in UTF-8 that begins with the byte C." [c] (let [k (int c)] (cond (< k 0xC0) 1 (< k 0xE0) 2 (< k 0xF0) 3 :else 4)))
-(defn- keys! "The bytes of the next keys; none is the line's end." [] (let [s (go.term/Keys)] (when (= s "\u0100") (throw (java.io.EOFException. "the console is gone"))) s))
+(def ^:private window-told "What a terminal says of its window's size when DEC's mode 2048 is on: the monitor does with -tty (vmm/go/kdvmm/session.ae)." #"\u001b\[48;(\d+);(\d+);\d+;\d+t")
 (defn- measured "Asks the terminal for its size and tells the program P; the keys that came with the answer." [p]
   (go.term/Put "\u001b7\u001b[999;999H\u001b[6n\u001b8")
   (loop [s ""]
@@ -241,6 +260,12 @@
     (recur
       (cond
         (= "" s) (keys!)
+        @dropping (let [d @dropping] (reset! (:begun d) true) (settled s) (compare-and-set! dropping d nil) (deliver (:over d) true) "")
+        (re-find window-told s)
+        (let [[told r c] (re-find window-told s), p @(:program @front), now [(parse-long r) (parse-long c)]]
+          (when (and p (not= now @(:size p))) ((:sized p) (now 0) (now 1)))
+          (str/replace-first s told ""))
+        (and @(:program @front) (re-find #"\u001b(\[(4(8[;\d]{0,30})?)?)?$" s) (go.term/Soon 20)) (str s (keys!))      ; one that came in two pieces
         @(:program @front)
         (let [p @(:program @front), at (.indexOf ^String s "\u0018")]
           (cond (nil? p) s
@@ -248,7 +273,7 @@
                 (pos? at) (do ((:keys p) (subs s 0 at)) (subs s at))
                 (and (= 1 (count s)) (go.term/Soon 330)) (str s (keys!))
                 (.startsWith ^String s "\u0018\u0018") (do ((:keys p) "\u0018") (subs s 2))
-                :else (do (when-not @ending (exchange)) (if-let [q @(:program @front)] (str (subs s 1) (measured q)) (subs s 1)))))
+                :else (do (when-not @ending (exchange)) (if-let [q @(:program @front)] (measured q) ""))))
         :else
         (let [n (bytes-of (first s))]
           (cond (< (count s) n) (str s (keys!))

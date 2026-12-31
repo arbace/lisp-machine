@@ -787,7 +787,8 @@ that reads as all ones, and a write is ignored.\n"
             (when [(set! (values (.-firm m) err) (newACPI (.-b mem) @tables @cpus @cmos (irqLine vm acpiIRQ)))] (!= err nil)
               (fail "%v" err)))
           (when @live
-            (go (typist u)))
+            (go (typist u))
+            (go (windows u)))
 
           (set! (.-ends m) (newEnder))
           (let [ready (make (chan bool))]

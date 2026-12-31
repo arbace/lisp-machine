@@ -105,7 +105,10 @@
    ["an interrupt that nobody wants" "virtio.go" "atomic.LoadUint32(word(avail))&1 == 0" "atomic.LoadUint32(word(avail))&1 <= 1"]
    ["what is typed raises no interrupt" "uart.go" "\tu.drive()\n" ""]
    ["Ctrl-] typed to the guest" "session.go" "[]byte{0x1d})" "[]byte{0x1d, 0x1d})"]
-   ["what the guest sent written out again" "session.go" "\t\tshown = len(b)\n" ""]])
+   ["what the guest sent written out again" "session.go" "\t\tshown = n\n" ""]
+   ["the window's size told unasked" "session.go" "asked.Load() && " ""]
+   ["the window's size told for ever" "session.go" "asked.Store(h > l)" "asked.Store(true)"]
+   ["an order for it written out where it comes in pieces" "session.go" "n > 0; n--" "n > 9; n--"]])
 
 (def go "Go's compiler, TamaGo's, by bin/lib/store.bash." (System/getenv "LISPM_GO"))
 (def settings "Its environment: nothing of the host's, nothing fetched." ["CGO_ENABLED=0" "GOFLAGS=" "GOTOOLCHAIN=local" "GOPROXY=off" (str "GOCACHE=" (System/getenv "LISPM_STORE") "/gocache")])

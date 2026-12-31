@@ -60,7 +60,7 @@
     (enter line "(sh \"sleep 60 & echo left\")") (see line "left\r\n")
     (let [t (now)] (ends 0) (when (< 5000 (- (now) t)) (fail "a child that keeps the terminal held the prompt for " (- (now) t) " ms")))
     (enter line "(sh \"seq 100001 130000\")") (see line "100001\r\n")
-    (let [got (str "100001\r\n" (with "130000\r\n0\r\n" (see line first-prompt)))] (when-not (str/starts-with? got (apply str (for [n (range 100001 130001)] (str n "\r\n")))) (fail "of 30,000 lines some are lost")))
+    (let [got (str "100001\r\n" (str/replace (see line first-prompt) #"\u001b\[(\?2048l|6n)" ""))] (with "130000\r\n0\r\n" got) (when-not (str/starts-with? got (apply str (for [n (range 100001 130001)] (str n "\r\n")))) (fail "of 30,000 lines some are lost")))
     (say "Ctrl-C ends it, a child of its that keeps the terminal doesn't hold the prompt, and what it wrote last is there")
 
     (enter line "(sh \"cat\")") (Thread/sleep 1000) (enter line "one") (see line "one\r\none\r\n") (press line stop-key) (see line "stopped: (fg)") (see line first-prompt)
@@ -74,9 +74,15 @@
     (enter line "(inc x)") (see line "42\r\n") (see line second-prompt) (press line (apply str (repeat 3 "abc"))) (see line "abc")
     (press line other) (see line drawn-for-itself) (with "\u001b[?2004h" (see line "\u001b[6n")) (press line "\u001b[30;90R") (see line "30 90")
     (press line other) (see line "abcabcabc") (press line other) (see line "\u001b[6n") (press line "\u001b[30;90R") (see line "30 90")
-    (press line interrupt) (with given-back (see line first-prompt))
+    (press line "\u001b[4") (Thread/sleep 5) (press line "8;31;91;0;0t") (without "31 91\r\n31 91" (str (see line "31 91") (see-for line 500))) (press line "\u001b[48;31;91;0;0t") (without "31 91" (see-for line 500))
+    (press line interrupt) (with "\u001b[?2048l" (with given-back (see line first-prompt)))
     (press line other) (see line "abcabcabc") (press line "\u0015") (press line other) (see line first-prompt)
     (say "Ctrl-X goes to the other prompt, the screen and its modes given back; on return the program is told its size, and draws itself anew")
+
+    (enter line "(sh \"echo ends\")") (see line "ends\r\n") (see line "\u001b[6n") (press line "(def x 1)\r") (Thread/sleep 100) (press line "(def x 2)\r\u001b[3;4R(def x 3)\r\u001b[9;9R") (let [t (now)] (ends 0) (when (< 400 (- (now) t)) (fail "an answer was waited for that had come")))
+    (enter line "(sh \"sleep 60\")") (Thread/sleep 1000) (press line other) (see line "\u001b[?2048l") (see line "\u001b[6n") (Thread/sleep 50) (press line "(def x 4)\r\u001b[3;4R") (see line second-prompt) (enter line "(inc x)") (see line "42\r\n") (see line second-prompt)
+    (press line other) (see line "\u001b[6n") (press line "\u001b[30;90R") (press line interrupt) (ends 130) (enter line "x") (see line "41\r\n") (see line first-prompt)
+    (say "what the terminal says before its answer, when a program leaves, is typed at no prompt")
 
     (enter line "(sh \"stty raw -echo; echo deaf; sleep 60\")") (see line "deaf\n") (dotimes [_ 40] (press line (apply str (repeat 1000 "k"))) (Thread/sleep 5))
     (press line other) (see line second-prompt) (enter line "(inc x)") (see line "42\r\n") (see line second-prompt)
@@ -137,6 +143,9 @@
    ["a second Ctrl-X is the prompt's too" "prompt.ae" "(.startsWith ^String s \"\\u0018\\u0018\")" "false"]
    ["the prompt waits until the terminal is free" "program.ae" "(let [t @over]" "(let [t nil]"]
    ["no shell above the program" "program.ae" "\"set -m; (eval" "\"(eval"]
+   ["an answer for a program typed at the prompt" "prompt.ae" "(settled s) (compare" "(compare"]
+   ["and at the other one" "prompt.ae" "(settled \"\")" "nil"]
+   ["a change of the window isn't told" "prompt.ae" "(when (and p (not= now" "(when (and nil (not= now"]
    ["who comes back isn't told the size" "program.ae" "(max 1 (dec r))" "r"]])
 (def init (str host/repo "/init"))
 (defn- told? "Is the fault told?" [[_ file from to]]

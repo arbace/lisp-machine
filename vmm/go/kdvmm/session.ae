@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "session.go"
-  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [strings "strings"] [time "time"]])
+  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [signal "os/signal"] [strings "strings"] [atomic "sync/atomic"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
 
 (go/type session
   "A person at the serial line, or a script of one (plan/USER.md). With -session FILE each line of FILE is typed, a return behind it, when the
@@ -56,12 +56,56 @@ hear of what is typed: that is typed's work, for only the program knows what its
 
 (go/var ^int shown) ; with -tty: how much of the transcript is written out
 
+(go/var ^atomic/Bool asked) ; whether the guest wants to be told of the window's size
+(go/var ^{:tag (chan os/Signal)} resized (make (chan os/Signal) 1)) ; the window has another size, or the guest has just asked
+(go/const [sizeOrder "\u001b[?2048"]) ; with an h or an l behind it: DEC's mode 2048, a terminal's word on each change of its window
+
+(go/func orders
+  "orders takes the guest's orders for the window's size out of what it wrote, for the person's own terminal is not to answer too.\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} b]
+  (let [(values on off) (values (conv (slice byte) (+ sizeOrder "h")) (conv (slice byte) (+ sizeOrder "l")))
+      (values h l) (values (bytes/LastIndex b on) (bytes/LastIndex b off))]
+    (when (and (< h 0) (< l 0))
+      (return b))
+    (.Store asked (> h l))
+    (when (> h l)
+      (select
+        (case (>! resized syscall/SIGWINCH))
+        (default)))
+    (bytes/ReplaceAll (bytes/ReplaceAll b on nil) off nil)))
+
+(go/func begun
+  "begun is how many bytes at the end of b may be the beginning of such an order.\n"
+  ^int [^{:tag (slice byte)} b]
+  (for [n (min (len b) (len sizeOrder))] (> n 0) (dec! n)
+    (when (bytes/HasSuffix b (conv (slice byte) (subslice sizeOrder _ n)))
+      (return n)))
+  0)
+
 (go/func show
   "show writes out what is new of the transcript.\n"
   [^serial l]
-  (when [b (.said l)] (> (len b) shown)
-    (.Write os/Stdout (subslice b shown))
-    (set! shown (len b))))
+  (let [b (.said l)
+      n (- (len b) (begun (subslice b shown)))]
+    (when (> n shown)
+      (.Write os/Stdout (orders (subslice b shown n)))
+      (set! shown n))))
+
+(go/var ^{:doc "window is the size of the terminal at standard input: lines, columns, and both in points; no lines where there is none.\n"} window
+  (fn ^{:tag (array 4 uint16)} []
+    (let [^{:tag (array 4 uint16)} w (zero (array 4 uint16))]
+      (syscall/Syscall syscall/SYS_IOCTL (.Fd os/Stdin) (conv uintptr syscall/TIOCGWINSZ) (conv uintptr (conv unsafe/Pointer (addr w))))
+      w)))
+
+(go/func windows
+  "windows types the window's size on the serial line when the guest asks for it and at each change after, from a goroutine of its own. A guest that
+hasn't asked is told nothing.\n"
+  [^serial l]
+  (signal/Notify resized syscall/SIGWINCH)
+  (while true
+    (<! resized)
+    (when [w (window)] (and (.Load asked) (!= (aget w 0) 0))
+      (.typed l (conv (slice byte) (fmt/Sprintf "\u001b[48;%d;%d;%d;%dt" (aget w 0) (aget w 1) (aget w 3) (aget w 2)))))))
 
 (go/func typist
   "typist types standard input on the serial line, from a goroutine of its own, until Ctrl-] or the input's end.\n"

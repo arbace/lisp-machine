@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "session_test.go"
-  :imports [[io "io"] [os "os"] [filepath "path/filepath"] [testing "testing"]])
+  :imports [[io "io"] [os "os"] [filepath "path/filepath"] [syscall "syscall"] [testing "testing"] [time "time"]])
 
 (go/func TestSession [^{:tag (* testing/T)} t]
   (let [f (filepath/Join (.TempDir t) "s")]
@@ -75,3 +75,46 @@
       (.Close w)
       (when [(values b err) (io/ReadAll r)] (or (!= err nil) (!= (conv string b) "boot\n=> "))
         (.Errorf t "written out: %q, %v" b err)))))
+
+(go/type listener (struct ^{:tag (chan string)} in)) ; a serial line that hands on what is typed
+
+(go/method said ^{:tag (slice byte)} [^listener l] nil)
+(go/method typed [^listener l ^{:tag (slice byte)} b] (>! (.-in l) (conv string b)))
+(go/method left [^listener l])
+
+(go/func TestWindows "The window's size: said when the guest asks, and at each change until it asks no more; its order isn't written out, in however many pieces it comes.\n" [^{:tag (* testing/T)} t]
+  (let [(values out was size) (values os/Stdout shown window)
+      l (lit listener (make (chan string) 8))
+      s (addr (lit sitter))
+      (values r w err) (os/Pipe)
+      silent (fn [^string at]
+               (select
+                 (case [got (<! (.-in l))] (.Errorf t "%s: told %q" at got))
+                 (case (<! (time/After (* 50 time/Millisecond))))))
+      told (fn [^string at]
+             (select
+               (case [got (<! (.-in l))] (when (!= got "\u001b[48;24;80;600;800t") (.Errorf t "%s: told %q" at got)))
+               (case (<! (time/After (* 5 time/Second))) (.Errorf t "%s: not told" at))))]
+    (defer ((fn [] (set! (values os/Stdout shown window) (values out was size)))))
+    (when (!= err nil)
+      (.Fatal t err))
+    (set! (values os/Stdout shown) (values w 0))
+    (set! window (fn ^{:tag (array 4 uint16)} [] (lit (array 4 uint16) 24 80 800 600)))
+    (go (windows l))
+    (>! resized syscall/SIGWINCH)
+    (silent "a guest that hasn't asked")
+    (range [_ c "a\u001b[?25h\u001b[?2048hb"]
+      (set! (.-out s) + (conv string c))
+      (show s))
+    (told "asked")
+    (>! resized syscall/SIGWINCH)
+    (told "a change")
+    (set! (.-out s) + "\u001b[?2048lc\u001b[?20")
+    (show s)
+    (>! resized syscall/SIGWINCH)
+    (silent "asked no more")
+    (set! (.-out s) + "04h")
+    (show s)
+    (.Close w)
+    (when [(values b err) (io/ReadAll r)] (or (!= err nil) (!= (conv string b) "a\u001b[?25hbc\u001b[?2004h"))
+      (.Errorf t "written out: %q, %v" b err))))
