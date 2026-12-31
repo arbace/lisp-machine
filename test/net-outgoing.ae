@@ -11,6 +11,7 @@
 (def coming-in #"(?i)\.?-?(listen.*|.*listener|accept[0-9]*|acceptTCP|acceptUnix|bind.*|fileconn|filepacketconn|socketpair|recvmsg|recvfrom|forkexec|startprocess)")
 (def raw #{"Syscall" "Syscall6" "RawSyscall" "RawSyscall6" "Syscall9" "RawSyscallNoError" "AllThreadsSyscall" "AllThreadsSyscall6"})
 (def numbers "The raw system calls, by constants alone." '#{syscall/SYS_IOCTL sysPrctl sysSeccomp})
+(def numbers-of "And one more in one file: which pages of the guest's memory are there." '{"ahead" #{syscall/SYS_MINCORE}})
 (def cage-names "The numbers that the cage forbids have names that would else be told." '#{sysListen sysAccept sysAccept4 sysBind sysSocketpair})
 
 (defn forms [text]
@@ -36,8 +37,8 @@
          (for [s (distinct syms) :when (and (re-matches coming-in (name s)) (not (cage-names s)))] (says (str s)))
          (for [s (distinct syms) :when (and (= "net" (namespace s)) (not ((if (= file "secret") secret-net net-names) s)))] (says (str s)))
          (for [s (distinct syms) :when (and (= "tls" (namespace s)) (not (tls-names s)))] (says (str s)))
-         (for [s (distinct syms) :when (and (= "syscall" (namespace s)) (re-matches #"Socket|Connect|Sendto|Sendmsg|Dup.*|Exec|SYS_(?!IOCTL$).*" (name s)))] (says (str s)))
-         (for [f all :when (and (seq? f) (symbol? (first f)) (= "syscall" (namespace (first f))) (raw (name (first f))) (not (numbers (let [n (second f)] (if (and (seq? n) (= 'conv (first n))) (nth n 2) n)))))]
+         (for [s (distinct syms) :when (and (= "syscall" (namespace s)) (re-matches #"Socket|Connect|Sendto|Sendmsg|Dup.*|Exec|SYS_(?!IOCTL$).*" (name s)) (not (contains? (numbers-of file) s)))] (says (str s)))
+         (for [f all :when (and (seq? f) (symbol? (first f)) (= "syscall" (namespace (first f))) (raw (name (first f))) (let [n (second f), n (if (and (seq? n) (= 'conv (first n))) (nth n 2) n)] (not (or (numbers n) (contains? (numbers-of file) n)))))]
            (says (str "a raw system call whose number is not one of the list: " (pr-str (take 2 f)))))
          (for [s syms :when (and (= "syscall" (namespace s)) (raw (name s)) (not-any? #(and (seq? %) (identical? s (first %))) all))] (says (str s " handed on")))
          (for [f all :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)) (not (= '(.-control o) (:Control (apply hash-map (drop 2 f))))))] (says "a dialer without the last question"))
@@ -78,7 +79,8 @@
    ["accept" (planted "main" "(go/func x [] (syscall/Accept4 3 0))")] ["bind" (planted "tcp" "(go/func x [] (syscall/Bind 3 nil))")] ["a socket" (planted "nic" "(go/func x [] (syscall/Socket 2 1 0))")]
    ["a method that accepts" (planted "outside" "(go/func x [] (.AcceptTCP l))")] ["a descriptor made a connection" (planted "outside" "(go/func x [] (net/FileConn f))")]
    ["a raw call by its number" (planted "main" "(go/func x [] (syscall/RawSyscall 50 3 0 0))")] ["one by a variable" (planted "main" "(go/func x [n] (syscall/Syscall (conv uintptr n) 3 0 0))")]
-   ["a raw call handed on" (planted "main" "(go/var x syscall/RawSyscall)")] ["listen by its name's number" (planted "main" "(go/var x syscall/SYS_LISTEN)")]
+   ["a raw call handed on" (planted "main" "(go/var x syscall/RawSyscall)")] ["ahead's one number in another file" (planted "main" "(go/func x [] (syscall/Syscall syscall/SYS_MINCORE 0 0 0))")] ["another number in ahead" (planted "ahead" "(go/func x [] (syscall/Syscall syscall/SYS_LISTEN 3 0 0))")]
+   ["listen by its name's number" (planted "main" "(go/var x syscall/SYS_LISTEN)")]
    ["TLS that connects" (planted "secret" "(go/func x [] (tls/Dial \"tcp\" \"a:1\" nil))")] ["TLS that listens" (planted "secret" "(go/func x [] (tls/NewListener nil nil))")] ["TLS in another file" (update texts "inside" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [tls \"crypto/tls\"]")]
    ["the invented server with a dialer" (planted "secret" "(go/func x [] (lit net/Dialer :Control (.-control o)))")]
    ["a second dialer" (planted "outside" "(go/var d (lit net/Dialer :Control (.-control o)))")] ["the dialer without the question" (update texts "outside" str/replace ":Control (.-control o)" "")]

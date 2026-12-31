@@ -1,0 +1,106 @@
+;; The guest's memory ahead of the guest (-ahead). A page that it touches for the first time costs an exit to KVM, some 60 us where this host is itself a guest,
+;; and Linux in the guest touches each page as it takes it, to clear it. So a thread looks which blocks of 2 MiB have been begun and gives those whole: bytes of
+;; this host, and KVM's entries for them, at 0.6 us a page. After blocks one behind the other it goes on with the next, at most `mostAhead` of them.
+;;
+;; Nothing is taken from the guest for it and nothing waits for it: without it, or behind it, a page comes as it did before.
+(in-ns 'go.kdvmm)
+
+(go/file "ahead.go"
+  :imports [[bytes "bytes"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+(go/const
+  [mostAhead 4]
+  [(values napLeast napMost) (values (* 200 time/Microsecond) (* 10 time/Millisecond))]
+  [kvmCheckExtension 0xAE03]
+  [kvmPreFaultMemory 0xC040AED5]
+  [capPreFaultMemory 236] ; Linux 6.11 on
+  [madvPopulateWrite 23])
+
+(go/type filler
+  "filler knows which blocks of the guest's memory it has given. A block is its number from memory's base; what is less than one at memory's end is left alone.\n"
+  (struct
+    ^memory mem
+    ^{:tag (slice bool)} done
+    ^{:tag (func [^uint64 at])} give ; the block at the guest's address AT
+    ^{:tag (slice byte)} seen ; mincore's answer, a byte a page
+    ^int last ^int ahead)) ; the block given last, and how many the next one in order brings along
+
+(go/func newFiller
+  "newFiller is the filler of memory MEM; the blocks in the hole are never given.\n"
+  ^{:tag (* filler)} [^memory mem ^{:tag (func [^uint64 at])} give]
+  (let [n (/ (len (.-b mem)) blockSize)
+      f (addr (lit filler :mem mem :done (make (slice bool) n) :give give :seen (make (slice byte) (* n (/ blockSize 4096))) :last -2))]
+    (range [i (.-done f)]
+      (let [(values _ ok) (ram mem (.at f i) blockSize)]
+        (aset (.-done f) i (not ok))))
+    f))
+
+(go/method at ^uint64 [^{:tag (* filler)} f ^int i]
+  (+ (.-base (.-mem f)) (* (conv uint64 i) blockSize)))
+
+(go/method one [^{:tag (* filler)} f ^int i]
+  (set! (values (aget (.-done f) i) (.-last f)) (values true i))
+  ((.-give f) (.at f i)))
+
+(go/method look
+  "look gives the blocks that have been begun, and says whether there were any.\n"
+  ^bool [^{:tag (* filler)} f]
+  (let [(values pages found) (values (/ blockSize 4096) false)]
+    (for [i 0] (< i (len (.-done f))) _
+      (when (aget (.-done f) i)
+        (inc! i)
+        (continue))
+      (let [end i]
+        (while (and (< end (len (.-done f))) (not (aget (.-done f) end)))
+          (inc! end))
+        (let [(values b seen) (values (subslice (.-b (.-mem f)) (* i blockSize) (* end blockSize)) (subslice (.-seen f) _ (* (- end i) pages)))]
+          (when [(values _ _ e) (syscall/Syscall syscall/SYS_MINCORE (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr (len b)) (conv uintptr (conv unsafe/Pointer (addr (aget seen 0)))))]
+                (!= e 0)
+            (return false))
+          (let [k (bytes/IndexByte seen 1)]
+            (when (< k 0)
+              (set! i end)
+              (continue))
+            (set! i + (/ k pages)))))
+      (set! found true)
+      (if (== i (+ (.-last f) 1))
+        (set! (.-ahead f) (min mostAhead (max 1 (* 2 (.-ahead f)))))
+        (set! (.-ahead f) 0))
+      (.one f i)
+      (range [(.-ahead f)]
+        (when [next (+ (.-last f) 1)] (and (< next (len (.-done f))) (not (aget (.-done f) next)))
+          (.one f next))))
+    found))
+
+(go/method watch
+  "watch looks for as long as this program runs: often while the guest takes memory. When it takes none, that is seen from this program's count of faults, which
+is one short call every 10 ms.\n"
+  [^{:tag (* filler)} f]
+  (let [(values nap before) (values (conv time/Duration napLeast) (conv int64 -1))
+      ^syscall/Rusage u (zero syscall/Rusage)]
+    (while true
+      (syscall/Getrusage syscall/RUSAGE_SELF (addr u))
+      (when (!= (.-Minflt u) before)
+        (set! before (.-Minflt u))
+        (when (.look f)
+          (set! nap napLeast)
+          (continue)))
+      (time/Sleep nap)
+      (set! nap (min (* 2 nap) napMost)))))
+
+(go/method spare
+  "spare is what gives a block to the guest: a processor of KVM's, number ID, that no table names and that never runs, for one that runs can't be asked meanwhile.
+nil where KVM can't do it.\n"
+  ^{:tag (func [^uint64 at])} [^{:tag (* machine)} m ^int id]
+  (when [(values can err) (ioctl (.-kvm m) kvmCheckExtension capPreFaultMemory)] (or (!= err nil) (== can 0))
+    (return nil))
+  (let [vcpu (must (.-vm m) kvmCreateVCPU (conv uintptr id) "KVM_CREATE_VCPU")]
+    (setCPUID (.-kvm m) vcpu (conv uint32 id) "")
+    (return (fn [^uint64 at]
+              (let [(values b _) (ram (.-mem m) at blockSize)
+                  r (lit (array 8 uint64) at blockSize)] ; struct kvm_pre_fault_memory, which KVM counts on
+                (when (!= (syscall/Madvise b madvPopulateWrite) nil) ; written, for KVM would only read, and the first write come back
+                  (return))
+                (while (> (aget r 1) 0)
+                  (when [(values _ err) (ioctl vcpu kvmPreFaultMemory (conv uintptr (conv unsafe/Pointer (addr r))))] (and (!= err nil) (!= err syscall/EINTR) (!= err syscall/EAGAIN))
+                    (return))))))))

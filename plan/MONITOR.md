@@ -1,7 +1,7 @@
 # The monitor, and how to change it
 
 The monitor (`kdvmm`) is what the kernel sees as its machine: processor, memory, serial line, disks, network card, clock. It is a Go program written as Arbace's forms, in
-`vmm/go/kdvmm/`, 28 files that each say at their head what they are, and their tests. Begin with `main.ae`'s head; `virtio.ae`, `disk.ae` and `store.ae` show how a device is made.
+`vmm/go/kdvmm/`, 29 files that each say at their head what they are, and their tests. Begin with `main.ae`'s head; `virtio.ae`, `disk.ae` and `store.ae` show how a device is made.
 
 ## Processors
 
@@ -17,8 +17,37 @@ time, so a device needs no lock of its own. How one processor starts another and
 | `claude --help`, medians of 30 | 0.05 to 0.06 s | 0.05 to 0.06 s |
 | to the prompt | 4.1 to 4.6 s | 4.3 to 4.8 s |
 
-So two are worth it for work that runs side by side, and not for one program. Another cost is larger, with either: memory that the guest touches for the first time comes at some 60 MB/s on this host, which is most of a program's first
-start. Asking Linux for big pages (`MADV_HUGEPAGE`) made it slower in the one trial there was.
+So two are worth it for work that runs side by side, and not for one program. (These starts were before what follows.)
+
+## Memory ahead of the guest
+
+A page that the guest touches for the first time is an exit to KVM. On this host, itself a guest, one takes some 60 us, so memory came at 60 MB/s; and Alpine's kernel touches each page as it takes it, to clear it. That was most of every
+start. Since 2026-12-31 a thread of the monitor looks which blocks of 2 MiB have been begun and gives them whole, and up to four more behind blocks in a row (`ahead.ae`; `-ahead=false` leaves it out). Measured in turns:
+
+| | without | with |
+|---|---|---|
+| Alpine's kernel to the shell's prompt, 4 GiB | 3.8 to 5.5 s | 0.6 to 2.1 s |
+| the first `claude --help`, a program of 317 MB | 3.6 to 4.0 s | 0.51 to 0.52 s |
+| our own disk to Arbace's prompt | 18.3 to 22.9 s | 5.5 to 6.5 s |
+| this host's memory at the most: a machine of 4 GiB that does nothing | 284 MiB | 295 to 299 MiB |
+| the same after `claude --help` | 503 MiB | 497 to 522 MiB |
+
+So it costs some 15 MiB here, for a Linux fills the blocks it begins. A guest that touched one page in each block would take all of its memory. A guest that takes no memory costs one short call every 10 ms. It needs Linux 6.11 on this
+host; without it all is as before.
+
+What a page costs, tried with a guest that writes one byte in each page of 512 MiB:
+
+| | us a page |
+|---|---|
+| as it was; the same with memory not at a multiple of 2 MiB | 59 to 67; 65 |
+| the host's pages there before (`MADV_POPULATE_WRITE`, 2 us a page) | 64 |
+| `MADV_HUGEPAGE`, memory at a multiple of 2 MiB: the host found big pages for 61 of 256 blocks | 78 |
+| the same, all populated before: 148 of 256 | 28 |
+| KVM's entries made before (`KVM_PRE_FAULT_MEMORY`, 0.6 us a page), the host's pages not written before: each comes back at its first write | 129 |
+| both before | 3 |
+| the thread: the block begun alone; and up to 4 more; up to 16 | 5.6; 3.5; 3.4 |
+
+So neither the host's own page nor the alignment is what costs, but the exit. All before the start would take 4 GiB of this host in some 3 s. To close memory and open it at a touch (`mprotect`) doesn't go: KVM doesn't say which address it was.
 
 ## The cycle
 
@@ -70,4 +99,4 @@ The last form of a function is what it returns; `(return ...)` leaves it before.
 - **A device's rule**: what comes from the guest is never believed; what it does wrong ends the run by name, with exit 4. An address of the guest's is no index: `ram` (`memory.ae`) gives the bytes that are there,
   or says that none are.
 - **The tests** stand beside what they test, `*_test.ae`, and are in no list: `bin/kdvmm --test` takes all there are, `bin/kdvmm --test -run TestWindow` the one of that name.
-  `test/net-mutants` puts 98 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.
+  `test/net-mutants` puts 102 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.

@@ -4,7 +4,9 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "memory.go"
-  :imports [[fmt "fmt"] [syscall "syscall"]])
+  :imports [[fmt "fmt"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/const [blockSize (<< 2 20)]) ; what a processor maps at once, a big page: a PC's memory is given ahead by it (ahead.ae)
 
 (go/type memory
   "memory is the guest's memory: its bytes from the guest's address base on, and the hole in them, from low to high, by the guest's addresses too; both 0 when
@@ -16,15 +18,20 @@ there is none.\n"
 
 (go/func mapMemory
   "mapMemory maps the guest's memory from BASE to END, with a hole from LOW to HIGH; there is none when HIGH is 0, or when memory ends before it. Only what the
-guest touches is taken from this host. END is an address too, so none in memory wraps: ram counts on it.\n"
+guest touches is taken from this host. END is an address too, so none in memory wraps: ram counts on it. Here it begins at a multiple of blockSize, or a big page
+of this host's would lie in two blocks; what is mapped for that before it stays unused.\n"
   [^uint64 base ^uint64 end ^uint64 low ^uint64 high] :results [memory error]
   (when (or (== high 0) (>= low end))
     (set! (values low high) (values 0 0)))
   (when (or (>= base end) (> (- end base) (<< 1 62)) (!= (bit-and (bit-or base low high) 0x3fff) 0) (and (> high 0) (or (< low base) (>= low high) (> high end))))
     (return (lit memory) (fmt/Errorf "no memory from %#x to %#x with a hole from %#x to %#x" base end low high)))
-  (let [(values b err) (syscall/Mmap -1 0 (conv int (- end base)) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
+  (let [(values b err) (syscall/Mmap -1 0 (conv int (+ (- end base) blockSize)) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
                          (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
-    (when (and (== err nil) (> high 0))
+    (when (!= err nil)
+      (return (lit memory) err))
+    (let [skip (% (- blockSize (% (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) blockSize)) blockSize)]
+      (set! b (subslice b skip (+ (conv uint64 skip) (- end base)))))
+    (when (> high 0)
       (set! err (syscall/Mprotect (subslice b (- low base) (- high base)) syscall/PROT_NONE)))
     (return (lit memory b base low high) err)))
 

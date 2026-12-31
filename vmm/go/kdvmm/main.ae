@@ -681,6 +681,7 @@ that reads as all ones, and a write is ignored.\n"
     (return))
   (let [memMiB (flag/Int "mem" 128 "guest memory in MiB")
       cpus (flag/Int "cpus" 1 "processors, 1 to 4; more than one needs -acpi, which tells the kernel of them")
+      early (flag/Bool "ahead" true "memory that the guest begins to touch is given to it 2 MiB at a time, by a thread (ahead.ae)")
       cmdline (flag/String "cmdline" "console=ttyS0" "kernel command line")
       timeout (flag/Duration "timeout" (* 30 time/Second) "wall-clock limit")
       list (flag/String "trace" "" "the executed set: a list of kernel text addresses, each reported when first run (trace.ae)")
@@ -738,6 +739,9 @@ that reads as all ones, and a write is ignored.\n"
         (set! (values (.-u m) (.-after m) (.-live m)) (values u @after @live))
         (range [id @cpus]
           (.processor m id @rows))
+        (when @early
+          (when [give (.spare m @cpus)] (!= give nil)
+            (go (.watch (newFiller mem give)))))
         (let [vcpu (.-vcpu (aget (.-processors m) 0))
             reset (enterKernel vcpu)
             device (fn ^mmio [^place p] (newMMIO mem p (fn ^{:tag (func [bool])} [^uint32 irq] (irqLine vm irq))))

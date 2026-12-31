@@ -1,0 +1,77 @@
+(in-ns 'go.kdvmm)
+
+(go/file "ahead_test.go"
+  :imports [[binary "encoding/binary"] [slices "slices"] [syscall "syscall"] [testing "testing"] [time "time"] [unsafe "unsafe"]])
+
+(go/func TestBlocks
+  "What has been begun is given once and whole; what stands in order brings the next along, more each time; the hole, and less than a block at the end, never.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values mem err) (mapMemory 0 (+ (* 20 blockSize) 4096) (* 8 blockSize) (* 10 blockSize))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (when [at (conv uintptr (conv unsafe/Pointer (addr (aget (.-b mem) 0))))] (!= (% at blockSize) 0)
+      (.Fatalf t "memory at %#x: a big page of the host's lies in two blocks, and one given looks like the next one begun" at))
+    (let [^{:tag (slice int)} got nil
+        f (newFiller mem (fn [^uint64 at] (set! got (append got (conv int (/ at blockSize))))))]
+      (range [_ c (lit (slice (struct
+                ^int touch
+                ^{:tag (slice int)} want))
+            (lit _ -1 nil) (lit _ 3 (lit (slice int) 3)) (lit _ 3 nil) (lit _ 4 (lit (slice int) 4 5)) (lit _ 6 (lit (slice int) 6 7)) (lit _ 10 (lit (slice int) 10))
+            (lit _ 11 (lit (slice int) 11 12)) (lit _ 13 (lit (slice int) 13 14 15)) (lit _ 16 (lit (slice int) 16 17 18 19)) (lit _ 20 nil) (lit _ 0 (lit (slice int) 0)))]
+        (when (>= (.-touch c) 0)
+          (aset (.-b mem) (min (- (* (+ (.-touch c) 1) blockSize) 1) (- (len (.-b mem)) 1)) 1))
+        (set! got nil)
+        (when [found (.look f)] (or (!= found (!= (.-want c) nil)) (not (slices/Equal got (.-want c))))
+          (.Errorf t "block %d touched: %v given, not %v" (.-touch c) got (.-want c)))))))
+
+(go/func TestAhead
+  "A guest that writes a byte in each page of 254 MiB, one after the other, comes back to KVM for less than a quarter of them, and finds what it wrote.\n"
+  [^{:tag (* testing/T)} t]
+  (when [(values fd err) (syscall/Open "/dev/kvm" syscall/O_RDWR 0)] (!= err nil)
+    (.Skip t err)
+    (syscall/Close fd))
+  (let [m (newMachine (<< 256 20) false)
+      p (.processor m 0 "")
+      give (.spare m 1)
+      le binary/LittleEndian]
+    (when (== give nil)
+      (.Skip t "this kernel has no KVM_PRE_FAULT_MEMORY"))
+    (when [err (syscall/Madvise (.-b (.-mem m)) 15)] (!= err nil) ; MADV_NOHUGEPAGE: with a big page of this host's one touch would bring as much
+      (.Fatal t err))
+    (enterKernel (.-vcpu p))
+    (copy (subslice (.-b (.-mem m)) kernelAddr) ; mov ecx, 254 * 256; mov edi, 2 MiB; next: mov byte [edi], 1; add edi, 4096; dec ecx; jnz next; out 0x80, al
+      (lit (slice byte) 0xb9 0 0xfe 0 0 0xbf 0 0 0x20 0 0xc6 0x07 1 0x81 0xc7 0 0x10 0 0 0x49 0x75 0xf4 0xe6 0x80))
+    (go (.watch (newFiller (.-mem m) give)))
+    (time/Sleep (* 20 time/Millisecond))
+    (while true
+      (let [(values _ err) (ioctl (.-vcpu p) kvmRun 0)]
+        (when (== err syscall/EINTR)
+          (continue))
+        (when (or (!= err nil) (!= (.Uint32 le (subslice (.-page p) 8)) exitIO))
+          (.Fatalf t "%v, exit %d" err (.Uint32 le (subslice (.-page p) 8))))
+        (break)))
+    (for [a (<< 2 20)] (< a (<< 256 20)) (set! a + 4096)
+      (when (!= (aget (.-b (.-mem m)) a) 1)
+        (.Fatalf t "nothing at %#x" a)))
+    (let [faults (kvmStat t (.-vcpu p) "pf_taken")]
+      (.Logf t "%d faults for %d pages" faults (* 254 256))
+      (when (> faults (/ (* 254 256) 4))
+        (.Errorf t "%d faults for %d pages" faults (* 254 256))))))
+
+(go/func kvmStat
+  "kvmStat is one of the numbers that KVM counts for a processor, by its name (KVM_GET_STATS_FD).\n"
+  ^uint64 [^{:tag (* testing/T)} t ^uintptr vcpu ^string name]
+  (let [fd (conv int (must vcpu 0xAECE 0 "KVM_GET_STATS_FD"))
+      le binary/LittleEndian
+      h (make (slice byte) 24)] ; struct kvm_stats_header: flags, a name's size, how many, then where the names, the descriptors and the numbers stand
+    (defer (syscall/Close fd))
+    (syscall/Pread fd h 0)
+    (let [(values size n descs data) (values (.Uint32 le (subslice h 4)) (.Uint32 le (subslice h 8)) (.Uint32 le (subslice h 16)) (.Uint32 le (subslice h 20)))
+        (values d v) (values (make (slice byte) (+ 16 size)) (make (slice byte) 8))]
+      (range [i n]
+        (syscall/Pread fd d (conv int64 (+ descs (* i (+ 16 size)))))
+        (when (== (conv string (subslice d 16 (+ 16 (len name) 1))) (+ name "\u0000"))
+          (syscall/Pread fd v (conv int64 (+ data (.Uint32 le (subslice d 8)))))
+          (return (.Uint64 le v))))
+      (.Fatalf t "KVM counts no %s" name)
+      0)))

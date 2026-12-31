@@ -3,10 +3,11 @@
 
 (go/package main
   :path "kdvmm"
-  :files ["acpi.go" "cage.go" "cpuid.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "i8042.go" "inside.go" "layers.go" "main.go" "memory.go" "nic.go" "outside.go"
+  :files ["acpi.go" "ahead.go" "cage.go" "cpuid.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "i8042.go" "inside.go" "layers.go" "main.go" "memory.go" "nic.go" "outside.go"
           "pcmemory.go" "policy.go" "rip.go" "rtc.go" "secret.go" "session.go" "setup.go" "store.go" "tcp.go" "trace.go" "uart.go" "virtio.go" "wire.go"])
 
 (load "kdvmm/acpi")
+(load "kdvmm/ahead")
 (load "kdvmm/cage")
 (load "kdvmm/cpuid")
 (load "kdvmm/datasync")
