@@ -7,7 +7,7 @@
 ;; the available ring and Linux does; one that doesn't is refused by name.
 ;;
 ;; Nothing of the guest's is believed: a queue's size and places can't be written while it is ready, for they were looked at when it became so; a descriptor outside memory, a chain with a loop or a register's value out of its range ends the run by name (exit 4).
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "virtio.go"
   :imports [[binary "encoding/binary"] [fmt "fmt"] [atomic "sync/atomic"] [unsafe "unsafe"]])

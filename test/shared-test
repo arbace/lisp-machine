@@ -1,0 +1,41 @@
+#!/bin/bash
+# test/shared-test: the monitor's shared files, those of vmm/go/kdvmm/ without an in-ns, serve another program than kdvmm: test/shared/go/, a small one that stands for arm64's, lists and loads the same
+# files where they lie. Its Go passes go vet for Linux on both machines and for macOS on arm64, and their tests pass in it with a guest whose memory begins at 0x40000000; Arbace's interpreter runs
+# it too, and its prompt loads it. What the files take from their program is what plan/MONITOR.md says and nothing else. Controls: a file more that is shared, and one that takes a PC's name. A minute; no guest, no socket.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+fail() { echo "FAIL: shared-test: $*"; exit 1; }
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/shared-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+( LISPM_RESOLVE_ONLY=1; . "$repo/bin/lib/store.bash"; printf 'export ARBACE=%q LISPM_GO=%q; cache=%q\n' "$ARBACE" "$LISPM_GO" "$LISPM_STORE/gocache" ) > "$t/env"; . "$t/env"
+[ -d "$cache" ] || cache=$t/gocache
+case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
+arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace}; [ -x "$arb" ] || fail "no Arbace at $arb (ARBACE_EXE)"
+[ -x "$LISPM_GO" ] || fail "no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)"
+head=$repo/test/shared/go/shared.ae
+go_() { (cd "$t/go" && CGO_ENABLED=0 GOOS=${for_os:-linux} GOARCH=${for_arch:-$arch} GOFLAGS= GOWORK=off GOPROXY=off GOCACHE=$cache GOTOOLCHAIN=local "$LISPM_GO" "$@" 2>&1); }
+shared() { (cd "$1" && grep -L "^(in-ns " -- *.ae | sed 's/\.ae$//' | sort); } # DIR
+listed() { sed -n 's|^(load "../../../vmm/go/kdvmm/\(.*\)")$|\1|p' "$head" | sort; }
+[ "$(shared "$repo/vmm/go/kdvmm")" = "$(listed)" ] || fail "test/shared/go/shared.ae doesn't load the files of vmm/go/kdvmm/ that have no in-ns"
+for f in $(listed); do grep -q "\"$f\.go\"" "$head" || fail "test/shared/go/shared.ae doesn't list $f.go"; done
+mkdir "$t/go"
+(cd "$ARBACE" && ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$arb bin/repr-go print --layout gofmt "$head" "$t/go") > "$t/log" 2>&1 || fail "not printed as Go: $(tail -3 "$t/log")"
+printf 'module shared\n\ngo 1.27\n' > "$t/go/go.mod"
+for m in linux/arm64 linux/amd64 darwin/arm64; do for_os=${m%/*} for_arch=${m#*/} go_ vet . > "$t/said" || fail "$m: $(head -5 "$t/said")"; done
+# the names that the files lack without their program, for either system
+taken() {
+  mv "$t/go/program.go" "$t/go/program_test.go" "$t/"
+  for m in linux darwin; do for_os=$m for_arch=arm64 go_ build -gcflags=-e -o "$t/none" . || true; done | sed -n 's/.*: undefined: //p' | sort -u | tr '\n' ' '
+  mv "$t/program.go" "$t/program_test.go" "$t/go/"
+}
+names=$(taken); said=$(sed -n 's/.*take from their program: \([^.]*\)\..*/\1/p' "$repo/plan/MONITOR.md" | tr -d '`,')
+[ -n "$names" ] && [ "$names" = "$said " ] || fail "the shared files take from their program: $names; plan/MONITOR.md says: $said"
+go_ test -vet=off -v -timeout 120s . > "$t/said" || fail "$(grep -B3 -- '^--- FAIL\|^panic' "$t/said" | head -20)"
+n=$(grep -c '^--- PASS' "$t/said"); of=$(cat "$t"/go/*_test.go | grep -c '^func Test'); [ "$n" = "$of" ] && [ "$n" -gt 30 ] || fail "$n of $of tests pass"
+ran=$(env -u ARBACE_PATH "$arb" -m arbace.go.run "$repo/test/shared" go.shared 2>&1) || fail "Arbace's interpreter: $ran"
+[ "$ran" = "shared: memory to 0x48000000, below it false, in it true" ] || fail "run by Arbace's interpreter it says: $ran"
+ran=$(ARBACE_PATH=$repo/test/shared "$arb" -e "(require 'go.shared) (println :loaded)" 2>&1) || fail "loaded at Arbace's prompt: $ran"
+mkdir "$t/c"; cp "$repo"/vmm/go/kdvmm/*.ae "$t/c/"; sed -i '/^(in-ns /d' "$t/c/rtc.ae"
+[ "$(shared "$t/c")" != "$(listed)" ] || fail "the control passes: a file more that is shared"
+echo 'var _ = diskPlace' >> "$t/go/disk.go"; [ "$(taken)" != "$names" ] || fail "the control passes: a shared file that takes a PC's name"
+echo "shared-test: ok: $(listed | grep -vc _test) files in a program of its own, from ${names% }; $n tests at 0x40000000; vetted for Linux on both machines and macOS on arm64; 2 of 2 controls told"

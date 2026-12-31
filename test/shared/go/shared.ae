@@ -1,0 +1,41 @@
+(ns go.shared
+  (:require [arbace.go :as go]))
+
+(go/package main
+  :path "shared"
+  :files ["datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go"
+          "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "wire.go" "program.go"]
+  :test-files ["dhcp_test.go" "disk_test.go" "ends_test.go" "hello_test.go" "layers_test.go" "memory_test.go" "nic_test.go"
+               "secret_test.go" "session_test.go" "tcp_test.go" "virtio_test.go" "wire_test.go" "program_test.go"])
+
+(load "../../../vmm/go/kdvmm/datasync")
+(load "../../../vmm/go/kdvmm/dhcp")
+(load "../../../vmm/go/kdvmm/disk")
+(load "../../../vmm/go/kdvmm/ends")
+(load "../../../vmm/go/kdvmm/hello")
+(load "../../../vmm/go/kdvmm/inside")
+(load "../../../vmm/go/kdvmm/layers")
+(load "../../../vmm/go/kdvmm/memory")
+(load "../../../vmm/go/kdvmm/nic")
+(load "../../../vmm/go/kdvmm/outside")
+(load "../../../vmm/go/kdvmm/policy")
+(load "../../../vmm/go/kdvmm/secret")
+(load "../../../vmm/go/kdvmm/session")
+(load "../../../vmm/go/kdvmm/store")
+(load "../../../vmm/go/kdvmm/tcp")
+(load "../../../vmm/go/kdvmm/virtio")
+(load "../../../vmm/go/kdvmm/wire")
+(load "../../../vmm/go/kdvmm/dhcp_test")
+(load "../../../vmm/go/kdvmm/disk_test")
+(load "../../../vmm/go/kdvmm/ends_test")
+(load "../../../vmm/go/kdvmm/hello_test")
+(load "../../../vmm/go/kdvmm/layers_test")
+(load "../../../vmm/go/kdvmm/memory_test")
+(load "../../../vmm/go/kdvmm/nic_test")
+(load "../../../vmm/go/kdvmm/secret_test")
+(load "../../../vmm/go/kdvmm/session_test")
+(load "../../../vmm/go/kdvmm/tcp_test")
+(load "../../../vmm/go/kdvmm/virtio_test")
+(load "../../../vmm/go/kdvmm/wire_test")
+(load "shared/program")
+(load "shared/program_test")

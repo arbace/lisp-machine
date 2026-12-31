@@ -1,6 +1,6 @@
 ;; The guest's address by asking for it (DHCP, RFC 2131 and 2132): the same one always, 10.0.2.15, for the guest's own card alone, with the way out, the name server and a day's
 ;; time. Our own first program sets it without asking (init/user.ae); Alpine's udhcpc asks.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "dhcp.go"
   :imports [[binary "encoding/binary"] [netip "net/netip"]])

@@ -34,6 +34,19 @@ start. Asking Linux for big pages (`MADV_HUGEPAGE`) made it slower in the one tr
 
 `bin/kdvmm --go DIR` writes the whole as Go, laid out as gofmt does, for who reads that more easily. Nobody edits that text: it is printed anew each time.
 
+## Files that two programs share
+
+The monitor for arm64 is a program of its own. What isn't a PC's in this one, it takes from here: the files of `vmm/go/kdvmm/` without an `in-ns`, sixteen of the devices, the network and the session, a
+flush for Linux, and twelve of their tests. Each program lists and loads them where they lie, `(load "../../go/kdvmm/disk")` from `vmm/arm64/go/`. Such a file belongs to whichever package loads it.
+Arbace's printer and `bin/kdvmm --forms` go by the package's head and pass over an `in-ns`; a `(require 'go.vmm64)` at Arbace's prompt doesn't, and with one would put the declarations into `go.kdvmm`. No name is exported for it, and nothing moved.
+
+The shared files take from their program: `begins`, `fail`, `started`. That is `(begins out)`, whether what follows the transcript begins a line of the kernel's; `(fail format ...)`, which ends the program
+before there is a guest; and the time of the start. And the program gives `show` and `typist` its serial line as a `serial` (`session.ae`): `said`, `typed`, `left`. A machine that waits is woken in `typed`
+and `left`: here by the interrupt's line, for KVM waits in the kernel (`uart.ae`); a machine that waits in Go changes the state under its lock, then puts a token into a channel of one place, and kicks its processor. The
+devices get their memory (`mapMemory`), place and interrupt line as arguments. `test/shared-test` holds all this with a small program, `test/shared/go/`, whose guests' memory begins at 0x40000000.
+
+What is a PC's or Linux's alone stays out: `pcmemory.ae`, `cage.ae` (seccomp, by x86-64's call numbers), and `Fdatasync`, which macOS lacks (`datasync.ae`, built for Linux; elsewhere Go's own `Sync` is taken).
+
 ## Go in forms
 
 The meaning is Go's, and so are the names, the types, the goroutines and the library. The writing differs:
@@ -54,7 +67,7 @@ The meaning is Go's, and so are the names, the types, the goroutines and the lib
 The last form of a function is what it returns; `(return ...)` leaves it before. The whole language: Arbace's `doc/go/SPEC.md`.
 
 - **A declaration opens a `let`** that reaches to the end of the block. A long function with many of them drifts to the right: cut it into functions.
-- **A new file** is named twice in `vmm/go/kdvmm.ae`, in `:files` and in a `load` (`test/forms-test` holds that).
+- **A new file** is named twice in `vmm/go/kdvmm.ae`, in `:files` and in a `load` (`test/forms-test` holds that), and begins with `(in-ns 'go.kdvmm)`, unless arm64's program shares it.
 - **A device's rule**: what comes from the guest is never believed; what it does wrong ends the run by name, with exit 4. An address of the guest's is no index: `ram` (`memory.ae`) gives the bytes that are there,
   or says that none are.
 - **The tests** stand beside what they test, `*_test.ae`, and are in no list: `bin/kdvmm --test` takes all there are, `bin/kdvmm --test -run TestWindow` the one of that name.

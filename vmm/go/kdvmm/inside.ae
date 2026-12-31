@@ -8,7 +8,7 @@
 ;;	echo.test 9      one line heard, then a reset
 ;;	closed.test 80   refuses
 ;;	home.test 80     its name leads to a private address: what the policy is for
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "inside.go"
   :imports [[bytes "bytes"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [io "io"] [netip "net/netip"] [sync "sync"]])

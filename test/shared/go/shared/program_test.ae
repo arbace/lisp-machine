@@ -1,0 +1,42 @@
+(in-ns 'go.shared)
+
+(go/file "program_test.go"
+  :imports [[os "os"] [testing "testing"] [time "time"]])
+
+(go/func init "Every test of a device here has a guest whose memory begins where arm64's does.\n" [] (set! rigBase 0x40000000))
+
+(go/func TestWoken
+  "An owner that waits for an interrupt wakes for each thing that is typed, and for who leaves.\n"
+  [^{:tag (* testing/T)} t]
+  (let [l (addr (lit seat :wake (make (chan (struct)) 1)))
+      (values r w err) (os/Pipe)
+      was os/Stdin
+      got ""
+      over (time/After (* 20 time/Second))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (set! os/Stdin r)
+    (let [gone (make (chan (struct)))]
+      (go ((fn []
+            (typist l)
+            (close gone))))
+      (range [_ keys (lit (slice string) "(+ 1 2)\r" "\u00e9" "x\u001dy")]
+        (when [(values _ err) (.WriteString w keys)] (!= err nil)
+          (.Fatal t err))
+        (let [n (len got)]
+          (while (== (len got) n)
+            (select
+              (case (<! (.-wake l)))
+              (case (<! over)
+                (.Fatalf t "nobody woke the owner; it has %q" got)))
+            (.Lock (.-mu l))
+            (for [(values c ok) (.next l)] ok (set! (values c ok) (.next l))
+              (set! got + (conv string (lit (slice byte) c))))
+            (.Unlock (.-mu l)))))
+      (select
+        (case (<! gone))
+        (case (<! over)
+          (.Fatal t "the typist stays")))
+      (set! os/Stdin was)
+      (when (or (!= got "(+ 1 2)\r\u00e9x") (!= (.-ended l) "left by Ctrl-]"))
+        (.Errorf t "received %q, ended %q" got (.-ended l))))))

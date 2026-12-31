@@ -8,7 +8,7 @@
 ;;
 ;; All of it is under the monitor's lock, as every device's state is. What can wait (a connection made, a name looked up, a read, a write) is done by
 ;; goroutines outside the lock.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "wire.go"
   :imports [[binary "encoding/binary"] [fmt "fmt"] [netip "net/netip"] [sync "sync"] [time "time"]])

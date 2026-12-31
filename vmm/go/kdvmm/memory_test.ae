@@ -1,4 +1,4 @@
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "memory_test.go"
   :imports [[binary "encoding/binary"] [fmt "fmt"] [strings "strings"] [testing "testing"]])

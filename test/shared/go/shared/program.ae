@@ -1,0 +1,60 @@
+;; What a program gives the monitor's shared files (plan/MONITOR.md), as arm64's has to: three names, and a serial line whose machine waits in Go and not in a
+;; kernel's call. The device of it is left out: a PL011 asks `next` when the guest has room, and is told by typed that something is there.
+(in-ns 'go.shared)
+
+(go/file "program.go"
+  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [sync "sync"] [time "time"]])
+
+(go/var ^time/Time started) ; for when a session's lines were typed
+
+(go/func fail
+  "fail ends the program before there is a guest.\n"
+  [^string format & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ "shared: " format "\n") (spread a))
+  (os/Exit 1))
+
+(go/func begins
+  "begins says whether what follows the transcript so far would begin a line of the kernel's: at the line's start, or behind the time
+the kernel puts there, \"[    1.555787] \".\n"
+  ^bool [^{:tag (slice byte)} out]
+  (let [l (subslice out (+ (bytes/LastIndexByte out \newline) 1))]
+    (or (== (len l) 0) (and (== (aget l 0) \[) (bytes/HasSuffix l (conv (slice byte) "] "))
+                            (== (len (bytes/Trim (subslice l 1 (- (len l) 2)) " .0123456789")) 0)))))
+
+(go/type seat (struct
+    ^sync/Mutex mu
+    ^{:tag (slice byte)} out ^{:tag (slice byte)} in
+    ^{:tag (chan (struct))} wake ; of one place: something has changed
+    ^string ended))
+
+(go/method said ^{:tag (slice byte)} [^{:tag (* seat)} l] (.-out l))
+
+(go/method change
+  "change is a change from another goroutine than the owner's: first the state, under the lock, then the token. An owner that looks under the lock before it waits
+misses none; one that runs the guest just then needs its processor kicked as well.\n"
+  [^{:tag (* seat)} l ^{:tag (func [])} f]
+  (.Lock (.-mu l))
+  (f)
+  (.Unlock (.-mu l))
+  (select
+    (case (>! (.-wake l) (lit (struct))))
+    (default)))
+
+(go/method typed [^{:tag (* seat)} l ^{:tag (slice byte)} b] (.change l (fn [] (set! (.-in l) (append (.-in l) (spread b))))))
+
+(go/method left [^{:tag (* seat)} l] (.change l (fn [] (set! (.-ended l) "left by Ctrl-]"))))
+
+(go/method next "next is a byte for a guest that has room, under the lock.\n" [^{:tag (* seat)} l] :results [byte bool]
+  (when (== (len (.-in l)) 0)
+    (return 0 false))
+  (let [c (aget (.-in l) 0)]
+    (set! (.-in l) (subslice (.-in l) 1))
+    (return c true)))
+
+(go/func main []
+  (let [(values mem err) (mapMemory 0x40000000 0x48000000 0 0)]
+    (when (!= err nil)
+      (fail "%v" err))
+    (let [(values _ below) (ram mem 0x3fffffff 1)
+        (values _ first) (ram mem 0x40000000 1)]
+      (fmt/Printf "shared: memory to %#x, below it %v, in it %v\n" (.end mem) below first))))

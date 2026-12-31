@@ -29,6 +29,7 @@ arbace_row "what the prompt answers of its kernel is held to the image that runs
 arbace_row "the version of Arbace in a session is held to the executable that runs, by both judges" test/userversion-test
 arbace_row "the bytes a module takes in the kernel follow from its file" test/usermods-test
 if [ -x "$exe" ] && [ -x "$LISPM_GO" ]; then row "the monitor's forms are whole, and what is wrong in them is told by its place" test/forms-test
+  row "the monitor's shared files serve a second program, with memory at 0x40000000, and take from it what plan/MONITOR.md says" test/shared-test
 else skip "the monitor's forms" "no Arbace built at $ARBACE (ARBACE_EXE names another), or no Go at $LISPM_GO"; fi
 arbace_row "the monitor has no code by which anything could come in from a network; read, never run" test/net-outgoing-test
 arbace_row "the judge of what a monitor with a real outside asks of the kernel tells a sixth name, port 80, a private address, a refused place; planted, nothing connects" "$exe" bin/lib/net-calls.ae --controls

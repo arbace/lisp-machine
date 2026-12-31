@@ -6,7 +6,7 @@
 ;;
 ;; The list keeps honest programs in and mistakes out. It is no wall against a hostile one: a large provider's address serves many names, and an
 ;; allowed connection carries bytes both ways.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "policy.go"
   :imports [[fmt "fmt"] [netip "net/netip"] [slices "slices"] [strconv "strconv"] [strings "strings"] [sync "sync"] [time "time"]])

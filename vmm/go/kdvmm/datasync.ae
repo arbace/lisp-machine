@@ -1,5 +1,5 @@
 ;; A flush on Linux: what was written lasts, and the file's times may not.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "datasync.go"
   :build ["//go:build linux"]

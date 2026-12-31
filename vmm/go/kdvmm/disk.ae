@@ -18,7 +18,7 @@
 ;;
 ;; A request is served in the exit that notifies the queue, on the vCPU's thread: complete before the guest's next instruction, so
 ;; at the same place of its run each time. A request of another shape ends the run by name (exit 4), as what virtio.ae refuses does.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "disk.go"
   :imports [[binary "encoding/binary"] [fmt "fmt"] [os "os"] [exec "os/exec"] [syscall "syscall"] [time "time"]])

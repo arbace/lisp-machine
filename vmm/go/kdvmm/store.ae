@@ -1,7 +1,7 @@
 ;; Where a disk's bytes are. In memory (-disk, -disk2): a file read whole, or mapped. In a file (-disk-file): read and written in place, and at the guest's
 ;; flush on this host's disk before the answer. In layers (-disk-layers, layers.ae). Which of them a file is only the option says, never its contents: those are
 ;; the guest's, who could otherwise write a layer's first page that names another of this host's files.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "store.go"
   :imports [[fmt "fmt"] [io "io"] [os "os"] [syscall "syscall"]])

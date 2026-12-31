@@ -14,7 +14,7 @@
 ;; host stops in between, the bitmap lacks some clusters, and the guest finds there what was before: what it had not flushed may be lost, as on any disk with a
 ;; write cache, and what it had is there. (Sealing and joining write the first page anew; this host's stop in the middle of that page is not provided for.)
 ;; A cluster's place may then hold bytes that the bitmap doesn't name; they are never read.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "layers.go"
   :imports [[bytes "bytes"] [rand "crypto/rand"] [sha256 "crypto/sha256"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"]

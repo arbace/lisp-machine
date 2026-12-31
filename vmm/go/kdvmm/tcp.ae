@@ -5,7 +5,7 @@
 ;; This is the end that never begins: there is no code that sends a SYN without an ACK (wire.ae's door holds it to that). The wire loses nothing by itself,
 ;; but the guest may: for want of memory, or of room in the card. So what was sent is kept until it is acknowledged, and sent again from there after a
 ;; while. Of the options only the size of a segment is spoken.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "tcp.go"
   :imports [[rand "crypto/rand"] [binary "encoding/binary"] [errors "errors"] [io "io"] [netip "net/netip"] [sync "sync"] [time "time"]])

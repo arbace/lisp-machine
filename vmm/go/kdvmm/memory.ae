@@ -1,7 +1,7 @@
 ;; The guest's memory: one slice, whose index is the guest's address less the one that memory begins at (0 on a PC, the base of others). A hole is in it, as
 ;; addresses that nothing can be read from or written to. What an address from the guest leads to is asked of ram and of nobody else: it refuses what lies
 ;; below the base, in the hole or past the end. How much there is, and where, is the program's: a PC's is pcmemory.ae.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "memory.go"
   :imports [[fmt "fmt"] [syscall "syscall"]])

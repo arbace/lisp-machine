@@ -5,7 +5,7 @@
 ;; asks the policy a second time, of the address that is really taken. Names are asked of the servers in the host's resolv.conf and of nobody else.
 ;; One thing passes control by: where a name has several addresses Go's resolver connects a datagram socket to each, port 53, to learn by which way it would go, and
 ;; closes it. Nothing is sent on it; bin/lib/net-calls.ae holds that.
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "outside.go"
   :imports [[context "context"] [sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [net "net"] [netip "net/netip"] [os "os"] [strings "strings"] [syscall "syscall"]

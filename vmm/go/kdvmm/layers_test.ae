@@ -1,4 +1,4 @@
-(in-ns 'go.kdvmm)
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "layers_test.go"
   :imports [[bytes "bytes"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [rand "math/rand"] [os "os"] [filepath "path/filepath"]
