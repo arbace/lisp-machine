@@ -1,9 +1,9 @@
-;; What a program gives the monitor's shared files (plan/MONITOR.md), as arm64's has to: three names, and a serial line whose machine waits in Go and not in a
+;; What a program gives the monitor's shared files (plan/MONITOR.md), as arm64's has to: two names, and a serial line whose machine waits in Go and not in a
 ;; kernel's call. The device of it is left out: a PL011 asks `next` when the guest has room, and is told by typed that something is there.
 (in-ns 'go.shared)
 
 (go/file "program.go"
-  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [sync "sync"] [time "time"]])
+  :imports [[fmt "fmt"] [os "os"] [sync "sync"] [time "time"]])
 
 (go/var ^time/Time started) ; for when a session's lines were typed
 
@@ -12,14 +12,6 @@
   [^string format & ^{:tag (slice any)} a]
   (fmt/Fprintf os/Stderr (+ "shared: " format "\n") (spread a))
   (os/Exit 1))
-
-(go/func begins
-  "begins says whether what follows the transcript so far would begin a line of the kernel's: at the line's start, or behind the time
-the kernel puts there, \"[    1.555787] \".\n"
-  ^bool [^{:tag (slice byte)} out]
-  (let [l (subslice out (+ (bytes/LastIndexByte out \newline) 1))]
-    (or (== (len l) 0) (and (== (aget l 0) \[) (bytes/HasSuffix l (conv (slice byte) "] "))
-                            (== (len (bytes/Trim (subslice l 1 (- (len l) 2)) " .0123456789")) 0)))))
 
 (go/type seat (struct
     ^sync/Mutex mu

@@ -348,14 +348,6 @@
       (return "-net outside without -net-names and -net-log")))
   "")
 
-(go/func begins
-  "begins says whether what follows the transcript so far would begin a line of the kernel's: at the line's start, or behind the time
-the kernel puts there, \"[    1.555787] \".\n"
-  ^bool [^{:tag (slice byte)} out]
-  (let [l (subslice out (+ (bytes/LastIndexByte out \newline) 1))]
-    (or (== (len l) 0) (and (== (aget l 0) \[) (bytes/HasSuffix l (conv (slice byte) "] "))
-                            (== (len (bytes/Trim (subslice l 1 (- (len l) 2)) " .0123456789")) 0)))))
-
 (go/func readImage
   "readImage is the kernel's file; what is no bzImage is refused.\n"
   ^{:tag (slice byte)} [^string file]
