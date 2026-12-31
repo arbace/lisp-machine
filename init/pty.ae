@@ -39,13 +39,18 @@
       (range [i c (subslice b 0 n)] (aset r i (conv rune c)))
       (return (conv string r)))))
 
+(go/func ready "ready has the kernel wait until what p asks of its descriptor is so, or for so long at the most: how many descriptors it answers for, and its error. By ppoll, for arm64 has no poll.\n"
+  [^{:tag (* (array 1 uint64))} p ^time/Duration long] :results [uintptr syscall/Errno]
+  (let [t (syscall/NsecToTimespec (max 0 (.Nanoseconds long)))
+        (values n _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr (conv unsafe/Pointer (addr t))) 0 0 0)]
+    (return n e)))
+
 (go/func Wait "Wait waits until there is something to hear, or the end, ms milliseconds at most: whether there is.\n"
   ^bool [^int ours ^int ms]
   (let [p (addr (lit (array 1 uint64) (bit-or (conv uint64 (conv uint32 ours)) (<< 1 32)))) ; struct pollfd: the number, POLLIN, and what the kernel answers
         end (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
     (while true
-      (let [left (max 0 (.Milliseconds (time/Until end)))
-            (values n _ e) (syscall/Syscall syscall/SYS_POLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr left))]
+      (let [(values n e) (ready p (time/Until end))]
         (when (!= e syscall/EINTR) (return (== n 1))))))) ; (a signal, of which Go sends itself some, is no answer)
 
 (go/func Raw "Raw has the terminal at fd hand over each byte as it is, both ways, and echo none: whether it does.\n"
@@ -69,7 +74,7 @@
   ^int [^int ours ^string text ^int ms]
   (let [p (addr (lit (array 1 uint64) (bit-or (conv uint64 (conv uint32 ours)) (<< 4 32)))) ; struct pollfd, POLLOUT
         b (make (slice byte) 0 (len text))]
-    (syscall/Syscall syscall/SYS_POLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr ms))
+    (ready p (* (conv time/Duration ms) time/Millisecond))
     (range [_ r text] (set! b (append b (conv byte r))))
     (let [(values n e) (syscall/Write ours b)]
       (cond (or (== e syscall/EAGAIN) (== e syscall/EINTR)) (return 0)

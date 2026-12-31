@@ -42,8 +42,8 @@
   (let [p (addr (lit (array 1 uint64) (<< 1 32))) ; struct pollfd: 0, POLLIN
         end (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
     (while true
-      (let [left (max 0 (.Milliseconds (time/Until end)))
-            (values n _ e) (syscall/Syscall syscall/SYS_POLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr left))]
+      (let [left (syscall/NsecToTimespec (max 0 (.Nanoseconds (time/Until end)))) ; ppoll, for arm64 has no poll
+            (values n _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr (conv unsafe/Pointer (addr left))) 0 0 0)]
         (when (!= e syscall/EINTR) (return (== n 1))))))) ; (a signal is no answer)
 
 (go/func Put "Put writes text, whose runes are bytes, to the line: all of it.\n"

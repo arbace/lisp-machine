@@ -4,6 +4,8 @@
 ;;   - mounts, reboots, the root held still, the network's lo and the card's address stand in init/user.ae alone, behind the same question; a server (init/web.ae) refuses first too;
 ;;   - the words that make a kernel at the prompt write only where a kernel was started for /init.ae: init/klink.ae in its first program, init/relink.ae in a process which that program
 ;;     started. The two questions stand there word for word, and each word that writes asks first;
+;;   - a program of init/ calls what amd64's Linux and arm64's both have, by name: a name of amd64 alone ends in a panic there, a bare number is another call. init/load.ae and init/kexload.ae have
+;;     amd64's numbers, and are its alone;
 ;;   - no script here does more with the two files than lay them on a guest's disk, and none loads a module into the kernel it runs on.
 ;; The controls: the same faults planted, each of which must be told.
 (load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
@@ -50,6 +52,8 @@
 (def names "The same by name." #"SYS_(?:KEXEC\w*|INIT_MODULE|FINIT_MODULE|DELETE_MODULE|REBOOT|MOUNT|UMOUNT2|SETTIMEOFDAY|CLOCK_SETTIME)|(?:sc|syscall|go\.syscall)/(?:Reboot|Mount|Unmount|Settimeofday|PivotRoot)\b")
 (def still-or-flags "What holds a file system still, and what sets a network device's flags." #"(?i:0xc004587[78])|\b(?i:FIFREEZE)|(?i:SIOC[SAD]\w+)|(?i:0x89(?:14|0b|16|1c))")
 
+(def amd64s "What Go's syscall names on amd64 and not on arm64."
+  #"\b(?:SYS_(?:ACCESS|AFS_SYSCALL|ALARM|ARCH_PRCTL|CHMOD|CHOWN|CREAT|CREATE_MODULE|DUP2|EPOLL_CREATE|EPOLL_CTL_OLD|EPOLL_WAIT|EPOLL_WAIT_OLD|EVENTFD|FORK|FUTIMESAT|GETDENTS|GETPGRP|GETPMSG|GET_KERNEL_SYMS|GET_THREAD_AREA|INOTIFY_INIT|IOPERM|IOPL|LCHOWN|LINK|LSTAT|MKDIR|MKNOD|MODIFY_LDT|NEWFSTATAT|OPEN|PAUSE|PIPE|POLL|PUTPMSG|QUERY_MODULE|READLINK|RENAME|RMDIR|SECURITY|SELECT|SET_THREAD_AREA|SIGNALFD|STAT|SYMLINK|SYSFS|TIME|TUXCALL|UNLINK|USELIB|USTAT|UTIME|UTIMES|VFORK|VSERVER|_SYSCTL)|(?:sc|syscall|go\.syscall)/(?:Dup2|Ioperm|Iopl|Ustat))\b")
 (defn- listens-first? "Whether a program with a server asks nothing of the machine before it listens: its first form behind the name of its space must refuse." [text]
   (let [question (str/index-of text (str "(when-not " started-for-init)), end (str/index-of text "(System/exit 2))"), server (str/index-of text "(ServerSocket.")]
     (not (and question end server (< question end server) (re-matches #"(?s)\s*\(ns web .*\)\s*" (subs text 0 question))))))
@@ -60,6 +64,8 @@
         [(when-not (str/starts-with? (str/triml text) refusal) (str nm " does not refuse in its first form")) (when (empty? called) (str nm ": no system call found: this test reads it wrongly"))]
         [(when (seq called) (str nm " makes system call " (str/join ", " called)))])
       (when (not= nm "user.ae") (for [what [names still-or-flags] :let [found (re-find what text)] :when found] (str nm ": " found)))
+      (when (and (str/starts-with? path "init/") (not (#{"kexload.ae" "load.ae"} nm)))
+        [(when-let [found (re-find amd64s text)] (str nm ": " found ", which arm64 has not")) (when-let [found (re-find #"Syscall6? (?:\(conv uintptr )?\d+" text)] (str nm ": " found ", a call by amd64's number"))])
       [(when (and (has? text "ServerSocket.") (listens-first? text)) (str nm " listens and does not refuse first"))])))
 
 (defn- user-faults "init/user.ae: whether each thing it does to a machine stands behind first?, and what that asks." [text]
@@ -102,6 +108,8 @@
    ["the process alone asked" "init/load.ae" " (re-find #\" -- /init" " (or true (re-find #\" -- /init"]
    ["the guard behind the call" "init/kexload.ae" "(require 'arbace.string)\n" "(ns early)\n"]
    ["the call elsewhere" "init/kexec.ae" "(ns kexec " "(go/func K [] (syscall/Syscall6 246 0 0 0 0 0 0))\n(ns kexec "]
+   ["a call that arm64 has not" "init/prompt.ae" "syscall/SYS_PPOLL" "syscall/SYS_POLL"]
+   ["a call by its number" "init/pty.ae" "syscall/SYS_PPOLL" "271"]
    ["a mount elsewhere" "init/words.ae" "(ns " "(sc/Mount \"\" \"/\" \"\" 33 \"\")\n(ns "]
    ["a reboot unasked" "init/user.ae" "(when-not first? " "(when-not true "]
    ["process 1 enough for user.ae" "init/user.ae" "(= 1 (sc/Getpid)) (or" "(= 1 (sc/Getpid)) #_(or"]
