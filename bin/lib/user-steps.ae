@@ -1,0 +1,67 @@
+;; The steps of bin/boot-user as data: what machine each one starts. What is done with what the machine said is boot-user.ae's.
+;;   :disk     the disk's name (user-disks.ae); prompt unless it is said        :mem   MiB of memory, 1536; USER_MEM is another
+;;   :heap     Arbace's limit in it, MiB, or [:less N], so much less than :mem  :more  words more of the environment
+;;   :sources  true: Arbace is to load its own from the disk's /src             :talk  init/TALK.session is typed
+;;   :words    said to the init                                                 :timeout  the monitor's; TIMEOUT is another
+;;   :on       :alpine, on alp's kernel whatever KERNEL says; :kexec, there too, and KERNEL's comes after it: without KERNEL, or on alp's, that is gcc's b4
+;;   :forms    true: by the monitor as forms, where MONITOR says nothing        :alpine  what is otherwise on alp's kernel
+;;   :one-record  true: one record holds on every kernel; else alp's configuration has its own, results/user/alp/
+(when-not (find-ns 'kernels) (load-file (str (.getParent (java.io.File. ^String *file*)) "/user-kernels.ae")))
+(ns user-steps (:require [arbace.string :as str] [host] [kernels]))
+
+(def kexecs "Alpine's kernel has kexec shut unless its command line opens it; and B4, without ACPI, can't go on with an APIC left in x2apic mode." "kexec_load_disabled=0 nox2apic")
+(def kernel-disk {:disk "kernel" :sources true :heap 1500 :mem 2048 :timeout "900s"})
+(def klink-disk {:one-record true :disk "klink" :sources true :heap [:less 800] :mem 3200 :timeout "4500s"}) ; (the heap's limit follows the machine's memory: what is left is the kernel's, the disks' pages and the program's own)
+(def cc-disk {:one-record true :disk "cc" :sources true :heap [:less 800] :mem 3328 :more "TMPDIR=/tmp ARBACE_C_HOST=/src/target ARBACE_C_SYSROOT=/src/sysroot"})
+(def steps
+  {"run"         {:talk "user" :forms true}
+   "control"     {:talk "user" :words "noreap"}
+   "words"       {:talk "words" :forms true}
+   "mem"         {:talk "user"}
+   "mem-prompt"  {:talk "prompt"}
+   "kernel"      (merge kernel-disk {:talk "kernel" :mem 1024 :alpine {:mem 2048}}) ; the index alone needs no more than the prompt; c2r and the native back end need 2 GiB
+   "look"        (merge kernel-disk {:talk "look"})
+   "made"        (merge kernel-disk {:talk "made"})
+   "module"      {:one-record true :on :alpine :disk "module" :sources true :heap 2400 :mem 3072 :talk "module" :timeout "1200s"}
+   "klink"       (merge klink-disk {:talk "klink" :forms true})
+   "klink-units" (merge klink-disk {:talk "klink-units" :timeout "7200s"})
+   "inside"      (merge klink-disk {:talk "inside"})
+   ;; no limit that would have the collector save the process: it is to be taken; but with 1,024 MiB it is taken before it says its first line, which the session waits for
+   "apart"       (merge klink-disk {:talk "apart" :mem 1280 :heap 6000 :timeout "1800s"})
+   "kexec"       {:one-record true :on :kexec :disk "kexec" :more kexecs :talk "kexec" :timeout "600s"}
+   "cc"          (merge cc-disk {:talk "cc" :timeout "3000s"})
+   "cc-control"  (merge cc-disk {:talk "cc" :disk "cc-made" :words "fault=words.c=branch:mean:2" :timeout "1500s"})
+   "serve"       {:talk "serve" :mem 2048 :timeout "900s"}
+   "outside"     {:talk "outside" :words "outside"}
+   "internet"    {:talk "internet" :words "outside"}
+   "dhcp"        {:talk "dhcp" :disk "dhcp"}
+   "lasting"     {:talk "lasting" :disk "lasting" :words "kept" :mem 6144}
+   "lasting-on"  {:talk "lasting-on" :words "kept"}
+   "plug"        {}
+   ;; 3,328 MiB is the most in one piece: from there to 4 GiB are the addresses of the devices (plan/LASTING.md)
+   "next"        (merge klink-disk {:on :kexec :disk "next" :more kexecs :mem 3328 :heap [:less 768] :talk "next"})})
+(def typed-at "The machines at which somebody types: that of the step they stand for, with no limit of time."
+  {"tty" {:forms true} "tty-kernel" (assoc kernel-disk :one-record nil) "tty-module" (steps "module") "tty-klink" klink-disk "tty-cc" cc-disk "tty-kexec" (steps "kexec") "tty-next" (steps "next")})
+
+(defn- on "The kernel that runs in a step, by the one that was asked for." [k where]
+  (let [alp (:image (kernels/by-gcc "alp"))]
+    (case where
+      nil k
+      :alpine (if (kernels/alpine? k) k (assoc k :conf "alp" :image alp :dir (host/said-of "DIR" (str kernels/work "/alp/user"))))
+      :kexec (if (kernels/alpine? k) (let [b4 (kernels/by-gcc "b4")] (assoc k :conf "b4" :vmlinux (:vmlinux b4) :objects nil :next (:image b4) :records (str host/repo "/results/user") :alpine-first true))
+                 (assoc k :next (:image k) :image alp :alpine-first true)))))
+
+(defn machine
+  "The machine of the step NAME on the kernel K: K itself, and :disk :mem :environ :talk :words :timeout :forms; :alpine-first where the kernel that starts is alp's, which has an archive for its first root;
+  :still, a word of the kernel's behind init's own, nokaslr: it stands where its image says, not somewhere else each time. (Before them the kernel, which doesn't know that word any more once it runs, would
+  hand it to the first program as its file.) RECORD?: the session becomes the record, which Go's monitor makes unless MONITOR says forms. :linked is the build whose record a machine links again, K0's or, for next, that of the kernel to come."
+  [k name & [record?]]
+  (let [step (or (steps name) (typed-at name)), step (if (kernels/alpine? k) (merge step (:alpine step)) step), kernel (on k (:on step)), mem (or (some-> (host/said-of "USER_MEM") parse-long) (:mem step) 1536)
+        heap (let [h (:heap step)] (if (vector? h) (- mem (second h)) h))]
+    (when-not (.isFile (host/file (:image kernel))) (host/warn (str "boot-user: no " (:image kernel) " (bin/gcc-kernel alp config build)")) (host/end 1))
+    (.mkdirs (host/file (:dir kernel)))
+    (merge {:disk "prompt" :timeout "300s"} step kernel
+           (when (:one-record step) {:records (str host/repo "/results/user")})
+           {:mem mem :linked (kernels/build (if (str/ends-with? name "next") (:conf kernel) "k0")) :still (when (and (kernels/alpine? k) (not (:on step))) "nokaslr") :alpine-first (or (:alpine-first kernel) (kernels/alpine? kernel))
+            :forms (case (host/said-of "MONITOR") "forms" true "go" false nil (boolean (and (:forms step) (not record?))) (do (host/warn (str "boot-user: MONITOR=" (host/said-of "MONITOR") ": forms or go")) (host/end 2)))
+            :environ (str/join " " (remove nil? [(when heap (str "GOMEMLIMIT=" heap "MiB")) (when (:sources step) "ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn") (:more step)]))})))

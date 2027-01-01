@@ -1,0 +1,185 @@
+(in-ns 'go.lispm.pictures)
+(go/file "main.go" :doc "Two programs, the same files and keys, their pictures after each key.\n" :imports [[fmt "fmt"] [io "io"] [os "os"] [strconv "strconv"] [strings "strings"] [sync "sync"] [syscall "syscall"] [time "time"]])
+
+(go/type step "One thing that is done: keys that are typed, or another size, or a while of waiting, or a signal; apart: from here on the pictures may differ, until the next such step; last: the case ends here if the cursor is in the last line, or the last row says something else;
+file, text: a file of this name is written, or, when more, made longer; end: until both have ended.\n" (struct ^string keys ^int rows ^int cols ^int wait ^int signal ^bool apart ^bool last ^string file ^string text ^bool more ^bool end))
+(go/type trial "A case: its name, the size, the largest file in blocks of 512 bytes, 0 when there is no limit; names, modes and texts of its files; what the program is called with; the steps; how two are compared; whole: args are all its words, and theirs are the other's when it is called otherwise.\n"
+  (struct ^string name ^int rows ^int cols ^int limit ^{:tag (slice (array 3 string))} files ^{:tag (slice string)} env ^{:tag (slice string)} args ^{:tag (slice step)} steps ^manner how ^bool whole ^{:tag (slice string)} theirs))
+(go/func number ^int [^string s] (let [(values n err) (strconv/Atoi s)] (when (!= err nil) (panic (fmt/Sprintf "%q is no number" s))) n))
+(go/func parts ^{:tag (slice string)} [^string s] (when (== s "") (return nil)) (strings/Split s "\u001d"))
+(go/func trialsOf "trialsOf reads the cases: records between 1e, fields between 1f, their parts between 1d.\n" ^{:tag (slice trial)} [^string text]
+  (let [^{:tag (slice trial)} all (zero (slice trial))]
+    (range [_ record (strings/Split (strings/TrimSuffix text "\u001e") "\u001e")]
+      (let [f (strings/Split record "\u001f")
+            size (strings/Fields (aget f 1))
+            t (lit trial :name (aget f 0) :rows (number (aget size 0)) :cols (number (aget size 1)) :limit (number (aget size 2)) :env (parts (aget f 3)) :args (parts (aget f 4)))
+            files (parts (aget f 2))]
+        (set! (.-loose (.-how t)) (not (strings/HasPrefix (.-name t) "exact")))
+        (when (> (len f) 6)
+          (set! (.-whole t) true)
+          (set! (.-theirs t) (parts (aget f 7)))
+          (set! (.-how t) (lit manner))
+          (range [_ w (strings/Fields (aget f 6))]
+            (switch w
+              (case ["deaf"] (set! (.-deaf (.-how t)) true)) (case ["free"] (set! (.-free (.-how t)) true)) (case ["plain"] (set! (.-plain (.-how t)) true))
+              (case ["near"] (set! (.-near (.-how t)) true)) (case ["kept"] (set! (.-kept (.-how t)) true)) (case ["loose"] (set! (.-loose (.-how t)) true))
+              (default (set! (.-ends (.-how t)) (number w))))))
+        (for [i 0] (< (+ i 2) (len files)) (set! i + 3) (set! (.-files t) (append (.-files t) (lit (array 3 string) (aget files i) (aget files (+ i 1)) (aget files (+ i 2))))))
+        (range [_ k (parts (aget f 5))]
+          (let [s (lit step :keys k)]
+            (when (strings/HasPrefix k "\u0000")
+              (when (strings/Contains k "\u001c") ; a name and a text, which may hold blanks
+                (let [w (strings/SplitN k "\u001c" 3)] (set! (.-steps t) (append (.-steps t) (lit step :file (aget w 1) :text (aget w 2) :more (== (aget w 0) "\u0000append")))))
+                (continue))
+              (let [w (strings/Fields (subslice k 1))]
+                (set! (.-keys s) "")
+                (switch (aget w 0)
+                  (case ["size"] (set! (values (.-rows s) (.-cols s)) (values (number (aget w 1)) (number (aget w 2)))))
+                  (case ["wait"] (set! (.-wait s) (number (aget w 1))))
+                  (case ["signal"] (set! (.-signal s) (number (aget w 1))))
+                  (case ["apart"] (set! (.-apart s) true))
+                  (case ["last"] (set! (.-last s) true))
+                  (case ["end"] (set! (.-end s) true))
+                  (default (panic k)))))
+            (set! (.-steps t) (append (.-steps t) s))))
+        (set! all (append all t))))
+    all))
+
+(go/func begin ^{:tag (* program)} [^{:tag (* terminal)} on ^string at ^trial t ^string words ^bool theirs]
+  (os/RemoveAll at)
+  (os/MkdirAll at 0755)
+  (range [_ f (.-files t)]
+    (let [(values mode _) (strconv/ParseUint (aget f 1) 8 32)
+          name (+ at "/" (aget f 0))]
+      (if (strings/HasSuffix name "/") (os/Mkdir (strings/TrimSuffix name "/") 0755)
+        (os/WriteFile name (conv (slice byte) (aget f 2)) 0600))
+      (os/Chmod (strings/TrimSuffix name "/") (conv os/FileMode mode))))
+  (let [shell "ulimit -t 60; exec \"$@\""
+        whole (append (strings/Fields words) (spread (.-args t)))]
+    (when (and (> (len (.-args t)) 0) (or (.-whole t) (== (aget (.-args t) 0) "/bin/sh"))) (set! whole (.-args t))) ; a shell, which finds the one that is meant by its PATH
+    (when (and theirs (> (len (.-theirs t)) 0)) (set! whole (.-theirs t)))
+    (when (> (.-limit t) 0) (set! shell (fmt/Sprintf "ulimit -f %d; %s" (.-limit t) shell)))
+    (.start on at (append (lit (slice string) "/bin/busybox" "sh" "-c" shell "-") (spread whole)) (.-rows t) (.-cols t) (.-env t))))
+(go/method do [^{:tag (* program)} p ^step s]
+  (let [before (.turns p)]
+    (when (> (.-rows s) 0) (.size p (.-rows s) (.-cols s)))
+    (when (!= (.-file s) "")
+      (let [(values at how) (values (.-file s) (bit-or os/O_WRONLY os/O_CREATE))]
+        (when (not (strings/HasPrefix at "/")) (set! at (+ (.-at p) "/" at)))
+        (if (.-more s) (set! how bit-or os/O_APPEND) (set! how bit-or os/O_TRUNC))
+        (let [(values f err) (os/OpenFile at how 0644)]
+          (when (!= err nil) (panic err))
+          (.WriteString f (.-text s))
+          (.Close f))))
+    (when (>= (.-status p) 0) (return))
+    (when (> (.-signal s) 0) (syscall/Kill (.-pid p) (conv syscall/Signal (.-signal s))))
+    (.say p (.-keys s))
+    (when (== (.-wait s) 0) (.stirred p before))))
+(go/func named "named is a step for a person.\n" ^string [^step s]
+  (cond (> (.-rows s) 0) (return (fmt/Sprintf "size %dx%d" (.-rows s) (.-cols s))) (> (.-wait s) 0) (return (fmt/Sprintf "wait %d" (.-wait s))) (> (.-signal s) 0) (return (fmt/Sprintf "signal %d" (.-signal s))) (!= (.-file s) "") (return (fmt/Sprintf "the file %s" (.-file s))) (.-end s) (return "the end"))
+  (fmt/Sprintf "%q" (.-keys s)))
+(go/func rest "rest is how long a step takes at the least: behind an Esc a program looks whether more comes.\n" ^time/Duration [^step s]
+  (when (strings/HasSuffix (.-keys s) "\u001b") (return (* 75 time/Millisecond)))
+  (* (conv time/Duration (.-wait s)) time/Millisecond))
+
+(go/func compare "compare runs a case with both; what differs, \"\" when nothing does; and how many pictures were compared.\n" [^{:tag (array 2 (* terminal))} on ^{:tag (array 2 string)} words ^string at ^trial t] :results [^string wrong ^int seen]
+  (let [^{:tag (array 2 (* program))} p (zero (array 2 (* program)))
+        ^{:tag (slice string)} done (zero (slice string))]
+    (range [i p] (set! (aget p i) (begin (aget on i) (+ at "/" (aget (lit (slice string) "theirs" "ours") i)) t (aget words i) (== i 0))))
+    (defer ((fn [] (.end (aget p 0)) (.end (aget p 1)))))
+    (range [_ q p] (.wake q))
+    (let [(values a b) (values (aget p 0) (aget p 1))
+          apart false
+          how (.-how t)
+          ended (fn ^bool [] (if (!= (.-ends how) 0) (return (and (== (< (.-status a) 0) (< (.-status b) 0)) (or (< (.-status b) 0) (== (.-status b) (.-ends how))))) (return (== (.-status a) (.-status b)))))
+          alike (fn ^bool [] (or (and apart (ended)) (and (ended) (.same (.-screen a) (.-screen b) how) (or (.-deaf how) (== (== (.-bells (.-screen a)) 0) (== (.-bells (.-screen b)) 0))) (== (.-odd (.-screen a)) (.-odd (.-screen b))) (or (.-whole t) (== (.-odd (.-screen b)) "")))))]
+      (for [i -1] (< i (len (.-steps t))) (inc! i)
+        (set! (values (.-bells (.-screen a)) (.-bells (.-screen b))) (values 0 0))
+        (when (>= i 0)
+          (let [s (aget (.-steps t) i)]
+            (when (not (.-last s)) (set! done (append done (named s))))
+            (when (.-apart s) (set! apart (not apart)))
+            (when (and (.-last s) (.atLast (.-screen b))) (return "" seen))
+            (.do a s) (.do b s)
+            (time/Sleep (rest s))))
+        (when (and (>= i 0) (.-end (aget (.-steps t) i)))
+          (for [end (.Add (time/Now) (* 15 time/Second))] (and (or (< (.-status a) 0) (< (.-status b) 0)) (.Before (time/Now) end)) _ (.hear a) (.hear b) (.asleep a) (.asleep b) (time/Sleep time/Millisecond)))
+        (.settle a (* 3 time/Second)) (.settle b (* 3 time/Second))
+        (for [n 0] (and (not (alike)) (< n 40)) (inc! n) ; one may be behind the other yet
+          (time/Sleep (* (conv time/Duration (+ 1 (* 2 n))) time/Millisecond))
+          (.settle a time/Second) (.settle b time/Second))
+        (when (and (.-loose how) (== (+ (.-y (.-screen a)) 1) (.-rows (.-screen a))) (!= (.foot (.-screen a)) "") (< (.-status a) 0)) (return "" seen)) ; the cursor of the vi here is where no text is
+        (inc! seen)
+        (when (not (alike))
+          (return (fmt/Sprintf "after %s\n theirs, status %d, bell %d %s\n%s ours, status %d, bell %d %s\n%s" (strings/Join done " ") (.-status a) (.-bells (.-screen a)) (.-odd (.-screen a)) (.text (.-screen a) nil) (.-status b) (.-bells (.-screen b)) (.-odd (.-screen b)) (.text (.-screen b) (.-screen a))) seen))
+        (when (>= (.-status a) 0) (break)))
+      (when (and (.-kept how) (>= (.-status b) 0) (!= (.settings b) "as before")) (return (fmt/Sprintf "after %s the terminal is not as it was: %s\n" (strings/Join done " ") (.settings b)) seen))
+      (when (and (not (.-kept how)) (>= (.-status a) 0) (!= (.settings a) (.settings b))) (return (fmt/Sprintf "after %s the terminal is set otherwise: theirs %s, ours %s\n" (strings/Join done " ") (.settings a) (.settings b)) seen))
+      (.end a) (.end b)
+      (let [(values x y) (values (files (.-at a)) (files (.-at b)))]
+        (when (!= x y) (return (fmt/Sprintf "after %s the files differ\n theirs\n%s ours\n%s" (strings/Join done " ") x y) seen)))
+      (return "" seen))))
+
+(go/func show "show prints what one program shows after each step.\n" [^{:tag (* terminal)} on ^string words ^string at ^trial t]
+  (let [p (begin on (+ at "/one") t words false)]
+    (.wake p)
+    (let [^{:tag (* screen)} last nil
+          tell (fn [^string what]
+                 (fmt/Printf "== %s" what)
+                 (when (> (.-bells (.-screen p)) 0) (fmt/Print " bell"))
+                 (when (!= (.-odd (.-screen p)) "") (fmt/Print " ODD " (.-odd (.-screen p))))
+                 (when (>= (.-status p) 0) (fmt/Print " ended " (.-status p) ", terminal " (.settings p)))
+                 (fmt/Printf "\n%s" (.text (.-screen p) last))
+                 (let [copied (newScreen (.-rows (.-screen p)) (.-cols (.-screen p)))] (range [y row (.-grid (.-screen p))] (copy (aget (.-grid copied) y) row)) (set! last copied)))]
+      (tell "start")
+      (range [_ s (.-steps t)]
+        (set! (.-bells (.-screen p)) 0)
+        (set! (.-raw p) nil)
+        (.do p s)
+        (time/Sleep (rest s))
+        (.settle p (* 3 time/Second))
+        (when (!= (os/Getenv "RAW") "") (fmt/Printf "%q\n" (.-raw p)))
+        (tell (named s))
+        (when (>= (.-status p) 0) (break))))
+    (.end p)
+    (fmt/Print (files (.-at p)))))
+
+(go/func main
+  "pictures show WORDS PROC MASTER... < CASES; pictures compare THEIRS OURS PROC MASTER... < CASES: the words are parted by blanks. compare says ok, the number of its cases, of pictures, and of cases that differ.\n" []
+  (let [(values text _) (io/ReadAll os/Stdin)
+        trials (trialsOf (conv string text))
+        words (subslice os/Args 2)
+        many 1
+        ^{:tag (slice (* terminal))} on (zero (slice (* terminal)))]
+    (when (== (aget os/Args 1) "compare") (set! many 2))
+    (set! procAt (number (aget words many)))
+    (syscall/CloseOnExec procAt)
+    (range [_ n (subslice words (+ many 1))] (set! on (append on (newTerminal (number n)))))
+    (when (== many 1)
+      (range [_ t trials] (fmt/Println "====" (.-name t)) (show (aget on 0) (aget words 0) "/t/show" t))
+      (return))
+    (let [^sync/WaitGroup all (zero sync/WaitGroup)
+          ^sync/Mutex one (zero sync/Mutex)
+          said (make (slice string) (len trials))
+          (values next pictures wrong) (values 0 0 0)]
+      (for [w 0] (< (+ (* 2 w) 1) (len on)) (inc! w)
+        (.Add all 1)
+        (go ((fn [^int w]
+               (defer (.Done all))
+               (while true
+                 (.Lock one)
+                 (let [i next]
+                   (inc! next)
+                   (.Unlock one)
+                   (when (>= i (len trials)) (return))
+                   (let [(values what seen) (compare (lit (array 2 (* terminal)) (aget on (* 2 w)) (aget on (+ (* 2 w) 1))) (lit (array 2 string) (aget words 0) (aget words 1)) (fmt/Sprintf "/t/%d" w) (aget trials i))]
+                     (.Lock one)
+                     (set! pictures + seen)
+                     (when (!= what "") (inc! wrong) (set! (aget said i) what))
+                     (.Unlock one))))) w)))
+      (.Wait all)
+      (let [told 0]
+        (range [i s said] (when (and (!= s "") (< told 30)) (inc! told) (fmt/Printf "DIFFERENT: %s, %dx%d %q\n%s" (.-name (aget trials i)) (.-rows (aget trials i)) (.-cols (aget trials i)) (.-args (aget trials i)) s)))
+        (range [i s said] (when (!= s "") (fmt/Println "WRONG" (.-name (aget trials i))))))
+      (fmt/Println "pictures" (len trials) pictures wrong)
+      (when (> wrong 0) (os/Exit 1)))))

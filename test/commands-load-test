@@ -2,46 +2,4 @@
 # test/commands-load-test: the prompt's commands (init/commands.ae) load at their first use, and not before (test/commands-load.ae has the questions): at the start the names and their docs are there and nothing of Go's;
 # many at once load a part once; then the word is the real one; a load that fails names its file and is tried again; a line on the console only when it takes longer than a second; an ordinary user can; every name finds
 # what it needs. For each a fault is planted in a copy of init/commands.ae, which must be told. Some minutes; no guest. Without root the ordinary user is who runs this.
-set -euo pipefail
-export LC_ALL=C.UTF-8
-repo=$(cd "$(dirname "$0")/.." && pwd)
-. "$repo/bin/lib/store.bash"
-exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
-w=$(mktemp -d "$TMPDIR/commands-load.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
-mkdir "$w/init"; cp "$repo/init/commands.ae" "$w/init/"; cp "$repo/test/commands-load.ae" "$w/"; chmod 755 "$w"; cd "$w"
-bad=0 n=0 told=0
-exec {itself}< "$exe" # an ordinary user may not go by the whole name of a place below /root
-ask() { # CHECK: with the copy of init/commands.ae as it stands, and fresh forms
-  rm -rf "${w:?}/cmd"; mkdir -p "$w/cmd/go"; cp -r "$repo/cmd/go/lispm" "$w/cmd/go/"
-  local as=(); [ "$1" != person ] || [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
-  env LISPM_COMMANDS=cmd/go/lispm TMPDIR=/none "${as[@]}" "/proc/self/fd/$itself" commands-load.ae "$1" init/commands.ae cmd/go/lispm > "$w/said" 2>&1
-}
-holds() { # CHECK WHAT
-  n=$((n + 1)); cp "$repo/init/commands.ae" "$w/init/"
-  if ask "$1" && ! grep -q 'no stub left' "$w/said"; then echo "ok: $2"; else echo "FAIL: $2"; tail -20 "$w/said"; bad=1; fi; }
-planted() { # CHECK WHAT OLD NEW
-  n=$((n + 1)); cp "$repo/init/commands.ae" "$w/init/"
-  A=$3 B=$4 "$exe" -e '(let [f "init/commands.ae" [a b] (map #(System/getenv %) ["A" "B"]) s (slurp f)] (when-not (= 2 (count (arbace.string/split s (re-pattern (java.util.regex.Pattern/quote a)) -1))) (println "commands-load-test: the text to change is not there once:" a) (System/exit 1)) (spit f (arbace.string/replace s a b)))' || { bad=1; return; }
-  if ! ask "$1" && grep -q '^  not so: ' "$w/said"; then echo "ok: planted: $2: told"; told=$((told + 1)); else echo "FAIL: planted: $2: not told"; tail -5 "$w/said"; bad=1; fi; }
-holds start "at the start the names and their docs are there, and nothing is loaded"
-planted start "a part is loaded at the start" '(fn [& ws] (said n ws)))))' '(fn [& ws] (said n ws))))) (run "wc" [] "")'
-planted start "a part that (commands) doesn't tell of" '["bytes" "bytes"] ' ''
-planted start "the words have no doc" '{:doc doc ::word' '{::word'
-holds once "many at once, in futures and in bare threads: each part is loaded once, and each has its answer"
-planted once "who waited loads it again" $'(locking one\n        (or (@there ps)' $'(locking one\n        (or nil'
-planted once "nobody waits" $'(locking one\n' $'(do\n'
-holds real "from the first call on the word is the real one, in another prompt too"
-planted real "the word stays what it was" '(real! (first ps) f)' 'nil'
-holds fails "a load that fails names its file, and the word tries again"
-planted fails "the file isn't named" '(throw (ex-info (str (if (fn? file) (file e) file)' '(throw (ex-info (str "a file"'
-planted fails "a load that failed counts as done" '(catch Throwable e (throw (ex-info (str name " can' '(catch Throwable e (swap! there assoc ps (fn [& _] ["" "" 0])) (throw (ex-info (str name " can'
-holds line "a line on the console when a load takes longer than a second, one alone, and none when it doesn't"
-planted line "a line each time" 'done 1000 ' 'done 0 '
-planted line "no line ever" '(Thread. #(when (= ::late' '(Thread. #(when (= ::never'
-holds person "an ordinary user's program can"
-planted person "something is written beside the forms" '(let [f (try (load-part! ps)' '(let [_ (spit (str at "/loaded") "") f (try (load-part! ps)'
-holds all "every name finds all that it needs, with all parts loaded"
-planted all "a file is missing in a part" '["show" "alter" "place"]' '["alter" "place"]'
-echo "$told of 12 planted faults told; $n questions"
-[ "$told" = 12 ] || bad=1
-exit $bad
+exec "${0%/*}/../bin/lib/tool" --makes test/commands-drive commands-load-test "$@"

@@ -1,0 +1,212 @@
+;; vi's part of test/commands-screen (plan/COMMANDS.md): arbace test/commands-screen-vi.ae make FILE SEED N [NAME...] writes the cases by hand and N drawn ones, or those of the NAMEs, for test/pictures: texts, a window, and the keys, a step for each picture that is compared; own FILE writes those for the one of cmd/ alone, and judge OUT says whether they showed what they must.
+(ns commands-screen-vi (:require [arbace.string :as str]) (:import (java.util Random)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn k "The keys S, where \\e is Esc, \\r Return, \\t a tab, \\_ a blank and ^X Ctrl-X; what begins with @ is another step of test/pictures, @size 10 40 or @signal 1." [s]
+  (if (re-find #"^@[a-z]" s) (str "\u0000" (subs s 1))
+    (-> s (str/replace "\\e" "\u001b") (str/replace "\\r" "\r") (str/replace "\\t" "\t") (str/replace "\\_" " ") (str/replace #"\^([A-Z\[\]?])" (fn [[_ c]] (if (= c "?") "\u007f" (str (char (bit-and 31 (int (first c)))))))))))
+(defn ks [s] (mapv k (remove #(= "" %) (str/split s #"  +")))) ; the steps, parted by two blanks
+
+;; ---- by hand
+(def prose "The quick (brown) fox\njumps over_the lazy-dog... and\n\n  then  sleeps; until [the (next) day]\n\tcomes.\n\n\nEnd of it: {a, b}\nlast\n")
+(def numbers (str/join (for [i (range 1 61)] (str "line " i (str/join (repeat (mod i 7) " x")) "\n"))))
+(def long-lines (str (str/join "-" (range 10 90)) "\nshort\n\t" (str/join (repeat 30 "abc ")) "\n\n" (str/join (repeat 90 "z")) "\n"))
+(def words5 "one two three\nfour  five\n\tsix, (seven) eight\n\nnine ten eleven\n  twelve\nlast of all\n")
+(def up "\\e[A") (def down "\\e[B") (def right "\\e[C") (def left "\\e[D") (def home "\\e[H") (def end "\\e[F") (def ins "\\e[2~") (def del "\\e[3~") (def page-up "\\e[5~") (def page-down "\\e[6~")
+(defn many [& steps] (str/join "  " steps))
+(defn file [name text & [mode]] [name (or mode "644") text])
+(def hand "Name, text, keys and what else there is: :size, :args, :files beside f, :env, :limit. The last row is compared without the numbers in it, which the one here brings up to date late; where the name begins with exact it is compared whole."
+  [["words" prose "w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  w  b  b  b  b  b  b  b  b  b  b  b  b  b  b  b  b  1G  W  W  W  W  W  W  W  W  W  W  W  W  W  W  W  W  B  B  B  B  B  B  B  B  B  B  B  B  B"]
+   ["ends" prose "e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  e  1G  E  E  E  E  E  E  E  E  E  E  E  E  E  E  3b  4w  2e  3B  2W  3E"]
+   ["along a line" prose (many "l  l  5l  99l  h  3h  99h  h  \\_  4\\_  ^H  2^?  $  0  ^  5|  |  99|  4G  0  ^  $" right "3\\e[C" left end home "\\eOC  \\eOD  \\eOF  \\eOH")]
+   ["lines" numbers (many "j  3j  k  9k  k  +  3+  -  2-  \\r  5\\r  ^J  G  j  gg  k  7G  30G  99G  12gg  gx  ge" up "4\\e[A" down "5\\e[B  \\eOA  \\eOB")]
+   ["the column that is kept" words5 "$  j  j  j  j  j  k  k  k  k  1G  8l  j  j  j  j  j  k  0  j  3G  ^  j  j  k  k"]
+   ["of the screen" numbers "H  L  M  3H  4L  99H  99L  20G  H  L  M  2M"]
+   ["paragraphs" prose "}  }  }  }  }  }  {  {  {  {  {  2}  2{  4G  }  {"]
+   ["characters" prose "fo  ;  ;  ;  ,  ,  2fo  Fo  tx  0  to  ;  Tu  fZ  3fo  0  9fo  f\\e  4G  ft  2;  F\\_  ;  ,"]
+   ["brackets" prose "%  f(  %  %  $  %  4G  $  %  %  h  %  8G  %  %  G  %"]
+   ["brackets over lines" "f(a, {\n  [1, (2)],\n  x}\n)\n(open\n" "f(  %  %  f{  %  %  2G  %  %  5G  %"]
+   ["search" (str prose prose) "/the\\r  n  n  n  N  N  ?the\\r  n  n  N  //\\r  ??\\r  /zz\\r  n  /\\e  /thx^?e\\r  2/o\\r  3n  /(\\r  /.\\r  /and  last\\r  /x^?^?  /\\\\/\\r"]
+   ["search for nothing yet" prose "n  N  /\\r  ;  ,  .  ''  'a  p  u"]
+   ["search without regard to case" "one\nThe\nthe\nTHE end\n" ":set ic\\r  /the\\r  n  n  n  ?tHe\\r  n  :set noic\\r  /the\\r  n"]
+   ["marks" numbers "ma  5G  mb  9G  ll  mc  'a  'b  'c  ''  ''  'x  'B  mD  1G  'd  m1  '1  ''  n  20G  ''  /9\\r  ''  }  ''  d'a"]
+   ["scroll" numbers (many "^F  ^F  ^B  ^D  ^D  ^U  ^E  ^E  ^Y  3^F  5^E  2^D  9^B" page-down page-up "20G  z.  z\\r  z-  zx  ^L  ^R  ^G  55G  ^F  ^F  ^D  ^E  ^B  ^U  1G  ^B  ^U  ^Y")]
+   ["jumps and the screen" numbers "15G  16G  40G  35G  36G  30G  29G  28G  60G  1G  12G  13G  14G  20G  3G"]
+   ["delete by words" prose "dw  w  d2w  2dw  db  2G  w  dW  de  dE  d2e  dB  4G  dw  dw  D"]
+   ["delete lines" (str prose prose) "dd  3dd  j  d2d  dj  dk  d2j  4G  d'z  ma  2j  d'a  d2k  dgg  5G  dG  p"]
+   ["delete in a line" prose "wd0  w  d^  $  d0  u  0  wd$  u  d3l  d\\_  dh  $  dh  d2h  0  d5|  w  D  x  3x  $  3x  X  2X  0  X"]
+   ["delete up to" (str prose prose) "dfu  dto  2dfo  $  dFe  dTl  d/over\\r  dn  d}  d}  5G  d%  4G  f(  d%  dZ  d\\e"]
+   ["change" prose "cwnew\\e  w  c2wa b\\e  2Gccline\\e  CX\\e  5Gcc\\tx\\e  1G  cfkQ\\e  c$end\\e  8Gcbv\\e  c0w\\e  c^z\\e  cea\\e  1Gc2j12\\r3\\e"]
+   ["one for one" prose "sA\\e  w  3sBC\\e  rX  3ry  99rz  r\\r  ra  r\\e  ~  5~  99~  j  0  ~  Rover\\e  R99999999999999999999999999999\\e  5G  ~  rx  3G  rx  ~  s1\\e"]
+   ["R and rubbing out" "abcdef\ngh\n" "llRXY^?^?^?Z\\e  j  0  RXYZ^?^?\\e  u"]
+   ["registers" prose "yw  P  p  yy  P  p  2yy  P  \"ayy  j  \"bdw  \"ap  \"bp  \"bP  \"Ayy  \"ap  \"cp  \"5p  \"a3p  3p  Y  p  y$  p  xp  ddp  2Gy2w  P  y}  P  yb  P"]
+   ["a piece with lines in it" "ab cd\nef gh\nij\n" "wy/gh\\r  P  p  u  u  d/ij\\r  P  $p"]
+   ["shift" "a\n\tb\n  c\n\n        d\n  e\nf\n" ">>  <<  2G  >>  <<  <<  <<  3G  <<  3>>  2<<  >j  <k  1G  >}  <G  :set ts=4\\r  >>  3>>  :set et\\r  >>  <<  5G<<"]
+   ["join" "one\n  two\nthree \n\tfour\n\n  \nfive\nsix\nseven\n" "J  J  J  J  J  J  u  u  3J  J  j"]
+   ["insert" prose (many "i" "ab" "\\e" "a" "cd" "\\e" "I" "ef" "\\e" "A" "gh" "\\e" "o" "ij" "\\e" "O" "kl" "\\e" "3i" "mn" "\\e" "3o" "op" "\\e" "4G" "I" "x" "\\e" "A" "y\\rz" "\\e" "i" "\\r" "\\e" "i" "\\r\\r" "\\e")]
+   ["rubbing out" prose (many "A" "ab" "^H" "^?" "^?" "\\e" "2G0" "i" "^H" "x" "\\e" "5Gi" "^?" "^?" "^?" "^?" "^?" "\\e" "o" "a\\_b" "\\e")]
+   ["keys while one types" prose (many "2Gwi" left right up down end home "x" up down del del "\\e" "i" ins "XY" ins "Z" "\\e" ins "q" "\\e" "A" del "\\e" del)]
+   ["a byte as it is" "abc\n" "i  ^V  ^A  ^V  \\e  ^V  ^M  ^VX  \\e  0  x"]
+   ["Ctrl-D and Ctrl-T while one types" "    abc\n\txyz\nq\n" ":set ai\\r  A  ^D  \\r  x  ^D  ^D  y  \\e  2GA  \\r  ^D  a  \\e  u"]
+   ["again" prose "x  .  .  3.  dw  .  w  .  2.  ~  .  rX  .  w.  ix\\e  .  w.  3.  A!\\e  j.  oab\\e  .  >>  .  j.  J  .  p  .  cwnew\\e  w.  D  j0.  dd  .  C2\\e  j.  Rpq\\e  w."]
+   ["again with its characters" prose "dfo  .  dtu  .  cf(Q\\e  4G.  4Gdt[  ."]
+   ["back" prose "x  w  x  u  u  u  dd  3dd  u  u  ia b\\rc\\e  u  Rxyz\\e  u  x  u  ~~~  u  u  J  J  u  u  p  u  >>  u  oab\\e  iX\\e  u  u  cwQ\\e  u  rZ  u  3rZ  u"]
+   ["back in the line" prose "x  w  x  U  U  j  x  k  U  j  x  w  rZ  U  u"]
+   ["back to the unchanged" "abc\ndef\n" "x  u  :q\\r"]
+   ["exact: changes and the last row" "abc\ndef\nghi\n" "x  u  ix\\e  u  ~  :w\\r  ^G  j  rx  :q\\r  ^G  :w\\r  :f\\r  :=\\r  jjjj  ^G  :q\\r"]
+   [": lines" numbers ":5\\r  :$\\r  :1,3d\\r  :.\\r  :+2\\r  :-1\\r  :.,+2d\\r  :2,4y\\r  p  ma  3j  mb  :'a,'bd\\r  :/line 20/\\r  :?line 15?\\r  :3,1d\\r  :99\\r  :0\\r  :5,d\\r  :,7d\\r  :d\\r  :$-3\\r  :1,$d\\r"]
+   [": of all" "a\nb\nc\n" ":%y\\r  P  :%d\\r  p"]
+   [":s" "one one\ntwo one\na/b\nabcabc\n" ":s/one/1/\\r  u  :s/one/1/g\\r  :%s/o/0/\\r  :%s/o/0/g\\r  u  :3s#/#-#\\r  :4s/b//\\r  :s/c/CC/g\\r  :s/zz/y/\\r  :s/a\\r  :s/a/\\r  :s\\r  :2,3s/a/X/\\r  :1,$s/$/x/\\r  :s//Q/\\r  n  :9s/a/b/\\r"]
+   [":s and the cursor" numbers ":3,5s/line/L/\\r  :%s/x/Y/g\\r  ^G  u  :%s/6/six/\\r  u  :10,12s/1/one/g\\r"]
+   [":r and :w" prose ":r g\\r  :$r g\\r  :r none\\r  :3r g\\r  :w\\r  :1,2w part\\r  :w g\\r  :w! g\\r  :w none/x\\r  :w\\_h\\r  :2w! h\\r  :r\\r  :1,2w f\\r  :q\\r"
+    :files [(file "g" "from g\nsecond\n") (file "empty" "")]]
+   [":e" prose ":e g\\r  x  :e f\\r  :e! f\\r  :e none\\r  ix\\e  :e\\r  :e! g\\r  x  :e!\\r  :f\\r  :f new\\r  :w\\r  :e! empty\\r  :q\\r" :files [(file "g" "from g\nsecond\n") (file "empty" "")]]
+   [":q" "abc\n" "x  :q\\r  :quit\\r  :qu!\\r"]
+   [":wq" "abc\n" "x  :wq\\r"]
+   [":x" "abc\n" "x  :x\\r"]
+   [":x without a change" "abc\n" ":x\\r" :files [["f2" "644" ""]]]
+   ["ZZ" "abc\n" "x  Zx  ZZ"]
+   [":write and :wq with a name" "abc\n" "x  :write g\\r  :wq h\\r  :q!\\r"]
+   [":x with a name" "abc\n" ":x h\\r  :q!\\r"]
+   ["what isn't known" prose "K  S  Q  ^A  ^N  ^]  *  #  (  )  [  ]  @  &  !  =  v  V  \\\\  q  `a  :foo\\r  :map\\r  :j\\r  :k\\r  :g\\r  :>\\r  :previous\\r  :d3\\r  :w/abc\\r  :\\r  ::\\r  :  a^?^?  :\\e  :5x^?\\r"]
+   [":features" prose "@apart  :features\\r  \\r  @apart  ^L  :list\\r  \\r"]
+   ["several files" "one\n" ":n\\r  :f\\r  :n\\r  :n\\r  :prev\\r  :prev\\r  :prev\\r  :rew\\r  x  :n\\r  :n!\\r  :rew!\\r  :q\\r  :q\\r  :n\\r  :n\\r  :q\\r" :files [(file "g" "two\n") (file "h" "three\n")] :args ["f" "g" "h"]]
+   ["several files and :wn" "one\n" "x  :wn\\r  x  :wn\\r  x  :wn\\r  :q\\r" :files [(file "g" "two\n") (file "h" "three\n")] :args ["f" "g" "h"]]
+   ["several files and ZZ" "one\n" "x  ZZ  ZZ  :q\\r" :files [(file "g" "two\n")] :args ["f" "g"]]
+   [":set" "abc\n\tx\n" ":set\\r  \\r  :set all\\r  \\r  :set ts=3\\r  :set tabstop=5\\r  :set ts=0\\r  :set ts=99\\r  :set ai\\r  :set noai\\r  :set foo\\r  :set nofoo\\r  :set ic noic\\r  :set sm\\r  :set autoindent\\r  :set\\r  \\r" :size [12 80]]
+   [":set ai" "\tabc\n  def\n" ":set ai\\r  A\\rx\\e  O\\e  Oy\\e  4Goz\\e  o\\r\\rq\\e  cck\\e  A\\r\\r\\e"]
+   [":set et" "a\n" ":set et\\r  i\\t\\e  :set ts=4\\r  i\\t\\e  A\\tx\\e  >>"]
+   [":set sm" "a\n" ":set sm\\r  A(b)  c)  [d]  {(  ]  }  \\e"]
+   [":set flash" "a\n" ":set fl\\r  k  j"]
+   ["tabs" "\ta\tb\n\t\t\nab\tc\n" "l  l  l  h  j  l  k  j  j  l  l  l  i  \\t  \\e  0  i  x  \\e  :set ts=4\\r  k  k  $  0  x  x  i  \\t"]
+   ["tabs in a long line" (str (str/join (repeat 20 "\tab")) "\n\tx\n") "$  0  10w  j  k  $  j  k  b  b"]
+   ["bytes" "a\u0001b\u007fc\n\u00c3\u00a4\u00c3\u00bc x\n\u0000\u0000z\n\u00ff\u0080y\n" "l  l  l  l  h  j  0  l  l  l  l  x  j  0  l  x  j  0  l  l  x  i\u00c3\u00a4\u00e2\u0082\u00ac\\e  h  x  ~  :w\\r"]
+   ["long lines" long-lines "$  0  w  40|  60|  61|  62|  99|  130|  j  k  $  j  j  $  b  b  b  0  jj  $  h  h  A  abc  \\e  0  60l  l  l  3h  5h" :size [8 60]]
+   ["the last line without a newline" "abc\ndef" "j  A  x  \\e  :w\\r"]
+   ["no newline, unchanged" "abc" ":x\\r"]
+   ["empty" "" "x  dd  p  J  w  b  j  k  $  G  ia\\e  x  :w\\r  :q\\r"]
+   ["new" "abc\n" "ia\\rb\\e  :w\\r  :q\\r" :args ["new"]]
+   ["no name" "abc\n" ":f\\r  ix\\e  :w\\r  :wq\\r  ZZ  :r\\r  :w mine\\r  :f\\r  :q\\r" :args []]
+   ["a folder" "abc\n" ":f\\r  :q!\\r" :args ["d"] :files [["d/" "755" ""]]]
+   ["read only" "abc\n" "x  :w\\r  :w g\\r  :w!\\r  :x\\r  :wq\\r  :q\\r  :q!\\r" :args ["-R" "f"]]
+   ["may not be written" "abc\n" "^G  x  :w\\r  :w!\\r  :x\\r  :w g\\r  :q!\\r" :args ["g2"] :files [(file "g2" "text\n" "444")]]
+   ["into a folder that is closed" "abc\n" "x  :w d/new\\r  :w d/old\\r  :w d\\r  :w\\r  :q\\r" :files [["d/old" "644" "old\n"]]]
+   ["-c" numbers "^G  x  :q!\\r" :args ["-c" "5" "f"]]
+   ["-c twice" numbers "^G  :q!\\r" :args ["-c" "3,4d" "-c" "s/line/L/" "f"]]
+   ["-c a search" numbers "n  :q!\\r" :args ["-c" "/line 7/" "f"]]
+   ["-c for each file" "a\nb\n" ":n!\\r  :q!\\r  :q!\\r" :args ["-c" "1d" "f" "g"] :files [(file "g" "c\nd\n")]]
+   ["-c :q" "a\nb\n" ":q\\r" :args ["-c" "x" "f"]]
+   ["+2 is a name" "a\n" ":f\\r  :q\\r  :q\\r" :args ["+2" "f"]]
+   ["EXINIT" "\ta\n" "ix\\e  A\\rb\\e  :q!\\r" :env ["EXINIT=set ts=4 ai"]]
+   ["~/.exrc" "\ta\n" "ix\\e  A\\rb\\e  :q!\\r" :env ["HOME=."] :files [(file ".exrc" "set ts=3\nset ai\n")]]
+   ["~/.exrc that others may write" "\ta\n" "ix\\e  :q!\\r" :env ["HOME=."] :files [(file ".exrc" "set ts=3\n" "666")]]
+   ["another size" numbers "20G  @size 20 60  ^F  @size 6 60  @size 12 20  j  i  @size 10 50  x  \\e  @size 24 100  $  @size 3 30  j  j  @size 12 60  @size 8 40"]
+   ["two rows" numbers "j  j  k  ^F  ^D  G  ix\\e  :1\\r  w" :size [2 40]]
+   ["three rows" numbers "j  j  k  ^F  ^D  ^U  ^B  G  ix\\e  :1\\r  H  L  M  z." :size [3 40]]
+   ["a narrow window" prose "j  w  w  $  ix\\e  0  :5\\r  /End\\r" :size [6 12]]
+   ["Ctrl-C" "abc\ndef\n" "^C  x  ^C  d^C  :5^C  /a^C  f^C  :q!\\r"]
+   ["a program" "abc\n" ":!echo hi\\r  \\r  :!echo a; echo b\\r  \\r  x  :!cat f\\r  \\r" :size [12 60]]]
+  )
+;; ---- by hand, for the one of cmd/ alone: where it is meant to do other than the one installed here (plan/COMMANDS.md), and where a text must not be lost
+(def lines9 (str/join (for [i (range 1 10)] (str "l" i "\n"))))
+(defn f-is [text] (str "/f -rw-r--r-- " (pr-str text) "\n"))
+(def own "Name, text, keys, what must be in what test/pictures shows, among it the files at the end, and as above what else there is."
+  [["marks follow the text" lines9 "5Gma  2Gdd  'ax  1GOnew\\e  'ax  u  u  'arX  :wq\\r" [(f-is "\nl1\nl3\nl4\nX\nl6\nl7\nl8\nl9\n")]]
+   ["a mark in what goes" lines9 "5Gma  4G3dd  'ax  :wq\\r" [(f-is "l1\nl2\nl3\n7\nl8\nl9\n")]]
+   ["a register holds all that x took" "abcdef\n" "3x  $p  :wq\\r" [(f-is "defabc\n")]]
+   ["the nearest match backwards" "aoob\n" "$?o\\rx  n  :wq\\r" [(f-is "aob\n") "cursor 1 2"]]
+   ["the last byte isn't taken" "a b" "dw  :wq\\r" [(f-is "b\n")]]
+   ["nor by d{" "a\n\nb c\n" "G$d{  :wq\\r" [(f-is "a\nc\n")]]
+   ["cw takes all signs at the end" "x((\n" "lcwy\\e  :wq\\r" [(f-is "xy\n")]]
+   [":0r" "a\nb\n" ":0r g\\r  :wq\\r" [(f-is "g\na\nb\n")] :files [(file "g" "g\n")]]
+   ["another file isn't overwritten by a slip" "a\nb\n" "x  :w g\\r  :1,2w g\\r  :wq g\\r  :q\\r  :w h\\r  :w h\\r  :q!\\r" ["'h' 2L, 3C" (str (f-is "a\nb\n") "/g -rw-r--r-- \"old\\n\"\n") "/h -rw-r--r-- \"\\nb\\n\"\n"] :files [(file "g" "old\n")]]
+   [":list of several lines" "a\tb\nc\n" ":1,2list\\r  :q\\r" ["|a^Ib$c$"]]
+   [":r of a file without a last newline" "a\nb\n" ":r g\\r  :wq\\r" [(f-is "a\ng\nb\n")] :files [(file "g" "g")]]
+   ["the sign of :s within its text" "a/b\n" ":s/\\/-/-\\/-/\\r  :s/\\//+/\\r  :wq\\r" [(f-is "a+b\n")]]
+   ["u after >> of several lines" "a\n\nb\n" "ix\\e  3>>  u  :wq\\r" [(f-is "xa\n\nb\n")]]
+   ["Ctrl-C while one types" "abc\ndef\n" "jlix  ^C  x  .  :wq\\r" [(f-is "abc\ndf\n")]]
+   ["Ctrl-C ends what . repeats" "ab\n" "ix  ^C  l.  :wq\\r" [(f-is "xxab\n")]]
+   ["keys it doesn't know" "ab\n" "\\e[99~  i\\e[99~x\\eOz\\e[1;5Cy\\e  :wq\\r" [(f-is "xayb\n")]]
+   [". after s" "abc\n" "sx\\e  l.  :wq\\r" [(f-is "xxc\n")]]
+   ["a long word on the last row" "a\n" (str ":" (str/join (repeat 70 "n")) "\\r  \\r  x  :wq\\r") ["[Hit return to continue]" (f-is "\n")]]
+   ["a shell's end" "a\n" ":!exit 3\\r  \\r  ix\\e  :wq\\r" ["shell returned 3" (f-is "xa\n")]]
+   ["a shell's line that isn't found" "a\n" ":!nothing\\r  \\r  ix\\e  :wq\\r" ["not found" "shell returned 127" (f-is "xa\n")]]
+   ["a file that grows too large" "abcdefgh\n" "yy  500p  :w\\r  :q\\r  G  x  :x\\r  :1,3w g\\r  :q!\\r" ["'f' File too large" "No write since last change" "[Modified] 501/501 100%" "'g' 3L, 27C" (f-is "abcdefgh\n")] :limit 2]
+   ["a new file that grows too large" "abcdefgh\n" "yy  500p  :w g\\r  :q!\\r" ["'g' File too large" (f-is "abcdefgh\n")] :limit 2]
+   ["a shorter text" (str/join (repeat 50 "abcdefgh\n")) ":2,$d\\r  :wq\\r" [(f-is "abcdefgh\n")]]
+   ["into a folder that is closed" "a\n" "x  :w d/g\\r  :w d/old\\r  :q\\r  :q!\\r" ["'d/g' Permission denied" "'d/old' Permission denied" "No write since last change" (str (f-is "a\n"))] :files [["d/" "555" ""]]]
+   ["a file that may not be read" "a\n" "ix\\e  :w\\r  :q!\\r" ["'g' Permission denied" "'g' is read only" "/g ---------- \"\"\n"] :files [(file "g" "secret\n" "000")] :args ["g"]]
+   ["TERM" "a\n" "ix  @signal 15" ["ended" "terminal as before" (f-is "a\n")]]
+   ["HUP" "a\n" "ix\\e  @signal 1" ["ended" "terminal as before" (f-is "a\n")]]
+   ["Ctrl-Z and fg" "abc\n" "vi f\\r  x  ^Z  echo back\\r  fg\\r  x  ^Z  @size 10 40  fg\\r  :wq\\r  exit\\r" ["Stopped" "back" "ended 0" (f-is "c\n")] :args ["/bin/sh"]]
+   ["the line that is typed, and another size" numbers ":5  @size 8 40  \\rx  :q!\\r" ["5|ine 5 x" "|- f [Modified] 5/60" "ended 0"]]
+   ["a screen that isn't one" "abc\n" "vi f > g; echo $?\\r  exit\\r" ["the screen is not a terminal" "/g -rw-r--r-- \"\"\n"] :args ["/bin/sh"]]])
+
+;; ---- on a disk of their own that is really full: test/commands-full, in a machine. "fill" there lets a file take all that is free, "room" takes it away again
+(def fill ":!fill\\r  \\r")
+(def room ":!room\\r  \\r")
+(def old (str/join (for [i (range 1 6001)] (str "line " i "\n"))))
+(def full
+  [["a text that grows" old (str "yy  " fill "  6000p  :w\\r  :q\\r  :!wc f\\r  \\r  " room "  :w\\r  :!wc f\\r  \\r  :q\\r") ["'f' No space left on device" "No write since last change" "6000     12000     58893 f" "12000     24000    100893 f" "'f' 12000L, 100893C" "ended 0"]]
+   [":wq" old (str "yy  " fill "  6000p  :wq\\r  :f\\r  " room "  :wq\\r") ["'f' No space left on device" "[Modified] 2/12000" "ended 0"]]
+   ["ZZ and :x" old (str "yy  " fill "  6000p  ZZ  :x\\r  " room "  ZZ") ["'f' No space left on device" "[Modified]" "ended 0"]]
+   ["no longer than it was" old (str fill "  rL  :w\\r  :!head -n 1 f; wc f\\r  \\r  " room "  :q\\r") ["'f' 6000L, 58893C" "Line 1" "6000     12000     58893 f" "ended 0"]]
+   ["a new file" old (str fill "  :w g\\r  :f\\r  " room "  :w! g\\r  :!cmp f g && echo alike\\r  \\r  :q\\r") ["'g' No space left on device" "alike" "ended 0"]]
+   ["a part into another file" old (str fill "  :1,5000w g\\r  " room "  :q\\r") ["'g' No space left on device" "ended 0"]]])
+
+;; ---- drawn
+(def bits ["a" "the" "word" "over_it" "x1" "b" "Ab" "foo" "bar" "(a b)" "{" "}" "[x]" "(" ")" "..." "," ";" "--" "=" "\t" "  " " " " " " " " " " " "e" "9" "::" "\"q\"" "\u00c3\u00a4" "\u0001" "<t>"])
+(defn a-line [] (case (long (n< 9)) 0 "" 1 (str (one ["\t" "  " "\t\t" "    "]) (str/join " " (repeatedly (n< 5) #(one bits)))) 2 (if (zero? (n< 4)) (str/join (repeatedly (+ 20 (n< 40)) #(one bits))) "x") (str/join (repeatedly (n< 14) #(one bits)))))
+(defn a-text [] (let [t (str/join "\n" (repeatedly (one [1 2 4 8 8 15 30 80]) a-line))] (str t "\nend" (when (pos? (n< 8)) "\n"))))
+(defn typed [] (one ["x" "ab" "foo " "(a)" "new word" "\t" "a\rb" "  " "\u00c3\u00bc" "e" "1 2 3" "\r" "x" "}"]))
+(defn number [] (one ["" "" "" "" "" "2" "3" "5" "12"]))
+(defn a-char [] (one ["a" "b" "e" "o" "x" " " "(" ")" "." "," "_" "t"]))
+(defn a-move [] (let [m (one ["w" "w" "W" "b" "B" "e" "E" "h" "l" " " "j" "k" "+" "-" "\r" "0" "^" "$" "G" "gg" "H" "L" "M" "{" "}" "%" "f" "F" "t" "T" ";" "," "|" "n" "N" "/" "?" "\u001b[A" "\u001b[B" "\u001b[C" "\u001b[D" "\u001b[H" "\u001b[F" "\b"])]
+                  (str (if (#{"$" "0"} m) "" (number)) m (case m ("f" "F" "t" "T") (a-char) ("/" "?") (str (one ["ov" "th" "wo" "fo" "(a" "q" "zz" ""]) "\r") nil))))
+(defn a-way "A move for d c y < >." [] (let [m (a-move)] (if (#{\{ \$} (last m)) (recur) m))) ; d{ of the one here takes the last byte of a text with it, where the cursor is on that, and 2d$ not the newline before an empty line
+(defn inserts [start] [(str start) (typed) "\u001b"])
+(defn a-step []
+  (case (long (n< 24))
+    (0 1 2 3 4 5) [(a-move)]
+    (6 7) [(str (number) (one ["d" "d" "y" ">" "<"]) (a-way))]
+    8 [(str (number) (one ["dd" "dd" "yy" ">>" "<<" "Y" "D"]))]
+    9 (inserts (str (number) "c" (a-way)))
+    10 (inserts (one ["cc" "C" "s" "2cc" "cw"]))
+    (11 12) (inserts (one ["i" "a" "I" "A" "o" "O" "3i" "i" "a"]))
+    13 [(one ["x" "x" "~" "J" "3~" "2J" "5~"])]
+    14 [(str (number) "r" (a-char))]
+    (15 16) (let [r (one ["" "" "\"a" "\"b"])] [(str r (one ["yy" "dd" "x" "2yy" "3dd"])) (str r (number) (one ["p" "P"]))])
+    17 [(str "\"" (one ["a" "b"]) (one ["yy" "dd" "yw" "dw" "y$"]))]
+    (18 19) (let [again "."] [(one ["x" "rQ" "~" "dd" "D" ">>" "J" "ix\u001b" "oab\u001b" "A!\u001b" "I \u001b" "a(\u001b"]) (one ["w" "b" "j" "k" "0" "l" "h"]) (str again "\f")])
+    (20 21) ["u"]
+    22 [(one ["\u0005" "\u0019" "\u0004" "\u0015" "\u0006" "\u0002" "z\r" "z." "z-" "\f" "\u001b[5~" "\u001b[6~" "\u001b[3~"])]
+    23 [(one [":s/th/Q/\r" ":%s/ov/00/g\r" ":2\r" ":$\r" ":1,2d\r" ":d\r" ":y\r" ":.,$s/fo/FO/\r" ":set ic\r" ":set noic\r" ":set ts=4\r" ":w\r" ":f\r" ":=\r" ":set ai\r" ":set et\r" ":w other\r" ":/the/\r"])]))
+(defn bare-put "How many of STEPS there are up to the first put from a register in which perhaps nothing is, for x and d may have failed; nil without one." [steps]
+  (loop [[s & more] steps, n 1, filled #{}]
+    (when s
+      (let [[_ shelf k] (re-find #"^(\"[ab])?[0-9]*(dd|yy|cc|[YSpP])" s)]
+        (if (and (#{"p" "P"} k) (not (filled shelf))) n (recur more (inc n) (if k (conj filled shelf) filled)))))))
+(defn tamed "STEPS without what only meets the faults of the one here: once several lines were shifted, u takes back more than that; after a put from a register without a text, . types what was never typed; in the last line its operators take a byte too much or too little, so the case ends there." [steps]
+  (let [[a b] (split-with #(not (re-find #"^[0-9]*[<>]" %)) steps), steps (vec (concat a (remove #{"u"} b))), n (or (bare-put steps) (count steps))]
+    (mapcat (fn [s] (if (re-find #"^(\"[ab])?[0-9]*[dcyJ<>.]" s) ["\u0000last" s] [s])) (concat (subvec steps 0 n) (remove #(str/starts-with? % ".") (subvec steps n))))))
+(defn a-case [i] {:name (str "drawn " i) :size [(one [4 7 10 16 25]) (one [50 60 80 110])] :files ["f" "644" (a-text)] :args ["f"] :steps (conj (into ["ix" "\u001b"] (tamed (mapcat identity (repeatedly (+ 3 (n< 30)) a-step)))) ":w\r" ":q!\r")})
+
+(defn record [{:keys [name size limit files env args steps]}] (str (str/join "\u001f" [name (str/join " " (conj size (or limit 0))) (str/join "\u001d" files) (str/join "\u001d" env) (str/join "\u001d" args) (str/join "\u001d" steps)]) "\u001e"))
+(defn by-hand [[name text steps & {:as more}]] (merge {:name name :size [12 60] :args ["f"]} more {:steps (ks steps) :files (vec (concat ["f" "644" text] (apply concat (:files more))))}))
+(defn own-case [[name text steps _ & more]] (by-hand (into [name text steps] more)))
+(defn write-all [file cases] (with-open [o (java.io.FileOutputStream. (java.io.File. ^String file))] (.write o (.getBytes ^String (str/join (map record cases)) "ISO-8859-1"))))
+(defn judge "What test/pictures showed of each of CASES, in OUT: does it say what it must?" [out cases]
+  (let [told (into {} (for [p (rest (str/split (str "\n" (slurp out)) #"\n==== "))] (let [i (.indexOf ^String p "\n")] [(subs p 0 i) (subs p i)])))
+        wrong (for [[name _ _ says] cases, :let [p (str (told name "") "\n"), lacks (remove #(str/includes? p %) says)], :when (seq lacks)] [name lacks p])]
+    (doseq [[name lacks p] wrong] (println (str "DIFFERENT: vi: " name ": it doesn't show " (pr-str (first lacks)))) (println (subs p (max 0 (- (count p) 1500)))) (println "WRONG vi" name))
+    (println "own" (count cases) (count wrong))
+    (when (seq wrong) (System/exit 1))))
+(let [[what file seed n & names] *command-line-args*]
+  (case what
+    "judge" (judge file (if (= seed "full") full own))
+    "full" (write-all file (map own-case full))
+    "own" (write-all file (map own-case own))
+    "make" (do (.setSeed chance (parse-long seed))
+               (let [drawn (mapv a-case (range (parse-long n))), all (concat (map by-hand hand) drawn)]
+                 (write-all file (if names (filter #((set names) (:name %)) all) all))))))

@@ -1,0 +1,19 @@
+;; The programs of others that a reference needs, at their pins: gcc (Arbace's own pin of it), the host's binutils, make and e2fsprogs. Refused by name when they are others.
+(when-not (find-ns 'host) (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae")))
+(ns toolchain (:require [arbace.string :as str] [host]))
+
+(def ^:private installed "NAME-VERSION of each package of the host's, by apk's own list of them."
+  (delay (let [db (host/file "/lib/apk/db/installed")]
+           (if (.exists db) (set (map (fn [[_ p v]] (str p "-" v)) (re-seq #"(?m)^P:(.*)\n(?:[A-Z]:.*\n)*?V:(.*)$" (host/text db)))) #{}))))
+(defn missing "The packages that the files PINS of pin/ name and this host doesn't have." [& pins]
+  (for [pin pins, p (:apk (read-string (host/text (str host/repo "/pin/" pin)))) :when (not (@installed p))] p))
+
+(def ^:private asked "Where gcc stands at Arbace's pin, or why it doesn't: {:gcc DIR} or {:why TEXT}. Its library says that, a shell's: it is the one that knows when that tree is whole."
+  (delay (let [{:keys [exit out err]} (host/run {} "bash" "-c" "root=$ARBACE; . \"$ARBACE/bin/lib/repr-c/gcc-pin.bash\" || exit 1; gcc_pin_taken || { gcc_pin_why >&2; exit 1; }; gcc_pin_home")]
+           (if (zero? exit) {:gcc (str/trim out)} {:why (str/trim err)}))))
+(defn gcc-or-why "{:gcc DIR} or {:why TEXT}, for who goes on without it." [] @asked)
+(def ^:private home (delay (or (:gcc @asked) (host/die (str "lisp-machine: " (:why @asked))))))
+(defn gcc "The pinned gcc's path; it is asked for before anything is made, for without it the command ends here." [] (str @home "/bin/gcc"))
+(defn path-with-gcc "PATH with that gcc before the host's." [] (str @home "/bin:" (System/getenv "PATH")))
+(defn x86-64? "Whether the host's `as` makes x86-64's objects." [] (str/includes? (:out (host/run {} "sh" "-c" "as --version 2> /dev/null")) "x86_64"))
+(defn banner "The first line that EXE says of its version." [exe] (first (host/lines (host/out-of {} exe "--version"))))

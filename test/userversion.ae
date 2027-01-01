@@ -1,0 +1,29 @@
+;; test/userversion-test, which says what it is: the judge of a typed session, bin/lib/user-session.ae's, given sessions that pass and that must not.
+(load-file (str (.getParent (.getParentFile (java.io.File. ^String *file*))) "/bin/lib/user-session.ae"))
+(ns userversion (:require [arbace.string :as str] [host] [session]))
+
+(defn- stop [& words] (host/say (apply str "FAIL: userversion-test: " words)) (host/end 1))
+(def version (str (arbace-version)))
+(def nobodys "arbace-recorded-7-gabc")
+(def t (host/scratch "userversion-test"))
+(def record "A record of two starts (kexec's), by an Arbace that nobody has." (str/replace (host/text (str host/repo "/results/user/kexec.txt")) #"(is Arbace )[^ ]+(, on Linux )" (str "$1" nobodys "$2")))
+(when-not (= 2 (count (re-seq (re-pattern (str "is Arbace " nobodys ", on Linux ")) record))) (stop "the record hasn't two starts"))
+(def right (str/replace record nobodys version))
+
+(defn- on-line "The text with F of its line N." [n f] (str/join (map-indexed (fn [i l] (str (if (= (inc i) n) (f l) l) "\n")) (host/lines right))))
+(def last-start (last (keep-indexed (fn [i l] (when (str/includes? l "is Arbace") (inc i))) (host/lines right))))
+(def sessions "[WHAT TEXT], the first of which passes."
+  [["the executable's own version" right] ["another version" (on-line 1 #(str/replace-first % version "arbace-other-1-g123"))] ["the recorded version, not the executable's" record]
+   ["a word more behind the version" (on-line 1 #(str/replace-first % version (str version " more")))] ["another process" (on-line 1 #(str/replace-first % "process 1" "process 2"))]
+   ["another kernel" (on-line 1 #(str/replace-first % #"on Linux [0-9]" "on Linux 9"))] ["another line changed" (on-line 2 #(str % " "))]
+   ["another version behind the kexec" (on-line last-start #(str/replace-first % version "arbace-other-1-g123"))]])
+
+(host/write! (str t "/record") record)
+(let [judge (fn [f] (try (if (binding [session/*kept-words* (StringBuilder.)] (session/judged? {:dir t} "s" (str t "/record") f)) "passes" "refused") (catch Exception e (str "refused for another reason: " (.getMessage e)))))
+      rows (doall (map-indexed (fn [i [what text]]
+                                 (let [f (str t "/" i), _ (host/write! f text), want (if (zero? i) "passes" "refused"), a (judge f), ok (= want a)]
+                                   (when (and (pos? i) (= text right)) (stop "the control changes nothing: " what))
+                                   (host/say (if ok (str "ok: " what ": " want) (str "FAIL: " what ": " a)))
+                                   ok)) sessions)), n (dec (count rows))]
+  (when (every? true? rows) (host/say (str "userversion-test: ok: a session of " version " against a record of another passes; " n " of " n " others refused")))
+  (host/end (if (every? true? rows) 0 1)))

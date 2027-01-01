@@ -82,7 +82,7 @@
                ["-l1" "one"] ["-1l" "one"] ["-lC" "one"] ["-Cl" "one"] ["-x1" "wide"] ["-1x" "wide"] ["-nC" "one"] ["-Cn" "one"] ["-gx" "one"]
                ["--full-time" "times"] ["--full" "times/old"] ["--full-time" "-C" "times"] ["--group-directories-first" "names"] ["--group-directories-first" "-r" "names"] ["--group-directories-first" "-Lt" "links"] ["--color" "links"] ["--color=always" "-l" "links"] ["--color=always" "-CF" "modes"] ["--color=always" "-lF" "names"]
                ["--color=never" "one"] ["--color=auto" "one"] ["--color=yes" "one"] ["--color=foo" "one"] ["--color=" "one"] ["--c" "one"] ["--foo"] ["--full-time=x"] ["-e"] ["-w"] ["-w" "x"] ["-w" "-1"] ["-w" "0x20" "wide"] ["-w" ""] ["-T" "3" "one"] ["-k" "one"] ["--" "-l"] ["one" "-l"]
-               ["nofile"] ["nofile" "one"] ["one/file/"] ["one/file/x"] [""] ["shut"] ["-l" "shut"] ["-R" "shut" "one"] ["-ld" "shut"] ["d/" "one//"] ["-R" "d/"] ["-l" "/dev/null"] ["-lh" "/dev/null" "one"] ["-iC" "/dev/null" "one/file"] ["-R" "links/tod"] ["-RH" "links/tod"] ["-LH" "links"] ["-HL" "links"] ["-L" "--color=always" "links"] ["-lL" "--color=always" "links"] ["-lH" "--color=always" "links/toa"]]]
+               ["nofile"] ["nofile" "one"] ["one/file/"] ["one/file/x"] [""] ["shut"] ["-l" "shut"] ["-R" "shut" "one"] ["-R"] ["-ld" "shut"] ["d/" "one//"] ["-R" "d/"] ["-l" "/dev/null"] ["-lh" "/dev/null" "one"] ["-iC" "/dev/null" "one/file"] ["-R" "links/tod"] ["-RH" "links/tod"] ["-LH" "links"] ["-HL" "links"] ["-L" "--color=always" "links"] ["-lL" "--color=always" "links"] ["-lH" "--color=always" "links/toa"]]]
      (into ["tree" "ls"] args))
    (for [args [[] ["one/file"] ["d"] ["links/toa" "links/tod"] ["-L" "links/toa"] ["links/pipe" "/dev/null" "modes/f4755" "sizes/s0" "modes/d1777"] ["nofile"] ["nofile" "one"] ["-t" "one/file" "links/toa"] ["links/broken"] ["-L" "links/broken"] ["one/file/"] ["-c" "%n|%N|%F|%s|%b|%B|%o" "links/toa" "links/pipe" "sizes/s0" "sizes/full3"]
                ["-c" "%a|%A|%f|%h|%i|%d|%D|%t|%T|%u|%U|%g|%G" "one/file" "/dev/null" "modes/f7777" "modes/f4644"] ["-c" "%x|%X|%y|%Y|%z|%Z" "times/old" "times/first"] ["-c" "%5s|%-5s|%05s|%.3s|%10s|%-+5a|%#a|%#f|%+s|% s|%05a|%.3F|%.9i|%5q|%m|%%|%5%|%-010s|%5n|%.1n" "one/file"] ["-c" "%40.4N|%.4N|%40N" "links/toa" "one/file"] ["-c" "%007n|%-012u|%007.4u|%#07.4x|%0-7a" "one/file"]
@@ -130,7 +130,7 @@
              (write! (str dir "/look.root") (str "r() { n=$1; shift; timeout -s KILL 10 chroot --userspec=65534:65534 --groups= root /bin/$WHOSE \"$@\" > \"$TO/$n.o\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; }\n" (lines #{"root"})))
              (println (count cases) "cases of ls, stat, du, df and ps," (count made) "of them made by hand"))
     ;; at a terminal so many columns wide (init/pty.ae), as ordinary a user as the other cases are asked by
-    "terminals" (let [[who program user] more _ (load-file (str here "/../init/pty.ae")) z "\u0000" user (parse-long user)]
+    "terminals" (let [[who program user] more _ (doseq [f ["look" "pty"]] (load-file (str here "/../init/" f ".ae"))) z "\u0000" user (parse-long user)]
                   (doseq [[i [place & words]] (map-indexed vector (cases-of)) :when (number? place)]
                     (let [[our its] (seq ((resolve 'go.terminal/Open) 24 place))
                           pid ((resolve 'go.terminal/StartAs) its (str/join z (cons program words)) (str "LC_ALL=C.UTF-8" z "PATH=/usr/bin:/bin") (str dir "/tree") user user)

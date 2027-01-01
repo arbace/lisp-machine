@@ -1,0 +1,6 @@
+;; noise.ae N FILE: N bytes that no packer makes smaller, always the same ones (bin/stranger's stand-in of a large part).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(let [[n to] *command-line-args*, b (byte-array (parse-long n))]
+  (.nextBytes (java.util.Random. 1) b)
+  (with-open [o (java.io.FileOutputStream. ^String to)] (.write o b)))
+(host/end 0)

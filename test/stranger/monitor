@@ -1,0 +1,12 @@
+#!/bin/sh
+# In the monitor's place where only the way to it is tried (bin/stranger): a prompt that knows two things.
+# Given the file for the places it went to, it names three: one twice, and one refused.
+case ${2:-} in */reached.log) for w in "web.test\t192.0.2.10\tbegins" "web.test\t192.0.2.10\tbegins" "other.test\t-\trefused: not on the list"; do printf "2027-01-01 00:00:00\t$w\t0\t0\n"; done > "$2" ;; esac
+printf 'no machine, its stand-in\r\nuser=> '
+l=
+while c=$(/bin/busybox dd bs=1 count=1 2> /dev/null) && [ -n "$c" ]; do
+  if [ "$c" != "$(printf '\r')" ]; then l=$l$c; continue; fi
+  printf '%s\r\n' "$l"
+  case $l in '(+ 1 2)') printf '3\r\n' ;; '(halt)') echo "kdvmm: system halted; elapsed_ns 1; exits map[]" >&2; exit 0 ;; '(panic)') echo "kdvmm: panic end marker; elapsed_ns 1" >&2; exit 0 ;; esac
+  l=; printf 'user=> '
+done

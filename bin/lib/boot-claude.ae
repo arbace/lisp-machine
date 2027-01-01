@@ -1,0 +1,122 @@
+;; The steps of bin/boot-claude that hold no terminal of yours, and what its shell needs for those that do. That one has asked for the locks and begun the store; DISK is a path from the root on.
+;;   disk DISK [PROGRAM] | pack DISK OUT | parts DIR | check | session DISK NAME DIR | online DISK NAME DIR     what the head of bin/boot-claude says of them
+;;   ready person|tty DISK OUT              what such a machine is started with, made; in the file OUT, each ended by a 0, what the shell keeps for the next start: what its person is told before it, the files that it was found in
+;;                                          or made as, the first root in memory, what the trial of the watchers said (person), and the words that start the machine, cols=@ rows=@ where the terminal's size goes
+;;   after person|tty DISK STATUS           what is said when it has ended with that STATUS; 5 when this host could not write the disk to its end
+(let [lib (.getParent (java.io.File. ^String *file*))] (load-file (str lib "/claude-files.ae")))
+(ns boot-claude (:require [arbace.string :as str] [host] [claude-files :as files :refer [fail here]]))
+
+(defn- bin [& path] (apply str host/repo "/bin/" path))
+(defn- env [name & [other]] (host/said-of name other))
+(defn- make "A step of claude-make.ae, which is loaded for it." [step & args] (load-file (bin "lib/toolchain.ae")) (load-file (bin "lib/claude-make.ae")) (apply (ns-resolve 'claude-make step) args))
+(defn- private! "PATH as an empty file that its owner alone may read." [path] (host/write! path "") (files/mode! path 0600))
+
+(def way "How the machine starts: its kernel's words, and the prompt that a session waits for."
+  (let [shell (env "GUEST_SHELL"), init (env "GUEST_INIT")]
+    (doseq [[n v] {"GUEST_SHELL" shell "GUEST_INIT" init} :when (not (contains? #{nil "arbace"} v))] (files/refuse n "=" v ": arbace or nothing"))
+    (cond init {:first? true :words "lispm.init=arbace" :prompt "user=> "} shell {:words "lispm.shell=arbace" :prompt "user=> "} :else {:words "" :prompt "lisp:~$ "})))
+(defn- machine "The monitor's whole command: on DISK, from the first root RAM, with the kernel's WORDS of ours and more OPTIONS." [monitor disk ram words & options]
+  (let [{:keys [mem exe-img console limit image]} here]
+    (concat monitor ["-mem" (str mem)] (:options here) ["-disk-file" disk] (when (host/there? exe-img) ["-disk2" exe-img]) ["-initrd" ram "-cmdline" (str "console=" console " quiet " limit words)] options [image])))
+(defn- closed? "Whether the machine left its disk closed: a bit of the file system's header, set while its journal is still needed." [disk]
+  (let [open (try (with-open [r (java.io.RandomAccessFile. (str disk) "r")] (.seek r 1120) (bit-test (Integer/reverseBytes (.readInt r)) 2)) (catch java.io.IOException _ true))]
+    (when open (host/say "boot-claude: the machine ended without closing its disk: what was written in its last seconds may be missing. The next start puts the file system in order"))
+    (not open)))
+(defn- lost! "5 is the monitor's word that this host failed to write the disk to its end." [status disk]
+  (when (= 5 status) (host/warn (str "boot-claude: this host could not write all of " disk " (above): what the machine wrote last may not be on it")) (host/end 5)))
+
+;; ---- the real outside: THE ONE FORM HERE THAT ASKS FOR IT (test/net-outgoing.ae holds this), and the two steps that call it
+(defn- watchers-tried! "All that watches the real outside has told its planted faults: the file with the words of it. Over half a minute: once for these very texts and this Arbace is enough." []
+  (let [texts (for [f (sort (concat (for [d ["bin" "vmm"], f (host/files-under (str host/repo "/" d))] (str d "/" f)) (for [f (host/files-under (str host/repo "/test")) :when (str/starts-with? f "net-outgoing")] (str "test/" f))))] (str (host/digest host/repo "/" f) "  " f "\n"))
+        key (host/file (env "LISPM_STORE") "/vmm-bin/watch-whole-" (subs (host/sha256 (host/latin-bytes (str (str/join texts) (files/stamp host/exe)))) 0 16)), all (str key "." (.pid (java.lang.ProcessHandle/current)))]
+    (when-not (pos? (.length key))
+        (do (private! all) (host/say "boot-claude: what watches is tried first, some 45 s, once for this version")
+            (if (every? #(zero? (apply host/pass {:log all :more true} %)) [[(str host/repo "/test/net-outgoing-test")] [(bin "net-watch") "--controls"] [(bin "lib/tool") "net-calls" "--controls"]])
+              (.renameTo (host/file all) key)
+              (let [said (host/text all)] (.delete (host/file all)) (host/say (str/trim-newline said)) (fail "what watches is not whole: nothing was started")))))
+    (str key)))
+(def names (str host/repo "/vmm/outside.names"))
+(defn- real-outside "The monitor that has a real outside, once all that watches it is whole, its words, and the file that says so: [MONITOR WORDS FILE]; where it goes stands in LOG." [log]
+  (let [tried (watchers-tried!), {:keys [exit out err]} (host/run {} (bin "kdvmm") "--outside")]
+    (when-not (zero? exit) (fail "no monitor with the outside: " err))
+    [(first (host/words out)) ["-net" "outside" "-net-names" names "-net-log" log] tried]))
+(defn- seen! "Says where it went, by name, and what was refused; no address." [log]
+  (let [rows (filter #(= 6 (count %)) (map #(str/split % #"\t" -1) (host/lines (host/text log)))), number #(or (parse-long %) 0)
+        [open ends told] (reduce (fn [[open ends told] [_ name _ what out in]]
+                                   (cond (= what "begins") [(inc open) ends told]
+                                         (re-find #"^(refused: |noted: |the policy forbade)" what) [(if (str/starts-with? what "the") (dec open) open) ends (update told (str name " " what) (fnil inc 0))]
+                                         :else [(dec open) (update ends name (fn [[n o i]] [(inc (or n 0)) (+ (or o 0) (number out)) (+ (or i 0) (number in))])) told])) [0 {} {}] rows)]
+    (doseq [l (sort (concat (for [[h [n o i]] ends] (str "  " h ": " n " connections, " o " bytes out, " i " in")) (when (pos? open) [(str "  " open " connections without an end: the monitor was ended by force")]) (for [[h n] told] (str "  " h " (" n ")"))))] (host/say l))))
+
+;; ---- a session typed at the console
+(defn- typed "NAME's session: the monitor's status; DIR/NAME.txt is the transcript, DIR/NAME.err the monitor's line, which is said." [name dir timeout prompt command]
+  (let [at #(str dir "/" name %), {:keys [exit err]} (apply host/run {:to (at ".txt")} (concat (butlast command) ["-timeout" (env "TIMEOUT" timeout) "-session" (str host/repo "/init/claude/" name ".session") "-prompt" prompt (last command)]))]
+    (host/write! (at ".err") err) (host/say (str/trim-newline err)) exit))
+(defn- clean? [disk log] (zero? (host/pass {:log log} "e2fsck" "-fn" disk)))
+(defn- session [disk name dir]
+  (let [at #(str dir "/" name %), ram (str dir "/claude.cpio"), net (env "NET"), _ (when-not (contains? #{nil "inside"} net) (files/refuse "NET=" net ": inside or nothing")), _ (.mkdirs (host/file dir))
+        ;; a line longer than the terminal is drawn anew with the prompt before it, which the typist would take for the next prompt: so Arbace as the first program is told of a wide one
+        words (str "lispm.term=" (env "GUEST_TERM" "dumb") " " (when (:first? way) (str "lispm.cols=" (env "GUEST_COLS" "400") " ")) (:words way))
+        bad (fn [& why] (host/say (apply str "FAIL: " name why)) (host/end 1))]
+    (files/first-root! ram (concat (:modules here) (when net (:cards here))))
+    (let [status (typed name dir "300s" (:prompt way) (apply machine (:monitor here) disk ram words (when net ["-net" "inside" "-net-log" (at ".log")]))), said (host/text (at ".txt"))]
+      (when-not (re-find (:over here) (host/text (at ".err"))) (bad ": the machine did not halt (status " status "): " (at ".txt")))
+      (when-not (clean? disk (at ".fsck")) (bad ": the disk has faults: " (at ".fsck")))
+      ;; a line `echo typed-N` of a session must stand behind bash's prompt in what the terminal was sent: whoever types there sees it
+      (let [unseen (for [l (host/lines (host/text (str host/repo "/init/claude/" name ".session"))) :when (and (re-matches #"echo typed-[0-9]*" l) (not (str/includes? said (str "lisp:~$ " l))))] l)
+            faults (filter #(str/starts-with? % "FAULT: ") (host/lines said))] ; (and a session's own word that something isn't as it should be)
+        (doseq [l unseen] (host/say (str "FAIL: " name ": typed and not seen: " l))) (doseq [l faults] (host/say l))
+        (when (seq faults) (bad)) (when (seq unseen) (host/end 1)))
+      (when-not (closed? disk) (bad)) (lost! status disk)
+      (host/say (str "ok: " name ": the machine halted, and e2fsck finds the disk clean")))))
+(defn- online "A session with the real outside, every call of the monitor's that has to do with a network traced and judged." [disk name dir]
+  (let [at #(str dir "/" name %), ram (str dir "/claude.cpio"), [log trace report] (map at [".log" ".trace" ".watch"]), _ (.mkdirs (host/file dir))]
+    (files/first-root! ram (concat (:modules here) (:cards here)))
+    (when-not (zero? (:exit (host/run {} "sh" "-c" "command -v strace"))) (fail "no strace here, and nothing goes out unwatched"))
+    (let [[monitor net] (real-outside log), _ (private! log), _ (.delete (host/file trace))
+          _ (typed name dir "600s" "lisp:~$ " (apply machine [(bin "net-watch") report log "strace" "-f" "-x" "-s" "600" "-e" "trace=%network,write,writev,close,io_uring_setup" "-o" trace monitor] disk ram (str "lispm.term=" (env "GUEST_TERM" "dumb")) net))
+          told (fn [ok & why] (when-not ok (host/say (apply str "FAIL: " name ": " why))) (boolean ok)), watched (host/lines (host/text report))
+          fine [(told (re-find (:over here) (host/text (at ".err"))) "the machine did not halt: " (at ".txt")) (told (clean? disk (at ".fsck")) "the disk has faults: " (at ".fsck"))
+                (let [ok (str/starts-with? (str (last watched)) "ok: ")] (host/say (str (last watched))) (when-not ok (doseq [l (take 20 watched)] (host/say l))) ok)
+                (zero? (host/pass {} (bin "lib/tool") "net-calls" trace log names "/etc/resolv.conf"))]]
+      (seen! log)
+      (if (every? true? fine) (host/say (str "ok: " name)) (do (host/say (str "FAIL: " name ": " dir "/" name ".*")) (host/end 1))))))
+
+;; ---- a machine at a person's terminal, which the shell gives it
+(defn- told-before "What a person is told who starts the machine with their own disk." [disk]
+  (concat (if (= "" (:words way))
+            ["A machine starts, and you are its user lisp. Type claude: it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here. exit ends the machine."
+             "Type arbace for Arbace's prompt: (sh \"claude\") there, Ctrl-X for a second prompt, (halt) for bash again."]
+            (concat ["A machine starts, with Arbace's prompt. Type (sh \"claude\"): it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here."
+                     "Ctrl-X is a second prompt, and back; (sh) is a shell; (halt) ends the machine."]
+                    (when (:first? way) ["Arbace is the machine's first program: what you type at its prompt has all rights, what you start from it is the user lisp and can't get more."])))
+          ["It reaches Claude Code's five hosts and nothing else. What you type to Claude, and what it reads of this machine's files, goes to Anthropic. Telemetry and updates are off: ~/.profile, yours to undo."
+           (str "The sign-in lies on this disk alone, in ~/.claude/.credentials.json. /logout in claude deletes it; bin/boot-user claude-reset deletes the disk, " disk ".")]))
+(defn- ready [step disk out]
+  (let [run (str disk ".run"), person? (= step "person"), log (str run ".log"), {:keys [image exe-img]} here, modules (concat (:modules here) (when person? (:cards here)))
+        words (str "lispm.term=" (env "TERM" "dumb") " lispm.color=" (env "COLORTERM" "") " lispm.rows=@ lispm.cols=@ " (:words way)), root (files/kept-root! modules)
+        [monitor net tried] (if person? (let [[monitor net tried] (real-outside log)] [[(bin "net-watch") (str run ".watch") log monitor] net tried]) [(:monitor here) nil ""])]
+    (host/write! out (str/join (map #(str % "\u0000") (concat [(if person? (str/join (map #(str % "\n") (told-before disk))) "") (str/join "\n" (concat [host/exe image exe-img root tried] (:may here) modules (filter #(str/starts-with? % "/") monitor))) root tried]
+                                                             (apply machine monitor disk (str run ".cpio") words (concat net ["-timeout" "24h" "-tty"]))))))))
+(defn- after [step disk status]
+  (let [run (str disk ".run"), person? (= step "person")]
+    (host/say "") (host/say (str/trim-newline (host/text (if person? (str run ".err") (str disk ".err")))))
+    (when person? (seen! (str run ".log")) (host/say (str (last (host/lines (host/text (str run ".watch")))))))
+    (closed? disk) (lost! (parse-long status) disk)))
+
+(let [[step disk & more] *command-line-args*, outside? (or (= step "online") (and (= step "ready") (= disk "person")))]
+  (try
+    (when files/arm?
+      (when outside? (fail (if (= step "ready") disk step) ": the machine for arm64 has no way out yet"))
+      (when (not= "1" (env "CPUS" "1")) (fail "the machine for arm64 has one processor")))
+    (case step
+      "disk" (apply make 'disk disk more)
+      "pack" (make 'pack disk (first more))
+      "check" (make 'check)
+      "parts" (do (.mkdirs (host/file disk)) (files/first-root! (str disk "/claude.cpio") (concat (:modules here) (:cards here))) (files/mode! (str disk "/claude.cpio") 0644) (files/exe-disk! (str disk "/arbace.img")) (host/pass {} "ls" "-l" disk))
+      "session" (do (files/exe-disk! (:exe-img here)) (apply session disk more))
+      "online" (apply online disk more)
+      "ready" (do (when (= disk "tty") (files/exe-disk! (:exe-img here))) (apply ready disk more))
+      "after" (apply after disk more))
+    (host/end 0)
+    (catch arbace.lang.ExceptionInfo e (if (:step-failed (ex-data e)) (do (host/warn (ex-message e)) (host/end 1)) (throw e)))))

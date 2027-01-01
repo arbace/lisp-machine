@@ -1,10 +1,4 @@
 #!/bin/bash
 # test/older-user-test: the older init.ae that bin/lib/userkept.ae puts on a disk (test/older-user.ae) is the one its digest names (test/older-user.txt);
 # the control: a copy with one byte more is refused by the same question.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-sha256sum --quiet -c test/older-user.txt
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-mkdir "$t/test"; cp test/older-user.txt "$t/test/"; { cat test/older-user.ae; echo; } > "$t/test/older-user.ae"
-if (cd "$t" && sha256sum --status -c test/older-user.txt); then echo "older-user-test: FAIL: a changed file passes"; exit 1; fi
-echo "older-user-test: ok: 1 of 1 file is the recorded one; 1 of 1 changed copy refused"
+exec "${0%/*}/../bin/lib/tool" test/older-user-test "$@"

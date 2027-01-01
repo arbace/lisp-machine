@@ -1,0 +1,70 @@
+#!/bin/bash
+# test/commands-screen [--random N [SEED]] [--controls [NAME]] [NAME...]: the commands of cmd/ that take a terminal, vi among them, beside what Alpine has for each (less beside less, taskset and chrt beside util-linux's, the others beside busybox):
+# both on a terminal each, the same keys, and after each the two screens compared as pictures of cells, the files and the terminal's settings at the end (test/pictures; the cases: test/commands-screen.ae, test/commands-screen-vi.ae).
+# vi is also tried by itself, where it is meant to do otherwise or must keep a text. They run in a jail as an ordinary user, so it takes root. Default: 20 drawn cases for each name. --controls: with the faults of test/commands-faults.ae planted,
+# one in each command at once, then those of vi one by one, or NAME's alone; each must be told.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=20 seed=1 made= controls= only=
+case ${1:-} in
+  --random) n=${2:?--random N}; shift 2; case ${1:-} in [0-9]*) seed=$1; shift ;; esac ;;
+  --controls) controls=1; shift; only=${1:-}; [ $# = 0 ] || shift ;;
+  -*) echo "commands-screen: $1: no such word" >&2; exit 2 ;;
+esac
+others=$("$exe" "$repo/test/commands-screen.ae" names); [ $# -gt 0 ] || set -- vi $others
+for name; do case " vi $others " in *" $name "*) ;; *) echo "commands-screen: $name: no such name" >&2; exit 2 ;; esac; done
+for f in /bin/busybox /usr/bin/{less,taskset,chrt}; do [ -x "$f" ] || { echo "commands-screen: no $f here to compare with" >&2; exit 1; }; done
+[ "$(id -u)" = 0 ] || { echo "commands-screen: only root can enter the jail" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-screen.XXXXXX"); trap 'chmod -R u+rwX "${w:?}"; rm -rf "${w:?}"' EXIT
+pictures=${SCREEN_PICTURES:-$w/pictures} # SCREEN_PICTURES, SCREEN_COMMANDS, SCREEN_MADE: what --controls hands on
+[ -x "$pictures" ] || ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" -o "$pictures" "$repo/test/pictures"
+
+if [ -n "$controls" ]; then
+  planted() { "$exe" "$repo/test/commands-faults.ae" --names "$1" | tr -d '[]' | grep -oE '"[^"]*"' | tr -d '"'; }
+  faulty() { # SET [NAME]: a program with these faults; prints its path
+    rm -rf "$w/faulty" "$w/store"; mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+    "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" "$@" >&2; ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build; }
+  told() { SCREEN_PICTURES=$pictures SCREEN_COMMANDS=$1 SCREEN_MADE=made "$0" "${@:2}" 2>&1 || true; }
+  all=0 missed=0; say() { all=$((all + 1)); if grep -aq "^WRONG $2" <<< "$3"; then echo "ok: told: $1"; else missed=$((missed + 1)); echo "FAIL: not told: $1"; fi; }
+  if [ "$only" != vi ]; then ours=$(faulty screen); said=$(told "$ours" ${only:-$others}) # some have their cases among those of another: it is the line that names them
+    while IFS= read -r name; do [ -z "$only" ] || [ "$only" = "$name" ] || continue; say "$name" "$name " "$said"; done < <(planted screen); fi
+  if [ "${only:-vi}" = vi ]; then while IFS= read -r name; do ours=$(faulty vi "$name"); said=$(told "$ours" vi); say "vi: $name" "" "$said"; done < <(planted vi); fi
+  [ "$missed" = 0 ] && [ "$all" -gt 0 ] && echo "ok: control: $all faults planted in the commands that take a terminal or steer, each told" || { echo "FAIL: control: $missed of $all not told"; exit 1; }
+  exit 0
+fi
+
+ours=${SCREEN_COMMANDS:-$("$repo/bin/commands" --build)} made=${SCREEN_MADE:-}
+jail() { # DIR: the folder that is the root of both, with what they find there
+  mkdir -p "$1"/{bin,lib,usr/lib,etc/terminfo/x,tmp,dev,t,theirs,ours,one}; ln -f /bin/busybox "$1/bin/" 2>/dev/null || cp /bin/busybox "$1/bin/"; cp "$ours" "$1/bin/commands"; cp "$pictures" "$1/bin/pictures"; chmod 755 "$1" "$1/bin/pictures"; cp /lib/ld-musl-*.so.1 "$1/lib/"
+  cp /usr/lib/libncursesw.so.6 "$1/usr/lib/"; cp /etc/terminfo/x/xterm "$1/etc/terminfo/x/"; chmod 1777 "$1/tmp"; chown 65534:65534 "$1/t"; : > "$1/dev/null"; chmod 666 "$1/dev/null"; mknod -m 666 "$1/dev/tty" c 5 0 # null: an ordinary empty file, for the shells want the name
+  local c; for c in sh cat head sed awk sleep true seq env ls grep cut wc mkdir echo od pwd; do ln -s busybox "$1/bin/$c"; done
+  for c in vi less more top clear reset resize ttysize stty nice nohup setsid timeout watch flock ionice kill renice taskset chrt xargs; do ln -s /bin/commands "$1/ours/$c"; ln -s /bin/busybox "$1/theirs/$c"; done; ln -s /bin/commands "$1/one/vi"
+  for c in less taskset chrt; do cp --remove-destination "/usr/bin/$c" "$1/theirs/$c"; done; }
+# the terminals and /proc, which test/pictures looks into, are opened from outside, for the jail holds neither; by numbers that the shell doesn't take for itself
+inside() { local d=$1; shift; (ulimit -f 200000; exec timeout -s KILL 900 env -i PATH=/bin LC_ALL=C.UTF-8 TZ=UTC0 /usr/sbin/chroot --userspec=65534:65534 --groups= "$d" /bin/pictures "$@"); }
+many=({40..55})
+beside() { (for i in "${many[@]}"; do eval "exec $i<>/dev/ptmx"; done; exec 39< /proc; inside "$1" compare "$3" "$4" 39 "${many[@]}") < "$2"; }
+bad=0
+verdict() { # WHAT OUT...: the sum of what test/pictures says at its end
+  local what=$1; shift; read -r cases seen wrong whole < <(awk '/^pictures /{c += $2; p += $3; w += $4; r++} END {print c + 0, p + 0, w + 0, r + 0}' "$@")
+  if [ "$wrong" = 0 ] && [ "$whole" = $# ] && [ "$cases" -gt 0 ]; then echo "ok: $what: $cases cases, $seen pictures like those of what is installed here"; else bad=1; grep -ahv '^pictures \|^WRONG ' "$@" | head -c 60000 || true; echo; grep -ah '^WRONG ' "$@" || true; echo "FAIL: $what: $wrong of $cases cases differ, $((${#} - whole)) runs without an end"; fi; }
+jail "$w/jail"
+names=(); for name; do [ "$name" = vi ] || names+=("$name"); done
+if [ ${#names[@]} -gt 0 ]; then
+  mkdir "$w/worlds"; "$exe" "$repo/test/commands-screen.ae" make "$w" "$seed" "$n" "${made:-drawn}" "${names[@]}"
+  outs=(); if [ -s "$w/cases" ]; then beside "$w/jail" "$w/cases" "" "" > "$w/cases.out" || true; outs=("$w/cases.out"); fi
+  many=(40 41); k=0; for f in "$w"/worlds/*.cases; do [ -f "$f" ] || continue; d=${f%.cases}; jail "$d"; chown -R 65534:65534 "${d:?}/proc" "$d/etc" # a system of top's: the second state is written over the first
+    beside "$d" "$f" "" "" > "$d.out" & outs+=("$d.out"); k=$((k + 1)); [ $((k % 6)) != 0 ] || wait; done; wait; many=({40..55})
+  verdict "${names[*]}" "${outs[@]}"
+fi
+case " $* " in *" vi "*)
+  "$exe" "$repo/test/commands-screen-vi.ae" make "$w/vi" "$seed" "$n"; "$exe" "$repo/test/commands-screen-vi.ae" own "$w/vi-own"
+  beside "$w/jail" "$w/vi" "/bin/busybox vi" "/bin/commands vi" > "$w/vi.out" || true; verdict vi "$w/vi.out"
+  (exec 39< /proc 40<>/dev/ptmx; inside "$w/jail" show "/bin/commands vi" 39 40) < "$w/vi-own" > "$w/vi-own.out" || true
+  "$exe" "$repo/test/commands-screen-vi.ae" judge "$w/vi-own.out" > "$w/vi-judged" || true
+  read -r _ all lost < <(grep '^own ' "$w/vi-judged") || true
+  if [ "${lost:-x}" = 0 ]; then echo "ok: vi by itself: $all cases"; else bad=1; cat "$w/vi-judged"; echo "FAIL: vi by itself: ${lost:-all} of ${all:-the} cases"; fi ;;
+esac
+exit $bad

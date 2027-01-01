@@ -1,0 +1,296 @@
+(in-ns 'go.lispm.text)
+(go/file "awk.go" :doc "awk: how it is called, the lines it reads and where it writes. Made from POSIX's text and from what Alpine's awk answers; awkread.ae reads the program, awkdo.ae does it.\n"
+  :imports [[bytes "bytes"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [regex "lispm/regex"]])
+
+;; ---- what is read: blocks that are never written again, so that a line is a part of its block
+(go/type intake (struct ^int fd ^{:tag (slice byte)} block ^int at ^int end ^bool over ^bool begun ^error err ^{:tag (* Out)} before))
+(go/method more "more reads on behind what is there; false at the end.\n" ^bool [^{:tag (* intake)} s]
+  (when (.-over s) (return false))
+  (when (< (- (len (.-block s)) (.-end s)) 512)
+    (let [wider (make (slice byte) (max full (* 2 (- (.-end s) (.-at s)))))]
+      (set! (.-end s) (copy wider (subslice (.-block s) (.-at s) (.-end s))))
+      (set! (values (.-block s) (.-at s)) (values wider 0))))
+  (flush (.-before s))
+  (let [(values n err) (read (.-fd s) (subslice (.-block s) (.-end s)))]
+    (when (!= err nil) (set! (.-err s) err))
+    (when (<= n 0) (set! (.-over s) true) (return false))
+    (set! (.-end s) + n)
+    true))
+(go/method close [^{:tag (* intake)} s] (when (> (.-fd s) 0) (syscall/Close (.-fd s))))
+
+(go/method divide "divide takes RS: how records end.\n" [^{:tag (* engine)} e ^string s]
+  (set! (.-rs e) (.cutterFor e s))
+  (when (== s " ") (set! (.-rs e) (lit cutter1 :mode \1 :one \space))))
+(go/method draw "draw is the next one, what ended it, and whether there was one.\n" [^{:tag (* engine)} e ^{:tag (* intake)} s] :results [string string bool]
+  (let [(values rs seen) (values (.-rs e) 0)
+        cut (fn [^int n ^int more] :results [string string bool]
+              (let [from (+ (.-at s) n)
+                    all (text (subslice (.-block s) (.-at s) (+ from more)))]
+                (set! (.-at s) (+ from more))
+                (set! (.-begun s) true)
+                (return (subslice all _ n) (subslice all n) true)))]
+    (when (== (.-mode rs) \e) ; empty lines stand between the records
+      (while true
+        (while (and (< (.-at s) (.-end s)) (== (aget (.-block s) (.-at s)) \newline)) (inc! (.-at s)))
+        (when (or (< (.-at s) (.-end s)) (not (.more s))) (break))))
+    (while true
+      (let [b (subslice (.-block s) (.-at s) (.-end s))]
+        (switch (.-mode rs)
+          (case [\1] (let [n (bytes/IndexByte (subslice b seen) (.-one rs))] (when (>= n 0) (return (cut (+ seen n) 1)))) (set! seen (len b)))
+          (case [\e] (let [n (bytes/Index (subslice b seen) (conv (slice byte) "\n\n"))] (when (>= n 0) (return (cut (+ seen n) 2)))) (set! seen (max 0 (- (len b) 1))))
+          (default
+            (let [(values from to) (.Find (.-re rs) (text b) 0 (.-begun s))]
+              (when (and (>= from 0) (> to from) (or (.-over s) (< to (len b)))) (return (cut from (- to from)))))))
+        (when (not (.more s))
+          (when (!= (.-mode rs) \r) (break))
+          (let [b (subslice (.-block s) (.-at s) (.-end s)) ; what stands at the very end counts now
+                (values from to) (.Find (.-re rs) (text b) 0 (.-begun s))]
+            (when (and (>= from 0) (> to from)) (return (cut from (- to from)))))
+          (break))))
+    (let [n (- (.-end s) (.-at s))]
+      (when (== n 0) (return "" "" false))
+      (when (and (== (.-mode rs) \e) (== (aget (.-block s) (- (.-end s) 1)) \newline)) (return (cut (- n 1) 1)))
+      (return (cut n 0)))))
+
+(go/method var1 ^{:tag (* datum)} [^{:tag (* engine)} e ^int slot] (addr (.-v (aget (.-globals e) slot))))
+(go/method count1 [^{:tag (* engine)} e ^int slot] (set! @(.var1 e slot) (numbered1 (+ 1 (.asNumber @(.var1 e slot))))))
+(go/method input "input is standard input, one for all who read it.\n" ^{:tag (* intake)} [^{:tag (* engine)} e]
+  (when (== (.-stdin e) nil)
+    (let [in (.-In (.-c e))]
+      (set! (.-stdin e) (addr (lit intake :fd (.-fd in) :block (append (conv (slice byte) nil) (spread (subslice (.-buf in) (.-at in) (.-end in)))) :over (.-over in) :before (.-Out (.-c e)))))
+      (set! (.-end (.-stdin e)) (len (.-block (.-stdin e))))))
+  (.-stdin e))
+(go/method operand "operand does VAR=TEXT; false when S isn't that.\n" ^bool [^{:tag (* engine)} e ^string s]
+  (let [n (nameLength s)]
+    (when (or (== n 0) (== n (len s)) (!= (aget s n) \=)) (return false))
+    (let [(values slot known) (aget (.-names e) (subslice s _ n))]
+      (when known
+        (when (and (== slot vNF) (not (.-split e))) (.cutUp e))
+        (set! @(.var1 e slot) (lit datum :kind isRead :s (plainText (subslice s (+ n 1)))))
+        (when (< slot lastWatched) (.watched e slot))))
+    true))
+(go/method opened "opened goes on to the next file among the operands; false when there is none.\n" ^bool [^{:tag (* engine)} e]
+  (while (< (.-next e) (conv int (clipped (.asNumber @(.var1 e vARGC)))))
+    (let [(values one there) (aget (.-by (.arrayOf (addr (aget (.-globals e) vARGV)))) (strconv/Itoa (.-next e)))
+          name ""]
+      (inc! (.-next e))
+      (when there (set! name (.asText e (.-v one))))
+      (when (or (== name "") (.operand e name)) (continue))
+      (if (== name "-") (set! (.-main e) (.input e))
+        (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+          (when (!= err nil) (panic (addr (lit refusal (+ name ": " (reason err))))))
+          (set! (.-main e) (addr (lit intake :fd fd :before (.-Out (.-c e)))))))
+      (set! @(.var1 e vFILENAME) (lit datum :kind isRead :s name))
+      (set! @(.var1 e vFNR) (numbered1 0))
+      (set! (.-used e) true)
+      (return true)))
+  (when (.-used e) (return false))
+  (set! (.-used e) true)
+  (set! (.-main e) (.input e))
+  true)
+(go/method advance "advance is the next record of the files named.\n" [^{:tag (* engine)} e] :results [string bool]
+  (while true
+    (when (and (== (.-main e) nil) (not (.opened e))) (return "" false))
+    (let [(values text end ok) (.draw e (.-main e))]
+      (when ok
+        (.count1 e vNR)
+        (.count1 e vFNR)
+        (set! @(.var1 e vRT) (worded end))
+        (return text true)))
+    (when (!= (.-err (.-main e)) nil) (.die e (reason (.-err (.-main e)))))
+    (.leave e)))
+(go/method leave "leave is done with the file that is read.\n" [^{:tag (* engine)} e]
+  (when (and (!= (.-main e) nil) (!= (.-main e) (.-stdin e))) (.close (.-main e)))
+  (set! (.-main e) nil))
+
+;; ---- files and programs by their names
+(go/type stream "how: > written to, | a program that is written to, < read, c a program that is read.\n" (struct ^byte how ^string name ^{:tag (* Out)} out ^{:tag (* intake)} in ^{:tag (* partner)} partner))
+(go/method stream ^{:tag (* stream)} [^{:tag (* engine)} e ^byte how ^string name]
+  (range [_ s (.-streams e)] (when (and (== (.-how s) how) (== (.-name s) name)) (return s)))
+  nil)
+(go/method add ^{:tag (* stream)} [^{:tag (* engine)} e ^{:tag (* stream)} s] (set! (.-name s) (strings/Clone (.-name s))) (set! (.-streams e) (append (.-streams e) s)) s)
+(go/method start "start begins a program for a stream.\n" ^{:tag (* partner)} [^{:tag (* engine)} e ^string text ^bool reads]
+  (.flush e)
+  (let [(values p err) (.beside (.-c e) text reads)]
+    (when (!= err nil) (.die e (+ "can't start '" text "': " (reason err))))
+    p))
+(go/method writer "writer is where print and printf write to.\n" ^{:tag (* Out)} [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [name (.text e (.-b t))
+        how (conv byte \>)]
+    (when (== (.-slot t) 3) (set! how \|))
+    (when (== how \>)
+      (when (== name "/dev/stdout") (return (.-Out (.-c e))))
+      (when (== name "/dev/stderr") (return (.-Err (.-c e)))))
+    (when [s (.stream e how name)] (!= s nil) (return (.-out s)))
+    (when (== how \|)
+      (let [p (.start e name true)] (return (.-out (.add e (addr (lit stream :how how :name name :partner p :out (To (.-fd p)))))))))
+    (let [mode syscall/O_TRUNC]
+      (when (== (.-slot t) 2) (set! mode syscall/O_APPEND))
+      (let [(values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_CLOEXEC mode) 0666)]
+        (when (!= err nil) (panic (addr (lit refusal (+ "can't open '" name "': " (reason err))))))
+        (return (.-out (.add e (addr (lit stream :how how :name name :out (To fd))))))))))
+(go/method getline "getline is 1 when there was a line, 0 at the end, -1 when it can't be read.\n" ^int [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [(values text ok) (values "" false)
+        ^{:tag (* keyed)} place nil
+        early (fn [] ; a[n++] is counted also when nothing comes, as on Alpine
+                (when (and (!= (.-a t) nil) (== (.-op (.-a t)) opIndex))
+                  (let [(values key lent) (.keyOf1 e (.-list (.-a t)))] (set! place (.at (.arrayOf (.cellOf e (.-a (.-a t)))) key lent)))))]
+    (when (== (.-slot t) 0) (early))
+    (if (== (.-slot t) 0) (set! (values text ok) (.advance e))
+      (let [name (.text e (.-b t))
+            how (conv byte \<)]
+        (when (== (.-slot t) 2) (set! how \c))
+        (let [s (.stream e how name)]
+          (when (== s nil)
+            (cond
+              (== how \c) (let [p (.start e name false)] (set! s (addr (lit stream :how how :name name :partner p :in (addr (lit intake :fd (.-fd p) :before (.-Out (.-c e))))))))
+              (== name "/dev/stdin") (set! s (addr (lit stream :how how :name name :in (.input e))))
+              :else
+              (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+                (when (!= err nil) (return -1))
+                (set! s (addr (lit stream :how how :name name :in (addr (lit intake :fd fd :before (.-Out (.-c e)))))))))
+            (.add e s))
+          (early)
+          (set! (values text _ ok) (.draw e (.-in s)))
+          (when (and (not ok) (!= (.-err (.-in s)) nil)) (return -1))))) ; NR stays as it is, for a program's lines too, as on Alpine
+    (when (not ok) (return 0))
+    (let [d (lit datum :kind isRead :s text)]
+      (cond (!= place nil) (do (set! (.-s d) (strings/Clone text)) (set! (.-v place) d)) (== (.-a t) nil) (.setRecord e d) :else (.assign e (.-a t) (.spotOf e (.-a t)) d)))
+    1))
+(go/method end "end closes a stream; what it says: a program's status as the kernel tells it, 256 times what it ended with.\n" ^int [^{:tag (* engine)} e ^{:tag (* stream)} s]
+  (let [status 0]
+    (when (!= (.-out s) nil) (flush (.-out s)) (when (!= (.-Err (.-out s)) nil) (set! status -1)) (syscall/Close (.-fd (.-out s))))
+    (when (and (!= (.-in s) nil) (!= (.-in s) (.-stdin e))) (.close (.-in s)))
+    (when (!= (.-partner s) nil) (set! status (.ended (.-partner s) (.-c e))))
+    status))
+(go/method close ^int [^{:tag (* engine)} e ^string name]
+  (let [(values status kept) (values -1 (subslice (.-streams e) _ 0))
+        ^{:tag (slice (* stream))} closed (zero (slice (* stream)))]
+    (range [_ s (.-streams e)] (if (== (.-name s) name) (set! closed (append closed s)) (set! kept (append kept s))))
+    (set! (.-streams e) kept)
+    (when (> (len closed) 0) (flush (.-Out (.-c e))))
+    (range [_ s closed] (set! status (.end e s)))
+    status))
+(go/method flush "flush writes out all that is kept.\n" [^{:tag (* engine)} e]
+  (flush (.-Out (.-c e)))
+  (flush (.-Err (.-c e)))
+  (range [_ s (.-streams e)] (when (!= (.-out s) nil) (flush (.-out s)))))
+(go/method flushOne ^int [^{:tag (* engine)} e ^string name]
+  (when (== name "") (.flush e) (return 0))
+  (let [status -1]
+    (range [_ s (.-streams e)] (when (and (== (.-name s) name) (!= (.-out s) nil)) (flush (.-out s)) (set! status 0)))
+    status))
+(go/method system ^int [^{:tag (* engine)} e ^string text]
+  (.flush e)
+  (let [(values status err) (.runAt (.-c e) shellAt (byShell text))]
+    (when (!= err nil) (return -1))
+    status))
+
+(go/func secondNow ^int64 [] (.Unix (time/Now)))
+(go/func secondOf "secondOf is the second that \"2026 12 31 23 59 59\" is by the clocks here; -1 when it is none.\n" ^int64 [^string s]
+  (let [^{:tag (array 6 int)} v (zero (array 6 int))
+        parts (strings/Fields s)]
+    (when (< (len parts) 6) (return -1))
+    (range [i v]
+      (let [(values n err) (strconv/Atoi (aget parts i))] (when (!= err nil) (return -1)) (aset v i n)))
+    (.of (zoneNow) (time/Date (aget v 0) (conv time/Month (aget v 1)) (aget v 2) (aget v 3) (aget v 4) (aget v 5) 0 time/UTC))))
+
+;; ---- a run
+(go/method guarded "guarded does F; where it ends by next, nextfile or exit within a function, that.\n" [^{:tag (* engine)} e ^{:tag (func [] [int])} f] :results [^int how]
+  (defer ((fn []
+            (when [x (recover)] (!= x nil)
+              (let [(values j ok) (assert (* jump) x)]
+                (when (not ok) (panic x))
+                (set! how (.-how j))
+                (set! (values (.-frame e) (.-top e) (.-deep e) (.-room e)) (values nil 0 0 (subslice (.-room e) _ 0))))))))
+  (set! how (f))
+  (return))
+(go/method rules "rules does the clauses for one line after the other, until something else follows; onward: there are no more lines.\n" ^int [^{:tag (* engine)} e ^{:tag (* grammar)} g]
+  (while true
+    (let [(values text ok) (.advance e)]
+      (when (not ok) (return onward))
+      (set! (values (.-record e) (.-joined e) (.-split e)) (values (lit datum :kind isRead :s text) true false)))
+    (range [_ c (.-clauses g)]
+      (cond
+        (!= (.-till c) nil)
+        (do (when (and (not (.-on c)) (not (.so e (.-from c)))) (continue))
+            (set! (.-on c) (not (.so e (.-till c)))))
+        (!= (.-from c) nil) (when (not (.so e (.-from c))) (continue)))
+      (if (== (.-body c) nil) (do (.Say (.-Out (.-c e)) (.asText e (.whole e))) (.Say (.-Out (.-c e)) (.-ors e)))
+        (let [how (.act e (.-body c))]
+          (when (== how toNext) (break))
+          (when (or (== how toNextFile) (== how toExit)) (return how))))))
+  onward)
+(go/method go1 "go1 does the whole program.\n" [^{:tag (* engine)} e ^{:tag (* grammar)} g]
+  (let [all (fn ^bool [^{:tag (slice (* knot))} blocks]
+              (range [_ b blocks] (when (== (.guarded e (fn ^int [] (return (.act e b)))) toExit) (return false)))
+              (return true))]
+    (when (and (all (.-begin g)) (or (> (len (.-clauses g)) 0) (> (len (.-end g)) 0)))
+      (while true
+        (let [how (.guarded e (fn ^int [] (return (.rules e g))))]
+          (when (or (== how onward) (== how toExit)) (break))
+          (when (== how toNextFile) (.leave e)))))
+    (all (.-end g))))
+
+(go/func awk ^int [^{:tag (* Call)} c]
+  (let [g (addr (lit grammar :byByte (byBytes) :globals (make (map string int)) :routines (make (map string (* routine)))))
+        e (addr (lit engine :c c :conv "%.6g" :ofmt "%.6g" :ofs " " :ors "\n" :sub "\u001c" :by (lit cutter1 :mode \space) :rs (lit cutter1 :mode \1 :one \newline) :byByte (.-byByte g) :record (lit datum :kind isRead) :joined true :split true
+                       :patterns (make (map string (* regex/Pattern))) :seed 1 :chance 1 :next 1 :file "cmd. line" :line 1))]
+    (range [i name (strings/Fields ownVariables)] (aset (.-globals g) name i))
+    (defer (.finish e))
+    (when (not (.begin e g)) (return (.-Bad c)))
+    (bit-and (.run e g) 0xff)))
+(go/method run "run does the program; what ends it before its time is told.\n" [^{:tag (* engine)} e ^{:tag (* grammar)} g] :results [^int status]
+  (defer (.caught e (addr status)))
+  (.go1 e g)
+  (return (.-status e)))
+(go/method finish [^{:tag (* engine)} e]
+  (flush (.-Out (.-c e)))
+  (.leave e)
+  (range [_ s (.-streams e)] (.end e s))
+  (set! (.-streams e) nil))
+(go/method caught "caught tells a refusal, when that is why it is called.\n" [^{:tag (* engine)} e ^{:tag (* int)} status]
+  (when [x (recover)] (!= x nil)
+    (when [(values _ ok) (assert (* broken) x)] ok (set! @status 141) (return)) ; 128 and SIGPIPE, as a shell has it
+    (let [(values f ok) (assert (* refusal) x)]
+      (when (not ok) (panic x))
+      (set! @status (.fail (.-c e) (.-what f))))))
+(go/method begin "begin reads the options and the program; false when something is wrong with them, which it has told.\n" [^{:tag (* engine)} e ^{:tag (* grammar)} g] :results [^bool ok]
+  (let [c (.-c e)
+        args (.-Args c)
+        status 0
+        given false]
+    (defer (.caught e (addr status)))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\e] (set! given true) (set! (.-all g) (append (.-all g) (spread (tokensOf (.-value o) "cmd. line")))))
+        (case [\f \E]
+          (set! given true)
+          (let [(values in err) (.open c (.-value o))]
+            (when (!= err nil) (.fail c (+ "can't open '" (.-value o) "': " (reason err))) (return false))
+            (set! (.-all g) (append (.-all g) (spread (tokensOf (conv string (.Rest in)) (.-value o)))))
+            (when (!= (.-Err in) nil) (.fail c (+ (.-value o) ": " (reason (.-Err in)))) (return false))
+            (shut in)))))
+    (when (not given)
+      (when (== (len args) 0) (.wrong c "") (return false))
+      (set! (.-all g) (tokensOf (aget args 0) "cmd. line"))
+      (set! args (subslice args 1)))
+    (.program g)
+    (set! (.-names e) (.-globals g))
+    (set! (.-globals e) (make (slice ownPlace) (len (.-globals g))))
+    (range [i s (lit (slice string) "" "" "" " " "\n" " " "\n" "\u001c" "%.6g" "%.6g")] (when (!= s "") (set! @(.var1 e i) (worded s))))
+    (range [_ i (lit (slice int) vNF vNR vFNR vIGNORECASE)] (set! @(.var1 e i) (numbered1 0)))
+    (let [all (.arrayOf (addr (aget (.-globals e) vENVIRON)))]
+      (range [_ one (syscall/Environ)] (let [(values name value _) (strings/Cut one "=")] (set! (.-v (.at all name false)) (lit datum :kind isRead :s value)))))
+    (let [all (.arrayOf (addr (aget (.-globals e) vARGV)))]
+      (set! (.-v (.at all "0" false)) (worded "awk"))
+      (range [i one args] (set! (.-v (.at all (strconv/Itoa (+ i 1)) false)) (lit datum :kind isRead :s one)))
+      (set! @(.var1 e vARGC) (numbered1 (conv float64 (+ 1 (len args))))))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\W] (.complain c "warning: option -W is ignored") (set! (.-status c) 0))
+        (case [\F]
+          (set! @(.var1 e vFS) (worded (plainText (.-value o))))
+          (.watched e vFS))
+        (case [\v] (when (not (.operand e (.-value o))) (.wrong c "") (return false)))))
+    (return true)))

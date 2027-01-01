@@ -37,7 +37,7 @@
                          (.-bytes p) (for [left (.-n p)] (> left 0) _
                                        (let [piece (.Piece in)]
                                          (when (== (len piece) 0) (break))
-                                         (set! piece (subslice piece _ (min left (len piece))))
+                                         (when (> (len piece) left) (set! (.-at in) - (- (len piece) left)) (set! piece (subslice piece _ left)))
                                          (.Write (.-Out c) piece)
                                          (set! left - (len piece))))
                          :else (for [left (.-n p)] (> left 0) (dec! left)
@@ -108,7 +108,7 @@
 (go/func lastOf "lastOf writes the last n. Of a long file only the end is read, twice as much each time it doesn't suffice; else what can't be asked for any more is dropped as it goes by.\n"
   [^{:tag (* In)} in ^{:tag (* Out)} out ^part p]
   (let [^syscall/Stat_t s (zero syscall/Stat_t)]
-    (when (and (> (.-fd in) 0) (== (syscall/Fstat (.-fd in) (addr s)) nil) (== (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG))
+    (when (and (.own in) (== (syscall/Fstat (.-fd in) (addr s)) nil) (== (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG))
       (for [size full] (< (conv int64 size) (.-Size s)) (set! size * 2)
         (syscall/Seek (.-fd in) (- (.-Size s) (conv int64 size)) 0)
         (while (and (< (- (.-end in) (.-at in)) size) (.more in)))
@@ -126,7 +126,7 @@
   [^{:tag (* Call)} c ^{:tag (slice (* In))} ins ^bool named ^bool name ^int pause]
   (let [front (- (len ins) 1)] ; whose name was written last
     (while (== (.-Err (.-Out c)) nil)
-      (.Flush (.-Out c))
+      (flush (.-Out c))
       (let [wait (syscall/NsecToTimespec (* (conv int64 pause) 1000000000))] (syscall/Nanosleep (addr wait) nil))
       (range [i in ins]
         (when (and name (> (.-fd in) 0))
@@ -135,8 +135,8 @@
             (when (and (== (syscall/Stat (.-Name in) (addr now)) nil) (or (!= (.-Ino now) (.-Ino then)) (!= (.-Dev now) (.-Dev then))))
               (let [(values anew err) (.open c (.-Name in))]
                 (when (== err nil)
-                  (.Say (.-Err c) (+ "tail: " (.-Name in) " has been replaced; following end of new file\n")) (.Flush (.-Err c))
-                  (.Close in)
+                  (.Say (.-Err c) (+ "tail: " (.-Name in) " has been replaced; following end of new file\n")) (flush (.-Err c))
+                  (shut in)
                   (set! @in @anew))))))
         (set! (.-over in) false)
         (while true

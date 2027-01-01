@@ -1,0 +1,4 @@
+#!/bin/bash
+# test/trials-test [--rows]: the words that the tests in forms have in common (test/trials.ae) do what they say: a link's target comes first and then its name, as with ln; a file has its mode; a program that must end well and doesn't
+# is heard of; a test's folder goes at its end, names that are no text and closed folders too, and its status is the test's. Each has its planted fault. No guest. (test/trials-own.ae)
+exec "${0%/*}/../bin/lib/tool" test/trials-own "$@"

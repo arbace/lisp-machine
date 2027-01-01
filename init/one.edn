@@ -1,0 +1,9 @@
+;; The one machine (plan/ONE.md), what starts it: bin/boot-claude reads it where GUEST_KERNEL=one, and bin/boot-user one is that with Arbace as the first program.
+;; :kernels the first of these files of the store that is there: the kernel by Arbace alone, else gcc's of the same configuration, plan/one.config
+;; :monitor the monitor's words beside the disks, the first root and the kernel's words; no ACPI, for the kernel has none
+{:kernels ["own/one-own/arch/x86/boot/bzImage" "work/VERSION/one/a/out/arch/x86/boot/bzImage"]
+ :dotconfig-sha256 "9338edcdd3c6b5ac1a2dfca17d89bbea0add4771fd5117bfaf392800446250ed" ; of the file that plan/one.config gives
+ :nofortify-sha256 "83109caa51d904aa55d54ffa30839f21520b400c3d65e60b2d73723018b576b2" ; of plan/one.config without its line CONFIG_FORTIFY_SOURCE=y: for a compiler that refuses the checked memchr
+ :mem-mib 4096
+ :monitor []
+ :init "arbace"}

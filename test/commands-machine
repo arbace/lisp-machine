@@ -1,0 +1,44 @@
+#!/bin/bash
+# test/commands-machine [--random SYSTEMS N [SEED]] [--controls]: the commands of cmd/ that show a running machine (pstree, pidof, pgrep, pmap, lsof, fuser, mountpoint, lsmod, lsblk, blkid, last, who, sysctl,
+# iostat, mpstat, vmstat, route, netstat, arp) beside the busybox installed here: both see the same invented systems (test/commands-machine.ae), each the root of a jail they run in as an ordinary user, so it takes root.
+# Default: 4 systems, 6 drawn cases for each command in each. --controls: with a fault planted in each command (test/commands-faults.ae), which must be told.
+# The invented links, some of them to /, and the owners are made inside the jail, never from outside; outside nothing follows them.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} systems=4 n=6 seed=1 want=default
+case ${1:-} in
+  --random) systems=${2:?--random SYSTEMS N} n=${3:?--random SYSTEMS N} seed=${4:-1} want=random ;;
+  --controls) want=faults ;;
+  '') ;;
+  *) echo "commands-machine: $1: no such word" >&2; exit 2 ;;
+esac
+[ -x /bin/busybox ] || { echo "commands-machine: no /bin/busybox here to compare with" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "commands-machine: only root can enter the jails" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-machine.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+planted='[]'
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" machine; planted=$("$exe" "$repo/test/commands-faults.ae" --names machine)
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=$("$repo/bin/commands" --build); fi
+chmod 755 "$w"; t=$w/t; mkdir "$t"; "$exe" "$repo/test/commands-machine.ae" make "$t" "$seed" "$systems" "$n"
+for s in "$t"/[sm]*/; do
+  mkdir -p "$s"/{bin,lib,out/busybox,out/commands}; cp /bin/busybox "$s/bin/"; cp "$ours" "$s/bin/commands"; cp /lib/ld-musl-*.so.1 "$s/lib/"; chown 65534:65534 "$s/out/busybox" "$s/out/commands"
+done
+for s in "$t"/s*/; do
+  cp "${s%/}.sh" "$s/script"
+  { echo 'set -e; [ -f /only-in-the-jail ]; PATH=; alias ln="/bin/busybox ln" chown="/bin/busybox chown"'; cat "${s%/}.settle"; } > "$s/settle"; : > "$s/only-in-the-jail"
+done
+[ "${COMMANDS_MACHINE:-}" != make ] || { trap - EXIT; echo "$t"; exit; } # to look at what was made before anything runs in it
+jail=(env -i PATH=/none LC_ALL=C.UTF-8 TZ=UTC0 /usr/sbin/chroot --userspec=65534:65534 --groups=)
+for s in "$t"/s*/; do env -i PATH=/none /usr/sbin/chroot "$s" /bin/busybox sh /settle < /dev/null; done
+for s in "$t"/s*/; do for who in busybox commands; do "${jail[@]}" "$s" /bin/busybox env WHOSE=$who /bin/busybox sh /script < /dev/null; done; done
+for who in busybox commands; do pids=() # one after the other program, all systems at once: the counters of each go on behind its first report
+  for s in "$t"/m*/; do cp "$s"/states/0/* "$s/proc/"; read -r -a words < "${s%/}.words"
+    rm -f "$s/out/$who/0.o"
+    (for i in {1..200}; do [ ! -s "$s/out/$who/0.o" ] || break; sleep 0.02; done; sleep 0.2; cp "$s"/states/1/* "$s/proc/") & pids+=($!) # its first report is written, and now it waits
+    ( st=0; timeout -s KILL 20 "${jail[@]}" "$s" "/bin/$who" "${words[@]}" > "$s/out/$who/0.o" 2> "$s/out/$who/0.e" < /dev/null || st=$?; echo $st > "$s/out/$who/0.s" ) & pids+=($!); done
+  wait "${pids[@]}"; done
+"$exe" "$repo/test/commands-machine.ae" judge "$t" "$want" "$planted"

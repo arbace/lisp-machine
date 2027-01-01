@@ -1,0 +1,471 @@
+;; Scripts made by hand for test/shell-test, by group; each runs in an empty folder of its own, with the words a, b c and d. A script, or [script {:args [...] :in "..." :how :c}]; :c: it is given by -c.
+:signals
+ "S=\"/bin/busybox setsid\"; echo 1; $S sh -c 'sh -c \"sleep 0.05; kill -INT 0; sleep 1; echo child\"; echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'trap \"echo got\" INT; sh -c \"sleep 0.05; kill -INT 0; sleep 1; echo child\"; echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'trap \"\" INT; sh -c \"sleep 0.05; kill -INT 0; echo child\"; echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'sh -c \"trap \\\"echo t; exit 3\\\" INT; sleep 0.05; kill -INT 0; sleep 0.05; echo child\"; echo after $?'; echo \"=$?\""
+ "sh -c 'sleep 1; echo child' & p=$!; sleep 0.02; kill -INT $p; wait $p; echo $?; sh -c 'sleep 1; echo child; :' & p=$!; sleep 0.02; kill -TERM $p; wait $p; echo $?;  sh -c 'trap \"echo t\" TERM; sleep 1; echo child; :' & p=$!; sleep 0.02; kill -TERM $p; wait $p; echo $?"
+ "sh -c 'kill -INT $$'; echo $?; sh -c 'sh -c \"kill -INT \\$\\$\"; echo $?'; for i in 1 2; do sh -c 'kill -INT $$'; echo $?; done; (sh -c 'kill -QUIT $$'); echo $?; sh -c 'kill -TERM $$' | cat; echo $?; sh -c 'kill -TSTP $$; echo on' & sleep 0.05; kill -CONT $!; wait $!; echo $?"
+ "S=\"/bin/busybox setsid\"; $S sh -c '{ sleep 0.05; kill -INT 0; } & sleep 0.2 | cat; echo after $?'; echo \"=$?\"; $S sh -c 'trap \"echo T\" INT; (sleep 0.05; kill -INT 0) & sleep 0.2 | cat; echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'x=$(sleep 0.05; kill -INT 0; sleep 0.2; echo in); echo after $? $x'; echo \"=$?\"; $S sh -c 'trap \"echo T\" INT; x=$(sleep 0.05; kill -INT 0; sleep 0.2; echo in); echo after $? $x'; echo \"=$?\"; $S sh -c '(sleep 0.05; kill -INT 0; sleep 0.2; echo in); echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'trap \"echo T; exit 7\" INT; (sleep 0.05; kill -INT 0; sleep 0.2; echo in); echo after $?'; echo \"=$?\"; $S sh -c 'trap \"echo T\" EXIT; sh -c \"kill -INT 0\"; echo after $?'; echo \"=$?\";  $S sh -c 'trap \"echo T\" EXIT; sh -c \"kill -TERM 0\"; echo after $?'; echo \"=$?\""
+ "S=\"/bin/busybox setsid\"; $S sh -c 'sh -c \"trap : INT; sleep 0.05; kill -INT 0; sleep 0.1; exit 4\"; echo after $?'; echo \"=$?\"; $S sh -c 'trap \"echo H\" HUP; (sleep 0.05; kill -HUP 0) & read x; echo \"r $? $x\"; wait; echo w $?' < /dev/null; $S sh -c 'trap \"echo H\" USR1; (sleep 0.05; kill -USR1 $$) & sleep 0.2 | { read x; echo \"r $? $x\"; }; wait; echo w $?'; echo \"=$?\""
+ "trap 'echo C' CHLD; /bin/true; (exit 3); /bin/true & wait; echo done; trap - CHLD; trap 'echo P' PIPE; yes | head -n 1; echo x; trap 'echo W' WINCH ALRM; kill -WINCH $$; kill -ALRM $$; trap; sh -c 'kill -ALRM $$'; echo $?; sh -c 'kill -WINCH $$; echo on'; echo $?"
+ "trap 'echo T' TERM; (sleep 0.05; kill -TERM $$; sleep 0.1; echo line) | { read a; echo \"$? $a\"; }; echo end"
+ "trap 'echo C' CHLD; (exit 3); echo 1; x=$(echo a); echo 2; (/bin/true; echo b); echo 3"
+ "trap 'echo I' INT; (kill -INT $$; echo in); echo $?; (trap 'echo J' INT; kill -INT $$; echo in); echo $?; x=$(kill -INT $$; echo in); echo $x"
+ "(sleep 0.1; kill -TERM $$) & trap 'echo T' TERM; { sleep 0.2; echo a; sleep 0.1; echo b; } | while read x; do echo $x; done; echo end; wait"
+ "sh -c 'kill -QUIT $$; echo on'; echo $?; (/bin/busybox sleep 0.3 & sleep 0.03; kill -QUIT $!; wait $!; echo $?); S=\"/bin/busybox setsid\"; $S sh -c '(sleep 0.05; kill -QUIT 0) & sleep 0.1; echo $?;  trap \"echo Q\" QUIT; kill -QUIT $$; sh -c \"kill -QUIT \\$\\$; echo y\"; trap \"\" QUIT; (sleep 0.05; kill -QUIT 0) & sleep 0.1; echo $?; trap - QUIT; (sleep 0.05; kill -QUIT 0) & sleep 0.1; echo $?;'"
+ "{ sleep 0.3 & sleep 0.03; kill -INT $!; wait $!; echo $?; } | cat;  x=$(sleep 0.3 & sleep 0.03; kill -INT $!; wait $!; echo $?); echo $x; (sh -c 'sleep 0.3' & sleep 0.03; kill -INT $!; wait $!; echo $?); (sleep 0.3 | cat & sleep 0.03; kill -INT $!; wait $!; echo $?); ( (sleep 0.3; echo) & sleep 0.03; kill -INT $!; wait $!; echo $?)"
+ "echo hi | (cat & wait); echo hi | { cat & wait; }; echo hi > f; (cat & wait) < f; x=$(cat & wait) < f; echo $x; { cat & wait; } < f; (cat | cat & wait) < f; (echo a; cat & wait) < f;  cat < f & wait; (sh -c cat & wait) < f; ( (cat; echo) & wait) < f; f() { cat & wait; }; f < f; echo hi | f"
+:told
+ "x=abcd; echo ${x: -2}."
+ "echo $((1<1)) $((1<2))"
+ "x=a.b.c; echo ${x##*.} ${x%%.*}"
+ "set -e; false || echo a; if false; then :; fi; echo b"
+ "x=1; f() { local x=2; }; f; echo $x"
+ "set -o pipefail; false | true; echo $?"
+ "trap 'echo t' EXIT; (echo a); echo b"
+:case
+ "touch 'a*b' axb '\\*' '*'; x='\\*'; echo $x; y='a\\*b'; echo $y; case 'a*b' in $y) echo m1;; esac; case 'a\\xb' in $y) echo m2;; esac; echo a\"*\"b \"a\"*b; z='a\\x'; case ax in $z) echo m3;; esac; echo \"[a]\"*; case 'a]' in a]) echo m4;; esac; case b in [a-c]) echo m5;; esac; case - in [a-]) echo m6;; esac; case ] in []]) echo m7;; esac; case a in [!b]) echo m8;; esac; case a in [^b]) echo m9;; esac; case é in ?) echo m10;; esac; case X in [[:upper:]]) echo m11;; esac; case '\\' in '\\') echo m12;; esac; case a in [\\a]) echo m13;; esac; case a in [\"b-a\"]) echo m14;; esac; case \"\" in \"\") echo m15;; esac"
+:words
+ "x=$@; echo \"$x\"; IFS=:; x=$@; echo \"$x\"; x=\"$@\"; echo \"$x\"; x=$*; echo \"$x\"; x=\"$*\"; echo \"$x\"; echo ${1+\"$@\"}; for i in \"x$@y\"; do echo \"<$i>\"; done; for i in \"$*\"; do echo \"<$i>\"; done; IFS=; echo \"$*\"; x=$*; echo \"$x\"; x=\"$@\"; echo \"$x\"; unset IFS; echo \"$*\"; for i in $*; do echo \"[$i]\"; done; case \"$@\" in \"a b c d\") echo cs;; esac"
+ "y=\"a b\"; export x=$y; echo \"$x\"; export x=\"$y\" z=~; echo \"$x $z\"; f() { local q=$y; echo \"$q\"; }; f; readonly r=$y; echo \"$r\"; e=export; $e w=$y; echo \"$w\"; command export v=$y; echo \"$v\"; y='*'; export x=$y; echo \"$x\"; \\export u=$y; echo \"$u\""
+ "set -- ; for i in \"$@\"; do echo \"1<$i>\"; done; for i in \"$@$nope\"; do echo \"2<$i>\"; done; for i in \"\"$@; do echo \"3<$i>\"; done; for i in \"$@\"\"\"; do echo \"4<$i>\"; done;  for i in \"$*\"; do echo \"5<$i>\"; done; for i in $*\"\"; do echo \"6<$i>\"; done; for i in \"${@}\"; do echo \"7<$i>\"; done; for i in \"${@:-}\"; do echo \"8<$i>\"; done; for i in ${nope+\"$@\"}; do echo \"9<$i>\"; done; for i in ${nope-\"$@\"}; do echo \"10<$i>\"; done; for i in \"${nope-$@}\"; do echo \"11<$i>\"; done;  for i in \" $@ \"; do echo \"12<$i>\"; done"
+ "set -- \"a b\" \"\" c; for i in $@; do echo \"1<$i>\"; done; for i in $*; do echo \"2<$i>\"; done; for i in \"$@\"x; do echo \"3<$i>\"; done; for i in x$@y; do echo \"4<$i>\"; done; for i in \"${@}$@\"; do echo \"5<$i>\"; done; IFS=:; for i in $*; do echo \"6<$i>\"; done;  for i in $@; do echo \"7<$i>\"; done; IFS=; for i in $*; do echo \"8<$i>\"; done;  for i in \"$*\"; do echo \"9<$i>\"; done; for i in ${nope:-$@}; do echo \"10<$i>\"; done; for i in ${nope:-\"$@\"}; do echo \"11<$i>\"; done; for i in \"${nope:-$@}\"; do echo \"12<$i>\"; done;  for i in \"${nope:-\"$@\"}\"; do echo \"13<$i>\"; done; for i in ${@#a}; do echo \"14<$i>\"; done; for i in \"${@%c}\"; do echo \"15<$i>\"; done; for i in ${@/b/B}; do echo \"16<$i>\"; done; echo ${#@} ${#*} $#; echo \"${@:+x}\" \"${*:1:2}\""
+ "s() { for i; do printf '<%s>' \"$i\"; done; echo; }; IFS=' :'; for x in 'a b' ' a b ' 'a:b' ':a' 'a:' 'a::b' 'a : b' 'a :: b' ' : a' ':' '::' ' ' '' 'a: ' ': :a' ' :a: :b: '; do s $x; s x$x; s ${x}x; s x${x}y$x; s \"\"$x\"\"; s $x$x; s $x\"$x\"; done"
+ "s() { for i; do printf '<%s>' \"$i\"; done; echo; }; IFS='x '; y=axb; s $y ${y}x$y; s axb; s $(echo axb) `echo axb`; s $((10)) ; IFS=0; s $((101)) \"$((101))\"; IFS=a; s ${nope:-bac} ${nope:-\"bac\"} \"${nope:-bac}\" ${nope:-b\"a\"c}; z=a; s $z$z $z; IFS='\\'; s 'a\\b' $(echo 'a\\b'); q='a\\b'; s $q; IFS=*; q='a*b'; s $q; unset IFS; q='a	b
+c'; s $q; IFS=$'\\n'; s $q"
+ "x=1; echo \"${x:+\"a b\"}\" ${x:+\"a b\" c} \"${x:+'a b'}\" ${x:+'a b'} \"${x:+\\\"a\\\"}\" ${x+\\$a} \"${x+$x\\}}\" ${x+a\\}b} ${x+\"}\"} \"${x+\"}\"}\"; echo \"a${nope}b\" a${nope}b; echo $'a\\tb\\x41\\101\\u00e9\\e\\\\\\'\\\"\\?\\z\\cA.' | od -c; echo \"$'a'\" $\"abc\" \"a$\" a$ $ \"$\" $% \"$%\"; echo $1a $11 ${11} ${10}; echo \"\\a\\$\\`\\\"\\\\\\
+x\" \\a\\
+b"
+ "a=1 b=2; echo \"$a$b\" ${a}$b; a=x b=$a; echo $b; a=1 a=2; echo $a; a=$(echo z) b=$a$a; echo $b; x=5 echo $x; x=; x=7 eval 'echo $x'; echo $x; y=8 f=9 : ; echo $y; f() { echo \"in $q\"; env | grep q=; }; q=1 f; echo \"$q.\"; q=2; q=3 f; echo $q; r=$q f; echo $r."
+:param
+ "set -u; echo ${nope-d}; echo ${#nope}; echo after"
+ "set -u; echo \"$@\" $* ${1} ; shift 3; echo \"$@\" $* $#; echo $1; echo after"
+ "echo ${1:?} ${nope:-a   b} ${nope:-\"a   b\"} \"${nope:-a   b}\" ${nope:-$1$2} \"${nope:-\"a  b\"}\" ${nope:=a  b} \"$nope\" ${nope:+c  d}; echo ${x:-*} \"${x:-*}\"; : ${q:=*}; echo \"$q\"; echo ${x:-\\*} \"${x:-\\*}\" \"${x:-\\a\\}\\$}\" ${x:-'a b'} \"${x:-'a b'}\"; set --; echo \"${@:-none}\" \"${*-none}\" ${@-none}  ${@:+x}; set -- \"\" \"\"; echo \"${@:-none}\" ${*:-none} \"${*-none}\" \"${@+set}\""
+ "echo ${nope?}; echo no"
+ "echo ${nope:?}; echo no"
+ "echo \"${nope?a  b $1}\"; echo no"
+ "(echo ${nope?sub}; echo no); echo $?; x=$(echo ${nope?sub2}); echo $?; echo ${nope?sub3} | cat; echo $?"
+ "echo ${1=x}; echo no"
+ "echo ${nope2?\"q $1\"*}"
+ "x=aXbXc; echo ${x#*X} ${x##*X} ${x%X*} ${x%%X*} ${x/X/-} ${x//X/-} ${x/X} ${x//X} ${x/X*/-} ${x/#a/-} ${x/%c/-} ${x//[XY]/&} ${x//X/\\&} \"${x//X/a b}\" ${x//X/a b}"
+ "x=aXbXc; echo ${x//}; echo  ${x/}"
+ "x=aXbXc; echo ${x///}; "
+ "x=aXbXc;  echo ${x//X/$1} \"${x//X/\"$2\"}\" ${x/\"X\"/\\/} ${x//\\X/'*'} ${x//?/.}; echo \"${x/b*c/'q'}\""
+ "y='a*b*c'; echo \"${y//\\*/.}\" \"${y//'*'/.}\" \"${y//\"*\"/.}\"  \"${y#a\\*}\" \"${y#'a*'}\" \"${y#\"a*\"}\"; p='*'; echo \"${y#$p}\" \"${y#\"$p\"}\" \"${y//\"$p\"/}\" \"${y##a$p}\"; z=/a/b/; echo ${z%/} ${z#/} ${z//\\//.} \"${z//\\//.}\""
+ "z=/a/b/; echo ${z////.}"
+ "x=; echo ${x/a/b}. ${x//a/b}. ${x/*/b}."
+ "x=abc; echo ${x/*/b}; echo ${x/%*/b};  echo ${x//b*/Z}; echo ${x//c/Z}; echo ${x//a*c/}; y=aaa; echo ${y//aa/b} ${y/aa/b} ${y//a*a/c} ${x/b/$nope}"
+:offset
+ "x=abcdef; echo ${x:\"1\":\"2\"} \"${x:\"1\":\"2\"}\"; echo no"
+ "x=abcdef; echo ${x:'1':2}; echo no"
+ "x=abcdef; echo ${x:\"1\"}; echo no"
+ "x=abcdef; echo \"${x:\"1\"}\"; echo no"
+ "x=abcdef; echo ${x:\"$((1+1))\":2}; y=3; echo ${x:\"$y\"}; echo ${x:$y}; echo ${x:y:1}; echo ${x:\"y\"}"
+ "x=abcdef; echo ${x: \"1\" : 2}; echo no"
+ "x=abcdef; echo ${x:2:\"} a\" b}; echo no"
+ "x=abcdef; echo ${x:2:'} a' b}; echo no"
+ "x=abcdef; echo ${x:2:\\}}; echo no"
+ "echo $((\"1\"+1))"
+ "echo $((\"1+2)\"))
+echo $(( '))' )) "
+:ends
+ "cat <<a$x\"b c\"'d'\\e
+1
+a$xb cde
+echo c"
+ "cat <<\"a\\\"b\\c\\$\"
+1
+a\"b\\c$
+echo c"
+ "cat <<$'a'
+1
+$a
+echo c"
+ "cat <<$'a'
+1
+a
+echo c"
+ "cat <<\"$x$(b)`c`\"
+$y
+$x$(b)`c`
+echo c"
+ "cat <<${x:-a b}
+1
+${x:-a b}
+echo c"
+ "cat <<`a b`
+$y 1
+`a b`
+echo c"
+ "cat <<${x}\"a\"
+$y 1
+${x}a
+echo c"
+ "cat <<\"a`\"
+$y 1
+a`
+echo c"
+ "x='?'; if x=1 y=$x echo $x; then [ \"$q$((x))\" = 3 ]; echo \"$x\"; fi | cat"
+ "x='?'; if x=1 y=$x echo $x; then [ \"\\`\"\"$q$((x))\" = $((3))$'a\\tb\\x41\\n' ]; echo \"$x\"; fi"
+ "x='?'; echo \"a\"\"$q$((x))\"; echo no"
+ "x='?'; echo \"`:`$((x))\"; echo no"
+ "x='?'; echo \"a\" && { echo b; } | { echo $((x)); echo no; }; echo no"
+ "if { ! while getopts ab: x -a -ab ; do echo \"$OPTIND|$OPTARG|$?\"; done; OPTIND=1; } && x=1 y=$x echo $x; then echo $((x)); fi; echo $x"
+ "if { ! while getopts ab: x -a -ab ; do echo \"$OPTIND|$OPTARG|$?\"; done; OPTIND=1; } && x=1 y=$x echo $x; then echo $((x)); fi | cat; echo $x"
+ "if { if ! while getopts ab: x -a -ab ; do echo \"$OPTIND|$OPTARG|$?\"; done; OPTIND=1; then echo a; else echo b; fi; set --; } && x=1 y=$x echo $x; then echo $((x)); echo c; fi | cat; echo $x"
+ "{ (trap 'echo T' EXIT; echo on); } > a; echo; cat a; f() { (trap 'echo T' EXIT; echo on); }; f >a; echo; cat a"
+ "echo `echo a; done; echo b`; echo 1"
+ "echo `echo a; )`; echo 1"
+ "echo `echo a) b`; echo 1"
+ "echo `echo a; }`; echo 1"
+ "echo `echo a; fi; x`; echo `if true; fi; x`"
+ "echo `if true; then ( fi; x`"
+ "echo `echo a & & b`; echo 1"
+ "echo `echo a ;; b`; echo `| a`; echo `&& a`; echo 1"
+ "echo `;`; echo 1"
+ "echo `echo a
+) echo b
+echo c`; echo `echo a; ; echo b`; echo 1"
+ "echo `x=$$(! [ x -ne 1 ]) eval 'echo a'`; echo 2"
+ "x=$$(! [ x -ne 1 ]) eval 'echo a'"
+ "echo a$?(echo b)"
+ "echo `echo a$?(echo b)`"
+ "echo `echo a$(echo b)`; echo `echo a$x(echo b)`"
+ "cat <<$(a)
+b
+$(a)
+echo c"
+ "cat <<`a`
+b
+`a`
+echo c"
+ "cat <<$((1))
+b
+$((1))
+echo c"
+ "cat <<${x}
+b
+${x}
+echo c"
+ "cat <<\"$(a)\"
+b
+$(a)
+echo c"
+:reserved
+ "in"
+ "in a"
+ "a; in"
+ "in() { echo a; }"
+ "if in; then a; fi"
+ "x=1 in; echo 2"
+ "case a in in) echo 1;; esac; for in in in; do echo $in; done; \\in"
+ "{ in; }"
+ "x=1
+
+y=$((|3))"
+ "
+w=1 y+=$(echo
+
+) 
+w=$(echo
+
+) y+=3
+<f y+=$(echo
+
+)"
+:tilde
+ "echo ~ ~/x ~root ~nobody ~nosuch \"~\" ~\"x\" '~'/a \\~ a~ ~:x x=~ x=a:~; x=~; echo $x; x=~/a:~/b:~root; echo $x; x=\"~\"; echo $x; echo ${nope:-~} \"${nope:-~}\" ${nope:-~/x}; PATH2=a:~ ; echo $PATH2; HOME=; echo ~ ~/x; unset HOME; echo ~ ~/x; x=~nobody/z; echo $x; export y=~root:~nobody; echo $y; case ~root in /) echo c;; esac; echo ~$x ~root$x ~root\"x\""
+:files
+ "touch a.c b.c .h 'x y' 'é'; mkdir d .e d/s; touch d/f.c d/.g d/s/z; echo *; echo .*; echo *.c d/*; echo */*; echo d/.*; echo */*/*; echo [ab].c [!a].c [^a].c; echo \"*\".c \\*.c *\".c\"; echo *.nope \"*\"; x='*.c'; echo $x \"$x\"; echo *y; echo ?; echo ./*.c; echo //bin/ca[t]; echo d//*.c; echo d/*/; echo */; echo /et[c]/pass*; for i in *.c; do echo \"$i\"; done; set -f; echo *; set +f; echo [a; echo a.[c; echo [[:alpha:]].c; echo d/./*.c d/../*.c; echo [a/]b d/[f]*; echo **; echo **/*.c; x='d/*'; echo $x; echo *.c > o*t; ls; cat < o*t"
+ "touch a b; echo hi > *; ls; x='q r'; echo hi > $x; ls; echo hi > $nope; echo st $?; echo hi > \"$nope\"; echo $?; echo a > ~/zz; cat ~/zz; rm ~/zz; echo hi 2>$(echo err); ls; e=3; echo x $e>f; cat f; echo x ${e}>f; cat f; echo 2>f; cat f; echo 2 >f; cat f"
+ "mkdir r; cd r; touch -- -a '[x]' 'a]' 'b\\c' 'a b'; echo *; echo [*; echo \\[*; echo *]; echo *\\\\*; echo *' '*; echo \"a b\"*; echo [[]*; echo *[]]; echo [-]*; echo ?a; x='[x]'; echo $x; x='\\[x]'; echo $x; x='\\[*'; echo $x; x='b\\\\*'; echo $x;  x='b\\*'; echo $x; x='*\\c'; echo $x"
+:status
+ "echo $(echo a; exit 3) $?; x=$(exit 4); echo $?; x=$(exit 4) y=1; echo $?; echo `exit 5`; echo $?; x=1; echo $?; $(exit 6); echo $?; $(echo); echo $?; x=$(exit 7) true; echo $?; > f; echo $?; > $(echo g; exit 8); echo $?; f() { return 9; }; f; x=; echo $?; false; x=$x; echo $?; false; f2() { echo $?; }; f2; false; (echo $?); false; echo $(echo $?); false || echo $?; if false; then :; fi; echo $?; while false; do :; done; echo $?; false; case a in b) ;; esac; echo $?; false; for i in; do :; done; echo $?;  false; case a in a) ;; esac; echo $?; false; { :; }; echo $?; false; :|:; echo $?"
+ "set -e; (false; echo x) || echo y; (set +e; false; echo x2); ! false; echo z; false && true; echo q; if false; then :; fi; while false; do :; done; x=$(false) || echo r; { false && true; }; echo s; f() { false; echo inf; }; if f; then echo t; fi; f || :; f && :; ! f; eval 'false && true'; echo u; (false && true); echo v; true | false; echo no"
+ "set -e; true && false; echo no"
+ "set -e; x=$(false; echo a); echo \"x=$x\"; y=$(false); echo no"
+ "set -e; echo $(false); export z=$(false); echo ok; false | true; echo ok2; for i in 1; do false && true; done; echo ok3; case a in a) false && true;; esac; echo ok4; trap 'echo t $?' EXIT; f() { return 3; }; f; echo no"
+ "set -e; eval 'false'; echo no"
+ "set -e; . /nofile; echo no"
+ "set -e; nosuch || echo a; sh -c 'exit 4'; echo no"
+ "set -e; { false; echo a; } | cat; echo b; (false); echo no"
+ "x=5; x=6 y=$x; echo $x $y; x=1 y=$x echo \"$x$y\"; f() { echo \"f$x$y\"; }; x=8 y=$x f; echo \"$x$y\"; x=9 >f$x; ls; x=2 : ; echo $x; x=3 true; echo $x; x=4 command :; echo $x; x=7 exec; echo $x; x=10 . /dev/null; echo $x; x=11 unset q; echo $x; x=12 read q; echo $x; x=13 cd .; echo $x"
+ "set -e; echo $- $(echo $-); x=$(echo $-; false; echo a); echo $x; (echo $-; false; echo b); echo no"
+ "set -e; f() { echo $(false; echo c); }; f; x=`false; echo d`; echo $x; echo \"$(set -e; false; echo e)\"; echo f"
+ "echo \"a$(echo b; exit 3)c\" $?; for i in $(echo 1 2; exit 4); do echo $i $?; done; case $(echo a; exit 5) in a) echo $?;; esac; x=$(exit 6) echo $?; if x=$(exit 7); then :; else echo $?; fi; [ $(exit 8) ]; echo $?; : $(exit 9); echo $?; >f$(exit 2); echo $?; { :; } >$(echo f; exit 5); echo $?"
+:arithmetic
+ "echo $((1?2:1/0)) "
+ "echo $((-5%3)) $((5%-3)) $((2**-1)); echo no"
+ "echo $((2**0)) $((2**63)) $((2**64)) $((-2**2)) $((2**3**2)) $((1<<64)) $((1<<-1)) $((-1>>1)) $((-9223372036854775808/-1))"
+ "echo $((0xg)); echo no"
+ "echo $((1_0)); echo no"
+ "echo $((2#102)) ; echo no"
+ "echo $((2#101)) $((36#z)) $((64#_)) $((37#a)) $((010)) $((0x)) ; echo no"
+ "echo $((65#1)); echo no"
+ "echo $((a=b=3)) $a $b $((a+=b*2)) $((a-=1)) $((a*=2)) $((a/=3)) $((a%=3)) $((a<<=3)) $((a>>=1)) $((a|=1)) $((a&=5)) $((a^=7)); echo $((1+2*3-4/2%3)) $((1|2^3&4)) $((1==1!=0)) $((1<2<3)) $((!1+1)) $((~0&0xff)) $((- - 3)) $((--3)) $((+-+3)) $((3--2)) $((3- -2)) $((a++ + ++a)) $a $((a--)) $a"
+ "echo $((1+)) "
+ "echo $((*1)) "
+ "echo $(()) $(( )) \"$((1 +
+2))\"; x=' 12 '; echo $((x+1)) $(($x+1)); x='1 2'; echo $((x)); echo no"
+ "x=-3; echo $((x)) $((-x)) $((5-$x)) $((5$x)); x=\"a b\"; echo $((x)); echo no"
+ "x=010; echo $((x)); x=08; echo $((x)); echo no"
+ "readonly r=1; echo $((r=2)); echo no"
+ "echo $((1++)); echo no"
+ "x=1; echo $((x++ ++)); echo no"
+ "echo $((++ x)) $((x ++)) $x $((x = 5)) $((x==5?1:0)) $((x=x+1)) $(((x))) $((  (x) + 1 )) $((1?2?3:4:5)) $((1,2,3)) $((\"1\"+'1')) ; echo no"
+ "echo $((\\1+1)) $((\"3\")); x=3; echo $((${x}0)) $(($x$x)) $((`echo 4`+$(echo 5))) $((${nope:-7})) $(( x > 2 ? 10 : 20 ));  echo $((1=1))"
+ "echo 1 $((1?2?3:4:5)); echo 2 $((1,2,3));"
+ "echo $((\"1\"+'1'))"
+ "echo $((\"1\"+1))"
+ "echo $((++ x)) $((x ++)) $x $((x = 5)) $((x==5?1:0)) $((x=x+1)) $(((x))) $((  (x) + 1 ))"
+ "echo $((1=1))"
+ "echo $((\\1+1))"
+ "x=3; echo $((${x}0)) $(($x$x)) $((`echo 4`+$(echo 5))) $((${nope:-7})) $(( x > 2 ? 10 : 20 )) $((x<<2>>1)) $((x?:5)) ; echo no"
+ "echo $((1 2)); echo no"
+ "echo $((1?2)); echo no"
+ "echo $((a b)); echo no"
+ "echo $((.5)); echo no"
+ "echo $((1 + (2)); echo no"
+ "x=x; echo $((x)); echo no"
+ "x=; echo $((x)) $((x+1)) $((nope+1)); x=0x1F; echo $((x)) $((0X1f)) $((0xFFFFFFFFFFFFFFFF)) $((07777)) $((1e3)); echo no"
+ "echo $((9223372036854775807+1)) $((9223372036854775808)) $((0x1ffffffffffffffff)) $((-1%5)) $((1%-1)) $((1/-1)); echo $((5%0)); echo no"
+ "let x=5; echo $x $?; let 'x = 0'; echo $?; let x+=3 y=x*2; echo $x $y; let; echo $?; let 1/0; echo $?; let 'a b'; echo $?; echo no"
+ "x=5; echo $((x+++1)) $x $((x---1)) $x $((- --x)) $((1 - -1)) $((1--1)); echo no"
+ "echo $((1 +)) ; echo no"
+ "echo $((3#12)) $((16#fF)) $((62#aA)) $((62#Z)) $((64#@)) $((36#zZ)) $((10#08)) $((2#)) ; echo no"
+ "echo $((1#0)); echo no"
+ "echo $((5 ? x=3 : 4)) $x $((a=5?6:7)) $a $(((a)=3)); echo no"
+ "echo $((1++1)) $((1+-1)) $((x=)) ; echo no"
+ "echo $((#1)); echo no"
+ "echo $((1;2)); echo no"
+ "echo $(('1')); echo no"
+ "echo $(($((1+1))*2)) $(( $(echo 1) + `echo 2` )) \"$((1+1))x\" $((1+1))x$((2)); echo $((1+1
+)) $((
+3)); echo $LINENO"
+ "set -u; echo $((nope+1)); echo no"
+ "echo $[1+2] $((x=5, x+1)) ; echo $((1,)); echo no"
+ "x=-9223372036854775808; echo $((x)) $((-x)) $((x-1)) $((x/-1)) $((x%-1)) $((x*-1)); echo $((-9223372036854775809)) $((08)); echo no"
+:options
+ "echo \"$-\"; set -abfhmnuvxC 2>&1; echo \"$-\""
+ "set -o; set +o | head -30"
+ "set -a; x=1; env | grep x=; set +a; y=1; env | grep y=; x=2; env | grep x=; set -v; echo a; set +v; echo b; set -h; echo $?; set -b; echo $-; set -I; echo $?; set -E; echo no"
+ "set a b; echo $*; set -- -x; echo $*; set - c; echo \"$* $-\"; set -u d; echo \"$* $-\"; set +u; set +; echo $?; set -f -- e; echo $- $1; set -fC g h; echo $- $*; set -o noglob i; echo $*"
+ "set -a -b -C -e -f -u -v -x 2>/dev/null; echo \"$-\""
+:test
+ "[[ 1 -lt 2 ]] && echo 1; [[ 1+1 -eq 2 ]]; echo $?; [[ a ]]; echo $?; [[ ]]; echo $?; [[ a = ]]; echo $?; [[ a b ]]; echo $?; [[ -z ]]; echo $?; [[ = ]]; echo $?; [[ -n a -a -n b ]]; echo $?; [[ a == A ]]; echo $?; [[ a != b* ]]; echo $?"
+ "[[ a && b ]] ; echo $?; [[ a || \"\" ]]; echo $?; [[ \"\" || \"\" ]]; echo $?; [[ a &&
+ b ]]; echo $?; [[ a ]] && [[ b ]]; echo $?; x=']]'; [[ a = $x ]]; echo $?; [[ -e /etc/* ]]; echo $?; [[ * = '*' ]]; echo $?"
+ "[[ a"
+ "[[ a && b"
+ "[ a \\< b ] && echo 1; [ \"a\" == \"a\" ] && echo 2; test a '<' b; echo $?; [ -n a -a ! -z a ]; echo $?; [ ! ]; echo $?; [ -z ]; echo $?; [ -t 1 ]; echo $?; [ 1 -eq 1a ]; echo $?; [ '' -eq 0 ]; echo $?; [ ' 1 ' -eq 1 ]; echo $?; [ -f ]; echo $?; [ a -b ]; echo $?; [ ( a ) ]; echo $?"
+ "x=\"a b\"; [[ $x == \"a b\" ]] && echo 1; [[ $x = a* ]] && echo 2; [[ \"$x\" == \"a*\" ]] || echo 3; p='a*'; [[ $x == $p ]] && echo 6; [[ $x == \"$p\" ]] || echo 7;  [[ ! a = b ]] && echo 9; [[ \"\" ]] || echo 10; [[ $nope ]] || echo 11; [[ ! $nope ]] && echo 12; [[ $x =~ ^a.b$ ]] && echo 13; [[ $x =~ \"a.b\" ]] || echo 14"
+ "touch ab ac; [[ ab == a* ]]; echo $?; [[ ab = a* ]]; echo $?;  [[ a* = ab ]]; echo $?; [[ 'a*' = a\\* ]]; echo $?; [[ ab != a? ]]; echo $?; [[ a[b] == ab ]]; echo $?; [[ ab == a[b] ]]; echo $?; [[ -n a* ]]; echo $?; [ ab == a* ]; echo $?"
+ "[[ a < b ]] && echo 4; ls; [[ b > a ]] && echo 5; ls"
+ "[[ a \\< b ]] && echo 4; [[ b \\> a ]] && echo 5; [[ \"a\" < \"b\" && 1 = 1 ]]; echo $?; ls"
+ "[[ -f /etc/passwd && a = a || b = c ]]; echo $?;  [[ ( a = a ) ]]; echo $?"
+ "[[ a = a && ( b = c || d = d ) ]]; echo $?"
+ "[[ \\( a = a \\) ]]; echo $?; [[ abc =~ b ]]; echo $?; [[ abc =~ ^b ]]; echo $?; [[ \"a.c\" =~ a\\.c ]]; echo $?; [[ abc =~ a\\.c ]]; echo $?; [[ abc =~ (b)c ]]; echo $?"
+ "[[ abc =~ [ab]c$ ]]; echo $?; [[ \"a b\" =~ a\\ b ]]; echo $?; r='a|b'; [[ b =~ $r ]]; echo $?; r=\"b c\"; [[ \"ab cd\" =~ $r ]]; echo $?; [[ a =~ [ ]]; echo $?; echo ${BASH_REMATCH}."
+ "x=; [[ -z $x ]]; echo $?; [[ $x == \"\" ]]; echo $?; [[ $x ]]; echo $?; y=\"1 2\"; [[ $y ]]; echo $?; [[ -n $y && -z $x ]]; echo $?; [[ $nope = $nope ]]; echo $?; [[ $x -eq 0 ]]; echo $?; [[ \"$@\" ]]; echo $?; [[ $@ ]]; echo $?;"
+ "[[ a = b ]] || echo or; [[ a ]] ; echo $?; if [[ 1 -eq 1 ]]; then echo y; fi; [[ a ]] | cat; c='[['; $c a = a* ]]; echo $?; '[[' a = a ]]; echo $?;  [[ a = b -o a = a ]]; echo $?; [[ a = b || a = a ]]; echo $?; [[ a = a && a = b ]]; echo $?; [[ a = a ]] && echo k; [[ ! ( a = b ) ]]; echo $?"
+ "[[ abc == a* ]]; echo $?; [[ abc == \"a*\" ]]; echo $?; [[ abc = a?c ]]; echo $?; [[ abc != a* ]]; echo $?; [[ a* = abc ]]; echo $?; [[ abc == [[:alpha:]]bc ]]; echo $?; p='a*'; [[ abc == $p ]]; echo $?;  [[ abc == \"$p\" ]]; echo $?; [[ 'a*' == 'a\\*' ]]; echo $?; [[ b == a || c == c && d == e ]]; echo $?; [[ b == b || c == c && d == e ]]; echo $?; [ abc == a* ]; echo $?; [[ -n \"\" -o a ]]; echo $?; [[ a && ! b ]]; echo $?; [[ ! a && b ]]; echo $?; [[ 3 > 2 ]]; ls"
+ "busybox '[[' abc == 'a*' ']]'; echo $?; busybox '[[' abc =~ 'b' ']]'; echo $?; busybox '[[' a '&&' '' ']]'; echo $?; busybox '[[' a -a '' ']]'; echo $?; busybox '[' a '&&' '' ']'; echo $?; busybox '[' abc =~ b ']'; echo $?; [ abc =~ b ]; echo $?"
+:trap
+ "trap 'echo term $?' TERM; kill -TERM $$; echo after $?; false; kill $$; echo after2 $?; trap '' TERM; kill $$; echo ign; trap - TERM; kill $$; echo no"
+ "trap 'echo exit $?; exit 7' EXIT; false; exit"
+ "f() { trap 'echo ret' EXIT; }; f; trap 'echo int' INT; trap; kill -INT $$; echo after; sh -c 'kill -INT $$'; echo $?; sh -c 'kill -TERM $$'; echo $?; sh -c 'kill -SEGV $$'; echo $?;  (sh -c 'kill -HUP $$'); echo $?; x=$(sh -c 'kill -TERM $$'); echo $?; sh -c 'kill -PIPE $$'; echo $?; sh -c 'kill -USR1 $$' | cat; echo $?; sh -c 'kill -ABRT $$'; echo $?"
+ "trap 'echo t' USR2; while :; do i=$((i+1)); [ $i = 3 ] && kill -USR2 $$; [ $i = 5 ] && break; done; echo $i; f() { kill -USR2 $$; echo inf; }; f; trap 'return 3' USR2; f; echo $?; trap 'break' USR2; for i in 1 2 3; do kill -USR2 $$; echo $i; done; echo $i"
+ "trap 'echo a' TERM HUP; trap - TERM 1; trap; trap 'x' 99; echo $?; trap a SIGINT; trap; trap '' 0; trap; trap 0; trap; trap -l | head -2; trap -p; echo $?; trap 'nope(' EXIT"
+ "trap 'echo x' EXIT; exec true"
+ "trap 'echo x' EXIT; set -e; false; echo no"
+ "trap 'echo x; exit 9' EXIT; echo ${nope?}; echo no"
+ "trap 'echo x $?' EXIT; f() { exit 4; }; f"
+ "trap 'echo x' TERM; (kill -TERM $$; echo sub); echo main; (trap 'echo y' TERM; sh -c 'kill -TERM $PPID'; echo sub2); echo end; trap; (trap); (trap 'echo q' INT; trap)"
+ "trap 'echo c' CHLD; true; /bin/true; echo a; trap - CHLD; (trap '' INT; sh -c 'kill -INT $$; echo lives'); trap '' USR1; sh -c 'kill -USR1 $$; echo lives2; trap \"echo no\" USR1; kill -USR1 $$; trap'; trap 'echo d' DEBUG; echo $?; trap 'echo e' ERR; false"
+ "f() { trap 'echo ret; return 7; echo no' USR1; kill -USR1 $$; echo no2; }; f; echo $?; trap 'echo in; exit 3' USR2; kill -USR2 $$; echo no"
+ "trap 'echo usr1; x=5' USR1; (kill -USR1 $$; echo in); echo \"x=$x\"; kill -USR1 $$ & wait $!; echo w $?; sleep 1 & p=$!; (sleep 0.2; kill -USR1 $$) & wait $p; echo \"wait $?\"; x=$(kill -USR1 $$; echo q); echo \"$x\""
+ "trap 'echo exit $?' EXIT; (exit 3); x=$(trap); echo \"$x\"; (trap); (trap 'echo sub' EXIT); (trap 'echo sub2' EXIT; exit 4); echo $?; { trap 'echo p' EXIT; } | cat; exit 5"
+:line
+ "trap 'echo \"line $LINENO\"' EXIT; echo $LINENO
+
+
+echo $LINENO; f() {
+echo $LINENO
+}; f; eval 'echo $LINENO
+echo $LINENO'; echo \"a
+b $LINENO\"; unset LINENO; echo \"$LINENO.\"; LINENO=7; echo $LINENO"
+:ansi
+ "echo $'a\\tb\\x41\\101\\u00e9\\\\\\'\\\"\\?\\z\\cA.' $'\\x' $'\\xg' $'\\1234' $'\\U1F600' $'\\u41' $'\\a\\b\\f\\n\\r\\v' $'a\\
+b' \"$'\\t'\" $'' $'\\0x' | cat"
+:names
+ "export a b=1 c=\"x y\"; export; readonly; readonly d=2 e; readonly; readonly -p; export -p | head -2; export -n a; export | grep a; export 1x; echo no"
+ "unset -f nope; echo $?; unset -v nope; echo $?; f() { :; }; f2=3; unset f; f; echo $?; unset f2; echo $f2.; f() { :; }; unset -f f; f; echo $?; unset 1x; echo no"
+ "type echo ls nosuch if f [ . sh; echo $?; f() { echo a; }; type f; alias l='ls -l'; type l; command -v echo ls nosuch if f l /bin/ls; echo $?; command -V echo ls nosuch if f l /bin/ls; echo $?; command -v nosuch; echo $?; command; echo $?; command nosuch; echo $?; command -p ls /etc; command ls /etc; command f; echo $?; alias; alias l; alias nope; echo $?; unalias l; unalias nope; echo $?; alias a=b c='d e'\"'\"; alias | sort; unalias -a; alias; hash | sort; ls >/dev/null; hash | sort; hash -r; hash nosuch; echo $?; hash ls; hash"
+ "alias ll='echo \"x y\"' a='b '; alias; alias a; unalias; echo $?; unalias -x; echo $?; alias -x; echo $?; alias 'x y=3'; alias =5; echo $?; alias ''; echo $?"
+ "echo 'a b' > f; cat > s <<'E'
+alias foo='echo foo'
+foo 1
+alias bar='foo ' baz=2
+bar baz
+unalias foo
+foo 2
+alias ls='ls -d'
+ls /etc
+alias if2='if true'
+if2; then echo ok; fi
+E
+sh ./s; sh -c 'alias z=\"echo z\"
+z 1'; eval 'alias y=\"echo y\"
+y 1'; alias q='echo q'; eval 'q 2'; x=$(q 3); echo $x; . ./s; \\q; 'q'; echo q"
+ "export PATH2=1; set | grep PATH2; hash cat; PATH=/nope; cat f; echo $?; cat /etc/group; PATH=/bin; f() { PATH=/nope cat /dev/null; echo $?; }; f; PATH=/bin cat /etc/group; command -v cat; unset PATH; cat /etc/group; echo $PATH."
+:functions
+ "f() { echo \"$# $*\"; return; }; f a b; echo $?; g() { return 3; echo no; }; g; echo $?; return 4; echo no"
+ "f() { local x=1 y; echo \"$x.$y.\"; x=2; y=3; g; echo $x; }; g() { echo \"g$x$y\"; x=7; }; x=a; y=b; f; echo $x $y; h() { local x; echo \"${x-unset}\"; unset x; echo \"${x-unset2}\"; }; h; echo $x; k() { local; local -x q; echo $?; }; k; local z"
+:loops
+ "i=0; while :; do i=$((i+1)); [ $i = 2 ] && continue; [ $i = 5 ] && break; echo $i; done; echo st $?; for a in 1 2; do for b in 1 2; do continue 2; done; done; echo $a$b; for a in 1 2; do for b in 1 2; do break 9; done; done; echo $a$b; break; echo $?; continue; echo $?; f() { break; }; for a in 1 2; do f; echo in$a; done; while false; do :; done; echo $?; until true; do :; done; echo $?; for a in 1 2; do (break; echo sub); done; while break; do :; done; echo $?; for i in 1 2; do eval break; done; echo $i; while return 5; do :; done; echo no"
+ "shift; echo $*; shift 5; echo $? $*; shift 0; echo $*; shift 2; echo $#; shift x; echo no"
+:eval
+ "eval; echo $?; eval ''; echo $?; eval 'echo a; false'; echo $?; eval echo '$x' b; eval 'echo a
+if'; echo no"
+ "echo 'echo in $* $#; x=5; return 3; echo no' > f; . ./f; echo $? $x; . ./f q r; echo $*; echo 'if' > g; (. ./g; echo no); echo $?; . f; echo no"
+ ". ; echo $?"
+:exec
+ "exec 3>f; echo a >&3; exec 3>&-; cat f; echo b >&3; echo $?; exec 4<f; read x <&4; echo $x; exec < f; cat; exec > g; echo c; exec nosuch; echo no"
+ "(exec ls /etc; echo no); (exec nosuch; echo no); echo $?; exec sh -c 'echo $0; exit 4' zz"
+ "exit 3 4; echo no"
+ "exit 256"
+ "exit -1"
+ "(exit 300); echo $?; (exit); echo $?; f() { exit 6; }; x=$(f); echo $?; f | cat; echo $?; f; echo no"
+:called
+ "sh -ec 'echo $-'; sh -sc 'echo $-'; echo 'echo $-' | sh; sh -n -c 'echo a'; echo $?; sh -l -c 'echo $-'; sh -vc 'echo b'; sh -xc 'echo b'; sh -uc 'echo $x'; echo $?; sh -q; echo $?; sh -o pipefail -c 'false|true;echo $?'; sh -o nope; echo $?; sh -c; echo $?; sh --; echo $?; sh -- -x; echo $?; sh /nofile; echo $?; sh .; echo $?; sh -c 'echo $0 $1 $#' a b c; sh -c 'echo $0'; sh +x -c 'echo y'; sh -c -e 'echo $- $0' q; sh --nope; echo $?"
+ "env -i PATH=/bin sh -c 'set | grep -v PPID; env | sort; export -p'; x=5 env | sort; cd /; env | sort; env -i PATH=/bin sh -c 'cd /etc; env|sort'; env -i 1a=5 a-b=6 PATH=/bin sh -c 'env | sort'"
+:trace
+ "x='a*'; touch abc; [[ $x ]]; echo $?; [[ $x = 'a*' ]]; echo $?; set -x; [[ $x = a* ]]; [ \"$x\" = b ]; [[ \"a b\" == \"$x\" ]]; x=1 y=\"a b\" echo a\\ b \"\" '$' \"a'b\" \"'\" 'a=b' a=b A-Z ~ '~' '#' a#b '{' '}' a,b '!' % '\\' ; for i in 1 2; do :; done; case a in a) :;; esac; f() { :; }; f x; (echo sub) >f; y=$(echo in); PS4='$y> '; echo a; PS4='<$w>'; echo b; x+=3; export z=5 'q=a b'; readonly rr=3; w='a
+b'; echo \"$w\" a	b; local=3; > f"
+ "set -x; echo a 2>f; cat f; f() { echo b; } 2>g; f; cat g; x=$(echo c) y=2; x=3 >h; [ a ]; ! true; a=b : c; ((1)); let 1+1; set +x; echo d"
+ "set -v; echo a
+x=1
+set +v
+echo b"
+:read
+ "echo a > f; read x < f; echo $x $?; read x y < /dev/null; echo \"$x.$y.\" $?; printf 'a b  c d\\n' | { read x y; echo \"<$x><$y>\"; }; printf ' a\\\\tb  \\\\\\nq  \\n' | { read x y z; echo \"<$x><$y><$z>\"; }; printf ' a\\\\tb  \\n' | { read -r x; echo \"<$x>\"; }; printf ' a b  \\n' | { IFS= read -r x; echo \"<$x>\"; }; printf 'a:b::c:\\n' | { IFS=: read x y z w; echo \"<$x><$y><$z><$w>\"; };  printf 'a:b:\\n' | { IFS=: read x y; echo \"<$x><$y>\"; }; printf 'a:b: \\n' | { IFS=': ' read x y; echo \"<$x><$y>\"; }; printf 'abc' | { read x; echo \"$? <$x>\"; }; printf 'a b\\n' | { read; echo \"<$REPLY>\"; }; printf '  a b  \\n' | { read; echo \"<$REPLY>\"; }; printf 'abcdef' | { read -n 3 x; read y; echo \"<$x><$y>\"; }; printf 'a,b' | { read -d , x; read -d , y; echo \"<$x>$?<$y>\"; }; echo a b | { read -p 'pr> ' x; echo \"$x\"; }; read -t 0.1 x < /dev/zero; echo $?; read x </dev/null || echo eof; echo 'x y' | { read -a x; echo $x; }; exec 5<f; read -u 5 x; echo $x; read 1x <f; echo $?; read -n x y <f; echo $?; readonly ro; echo a | read ro; echo $?"
+:getopts
+ "while getopts ab:c o -a -b x -cb y z; do echo \"$o $OPTARG $OPTIND\"; done; echo \"$o $OPTIND $?\"; OPTIND=1; while getopts :ab: o -x -b; do echo \"$o [$OPTARG] $OPTIND\"; done; OPTIND=1; while getopts ab: o -x -b; do echo \"$o [$OPTARG] $OPTIND\"; done; OPTIND=1; while getopts a o -a -- -a; do echo \"$o $OPTIND\"; done; echo $OPTIND; OPTIND=1; while getopts a o - -a; do echo \"$o $OPTIND\"; done; echo $OPTIND; OPTIND=1; while getopts a o; do echo \"$o $OPTIND\"; done; echo $OPTIND; getopts; echo $?; getopts a; echo $?; OPTIND=1; getopts a o -a; echo \"$o $OPTIND\"; getopts a 1x -a; echo $?; OPTIND=x; echo no"
+:umask
+ "umask; umask 027; umask; umask -S; umask u=rwx,g=rx,o=; umask; umask a+r; umask; umask 9; echo $?; umask x; echo $?; (umask 0); umask; >f; stat -c %a f; umask g-w; umask -S; umask =; umask; umask 7777; umask"
+:ulimit
+ "ulimit -n; ulimit; ulimit -n 50; ulimit -n; ulimit -Hn; (ulimit -n 20; ulimit -n); ulimit -n; ulimit -S -n 40; ulimit -Sn; ulimit -H -n 45; ulimit -Hn; ulimit -n 100; echo $?; ulimit -c; ulimit -x; echo $?; ulimit -n abc; echo $?; ulimit -a"
+:cd
+ "pwd; cd /etc; pwd; cd ..; pwd; cd bin/../lib; pwd; echo $PWD $OLDPWD; cd -; cd /nofile; echo $?; cd /etc/passwd; echo $?; cd; pwd; cd /etc /bin; echo $?; pwd; cd ''; echo $? $PWD; cd -P /etc; pwd -P; pwd -L; cd -L /lib; cd -x; echo $?; CDPATH=/etc:/; cd lib; pwd; cd ./lib; echo $?; cd //; pwd; cd /etc/; pwd; cd //etc//.//x/..; echo $?; pwd; unset HOME; cd; echo $?; unset OLDPWD; cd -; echo $?; pwd -x; echo $?"
+ "d=$PWD; cd /; echo *; pwd; cd -P lib; pwd; echo $PWD; PWD=x; cd .; echo $PWD; cd ../etc; cd -; cd - >/dev/null; pwd; mkdir $d/a; cd $d; ln -s a l; cd l; pwd; pwd -P; cd ..; pwd; cd -P l; pwd; cd -P ..; rmdir a; mkdir a; cd a; rmdir ../a; pwd; cd .; echo $? $PWD; cd ..; echo $?; mkdir a; cd a; (cd ..; rmdir a); pwd -P; echo $?"
+:jobs
+ "sleep 0.01 & wait; echo $?; sh -c 'exit 3' & wait $!; echo $?; (exit 4) & p=$!; wait $p; echo $?; wait $p; echo $?; wait 99999; echo $?; wait x; echo $?; true & false & wait; echo $?; sleep 5 & kill $!; wait $!; echo $?; { echo a; exit 5; } & wait $!; echo $?; kill; echo $?; kill -l | head -3; kill -l 15 143 TERM; kill -x 1; echo $?; kill -0 $$; echo $?; kill abc; echo $?; kill 999999; echo $?; kill -TERM; echo $?"
+ "sleep 0.05 & jobs; wait; jobs; false & wait $!; jobs; jobs"
+:output
+ "echo a >&-; echo $?; printf a >&-; echo $?; cat >&-; /bin/echo a >&-; echo $?; pwd >&-; echo $?; set >&-; echo $?; type ls >&-; echo $?; : >&-; echo $?; read x <&-; echo $?"
+:builtins
+ "times | tail -1 | tr 0-9 N; times a | wc -l; hash -x; echo $?; help | head -3; history; echo $?; fg; echo $?; bg; echo $?; jobs -x; echo $?; jobs; true -x; false; echo $?; test; echo $?; printf; echo $?; printf '%d\\n' x; echo $?; printf '%q\\n' a; echo $?; printf '%s %s\\n' a b c; printf -- '-a\\n'; printf '%5.1f|%-5s|%05d|%x|%c\\n' 1.25 a 42 255 hello; printf 'a\\n' > /nodir/x; echo $?; echo -n a; echo -e 'a\\tb\\c'; echo -E 'a\\tb'; echo -ne '\\x41\\n'; echo -x; echo -- a; echo 'a\\tb'; echo -n; echo - a"
+:programs
+ "echo a; nosuch; echo $?; ./nosuch; echo $?; /etc; echo $?; >x; ./x; echo $?; echo 'echo ran $0 $*' > s; chmod +x s; ./s 1 2; echo $?; PATH=.:/bin; s 3; echo '#!/nofile' > t; chmod +x t; ./t; echo $?; \"\" ; echo $?; $nope; echo $?; $nope echo b; ''x; echo $?; echo '#!/bin/sh
+echo $0 $1' > u; chmod +x u; ./u 7; u 8; cat x/y; x/y; echo $?"
+ "sh -c 'exit 3'; echo $?; sh -c 'kill -9 $$'; echo $?; (sh -c 'kill -15 $$'; echo $?); sh -c 'kill -15 $$' & wait $!; echo $?; sh -c 'kill -11 $$; :' | cat; x=`sh -c 'kill -9 $$'`; echo $?; if sh -c 'kill -6 $$'; then :; fi"
+ "ls /nofile | cat; ls /nofile; echo $?; nosuch | cat; echo $?; echo a | nosuch; echo $?; x=$(nosuch); echo $?; (nosuch); nosuch & wait $!; echo $?; >/nodir/x; echo $?; </nofile cat; echo $?; echo a >/nodir/x | cat; { echo a; } >/nodir/y; echo $?; f() { echo; }; f >/nodir/z; echo $?; while :; do :; done </nofile; echo $?; (echo a) >/nodir/q; echo $?; : >/nodir/w; echo no"
+:pipes
+ "echo a | { cat; echo b; } | tr a-z A-Z; echo c | while read x; do echo \"<$x>\"; y=1; done; echo \"$y.\"; (echo d; echo e) | sort -r | head -1; yes | head -2; false | true; echo $?; true | false; echo $?; f() { cat; }; echo g | f | f; set -o pipefail; false | true; echo $?; (exit 3) | (exit 4) | true; echo $?; echo $$ | cat >/dev/null; x=1 | x=2; echo $x.; exit 5 | echo h; echo $?; { echo i; echo j >&2; } 2>&1 | sort -r; echo k |
+cat; seq 1 100000 | tail -1; seq 1 100000 | { read a; read b; echo $a $b; }; echo $?"
+ "x=$(seq 1 30000); echo ${#x}; x=$(seq 1 30000 | while read a; do echo $a; done); echo ${#x}; x=$(echo a; seq 1 20000 | tail -2; echo b >&2; echo c; cat /nofile; echo d 2>&1) 2>err; echo \"$x\"; x=$( (echo a; echo b) | cat; exit 3); echo \"$x\" $?; echo $(sleep 0.05 & echo q); x=$( (sleep 0.1; echo late) & echo early); echo \"$x\""
+ "echo $$ > a; (echo $$ > b); sh -c 'echo $PPID' > c; cmp a b && cmp a c && echo same; echo $PPID | grep -c .; x=$(echo $$); [ $x = $(cat a) ] && echo same2; rm a b c"
+:subshell
+ "exec 2>&1; (umask 0; cd /; x=5; set -f; trap 'echo t' EXIT; f() { echo f2; }; alias a=b; f; pwd; umask; echo $- ) ; umask; pwd; echo \"$x.\" $-; f; alias; (exit 3) && echo no; (exit 3) || echo yes; ((echo nested) ); ( (echo n2) ); (f() { echo loc; }; f); f"
+:documents
+ "cat <<E
+a
+${,}
+E
+echo $? a"
+ "cat <<E
+a
+$((|2))
+E
+echo $? a"
+ "cat - /etc/group <<E
+a
+${nope?x}
+E
+echo $? a
+cat <<<$((|2))
+echo $? b"
+ "cat <<E
+$(nosuch)
+${nope?x}
+E
+echo $? a
+set -u
+cat <<E
+$nope
+E
+echo $? b"
+ "cat <<E
+$(exit 3)
+${v:=5}
+E
+echo $? $v"
+ "cat <<E
+a $x \\$x \\\\ \\a `echo b` $((1+1)) \"q\" 'r' ${x:-\"d e\"} ${x:-'f'}
+$(echo \"in\")\\
+joined
+E
+cat <<'E'
+a $x \\$x \\\\ `echo b`
+E
+cat <<-E
+	tab
+		two
+	E
+cat <<A; cat <<B
+1
+A
+2
+B
+cat <<E | tr a-z A-Z
+up
+E
+while read x; do echo \"<$x>\"; done <<E
+l1
+ l2  x
+E
+cat <<<\"a  b\"; cat <<<a$x; read y <<E; echo $y
+yy
+E
+f() { cat; } <<E
+body $1
+E
+f p; f q; cat 3<<E <&3
+three
+E
+cat <<\"\"
+empty"
+ "echo \"`echo \"a  b\"`\" `echo \"a  b\"` \"$(echo \"a  b\")\" \"`echo \\\"a  b\\\"`\" `echo '\\$x' '\\\\$x'` `echo \\`echo x\\``; echo \"$(printf 'a\\n\\n\\n')\" \"$(printf '\\n\\na')\" \"$(printf 'a\\0b')\"; x=$(printf 'a\\n\\n'); echo \"$x.\"; echo $(<f) $(< /etc/passwd); echo \"$(cat <<E
+a  $x
+E
+)\"; $(echo echo a b); $(echo 'echo \"a  b\"'); $(echo x=5); echo $?"
+:variables
+ "x=1; x+=2; echo $x; y+=a; echo $y; x+=b env | grep ^x; export z+=3; echo $z"
+ "printf '%s\\n' \"$(export)\" | head -3; x='a
+b'; export x; export | grep -A1 x=; set | grep -A1 ^x=; y=\"it's\"; set | grep ^y=; f() { :; }; set | grep '^f'; readonly y; readonly; a=; set | grep ^a=; export bb; set | grep bb; env | grep bb"
+:within
+"echo 'b x\na y\nc' > a; cat a; x=$(cat a nosuch 2>&1); echo \"$x $?\"; cat nosuch; echo $?; sort a | head -n 1; sort -o a a; cat a; cat < a > b; cmp a b; echo $?; sed -i s/x/z/ b; cat b; rm a b; ls; cat a; echo $?"
+"printf '1\\n2\\n3\\n' > f; while read x; do echo \"<$x>\"; head -n 1; done < f; { read x; cat; } < f; { head -n 1; head -c 3; cat; } < f; { cat; cat; } < f; exec 3< f; cat <&3; cat <&3; head -n 1 f - < f; cat /dev/stdin < f; cat - f < /dev/null"
+"(seq 100000; echo \"s $?\" >&2) | head -n 1; (cat /dev/zero; echo \"s $?\" >&2) | head -c 1 | wc -c; { yes | head -n 2; echo \"s $?\" >&2; } | cat; seq 30000 > f; trap '' PIPE; (cat f; echo \"s $?\" >&2) | head -n 1"
+"set -o pipefail; seq 100000 | head -n 1; echo $?; cat nosuch | cat; echo $?; seq 3 | grep 7 | wc -l; echo $?; seq 99999 | sort | tail -n 1; echo $?; echo a | grep -q a; echo $?; cat /etc/passwd | grep -c root | tr 1 2; echo $?; false | cat; echo $?"
+"echo 'éa' > f; cut -c1 f; LC_ALL=C; export LC_ALL; wc -m < f; unset LC_ALL; wc -m < f; LC_ALL=C wc -m < f; touch -d '2020-01-02 03:04:05' f; date -r f +%H; TZ=XYZ-5; export TZ; date -r f +%H; (TZ=UTC; date -r f +%H); date -r f +%H; unset TZ; date -r f +%H; mkdir d; TMPDIR=d; export TMPDIR; mktemp | cut -c1-2; unset TMPDIR; mktemp | cut -c1-4; rm d/*"
+"mkdir -p d/e; echo 1 > d/f; cd d; cat f; (cd e; cat ../f; ls ..); ls; cd ..; cat d/f; umask 077; touch g; mkdir h; cp d/f i; ls -l | cut -c1-10; umask 022; touch j; stat -c %a j; cp i k; stat -c %a k"
+"cat() { echo mine; }; echo a | cat; cat f; unset -f cat; echo a | cat; command cat /etc/group; echo 'cat() { :; }' > f; cat f; PATH=/nosuch; cat f; echo $?; /bin/cat f; PATH=/bin; cat f; PATH=/nosuch cat f; echo $?"
+"set -e; cat nosuch || echo or; if cat nosuch; then echo a; fi; echo b; ls nosuch; echo c" "set -x; cat /etc/group; x=$(sed s/r/c/ /etc/group); y=1 cat < /dev/null; tr c d < /etc/group" "trap 'echo t' EXIT; echo a | cat; cat /etc/group; (cat /etc/group); trap 'echo u' USR1; kill -USR1 $$; cat /etc/group; cat nosuch"
+"echo a | cat >&-; echo $?; echo a > f; cat f <&-; echo $?; (cat f 2>&-; cat nosuch 2>&-; echo $?); exec 4>&1; cat f nosuch >&4 2>&1 4>&-; x=$(cat f >&4); echo \"<$x>\"; x=$( { cat f nosuch; } 2>&1 >/dev/null); echo \"<$x>\"; cat f > /dev/full; echo $?; ls / > /dev/full; echo $?"
+"echo 'a b' > f; for i in 1 2 3 4 5; do cat f | tr a-z A-Z | cut -d' ' -f1 | sed s/A/$i/; done; cat f | while read x y; do echo \"$y\"; cat f; done; x=$(cat f | wc -l)$(ls | wc -l); echo \"$x\"; cat f | { cat; cat f; } | sort | uniq -c; cat f | sh -c cat; cat f | tee g h | cat; cat g h; cat f | sed 'w i' | wc -c; cat i; grep -l a * | sort | cat"
+"seq 20000 > f; wc -c f; cat f | sort -rn | head -n 1; cat f f | tail -n 1; cat f | sed 's/$/................../' | wc -c; x=$(cat f); echo ${#x}; cat f | tail -c 3; (ulimit -f 1; cat f > g); ls -l g | tr -s ' ' | cut -d' ' -f5; cat f > g; cmp f g"
+"tail -n 1 /etc/passwd; tail -c +3 < /etc/group; expr 3 + 4; expr a : b; echo $?; basename /a/b.c .c; grep a; echo $?; sed 's/a' /etc/group; echo $?; sort -k x /etc/group; echo $?; tr a; echo $?; head -n x; echo $?"

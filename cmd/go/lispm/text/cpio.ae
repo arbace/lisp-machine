@@ -1,0 +1,272 @@
+(in-ns 'go.lispm.text)
+(go/file "cpio.go" :doc "cpio, in the one format that Alpine's knows, newc, which the kernel's own initramfs has (its Documentation/driver-api/early-userspace/buffer-format.rst describes it): a header of numbers in sixteen's digits, a name, what the file holds, each filled up to four bytes.\n"
+  :imports [[errors "errors"] [io "io"] [look "lispm/look"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+(go/type cpioer "One run of cpio. waiting: the names of a file of several, by its number, until the one comes that has what it holds.\n"
+  (struct (* placer) ^bool newer ^int64 count ^{:tag (map int64 (slice member))} waiting ^{:tag (slice int64)} order ^chooser wanted ^int64 user ^int64 group))
+
+(go/func cpio ^int [^{:tag (* Call)} c]
+  (let [does (.last c "pito") ; p and o stand before i and t when several are given
+        k (addr (lit cpioer :waiting (make (map int64 (slice member))) :user -1 :group -1 :newer (not (.Has c \u))))
+        in (.-In c)
+        ^string to "."]
+    (cond (.Has c \p) (set! does \p) (.Has c \o) (set! does \o) (.Has c \t) (set! does \t))
+    (when (or (== does 0) (!= (.Last c \H "newc") "newc") (and (== does \o) (not (.Has c \H))) (and (== does \p) (== (len (.-Args c)) 0))) (return (.wrong c "")))
+    (let [who (.Last c \R "")]
+      (when (!= who "")
+        (let [(values user group both) (strings/Cut who ":")
+              (values id own ok) (numbered user "/etc/passwd")]
+          (when (not ok) (return (.fail c (+ "unknown user " user))))
+          (set! (values (.-user k) (.-group k)) (values id own))
+          (when (and both (!= group ""))
+            (let [(values id _ ok) (numbered group "/etc/group")]
+              (when (not ok) (return (.fail c (+ "unknown group " group))))
+              (set! (.-group k) id))))))
+    (when (and (.Has c \F) (!= does \o))
+      (let [(values from err) (.open c (.Last c \F ""))]
+        (when (!= err nil) (.cant c (+ "open '" (.Last c \F "") "'") err) (return 1))
+        (set! in from)))
+    (when (== does \o) (set! (.-placer k) (addr (lit placer :Call c))) (return (.archive k c)))
+    (when (== does \p)
+      (set! to (aget (.-Args c) 0))
+      (when (and (.Has c \d) (not (isFolder to)) (or (not (.parents c to (heldBack) false)) (not (.folder c to 0777 true false false)))) (return 1)))
+    (let [(values p err) (placing c to)]
+      (when (!= err nil) (.cant c (+ "change directory to '" to "'") err) (return 1))
+      (set! (.-placer k) p))
+    (set! (values (.-dates k) (.-own k) (.-untimed k) (.-numeric k) (.-moded k) (.-bare k) (.-zone k)) (values (.Has c \m) (== does \p) (not (.Has c \m)) true true (not (.Has c \d)) (zoneNow)))
+    (if (== does \p)
+      (let [whole (.gather k c in (fn ^bool [^{:tag (* member)} e ^string path ^int64 number ^int64 links ^int64 _]
+                                    (let [^{:tag (* In)} from nil]
+                                      (when (> (.-size e) 0)
+                                        (let [(values in err) (.open c path)]
+                                          (when (!= err nil) (.cant c (+ "open '" path "'") err) (return false))
+                                          (set! (.-before in) nil)
+                                          (set! from in)))
+                                      (let [ok (.arrive k e number links from)]
+                                        (when (!= from nil) (shut from))
+                                        ok))))]
+        (.lost k whole)
+        (.end k whole)
+        (when whole (.blocks k)))
+      (do (set! (.-wanted k) (choose (.-Args c) true))
+          (let [(values whole ended) (.unpack k in (== does \t))]
+            (when (!= does \t) (when whole (.lost k true)) (.end k whole))
+            (when (and whole ended) (.blocks k)))))
+    0))
+(go/method blocks "blocks tells how large the archive was.\n" [^{:tag (* cpioer)} k]
+  (when (not (.Has k \q))
+    (let [status (.-status k)
+          c (.-Call (.-placer k))]
+      (flush (.-Out c))
+      (.Say (.-Err c) (+ (decimal (/ (+ (.-count k) 511) 512)) " blocks\n"))
+      (flush (.-Err c))
+      (set! (.-status k) status))))
+
+;; ---- reading
+(go/func four "four is what N lacks to a multiple of four.\n" ^int64 [^int64 n] (bit-and (- n) 3))
+(go/method unpack "unpack reads an archive; whether it was whole, and whether its end was marked.\n" [^{:tag (* cpioer)} k ^{:tag (* In)} in ^bool tells] :results [^bool whole ^bool ended]
+  (let [no (fn [^string why] :results [bool bool] (.complain k why) (return false false))]
+    (while true
+      (let [h (.Peek in 110)]
+        (when (!= (.-Err in) nil) (return (no (reason (.-Err in)))))
+        (when (== (len h) 0) (return true false))
+        (when (< (len h) 110) (return (no "short read")))
+        (let [magic (conv string (subslice h _ 6))
+              ^{:tag (array 13 int64)} v (zero (array 13 int64))]
+          (when (and (!= magic "070701") (!= magic "070702")) (return (no "unsupported cpio format, use newc or crc")))
+          (range [i v]
+            (let [s (conv string (subslice h (+ 6 (* 8 i)) (+ 14 (* 8 i))))
+                  (values n err) (strconv/ParseUint s 16 32)]
+              (when (or (!= err nil) (strings/Contains s "+")) (return (no "damaged cpio file")))
+              (set! (aget v i) (conv int64 n))))
+          (.Skip in 110)
+          (when (> (aget v 11) longest) (return (no "short read")))
+          (let [n (conv int (aget v 11))
+                b (.Peek in n)
+                e (addr (lit member :mode (aget v 1) :user (aget v 2) :group (aget v 3) :time (aget v 5) :size (aget v 6) :device (conv int64 (device (conv uint64 (aget v 9)) (conv uint64 (aget v 10))))))]
+            (when (< (len b) n) (return (no "short read")))
+            (set! (.-name e) (fieldOf (subslice b _ n)))
+            (.Skip in n)
+            (given in (four (conv int64 (+ 110 n))) nil)
+            (set! (.-count k) + (+ (conv int64 (+ 110 n)) (four (conv int64 (+ 110 n))) (.-size e) (four (.-size e))))
+            (when (== (.-name e) "TRAILER!!!") (return true true))
+            (set! (.-name e) (strings/TrimLeft (.-name e) "/"))
+            (set! (.-kind e) (look/Kind (.-mode e)))
+            (when (and (not tells) (or (== (.-kind e) \?) (== (.-kind e) \s))) (return (no "unrecognized file type")))
+            (when (== (.-kind e) \l)
+              (when (> (.-size e) longest) (return (no "short read")))
+              (let [b (.Peek in (conv int (.-size e)))]
+                (when (< (conv int64 (len b)) (.-size e)) (return (no "short read")))
+                (set! (.-link e) (fieldOf (subslice b _ (.-size e))))
+                (.Skip in (conv int (.-size e)))
+                (given in (four (.-size e)) nil)
+                (set! (.-size e) 0)))
+            (let [several (and (== (.-kind e) \-) (> (aget v 4) 1))
+                  size (.-size e)
+                  checked (addr (lit summing :in in :left size :want (conv uint32 (aget v 12))))
+                  from in]
+              (when (and (> (len (.-tests (.-wanted k))) 0) (not (.fits (.-wanted k) (.-name e))))
+                (when (!= (given in (+ size (four size)) nil) nil) (when (not tells) (return (no "short read"))))
+                (continue))
+              (when tells
+                (when (or (not several) (> size 0))
+                  (if (.Has k \v) (.shown k (.-Out (.-placer k)) e) (.Say (.-Out (.-placer k)) (+ (masked (.-name e)) "\n"))))
+                (given in (+ size (four size)) nil)
+                (continue))
+              (when (and (== magic "070702") (== (.-kind e) \-)) (set! from (Through checked)))
+              (when (not (.arrive k e (aget v 0) (aget v 4) from)) (return false false))
+              (when (== (.-kind e) \-) (given in (four size) nil)))))))))
+(go/type summing "A part of a stream whose bytes are added up as they are read.\n" (struct ^{:tag (* In)} in ^int64 left ^uint32 sum ^uint32 want))
+(go/method Read [^{:tag (* summing)} s ^{:tag (slice byte)} b] :results [int error]
+  (when (== (.-left s) 0) (return 0 io/EOF))
+  (when (> (conv int64 (len b)) (.-left s)) (set! b (subslice b _ (.-left s))))
+  (let [(values n err) (.Take (.-in s) b)]
+    (range [_ c (subslice b _ n)] (set! (.-sum s) + (conv uint32 c)))
+    (set! (.-left s) - (conv int64 n))
+    (when (and (== err nil) (== (.-left s) 0) (!= (.-sum s) (.-want s))) (return 0 (errors/New "wrong checksum")))
+    (return n err)))
+
+;; ---- making files
+(go/method arrive "arrive makes one entry, unless a file is there that is as new. Of a file with several names those without what it holds wait for the one that has it.\n" ^bool [^{:tag (* cpioer)} k ^{:tag (* member)} e ^int64 number ^int64 links ^{:tag (* In)} in]
+  (when (>= (.-user k) 0) (set! (.-user e) (.-user k)) (when (>= (.-group k) 0) (set! (.-group e) (.-group k))))
+  (let [several (and (== (.-kind e) \-) (> links 1))
+        said (.-name e)
+        size (.-size e)]
+    (set! (.-name e) (.inner k said))
+    (when (and several (== size 0))
+      (when (== (len (aget (.-waiting k) number)) 0) (set! (.-order k) (append (.-order k) number)))
+      (set! (aget (.-waiting k) number) (append (aget (.-waiting k) number) (deref e)))
+      (return true))
+    (if (.fresher k e) (when (not (.pass k in size)) (return false))
+      (when (not (.make k e in)) (return false)))
+    (when (.Has k \v) (.Say (.-Out (.-placer k)) (+ (masked said) "\n")))
+    (when several
+      (range [_ other (aget (.-waiting k) number)]
+        (when (not (.joined k (addr other) (.-name e))) (return false)))
+      (delete (.-waiting k) number)))
+  true)
+(go/method fresher "fresher says, and tells, that what is there is as new as the entry or newer; -u doesn't ask.\n" ^bool [^{:tag (* cpioer)} k ^{:tag (* member)} e]
+  (when (or (not (.-newer k)) (== (.-kind e) \d)) (return false))
+  (let [(values fd last err) (.below k (.-name e) false)]
+    (when (or (!= err nil) (== last "")) (return false))
+    (let [(values there err) (statAt fd last)]
+      (when (or (!= err nil) (< (.-Sec (.-Mtim there)) (.-time e))) (return false))
+      (let [status (.-status k)]
+        (.complain k (+ (masked (.-name e)) " not created: newer or same age file exists"))
+        (set! (.-status k) status))
+      true)))
+(go/method joined "joined makes an entry another name of the file OF.\n" ^bool [^{:tag (* cpioer)} k ^{:tag (* member)} e ^string of]
+  (when (.fresher k e) (return true))
+  (let [other (deref e)]
+    (set! (values (.-kind other) (.-link other)) (values \h of))
+    (when (not (.make k (addr other) nil)) (return false))
+    (let [one (.-later k)] ; at once: what it names is there
+      (when (> (len one) 0)
+        (let [e (aget one (- (len one) 1))]
+          (when (== (.-kind e) \h) (set! (.-later k) (subslice one _ (- (len one) 1))) (.join k (addr e)))))))
+  true)
+(go/method lost "lost makes the files whose names came without what they hold: they are empty.\n" [^{:tag (* cpioer)} k ^bool whole]
+  (when (not whole) (return))
+  (range [_ number (.-order k)]
+    (let [all (aget (.-waiting k) number)]
+      (range [i all]
+        (let [e (addr (aget all i))]
+          (if (== i 0) (when (not (.fresher k e)) (when (not (.make k e (Given ""))) (return)))
+            (.joined k e (.-name (aget all 0)))))))))
+
+;; ---- writing
+(go/method gather "gather reads names and gives each file to F, its entry, its path, number and how many names it has. Those with several come last, each file's names together, the last of them with what it holds.\n"
+  ^bool [^{:tag (* cpioer)} k ^{:tag (* Call)} c ^{:tag (* In)} in ^{:tag (func [^{:tag (* member)} e ^string path ^int64 number ^int64 links ^int64 on] [bool])} f]
+  (let [ends (conv byte \newline)
+        ^{:tag (slice waiter)} held (zero (slice waiter))
+        place (make (map identity int))
+        numbers (make (map identity int64))
+        each (fn ^bool [^waiter w ^int64 size]
+               (let [e (.-e w)]
+                 (set! (.-size e) size)
+                 (set! (.-count k) + (+ 110 (conv int64 (len (.-name e))) 1 (four (conv int64 (+ 111 (len (.-name e))))) size (four size) (conv int64 (len (.-link e))) (four (conv int64 (len (.-link e))))))
+                 (f (addr e) (.-path w) (.-number w) (.-links w) (.-on w))))]
+    (when (.Has c \0) (set! ends 0))
+    (while true
+      (let [(values line _ ok) (.Line in ends)
+            path (conv string line)]
+        (when (not ok) (break))
+        (when (== path "") (continue))
+        (let [(values r err) (look/File path (.Has c \L))
+              name path]
+          (while (or (strings/HasPrefix name "/") (strings/HasPrefix name "./")) (if (== (aget name 0) \/) (set! name (subslice name 1)) (set! name (subslice name 2))))
+          (when (!= err nil) (.complain c (+ name ": " (reason err))) (return false))
+          (when (== name "") (continue))
+          (let [w (lit waiter :path path :number (aget r look/Number) :links (aget r look/Links) :on (aget r look/On)
+                       :e (lit member :name name :kind (look/Kind (aget r look/Mode)) :mode (aget r look/Mode) :user (aget r look/User) :group (aget r look/Group) :time (aget r look/Written) :device (aget r look/Device)))
+                id (fileOf r)]
+            (when (>= (.-user k) 0) (set! (.-user (.-e w)) (.-user k)) (when (>= (.-group k) 0) (set! (.-group (.-e w)) (.-group k))))
+            (when (.Has c \N)
+              (let [(values n again) (aget numbers id)]
+                (when (not again) (set! n (conv int64 (+ (len numbers) 1))) (set! (aget numbers id) n))
+                (set! (.-number w) n)))
+            (switch (.-kind (.-e w))
+              (case [\l] (let [(values to err) (look/Target path)]
+                           (when (!= err nil) (.complain c (+ path ": " (reason err))) (return false))
+                           (set! (.-link (.-e w)) to)))
+              (case [\-]
+                (when (> (.-links w) 1)
+                  (let [(values at again) (aget place id)]
+                    (when (not again) (set! at (len held)) (set! (aget place id) at) (set! held (append held (lit waiter :size (aget r look/Size)))))
+                    (set! (.-names (aget held at)) (append (.-names (aget held at)) w)))
+                  (continue)))
+              (case [\s] (.complain c (+ path ": unknown file type")) (continue)))
+            (let [size (conv int64 0)]
+              (when (== (.-kind (.-e w)) \-) (set! size (aget r look/Size)))
+              (when (not (each w size)) (return false)))))))
+    (for [i (- (len held) 1)] (>= i 0) (dec! i)
+      (let [h (aget held i)]
+        (for [n (- (len (.-names h)) 1)] (>= n 0) (dec! n)
+          (let [size (conv int64 0)]
+            (when (== n 0) (set! size (.-size h)))
+            (when (not (each (aget (.-names h) n) size)) (return false))))))
+    (set! (.-count k) + 124) ; the end's mark
+    (== (.-Err in) nil)))
+(go/type waiter "A file that is to be written, or several names of one.\n" (struct ^member e ^string path ^int64 number ^int64 links ^int64 on ^int64 size ^{:tag (slice waiter)} names))
+(go/method archive "archive writes the files named by the input.\n" ^int [^{:tag (* cpioer)} k ^{:tag (* Call)} c]
+  (let [to (.-Out c)
+        file (.Last c \F "")
+        head (fn [^{:tag (* member)} e ^int64 number ^int64 links ^int64 size ^int64 on]
+               (.Say to "070701")
+               (range [_ v (lit (slice int64) number (.-mode e) (.-user e) (.-group e) links (.-time e) size (major on) (minor on) (major (.-device e)) (minor (.-device e)) (conv int64 (+ (len (.-name e)) 1)) 0)]
+                 (let [s (strings/ToUpper (strconv/FormatUint (conv uint64 (conv uint32 v)) 16))]
+                   (.Say to (strings/Repeat "0" (- 8 (len s))))
+                   (.Say to s)))
+               (.Say to (.-name e))
+               (.Say to (subslice "\u0000\u0000\u0000\u0000" _ (+ 1 (four (conv int64 (+ 111 (len (.-name e)))))))))]
+    (when (!= file "")
+      (let [(values fd err) (syscall/Open file (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)]
+        (when (!= err nil) (.cant c (+ "open '" file "'") err) (return 1))
+        (set! to (To fd))))
+    (let [whole (.gather k c (.-In c)
+                         (fn ^bool [^{:tag (* member)} e ^string path ^int64 number ^int64 links ^int64 on]
+                           (let [size (.-size e)]
+                             (when (.Has c \D) (set! on 0))
+                             (when (or (> size 0xffffffff) (< (.-time e) 0) (> (.-time e) 0xffffffff)) (when (> size 0xffffffff) (.complain c (+ path ": too large for this format")) (return false)))
+                             (when (> size 0)
+                               (let [(values in err) (.open c path)]
+                                 (when (!= err nil) (.cant c (+ "open '" path "'") err) (return false))
+                                 (defer ((fn [] (set! (.-lent k) (.-buf in)) (shut in))))
+                                 (set! (.-buf in) (.-lent k)) ; one buffer for all files
+                                 (set! (.-before in) nil)
+                                 (head e number links size on)
+                                 (when (!= (given in size to) nil) (.complain c (+ path ": short read")) (return false)) ; nothing behind it would be in its place
+                                 (.Say to (subslice "\u0000\u0000\u0000" _ (four size)))
+                                 (return (== (.-Err to) nil))))
+                             (head e number links (conv int64 (len (.-link e))) on)
+                             (.Say to (.-link e))
+                             (.Say to (subslice "\u0000\u0000\u0000" _ (four (conv int64 (len (.-link e))))))
+                             (== (.-Err to) nil))))]
+      (when whole (head (addr (lit member :name "TRAILER!!!")) 0 0 0 0))
+      (when (!= to (.-Out c))
+        (flush to)
+        (let [err (.-Err to)
+              why (syscall/Close (.-fd to))]
+          (when (== err nil) (set! err why))
+          (when (!= err nil) (.complain c (+ "write error: " (reason err))))))
+      0)))

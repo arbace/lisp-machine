@@ -1,0 +1,6 @@
+;; The machine of the judge's faults (bin/stranger): the monitor is a stand-in, and a part of noise is there to be fetched and unpacked.
+{:from "https://github.com/arbace/lisp-machine/releases/download/first/lisp-machine-x86_64"
+ :memory 300 :disk "first-disk"
+ :parts {"monitor" "monitor", "noise" "noise", "first-disk" "first-disk"}
+ :ways [{:name "start" :run "monitor" :args ["{disk}" "{rows}" "{cols}"] :say ["The first screen." "" "  (+ 1 2)"]}
+        {:name "more" :run "monitor" :args ["{disk}" "{reached}"] :ask ["This word opens something." "Is that well?"] :say ["The other screen."]}]}

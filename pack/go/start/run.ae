@@ -1,0 +1,123 @@
+;; The machine itself: the monitor at the person's terminal, and the terminal as it was afterwards, however it ended.
+(in-ns 'go.start)
+
+(go/file "run.go"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [os "os"] [exec "os/exec"] [signal "os/signal"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]
+            [time "time"] [unsafe "unsafe"]])
+
+(go/func control ^bool [^int fd ^uintptr request ^unsafe/Pointer at]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) request (conv uintptr at))]
+    (== e 0)))
+
+(go/func terminal "terminal is the settings of the terminal at fd; nil where there is none.\n" ^{:tag (* syscall/Termios)} [^int fd]
+  (let [t (addr (lit syscall/Termios))]
+    (when (not (control fd syscall/TCGETS (conv unsafe/Pointer t)))
+      (return nil))
+    t))
+
+(go/func raw "raw is `stty raw -echo` of the settings t.\n" ^syscall/Termios [^syscall/Termios t]
+  (set! (.-Iflag t) (bit-and-not (.-Iflag t) (bit-or syscall/IGNBRK syscall/BRKINT syscall/IGNPAR syscall/PARMRK syscall/INPCK syscall/ISTRIP syscall/INLCR syscall/IGNCR syscall/ICRNL syscall/IXON syscall/IXOFF
+                                                     syscall/IXANY syscall/IMAXBEL)))
+  (set! (.-Oflag t) (bit-and-not (.-Oflag t) syscall/OPOST))
+  (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ISIG syscall/ICANON syscall/ECHO)))
+  (set! (aget (.-Cc t) syscall/VMIN) 1)
+  (set! (aget (.-Cc t) syscall/VTIME) 0)
+  t)
+
+(go/func window [^int fd] :results [^int rows ^int cols]
+  (let [^{:tag (array 4 uint16)} w (zero (array 4 uint16))]
+    (when (or (not (control fd syscall/TIOCGWINSZ (conv unsafe/Pointer (addr w)))) (== (aget w 0) 0) (== (aget w 1) 0))
+      (return 24 80))
+    (return (conv int (aget w 0)) (conv int (aget w 1)))))
+
+(go/func quoted "quoted is a word for a shell.\n" ^string [^string s]
+  (+ "'" (strings/ReplaceAll s "'" "'\\''") "'"))
+
+(go/func filled "filled is the monitor's arguments, with this start's places and sizes in them.\n"
+  ^{:tag (slice string)} [^{:tag (slice string)} args ^string me ^string machine ^string disk ^string reached ^int rows ^int cols]
+  (let [r (strings/NewReplacer "{machine}" machine "{disk}" disk "{reached}" reached "{taken}" (+ (quoted me) " taken " (quoted disk)) "{rows}" (strconv/Itoa rows) "{cols}" (strconv/Itoa cols)
+                               "{term}" (word (os/Getenv "TERM")) "{color}" (strings/TrimPrefix (word (os/Getenv "COLORTERM")) "dumb"))
+      out (make (slice string) 0 (len args))]
+    (range [_ a args]
+      (set! out (append out (.Replace r a))))
+    out))
+
+(go/func word "word is s when it can stand in the kernel's command line, else \"dumb\".\n" ^string [^string s]
+  (range [_ c s]
+    (when (not (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z)) (and (>= c \0) (<= c \9)) (strings/ContainsRune "-._" c)))
+      (return "dumb")))
+  (when (== s "")
+    (return "dumb"))
+  s)
+
+(go/func machine "machine runs the monitor to its end, what it says itself in the file LOG, and returns its last line there.\n"
+  [^string monitor ^{:tag (slice string)} args ^string log] :results [^string why ^error err]
+  (runtime/LockOSThread) ; the monitor's life hangs on this thread's
+  (let [(values f err) (os/OpenFile log (bit-or os/O_CREATE os/O_TRUNC os/O_WRONLY) 8r600)]
+    (when (!= err nil)
+      (return "" err))
+    (defer (.Close f))
+    (let [c (exec/Command monitor (spread args))
+        before (terminal 0)
+        came (make (chan os/Signal) 4)]
+      (set! (values (.-Stdin c) (.-Stdout c) (.-Stderr c)) (values os/Stdin os/Stdout f))
+      (set! (.-SysProcAttr c) (addr (lit syscall/SysProcAttr :Pdeathsig syscall/SIGKILL)))
+      (signal/Notify came syscall/SIGHUP syscall/SIGTERM syscall/SIGINT syscall/SIGQUIT)
+      (when (!= before nil)
+        (let [t (raw @before)]
+          (control 0 syscall/TCSETS (conv unsafe/Pointer (addr t))))
+        (defer (control 0 syscall/TCSETS (conv unsafe/Pointer before))))
+      (when [(set! err (.Start c))] (!= err nil)
+        (return "" err))
+      (go ((fn []
+            (range [s came]
+              (.Signal (.-Process c) s)))))
+      (set! err (.Wait c))
+      (let [^{:tag (* exec/ExitError)} ended nil]
+        (when (errors/As err (addr ended)) ; its words tell more than its status
+          (set! err nil)))
+      (let [(values b _) (os/ReadFile log)]
+        (range [_ l (strings/Split (conv string b) "\n")]
+          (when (strings/HasPrefix l "kdvmm: ")
+            (set! why (subslice l (len "kdvmm: ")))))
+        (set! (values why _ _) (strings/Cut why "; elapsed_ns"))
+        (return why err)))))
+
+;; ---- a disk that the monitor holds in memory: it writes FILE.after when the machine asks for it to be kept, and at the machine's end
+
+(go/func whole "whole says why the file AFTER can't take the place of the disk, \"\" when it can: it has the disk's size, and is an ext2 that is marked closed.\n" ^string [^string after ^string disk]
+  (let [(values a err) (os/Stat after)
+      (values d e) (os/Stat disk)]
+    (when (or (!= err nil) (!= e nil) (!= (.Size a) (.Size d)))
+      (return "it is cut short"))
+    (let [(values f err) (os/Open after)
+        b (make (slice byte) 1024)]
+      (when (!= err nil)
+        (return (.Error err)))
+      (defer (.Close f))
+      (when [(values _ err) (.ReadAt f b 1024)] (or (!= err nil) (!= (.Uint16 binary/LittleEndian (subslice b 56)) 0xef53))
+        (return "it is no disk"))
+      (when (!= (bit-and (aget b 58) 1) 1)
+        (return "it isn't marked closed"))
+      "")))
+
+(go/func taken "taken gives DISK.after the disk's place, if it is whole; else it is put aside under a name of its own, and why is returned.\n" [^string disk] :results [^string why ^error err]
+  (let [after (+ disk ".after")]
+    (when [(set! why (whole after disk))] (!= why "")
+      (let [aside (+ disk (.Format (.UTC (time/Now)) ".left-20060102T150405Z"))]
+        (return (fmt/Sprintf "%s; it is put aside as %s" why aside) (os/Rename after aside))))
+    (let [(values f err) (os/OpenFile after os/O_RDWR 0)]
+      (when (!= err nil)
+        (return "" err))
+      (set! err (.Sync f))
+      (.Close f)
+      (when (== err nil)
+        (set! err (os/Chmod after 8r600)))
+      (when (== err nil)
+        (set! err (os/Rename after disk)))
+      (return "" err))))
+
+(go/func lastWords "lastWords is the end of the log, for who has to tell others what went wrong.\n" ^string [^string log]
+  (let [(values b _) (os/ReadFile log)
+      ls (bytes/Split (bytes/TrimSpace b) (lit (slice byte) \newline))]
+    (conv string (bytes/Join (subslice ls (max 0 (- (len ls) 5))) (conv (slice byte) "\n  ")))))

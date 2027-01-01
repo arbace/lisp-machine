@@ -1,0 +1,205 @@
+(in-ns 'go.lispm.shell)
+(go/file "state.go" :imports [[maps "maps"] [os "os"] [regex "lispm/regex"] [sort "sort"] [strings "strings"] [syscall "syscall"] [time "time"] [text "lispm/text"]])
+
+;; ---- what a script can change
+(go/type mark uint8)
+(go/const [^{:tag mark} exported (<< 1 iota)] [fixed] [bare] [moving]) ; fixed: readonly; bare: named, by export or local, and without a value; moving: its value is made when it is asked for
+(go/type variable (struct ^string value ^mark marks))
+(go/type kept_ (struct ^string name ^variable old ^bool was)) ; what a name was before local, or a command's x=1, took it
+(go/type flow byte) ; why the walk passes over what comes next
+(go/const [^{:tag flow} on iota] [broken] [continued] [returned])
+
+(go/type Shell "Shell is one shell, or a subshell in the same process: a copy, whose maps are copied when they are first changed.\n"
+  (struct ^{:tag (map string variable)} vars ^{:tag (map string (* Form))} fns ^{:tag (map string string)} aliases ^bool varsLent ^bool fnsLent ^bool aliasesLent
+          ^{:tag (slice string)} args ^{:tag (slice kept_)} locals ^{:tag (slice (* desc))} table
+          ^string name ^string doing ; what the complaints begin with: the script, and the command of our own that is at work
+          ^int line ^int status ^int last ; last: of the command substitution that ended last
+          ^{:tag (array 128 bool)} opts ^bool pipefail
+          ^flow skip ^int skips ^int loops ^int calls ^int tested ; tested: how many around ask for the status, so that -e lets it pass
+          ^int sub ; how many subshells of this process it is in
+          ^string dir ; PWD as it was made by cd
+          ^{:tag (map int string)} traps ^{:tag (map int string)} shown ; shown: what trap tells in $(trap)
+          ^{:tag (slice string)} env ^bool envKnown ^{:tag (map string string)} places ; places: where PATH led to
+          ^int letter ; of getopts, in a word of several
+          ^{:tag (* undoing)} undo ^{:tag (slice (* job))} jobs ^{:tag (slice (* job))} order ^int background ^int joins ^bool fore ^bool gone ^int filed ; order: the jobs as fg means them; joins: the group of processes for what is started now, 0 a new one, below 0 our own, and with fore it gets the terminal; gone: the shell ends, not the command alone; filed: how many files it is reading by .
+         
+          ^{:tag (slice int)} borrowed ^{:tag (slice string)} showing ^{:tag (* Reader)} reading ^bool final ^bool alone ^fates fate ^{:tag (* common)} all)) ; fate: how a command done in this process ended (within.ae); borrowed: the places that <( ) took in the table; final: nothing comes after the command, which may take the shell's place; alone: that is still to be looked at
+(go/type common "What all subshells of a process have together.\n"
+  (struct ^{:tag (slice string)} words ^string exe ^string called ^int pid ^int parent ^uint32 chance ^{:tag (slice (* capture))} open ^{:tag (map string (* regex/Wild))} wilds
+          ^{:tag (chan os/Signal)} told ^{:tag (map syscall/Signal bool)} watched ^{:tag (map syscall/Signal bool)} muted ^{:tag (slice int)} pending ^{:tag (slice int)} above ^{:tag (slice string)} odd ^bool interactive
+          ^int tty ^int before ^{:tag (slice string)} past ^string pastFile ^int pastMost ^int typed ^int warned ^int guard ^uint64 held ^uint64 itself ^uint64 where ^bool bounded)) ; odd: what the environment holds under names that are none of a variable
+(go/type leave (struct ^int status)) ; the panic by which a shell or a subshell ends
+
+(go/func begun "begun is a shell without variables, whose program was called with those words.\n" ^{:tag (* Shell)} [^{:tag (slice string)} words]
+  (let [s (addr (lit Shell :vars (make (map string variable)) :fns (make (map string (* Form))) :aliases (make (map string string)) :traps (make (map int string)) :places (make (map string string)) :background -1 :joins -1
+                     :all (addr (lit common :words words :pid (syscall/Getpid) :parent (syscall/Getppid) :watched (make (map syscall/Signal bool)) :muted (make (map syscall/Signal bool))))))
+        name (strings/TrimPrefix (aget words 0) "-")]
+    (set! (.-exe (.-all s)) name)
+    (when (!= (syscall/Access "/proc/self/exe" 1) nil) ; then it must be found again as it was found
+      (let [(values path _) (syscall/Getenv "PATH")
+            (values at err) (.find s name (+ path ":/bin"))
+            (values here err2) (syscall/Getwd)]
+        (when (== err nil) (set! (.-exe (.-all s)) at))
+        (when (and (== err2 nil) (not (strings/HasPrefix (.-exe (.-all s)) "/"))) (set! (.-exe (.-all s)) (+ here "/" (.-exe (.-all s)))))))
+    (set! (.-called (.-all s)) (subslice name (+ (strings/LastIndexByte name \/) 1)))
+    (set! (.-chance (.-all s)) (+ (* (conv uint32 (.-pid (.-all s))) 2654435761) (conv uint32 (.Nanosecond (time/Now)))))
+    (set! (.-table s) (make (slice (* desc)) 10))
+    (range [i (.-table s)] (when (usable i) (set! (aget (.-table s) i) (addr (lit desc :fd i :refs 1)))))
+    s))
+
+(go/method fork "fork is a subshell: what it changes isn't changed here.\n" ^{:tag (* Shell)} [^{:tag (* Shell)} s]
+  (let [c (addr (lit Shell))]
+    (set! @c @s)
+    (set! (values (.-varsLent c) (.-fnsLent c) (.-aliasesLent c)) (values true true true))
+    (set! (.-table c) (append (conv (slice (* desc)) nil) (spread (.-table s))))
+    (range [_ d (.-table c)] (when (!= d nil) (inc! (.-refs d))))
+    (inc! (.-sub c))
+    (set! (values (.-final c) (.-borrowed c) (.-fate c)) (values false nil atOnce))
+    (set! (values (.-undo c) (.-jobs c) (.-order c) (.-joins c) (.-fore c)) (values nil nil nil -1 false))
+    (set! (.-locals c) (subslice (.-locals c) _ (len (.-locals c)) (len (.-locals c))))
+    (set! (values (.-shown c) (.-traps c)) (values nil (make (map int string))))
+    (range [n what (.-traps s)] (when (== what "") (set! (aget (.-traps c) n) "")))
+    c))
+(go/method inside "inside does WHAT in a subshell of this process; its status.\n" ^int [^{:tag (* Shell)} s ^{:tag (func [^{:tag (* Shell)} c])} what]
+  (let [c (.fork s)]
+    (.whole c what)
+    (.restore c s)
+    (.release c)
+    (.passed_ s)
+    (when [what (aget (.-traps s) 17)] (!= what "") (set! (.-pending (.-all s)) (append (.-pending (.-all s)) 17))) ; as the end of a process would tell
+    (.-status c)))
+(go/method whole "whole does WHAT, and then all that the end of a shell brings.\n" [^{:tag (* Shell)} s ^{:tag (func [^{:tag (* Shell)} c])} what]
+  (.caught s what)
+  (when [(values last there) (aget (.-traps s) 0)] (and there (!= last ""))
+    (delete (.-traps s) 0)
+    (let [status (.-status s)]
+      (set! (values (.-skip s) (.-skips s) (.-loops s) (.-calls s)) (values on 0 0 0))
+      (when (not (.caught s (fn [^{:tag (* Shell)} c] (.evaluate c last "")))) (set! (.-status s) status)))))
+(go/method caught "caught does WHAT; true when it was ended by exit or by a mistake.\n" [^{:tag (* Shell)} s ^{:tag (func [^{:tag (* Shell)} c])} what] :results [^bool ended]
+  (defer ((fn []
+            (when [e (recover)] (!= e nil)
+              (let [(values l ok) (assert leave e)]
+                (when (not ok) (panic e))
+                (set! (.-status s) (.-status l))
+                (set! ended true))))))
+  (what s)
+  (return false))
+
+;; ---- variables
+(go/method own "own makes the map of the variables this shell's own before it changes.\n" [^{:tag (* Shell)} s]
+  (when (.-varsLent s)
+    (set! (.-vars s) (maps/Clone (.-vars s)))
+    (set! (.-varsLent s) false)))
+(go/method look "look is the value of a name, and whether it has one.\n" [^{:tag (* Shell)} s ^string name] :results [string bool]
+  (let [(values v there) (aget (.-vars s) name)]
+    (when (not there) (return "" false))
+    (when (!= (bit-and (.-marks v) moving) 0)
+      (if (== name "LINENO")
+        (return (decimal (.-line s)) true)
+        (return (decimal (conv int (.random s))) true)))
+    (return (.-value v) (== (bit-and (.-marks v) bare) 0))))
+(go/method random ^uint32 [^{:tag (* Shell)} s]
+  (let [x (+ (* (.-chance (.-all s)) 1664525) 1013904223)]
+    (set! (.-chance (.-all s)) x)
+    (bit-and (>> x 16) 0x7fff)))
+(go/method assign "assign gives a name its value; MARKS are added to those it has.\n" [^{:tag (* Shell)} s ^string name ^string value ^mark marks]
+  (let [v (aget (.-vars s) name)]
+    (when (!= (bit-and (.-marks v) fixed) 0) (.fatal s (+ name ": is read only")))
+    (set! marks (bit-or marks (bit-and-not (.-marks v) bare)))
+    (if (== name "LINENO") (set! marks (bit-and-not marks moving)) (when (== name "OPTIND") (set! (.-letter s) 0)))
+    (when (aget (.-opts s) \a) (set! marks (bit-or marks exported)))
+    (.put_ s name (lit variable value marks))))
+(go/method put_ [^{:tag (* Shell)} s ^string name ^variable v]
+  (.own s)
+  (when (!= (bit-and (bit-or (.-marks v) (.-marks (aget (.-vars s) name))) exported) 0) (set! (.-envKnown s) false))
+  (when (== name "PATH") (set! (.-places s) (make (map string string))))
+  (set! (aget (.-vars s) name) v))
+(go/method mark_ "mark_ gives a name, which may have no value yet, more marks.\n" [^{:tag (* Shell)} s ^string name ^mark marks]
+  (let [(values v there) (aget (.-vars s) name)]
+    (when (not there) (set! (.-marks v) bare))
+    (set! (.-marks v) (bit-or (.-marks v) marks))
+    (.put_ s name v)))
+(go/method forget [^{:tag (* Shell)} s ^string name]
+  (let [(values v there) (aget (.-vars s) name)]
+    (when (not there) (return))
+    (when (!= (bit-and (.-marks v) fixed) 0) (.fatal s (+ name ": is read only")))
+    (.own s)
+    (when (!= (bit-and (.-marks v) exported) 0) (set! (.-envKnown s) false))
+    (when (== name "PATH") (set! (.-places s) (make (map string string))))
+    (delete (.-vars s) name)))
+(go/method keep "keep remembers what a name is, for back.\n" [^{:tag (* Shell)} s ^string name]
+  (let [(values v there) (aget (.-vars s) name)]
+    (set! (.-locals s) (append (.-locals s) (lit kept_ name v there)))))
+(go/method back "back gives all names kept since there were N their old values.\n" [^{:tag (* Shell)} s ^int n]
+  (while (> (len (.-locals s)) n)
+    (let [k (aget (.-locals s) (- (len (.-locals s)) 1))]
+      (set! (.-locals s) (subslice (.-locals s) _ (- (len (.-locals s)) 1)))
+      (if (.-was k) (.put_ s (.-name k) (.-old k))
+        (do (.own s) (set! (.-envKnown s) false) (delete (.-vars s) (.-name k)))))))
+(go/method names "names are those of the variables that have all those marks, in their order.\n" ^{:tag (slice string)} [^{:tag (* Shell)} s ^mark marks]
+  (let [all (make (slice string) 0 32)]
+    (range [name v (.-vars s)] (when (== (bit-and (.-marks v) marks) marks) (set! all (append all name))))
+    (sort/Strings all)
+    all))
+(go/method environment ^{:tag (slice string)} [^{:tag (* Shell)} s]
+  (when (not (.-envKnown s))
+    (let [all (make (slice string) 0 32)]
+      (range [_ name (.names s exported)]
+        (let [v (aget (.-vars s) name)]
+          (when (== (bit-and (.-marks v) bare) 0) (set! all (append all (+ name "=" (.-value v)))))))
+      (set! (values (.-env s) (.-envKnown s)) (values (append all (spread (.-odd (.-all s)))) true))))
+  (.-env s))
+
+(go/var letters "ubaCvxcsnmiIfe") ; the order in which $- has them
+(go/type option (struct ^byte letter ^string name))
+(go/var options (lit (slice option) (lit _ \e "errexit") (lit _ \f "noglob") (lit _ \I "ignoreeof") (lit _ \m "monitor") (lit _ \n "noexec") (lit _ \x "xtrace") (lit _ \v "verbose") (lit _ \C "noclobber") (lit _ \a "allexport")
+                 (lit _ \b "notify") (lit _ \u "nounset") (lit _ \E "errtrace") (lit _ \V "vi") (lit _ \P "pipefail")))
+(go/method set "set is what a script asks for by set: a letter, or a name behind -o; false when there is no such one.\n" ^bool [^{:tag (* Shell)} s ^byte letter ^string name ^bool on_]
+  (range [_ o options]
+    (when (or (== (.-name o) name) (and (== name "") (== (.-letter o) letter) (< (strings/IndexByte "EVPh" letter) 0)))
+      (set! (aget (.-opts s) (.-letter o)) on_)
+      (when (== (.-letter o) \P) (set! (.-pipefail s) on_))
+      (when (== (.-letter o) \m) (.control s))
+      (return true)))
+  false)
+
+(go/method special "special is the value of $? and the like, and of $1.\n" [^{:tag (* Shell)} s ^string name] :results [string bool]
+  (switch (aget name 0)
+    (case [\#] (return (decimal (len (.-args s))) true))
+    (case [\?] (return (decimal (.-status s)) true))
+    (case [\$] (return (decimal (.-pid (.-all s))) true))
+    (case [\!] (when (< (.-background s) 0) (return "" false)) (return (decimal (.-background s)) true))
+    (case [\-]
+      (let [b (make (slice byte) 0 16)]
+        (for [i 0] (< i (len letters)) (inc! i) (when (aget (.-opts s) (aget letters i)) (set! b (append b (aget letters i)))))
+        (return (conv string b) true)))
+    (case [\@ \*] (return (strings/Join (.-args s) (.between s)) true)))
+  (let [n 0]
+    (for [i 0] (< i (len name)) (inc! i) (set! n (min 1000000000 (+ (* n 10) (conv int (- (aget name i) \0))))))
+    (cond (== n 0) (return (.-name s) true)
+          (> n (len (.-args s))) (return "" false))
+    (return (aget (.-args s) (- n 1)) true)))
+(go/method value "value is what $NAME stands for, and whether it has a value.\n" [^{:tag (* Shell)} s ^string name] :results [string bool]
+  (if (nameStart (conv int (aget name 0))) (return (.look s name)) (return (.special s name))))
+(go/method between "between is what joins the words of $*.\n" ^string [^{:tag (* Shell)} s]
+  (let [(values ifs there) (.look s "IFS")]
+    (cond (not there) (return " ")
+          (== ifs "") (return ""))
+    (subslice ifs _ 1)))
+
+;; ---- what is wrong
+(go/method say "say writes to a descriptor of the script; what goes wrong there is not said.\n" [^{:tag (* Shell)} s ^int n ^string what] (.put s n (conv (slice byte) what)))
+(go/method complain "complain says what is wrong, where.\n" [^{:tag (* Shell)} s ^string what]
+  (let [(values doing where) (values (.-doing s) (+ "line " (decimal (.-line s)) ": "))]
+    (when (!= doing "") (set! doing + ": "))
+    (when (and (aget (.-opts s) \i) (== (.-filed s) 0) (!= (.-doing s) "exec")) (set! where "")) ; a person sees the line
+    (.say s 2 (+ (.-name s) ": " doing where what "\n"))))
+(go/method remark "remark says it as a command that isn't the shell's own would, without the line.\n" [^{:tag (* Shell)} s ^string what] (.say s 2 (+ (.-called (.-all s)) ": " what "\n")))
+(go/method fatal "fatal says what is wrong, and that ends the shell.\n" [^{:tag (* Shell)} s ^string what]
+  (.complain s what)
+  (.leave s 2))
+(go/method quits "quits ends the shell, also one at a prompt, which a mistake doesn't end.\n" [^{:tag (* Shell)} s ^int status]
+  (set! (.-gone s) true)
+  (.leave s status))
+(go/method leave [^{:tag (* Shell)} s ^int status] (panic (lit leave status)))
+(go/func decimal "decimal is a number in ten's digits.\n" ^string [^int n] (text/Decimal (conv int64 n)))

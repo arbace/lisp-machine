@@ -1,0 +1,6 @@
+;; Two files of the kernel's configuration program that no archive holds: flex makes the lexer of scripts/kconfig/lexer.l, bison the parser of parser.y, when the kernel is built by make (bin/gcc-kernel).
+;; Arbace compiles them as they are; making them is still theirs. The same bytes come out for each configuration.
+{:by {:flex "flex-2.6.4-r8" :bison "bison-3.8.2-r3" :linux "7.3.11"}
+ :sha256 {"lexer.lex.c" "7579bc73e1628f6007ddc1c620036e785a4286f23475b1155e6e01fd10beb9c7"
+          "parser.tab.c" "d5b0453fdc74d4448055e478179f4345b74df8af62ddf16a5de5a8cf7e58e97a"
+          "parser.tab.h" "db6ca05e25810e632397f3e6745fdc5ca2519f2dd959823d61dd2e1eb7203436"}}

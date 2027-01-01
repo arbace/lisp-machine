@@ -1,0 +1,253 @@
+(in-ns 'go.lispm.text)
+(go/file "dc.go" :doc "dc, the calculator that reads what it calculates with before what it does with it.\n" :imports [[big "math/big"] [strconv "strconv"] [strings "strings"]])
+
+(go/type drawer "What lies on the stack: a number, or a text when it has none.\n" (struct ^num v ^string text))
+(go/type shelf "A register: its own stack, and the numbers it holds by their place.\n" (struct ^{:tag (slice drawer)} all ^{:tag (map int drawer)} places))
+(go/type scroll "A text that is being done, and how far.\n" (struct ^string text ^int at))
+(go/type stacker "One run of dc.\n"
+  (struct (* ruler) ^{:tag (slice drawer)} all ^{:tag (map string (* shelf))} named ^{:tag (slice scroll)} open
+          ^{:tag (* feed)} now ^{:tag (* feed)} std ^int scale ^int in ^int base ^bool long ^bool over))
+
+(go/func dc ^int [^{:tag (* Call)} c]
+  (let [d (addr (lit stacker :ruler (ruled c "DC_LINE_LENGTH" 1) :named (make (map string (* shelf))) :in 10 :base 10 :long (.Has c \x) :std (addr (lit feed :in (.-In c)))))
+        did false
+        file (fn ^int [^string name]
+               (let [path name]
+                 (when (== name "-") (set! path "./-")) ; the input has no name here
+               (let [(values in err) (.open c path)]
+                 (when (!= err nil) (.closed c name err) (return 1))
+                 (set! (.-before in) (.-Out c))
+                 (let [bad (.run d c (addr (lit feed :in in :name name)))] (shut in) bad))))]
+    (range [_ o (.-given c)]
+      (let [bad 0]
+        (cond (== (.-letter o) \e) (set! bad (.run d c (addr (lit feed :in (Given (.-value o))))))
+              (== (.-letter o) \f) (set! bad (file (.-value o))))
+        (when (!= (.-letter o) \x) (set! did true))
+        (when (or (!= bad 0) (.-over d)) (return bad))))
+    (range [_ name (.-Args c)]
+      (set! did true)
+      (let [bad (file name)] (when (or (!= bad 0) (.-over d)) (return bad))))
+    (when did (return 0))
+    (.run d c (.-std d))))
+
+(go/method run "run does what comes from F, to its end.\n" [^{:tag (* stacker)} d ^{:tag (* Call)} c ^{:tag (* feed)} f] :results [^int bad]
+  (set! (.-now d) f)
+  (defer ((fn [] (let [r (recover)] (when (!= r nil) (set! bad (stopped c f r)))))))
+  (while (not (.-over d))
+    (let [(values line ok) (.next f)]
+      (when (not ok) (return 0))
+      (set! (.-open d) (append (subslice (.-open d) 0 0) (lit scroll line 0)))
+      (.perform d)))
+  0)
+(go/func stopped "stopped tells of the fault R that ended the calculation; another is none of ours and goes on up.\n" ^int [^{:tag (* Call)} c ^{:tag (* feed)} f ^any r]
+  (let [(values why ok) (assert (* fault) r)
+        where ""]
+    (when (not ok) (panic r))
+    (when (!= (.-name f) "") (set! where (+ (.-name f) ":" (strconv/Itoa (.-line f)) ": ")))
+    (.fail c (+ where (.-why why)))))
+
+(go/method pop ^drawer [^{:tag (* stacker)} d]
+  (let [n (- (len (.-all d)) 1)]
+    (when (< n 0) (giveUp "stack has too few elements"))
+    (let [x (aget (.-all d) n)] (set! (.-all d) (subslice (.-all d) 0 n)) x)))
+(go/method popped ^num [^{:tag (* stacker)} d]
+  (let [x (.pop d)] (when (== (.-n (.-v x)) nil) (giveUp "variable is wrong type")) (.-v x)))
+(go/method two [^{:tag (* stacker)} d] :results [^num a ^num b]
+  (when (< (len (.-all d)) 2) (giveUp "stack has too few elements"))
+  (set! b (.popped d))
+  (set! a (.popped d))
+  (return a b))
+(go/method push [^{:tag (* stacker)} d ^num v] (set! (.-all d) (append (.-all d) (lit drawer :v v))))
+(go/method extent ^int [^drawer x] (when (== (.-n (.-v x)) nil) (return (len (.-text x)))) (.length (.-v x)))
+(go/method show "show writes X, a number in lines.\n" [^{:tag (* stacker)} d ^drawer x]
+  (if (== (.-n (.-v x)) nil) (.text (.-ruler d) (.-text x)) (.number (.-ruler d) (.shown (.-v x) (.-base d)))))
+(go/func character "character is the first byte of a text, or the last of those a number is made of.\n" ^string [^drawer x]
+  (let [s (madeOf x)]
+    (cond (== s "") (return s)
+          (== (.-n (.-v x)) nil) (return (subslice s 0 1)))
+    (set! s (madeOf (lit drawer :v (lit num (.at (.-v x) 0) 0))))
+    (subslice s (- (len s) 1) _)))
+(go/func madeOf "madeOf is a text, or the bytes a number is made of, as its digits to the base 256, those behind the point too.\n" ^string [^drawer x]
+  (when (== (.-n (.-v x)) nil) (return (.-text x)))
+  (when (< (.Sign (.-n (.-v x))) 0) (giveUp "negative number"))
+  (let [unit (tens (.-s (.-v x)))
+        (values before after) (.QuoRem (new big/Int) (.-n (.-v x)) unit (new big/Int))
+        b (.Bytes before)]
+    (when (and (== (len b) 0) (== (.Sign after) 0)) (set! b (append b 0)))
+    (for [k (big/NewInt 1)] (and (< (.Cmp k unit) 0) (!= (.Sign (.-n (.-v x))) 0)) (set! k (.Lsh (new big/Int) k 8))
+      (let [(values one left) (.QuoRem (new big/Int) (.Lsh (new big/Int) after 8) unit (new big/Int))]
+        (set! b (append b (conv byte (.Int64 one))))
+        (set! after left)))
+    (conv string b)))
+(go/method shelf "shelf is the register whose name comes next.\n" ^{:tag (* shelf)} [^{:tag (* stacker)} d ^{:tag (* scroll)} s]
+  (when (>= (.-at s) (len (.-text s))) (giveUp "bad token at ''"))
+  (let [name (subslice (.-text s) (.-at s) (+ (.-at s) 1))]
+    (if (and (.-long d) (strings/Contains " \t\n" name))
+      (let [to (.-at s)]
+        (while (and (< to (len (.-text s))) (strings/Contains " \t\n" (subslice (.-text s) to (+ to 1)))) (inc! to))
+        (let [from to]
+          (while (and (< to (len (.-text s))) (letterOrDigit (aget (.-text s) to))) (inc! to))
+          (when (== from to) (.token s from))
+          (set! (values name (.-at s)) (values (+ " " (subslice (.-text s) from to)) to))))
+      (inc! (.-at s)))
+    (when (== (aget (.-named d) name) nil) (set! (aget (.-named d) name) (addr (lit shelf))))
+    (aget (.-named d) name)))
+(go/method token "token says that what stands at AT isn't what it has to be.\n" [^{:tag (* scroll)} s ^int at]
+  (let [rest (subslice (.-text s) at _)
+        i (strings/IndexByte rest \newline)]
+    (when (>= i 0) (set! rest (subslice rest 0 i)))
+    (giveUp (+ "bad token at '" rest "'"))))
+(go/method figures "figures reads the number that begins at AT; false without one.\n" [^{:tag (* scroll)} s ^int base] :results [num bool]
+  (let [n (numberAt (.-text s) (.-at s) \F)]
+    (when (== n 0) (return (lit num) false))
+    (let [v (ofDigits (subslice (.-text s) (.-at s) (+ (.-at s) n)) base)]
+      (set! (.-at s) + n)
+      (return v true))))
+(go/func numberAt "numberAt is how long the number is that begins there: digits up to MOST, one point among them or a digit up to 9 behind it.\n" ^int [^string s ^int at ^byte most]
+  (let [figure_ (fn ^bool [^int i] (and (< i (len s)) (or (and (>= (aget s i) \0) (<= (aget s i) \9)) (and (>= (aget s i) \A) (<= (aget s i) most)))))
+        i at
+        point false]
+    (when (not (figure_ i)) (when (or (>= (+ i 1) (len s)) (!= (aget s i) \.) (> (aget s (+ i 1)) \9) (not (figure_ (+ i 1)))) (return 0)))
+    (while (or (figure_ i) (and (not point) (< i (len s)) (== (aget s i) \.)))
+      (when (== (aget s i) \.) (set! point true))
+      (inc! i))
+    (- i at)))
+
+(go/method enter "enter goes on with TEXT; where the one before is at its end, in its place.\n" [^{:tag (* stacker)} d ^string text]
+  (let [n (- (len (.-open d)) 1)
+        s (aget (.-open d) n)]
+    (when (> n 1000000) (giveUp "the texts do one another too deep"))
+    (if (and (> n 0) (>= (.-at s) (len (.-text s)))) (set! (aget (.-open d) n) (lit scroll text 0)) (set! (.-open d) (append (.-open d) (lit scroll text 0))))))
+(go/method leave [^{:tag (* stacker)} d ^int n]
+  (if (>= n (len (.-open d))) (set! (values (.-over d) (.-open d)) (values true (subslice (.-open d) 0 0))) (set! (.-open d) (subslice (.-open d) 0 (- (len (.-open d)) n)))))
+(go/method whether "whether compares the two on top as C says and does the register's text, or that of the one behind an e when it isn't so.\n" [^{:tag (* stacker)} d ^{:tag (* scroll)} s ^byte c ^bool not_]
+  (let [yes (.shelf d s)
+        ^{:tag (* shelf)} no nil]
+    (when (and (< (.-at s) (len (.-text s))) (== (aget (.-text s) (.-at s)) \e)) (inc! (.-at s)) (set! no (.shelf d s)))
+    (let [(values a b) (.two d)
+          k (.against b a)
+          so (or (and (== c \<) (< k 0)) (and (== c \=) (== k 0)) (and (== c \>) (> k 0)))]
+      (when (== so not_) (set! yes no))
+      (when (== yes nil) (return))
+      (let [n (len (.-all yes))]
+        (when (or (== n 0) (!= (.-n (.-v (aget (.-all yes) (- n 1)))) nil)) (giveUp "variable is wrong type"))
+        (.enter d (.-text (aget (.-all yes) (- n 1))))))))
+(go/method bracket "bracket is the text up to the ] that belongs to the [ just read, over as many lines as it takes.\n" ^string [^{:tag (* stacker)} d ^{:tag (* scroll)} s]
+  (let [from (.-at s)
+        deep 1]
+    (while true
+      (when (>= (.-at s) (len (.-text s)))
+        (let [line ""
+              ok false]
+          (when (== (len (.-open d)) 1) (set! (values line ok) (.next (.-now d))))
+          (when (not ok) (giveUp "unterminated string"))
+          (set! (.-text s) + line)))
+      (let [c (aget (.-text s) (.-at s))]
+        (inc! (.-at s))
+        (cond (== c \[) (inc! deep)
+              (== c \]) (do (dec! deep) (when (== deep 0) (return (subslice (.-text s) from (- (.-at s) 1))))))))))
+
+(go/method perform "perform does the texts that are open.\n" [^{:tag (* stacker)} d]
+  (while (> (len (.-open d)) 0)
+    (let [s (addr (aget (.-open d) (- (len (.-open d)) 1)))]
+      (if (>= (.-at s) (len (.-text s))) (set! (.-open d) (subslice (.-open d) 0 (- (len (.-open d)) 1)))
+        (let [(values v ok) (.figures s (.-in d))]
+          (if ok (.push d v) (.command d s)))))))
+(go/method command [^{:tag (* stacker)} d ^{:tag (* scroll)} s]
+  (let [c (aget (.-text s) (.-at s))
+        few (fn [^int n] (when (< (len (.-all d)) n) (giveUp "stack has too few elements")))
+        top (fn ^drawer [] (few 1) (aget (.-all d) (- (len (.-all d)) 1)))]
+    (inc! (.-at s))
+    (switch c
+      (case [\space \tab \newline \return \u000b \formfeed] (return))
+      (case [\_]
+        (while (and (< (.-at s) (len (.-text s))) (blank (aget (.-text s) (.-at s)))) (inc! (.-at s)))
+        (let [(values v ok) (.figures s (.-in d))]
+          (when (not ok) (.token s (.-at s)))
+          (.push d (.negative v))))
+      (case [\+] (let [(values a b) (.two d)] (.push d (.plus a b))))
+      (case [\-] (let [(values a b) (.two d)] (.push d (.minus a b))))
+      (case [\*] (let [(values a b) (.two d)] (.push d (.times a b (.-scale d)))))
+      (case [\/] (let [(values a b) (.two d)] (.push d (.over a b (.-scale d)))))
+      (case [\%] (let [(values a b) (.two d)] (.push d (.rest a b (.-scale d)))))
+      (case [\~] (let [(values a b) (.two d)] (.push d (.over a b (.-scale d))) (.push d (.rest a b (.-scale d)))))
+      (case [\^] (let [(values a b) (.two d)] (.push d (.power a b (.-scale d)))))
+      (case [\v] (.push d (.root (.popped d) (.-scale d))))
+      (case [\|]
+        (few 3)
+        (let [by (.popped d)
+              e (.popped d)
+              of (.popped d)
+              a (.integer of)
+              m (.integer by)]
+          (when (!= (+ (.-s by) (.-s e) (.-s of)) 0) (giveUp "not an integer"))
+          (when (== (.Sign m) 0) (giveUp "divide by zero"))
+          (when (< (.Sign (.-n e)) 0) (giveUp "negative number"))
+          (let [r (.Exp (new big/Int) a (.integer e) (.Abs (new big/Int) m))]
+            (when (and (< (.Sign a) 0) (> (.Sign r) 0) (== (.Bit (.integer e) 0) 1)) (.Sub r r (.Abs (new big/Int) m)))
+            (.push d (lit num r 0)))))
+      (case [\(] (let [(values a b) (.two d)] (.push d (oneOrNone (> (.against a b) 0)))))
+      (case [\{] (let [(values a b) (.two d)] (.push d (oneOrNone (>= (.against a b) 0)))))
+      (case [\G] (let [(values a b) (.two d)] (.push d (oneOrNone (== (.against a b) 0)))))
+      (case [\N] (.push d (oneOrNone (== (.Sign (.-n (.popped d))) 0))))
+      (case [\p] (.show d (top)) (.text (.-ruler d) "\n"))
+      (case [\n] (.show d (.pop d)) (.text (.-ruler d) "\n"))
+      (case [\P] (.text (.-ruler d) (madeOf (.pop d))))
+      (case [\a] (let [x (.pop d)] (set! (.-all d) (append (.-all d) (lit drawer :text (character x))))))
+      (case [\f] (for [i (- (len (.-all d)) 1)] (>= i 0) (dec! i) (.show d (aget (.-all d) i)) (.text (.-ruler d) "\n")))
+      (case [\c] (set! (.-all d) (subslice (.-all d) 0 0)))
+      (case [\d] (let [x (top)] (set! (.-all d) (append (.-all d) x))))
+      (case [\r] (few 2) (let [n (len (.-all d))] (set! (values (aget (.-all d) (- n 1)) (aget (.-all d) (- n 2))) (values (aget (.-all d) (- n 2)) (aget (.-all d) (- n 1))))))
+      (case [\R] (.pop d))
+      (case [\k] (set! (.-scale d) (.size (.popped d) 4294967295 "bad scale; must be [0,4294967295]")))
+      (case [\i] (set! (.-in d) (baseOf (.popped d) 16 "ibase")))
+      (case [\o] (set! (.-base d) (baseOf (.popped d) 999 "obase")))
+      (case [\K] (.push d (integral (.-scale d))))
+      (case [\I] (.push d (integral (.-in d))))
+      (case [\O] (.push d (integral (.-base d))))
+      (case [\z] (.push d (integral (len (.-all d)))))
+      (case [\Z] (let [x (.pop d)] (.push d (integral (.extent x)))))
+      (case [\X] (.push d (integral (.-s (.popped d)))))
+      (case [\s] (let [r (.shelf d s) x (.pop d)] (when (> (len (.-all r)) 0) (set! (.-all r) (subslice (.-all r) 0 (- (len (.-all r)) 1)))) (set! (.-all r) (append (.-all r) x))))
+      (case [\S] (let [r (.shelf d s) x (.pop d)] (set! (.-all r) (append (.-all r) x))))
+      (case [\l] (let [r (.shelf d s) n (len (.-all r))] (if (== n 0) (.push d (integral 0)) (set! (.-all d) (append (.-all d) (aget (.-all r) (- n 1)))))))
+      (case [\L]
+        (let [r (.shelf d s) n (len (.-all r))]
+          (when (== n 0) (giveUp "stack has too few elements"))
+          (set! (.-all d) (append (.-all d) (aget (.-all r) (- n 1))))
+          (set! (.-all r) (subslice (.-all r) 0 (- n 1)))))
+      (case [\:]
+        (let [r (.shelf d s)]
+          (few 2)
+          (let [i (.size (.popped d) 2147483647 "array too long; must be [1,2147483647]")
+                x (.popped d)]
+            (when (== (.-places r) nil) (set! (.-places r) (make (map int drawer))))
+            (set! (aget (.-places r) i) (lit drawer :v x)))))
+      (case [\;]
+        (let [r (.shelf d s)
+              i (.size (.popped d) 2147483647 "array too long; must be [1,2147483647]")
+              (values x ok) (aget (.-places r) i)]
+          (when (not ok) (set! x (lit drawer :v (integral 0))))
+          (set! (.-all d) (append (.-all d) x))))
+      (case [\[] (let [text (.bracket d s)] (set! (.-all d) (append (.-all d) (lit drawer :text text)))))
+      (case [\x] (when (== (.-n (.-v (top))) nil) (.enter d (.-text (.pop d)))))
+      (case [\< \= \>] (.whether d s c false))
+      (case [\!]
+        (let [then (conv byte 0)]
+          (when (< (.-at s) (len (.-text s))) (set! then (aget (.-text s) (.-at s))))
+          (when (and (!= then \<) (!= then \=) (!= then \>)) (giveUp "bad character '!'"))
+          (inc! (.-at s))
+          (.whether d s then true)))
+      (case [\q] (.leave d 2))
+      (case [\Q] (.leave d (.size (.popped d) 2147483647 "no so many texts are open")))
+      (case [\?] (let [(values line _) (.next (.-std d))] (.enter d line)))
+      (case [\#]
+        (let [i (strings/IndexByte (subslice (.-text s) (.-at s) _) \newline)]
+          (if (< i 0) (set! (.-at s) (len (.-text s))) (set! (.-at s) + i))))
+      (case [\e] (.token s (- (.-at s) 1)))
+      (default (giveUp (+ "bad character '" (subslice (.-text s) (- (.-at s) 1) (.-at s)) "'"))))))
+(go/func baseOf ^int [^num v ^int most ^string name]
+  (let [why (+ "bad " name "; must be [2," (strconv/Itoa most) "]")
+        n (.at v 0)]
+    (when (or (not (.IsInt64 n)) (< (.Int64 n) 2) (> (.Int64 n) (conv int64 most))) (giveUp why))
+    (conv int (.Int64 n))))

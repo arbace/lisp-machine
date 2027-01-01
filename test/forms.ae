@@ -1,0 +1,32 @@
+;; test/forms-test, which says what it is: the monitor's forms listed, loaded and built, and four faults planted in copies.
+(load-file (str (.getParent (.getParentFile (java.io.File. ^String *file*))) "/bin/lib/host.ae"))
+(ns forms (:require [arbace.string :as str] [host]))
+
+(defn- fail [& words] (host/say (apply str "FAIL: forms-test: " words)) (host/end 1))
+(defn- files "The names of the monitor's files but the tests, in the directory VMM." [vmm] (sort (for [f (.list (host/file vmm "/go/kdvmm")) :when (and (str/ends-with? f ".ae") (not (str/includes? f "_test")))] (str/replace f #"\.ae$" ""))))
+(defn- whole? "Whether they are those of the package's :files and those that are loaded." [vmm]
+  (let [ls (host/lines (host/text (str vmm "/go/kdvmm.ae"))), head (take-while seq (drop-while #(not (str/starts-with? % "(go/package")) ls))]
+    (= (files vmm) (sort (mapcat #(map second (re-seq #"([a-z0-9]*)\.go" %)) head)) (sort (keep #(second (re-matches #"\(load \"kdvmm/(.*)\"\)" %)) ls)))))
+
+(let [vmm (str host/repo "/vmm"), _ (when-not (whole? vmm) (fail "vmm/go/kdvmm.ae doesn't list and load the files that are in vmm/go/kdvmm/"))
+      t (host/scratch "forms-test"), copy (str t "/c"), cache (host/file (System/getenv "LISPM_STORE") "/gocache")
+      ;; a store of the test's own; Go's cache is the machine's, where there is one, else all of Go's library is compiled here first
+      _ (.mkdirs (host/file t "/store"))
+      _ (when (.isDirectory cache) (java.nio.file.Files/createSymbolicLink (.toPath (host/file t "/store/gocache")) (.toPath cache) (make-array java.nio.file.attribute.FileAttribute 0)))
+      env (-> (into {} (System/getenv)) (dissoc "LISPM_RESOLVE_ONLY" "LISPM_TREE" "LISPM_WORK") (assoc "LISPM_STORE" (str t "/store") "TMPDIR" t))
+      built (fn [repo] (let [log (str t "/said"), exit (host/pass {:log log :with (assoc env "LISPM_RESOLVE_ONLY" nil)} (str repo "/bin/kdvmm") "--build")] [(zero? exit) (host/lines (host/text log))]))
+      _ (let [[ok ls] (built host/repo)] (when-not ok (fail (str/join "\n" (take 5 ls)))))
+      planted (fn [f change] (host/tree! (str copy "/vmm")) (doseq [d ["bin/kdvmm" "bin/lib/store.bash" "vmm/go.mod" "vmm/outside.names"]] (host/copy! (str host/repo "/" d) (str copy "/" d)))
+                (.setExecutable (host/file copy "/bin/kdvmm") true) (host/copy-tree! (str vmm "/go") (str copy "/vmm/go")) (host/copy-tree! (str host/repo "/pin") (str copy "/pin"))
+                (host/made-of! (str copy "/vmm/go/" f) change))
+      told (fn [what pattern] (let [[ok ls] (built copy)] (when ok (fail "the control passes: " what)) (when-not (some #(re-find pattern %) ls) (fail what " is not told by its place: " (str/join "\n" (take 3 ls))))))
+      virtio (host/lines (host/text (str vmm "/go/kdvmm/virtio.ae"))), at (first (keep-indexed (fn [i l] (when (str/includes? l "(return (.-isr m))") (inc i))) virtio))
+      _ (when-not at (fail "the control's place in virtio.ae is gone"))
+      top (last (keep-indexed (fn [i l] (when (str/starts-with? l "(") (inc i))) (take at virtio)))
+      on-line (fn [f] (fn [text] (str/join (map-indexed (fn [i l] (str (if (= (inc i) at) (f l) l) "\n")) (host/lines text)))))]
+  (planted "kdvmm/virtio.ae" (on-line #(str/replace-first % "isr" "isrr"))) (told "a name that isn't there" (re-pattern (str "^vmm/go/kdvmm/virtio\\.ae:" at ":[0-9]+: .*isrr")))
+  (planted "kdvmm/virtio.ae" (on-line #(str/replace % #"\)$" ""))) (told "a bracket too few" (re-pattern (str "^vmm/go/kdvmm/virtio\\.ae: .*line " top "$")))
+  (planted "kdvmm.ae" #(str % "\n")) (host/write! (str copy "/vmm/go/kdvmm/more.ae") "(in-ns (quote go.kdvmm))\n") (when (whole? (str copy "/vmm")) (fail "the control passes: a file that nobody loads"))
+  (planted "kdvmm.ae" #(str % "(load \"kdvmm/cage_test\")\n")) (when (whole? (str copy "/vmm")) (fail "the control passes: a test loaded into the program"))
+  (host/say (str "forms-test: ok: " (count (files vmm)) " files of forms, listed, loaded and built; 4 of 4 controls told"))
+  (host/end 0))

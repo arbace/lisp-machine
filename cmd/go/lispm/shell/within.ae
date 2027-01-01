@@ -1,0 +1,125 @@
+(in-ns 'go.lispm.shell)
+(go/file "within.go" :imports [[strings "strings"] [syscall "syscall"] [text "lispm/text"] [unsafe "unsafe"]])
+
+;; A command of ours without a process of its own (plan/SHELL.md): when the file that PATH gives is this very program, and nobody can tell the difference.
+
+(go/var ^{:doc "The commands that read, write and end: none starts a program, changes the process, or waits for what another command of the same shell would bring.\n"} docile
+  (lit (map string bool)
+    ["basename" true] ["cat" true] ["chmod" true] ["cksum" true] ["cp" true] ["cut" true] ["date" true] ["dirname" true] ["egrep" true] ["expr" true] ["fgrep" true] ["grep" true] ["head" true] ["id" true] ["ln" true] ["ls" true] ["md5sum" true] ["mkdir" true] ["mktemp" true] ["mv" true]
+    ["readlink" true] ["realpath" true] ["rm" true] ["rmdir" true] ["sed" true] ["seq" true] ["sha1sum" true] ["sha256sum" true] ["sort" true] ["stat" true] ["tac" true] ["tail" true] ["tee" true] ["touch" true] ["tr" true] ["uname" true] ["uniq" true] ["wc" true]))
+(go/var asked (lit (array 4 string) "LC_ALL" "LC_CTYPE" "LANG" "TMPDIR")) ; of the environment, what they ask for; and TZ, which is read once for all
+
+(go/type sink "A sink takes what a command writes into the output of a $( ).\n" (struct (* capture)))
+(go/method Write [^{:tag (* sink)} k ^{:tag (slice byte)} b] :results [int error]
+  (set! (.-b k) (append (.-b k) (spread b)))
+  (return (len b) nil))
+
+(go/func baseOf ^string [^string name] (subslice name (+ (strings/LastIndexByte name \/) 1)))
+(go/method ours "ours says whether the file is this very program.\n" ^bool [^{:tag (* Shell)} s ^string at]
+  (let [^syscall/Stat_t st (zero syscall/Stat_t)
+        all (.-all s)]
+    (when (== (.-itself all) 0)
+      (when (!= (syscall/Stat (.self s) (addr st)) nil) (return false))
+      (set! (values (.-itself all) (.-where all)) (values (.-Ino st) (.-Dev st))))
+    (and (== (syscall/Stat at (addr st)) nil) (== (.-Ino st) (.-itself all)) (== (.-Dev st) (.-where all)))))
+(go/method shown_ "shown_ is what a program would find under NAME in its environment.\n" ^string [^{:tag (* Shell)} s ^string name]
+  (let [v (aget (.-vars s) name)]
+    (when (== (bit-and (.-marks v) exported) 0) (return ""))
+    (.-value v)))
+(go/method homely "homely says whether NAME may be done here, as far as the shell's own state goes: nobody steers it by keys, no trap waits for a signal that would end the command, no limit is set for what is started, nothing that runs beside it has to be listened to.\n" ^bool [^{:tag (* Shell)} s ^string name]
+  (let [all (.-all s)]
+    (and (aget docile (baseOf name)) (not (.-interactive all)) (== (.-tty all) 0) (== (len (.-watched all)) 0) (not (.-bounded all)) (not (.waits s))
+         (!= (.at s 0) nil) (!= (.at s 1) nil) (!= (.at s 2) nil))))
+(go/func apart_ "apart_ says whether a word may name something that is another thing for another process, or that is no file to be read to its end.\n" ^bool [^string w]
+  (and (>= (len w) 4) (or (and (strings/Contains w "/dev") (!= w "/dev/null")) (strings/Contains w "/proc") (strings/Contains w "/sys"))))
+
+(go/func sizeIs "sizeIs is how much there is to read in what ST tells of, at most; -1 when it has no end that is known.\n" ^int64 [^{:tag (* syscall/Stat_t)} st]
+  (switch (bit-and (.-Mode st) syscall/S_IFMT)
+    (case [syscall/S_IFREG] (when (and (== (.-Size st) 0) (== (.-Blocks st) 0) (!= (bit-and (.-Dev st) 0xfff00) 0)) (return 0)) (return (.-Size st)))
+    (case [syscall/S_IFDIR] (return 0))
+    (case [syscall/S_IFCHR] (when (== (.-Rdev st) 0x103) (return 0)))) ; /dev/null
+  -1)
+(go/method brief "brief says whether what the command reads is there already and is little, so that what it writes can be taken before the next part of a pipeline begins, as if both ran at once. LEFT: how much is little. CALM: its input is a pipe into which nobody writes any more.\n" ^bool [^{:tag (* Shell)} s ^{:tag (slice string)} args ^int64 left ^bool calm]
+  (let [name (baseOf (aget args 0))
+        need 1
+        ^syscall/Stat_t st (zero syscall/Stat_t)]
+    (switch name
+      (case ["basename" "dirname" "date" "id" "uname" "stat" "readlink" "realpath" "expr" "mktemp"] (return true))
+      (case ["seq"] (range [_ w (subslice args 1)] (when (> (len w) 4) (return false))) (return true))
+      (case ["ls"] (range [_ w (subslice args 1)] (when (and (strings/HasPrefix w "-") (strings/ContainsAny w "R")) (return false))) (return true))
+      (case ["cp" "mv" "rm" "ln" "mkdir" "rmdir" "touch" "chmod"] (return false))
+      (case ["tr" "tee"] (set! need 1000000))
+      (case ["sort"] (range [_ w (subslice args 1)] (when (and (strings/HasPrefix w "-") (strings/Contains w "o")) (set! need 1000000)))) ; one of its words is the file that it writes
+      (case ["grep" "egrep" "fgrep" "sed"]
+        (set! need 2)
+        (range [_ w (subslice args 1)] (when (and (strings/HasPrefix w "-") (!= w "-")) (when (strings/ContainsAny w "rR") (when (!= name "sed") (return false))) (when (strings/ContainsAny w "ef") (set! need 1))))))
+    (range [_ w (subslice args 1)]
+      (cond (== w "-") (set! need 1000000)
+            (strings/HasPrefix w "-") (continue)
+            (!= (syscall/Stat w (addr st)) nil) (continue)
+            :else (do (dec! need)
+                      (let [n (sizeIs (addr st))]
+                        (when (or (< n 0) (> n left)) (return false))
+                        (set! left - n)))))
+    (when (or (<= need 0) calm) (return true))
+    (when (!= (syscall/Fstat (.-fd (.at s 0)) (addr st)) nil) (return false))
+    (let [n (sizeIs (addr st))] (and (>= n 0) (<= n left)))))
+
+(go/type fates int)
+(go/const ^{:doc "What becomes of the word about a fault in a command: it is said at once; the shell around says it, when this is a part of a pipeline; and there is one to be said.\n"} ^fates atOnce 0)
+(go/const ^fates kept_by 1)
+(go/const ^fates owed 2)
+(go/method fell "fell is for a command that ended here as a program ends by a signal: the shell ends by it too when the program would have taken its place, else the fault is told.\n" [^{:tag (* Shell)} s ^int status]
+  (when (.-final s)
+    (toSelf (conv syscall/Signal (- status 128))))
+  (when (!= status 139) (return))
+  (if (== (.-fate s) atOnce) (.say s 2 (+ (aget deaths 11) "\n")) (set! (.-fate s) owed)))
+(go/method pays "pays says what a part of a pipeline has left to be said.\n" [^{:tag (* Shell)} s ^{:tag (* Shell)} part]
+  (when (== (.-fate part) owed) (.say s 2 (+ (aget deaths 11) "\n"))))
+(go/type opens (array 64 bool))
+(go/var ^{:tag (array 64 pollFd)} polled)
+(go/func open_ "open_ says which descriptors are open, of the first ones, which are given out first: one question to the kernel.\n" ^opens []
+  (let [^opens all (zero opens)
+        ^syscall/Timespec now (zero syscall/Timespec)]
+    (range [i polled] (set! (aget polled i) (lit pollFd (conv int32 i) 0 0)))
+    (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr (aget polled 0)))) (conv uintptr (len polled)) (conv uintptr (conv unsafe/Pointer (addr now))) 0 0 0)]
+      (range [i one polled]
+        (if (== e 0) (set! (aget all i) (== (bit-and (.-got one) 0x20) 0)) ; POLLNVAL
+          (let [(values _ _ no) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr i) syscall/F_GETFD 0)] (set! (aget all i) (== no 0)))))) ; more than the limit lets be asked for
+    all))
+(go/func drained "drained says whether FD is a pipe into which nobody writes any more.\n" ^bool [^int fd]
+  (let [one (lit pollFd (conv int32 fd) 0 0)]
+    (and (== (poll (addr one) 0) 1) (!= (bit-and (.-got one) 0x10) 0)))) ; POLLHUP
+
+(go/method within "within does a command in this process, if that is the same; false when it is to be started.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^{:tag (slice string)} args] :results [int bool]
+  (when (not (.homely s (aget args 0))) (return 0 false))
+  (range [_ p (.-Parts f)] (when (== (.-Kind p) Set) (return 0 false)))
+  (range [_ w (subslice args 1)] (when (apart_ w) (return 0 false)))
+  (when (or (strings/HasPrefix (.-dir s) "/dev") (strings/HasPrefix (.-dir s) "/proc") (strings/HasPrefix (.-dir s) "/sys")) (return 0 false))
+  (let [odd ""] ; tail -f has no end, and tee -i is deaf to Ctrl-C, both for good
+    (switch (baseOf (aget args 0)) (case ["tail"] (set! odd "fF")) (case ["tee"] (set! odd "i")))
+    (switch (baseOf (aget args 0)) (case ["sort" "tac"] (when (not (.brief s args (<< 1 24) (drained (.-fd (.at s 0))))) (return 0 false)))) ; these keep all that they read: when memory ends, it is to end them alone
+    (when (!= odd "") (range [_ w (subslice args 1)] (when (and (strings/HasPrefix w "-") (strings/ContainsAny w odd)) (return 0 false)))))
+  (let [(values at err) (.find s (aget args 0) "")]
+    (when (or (!= err nil) (not (.ours s at))) (return 0 false)))
+  (when [(values tz _) (syscall/Getenv "TZ")] (!= tz (.shown_ s "TZ")) (return 0 false))
+  (range [_ name asked]
+    (let [v (.shown_ s name)]
+      (when [(values now _) (syscall/Getenv name)] (!= now v) (if (== v "") (syscall/Unsetenv name) (syscall/Setenv name v)))))
+  (let [(values in out err) (values (.at s 0) (.at s 1) (.at s 2))]
+    (when (!= (.-into in) nil) (return 0 false))
+    (let [was (action syscall/SIGPIPE 1)
+          before (open_)
+          lives (outliving)
+          lent (addr (lit text/Lent :In (.-fd in) :Out (.-fd out) :Err (.-fd err) :Ends (!= (aget was 0) 1)))]
+      (when (!= (.-into out) nil) (set! (.-IntoOut lent) (addr (lit sink (.-into out)))))
+      (when (!= (.-into err) nil) (set! (.-IntoErr lent) (addr (lit sink (.-into err)))))
+      (let [(values status broken) (text/Within args lent)]
+        (mortal lives)
+        (restored syscall/SIGPIPE was)
+        (when broken ; the kernel would have closed what it had open
+          (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+            (range [fd there (open_)]
+              (when (and there (not (aget before fd)) (== (syscall/Fstat fd (addr st)) nil) (!= (bit-and (.-Mode st) syscall/S_IFMT) 0)) (syscall/Close fd)))) ; what has no kind is none of a command's: Go's runtime has such
+          (.fell s status))
+        (return status true)))))

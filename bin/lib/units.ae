@@ -1,8 +1,8 @@
 ;; units.ae OUT SRC FILE (bin/gcc-kernel b4 units): what vmlinux is made of, read from what Kbuild wrote down in the build tree OUT of the sources SRC.
 ;; FILE gets a line a unit: C or S, its source (@out/ for one that the build made), and for a C unit the SHA-256 of its text after gcc's preprocessor, made
 ;; by the unit's own command. The text itself is digested, not kept.
-(doseq [f ["host" "kbuild"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
-(ns units (:require [arbace.string :as str] [host] [kbuild]))
+(doseq [f ["host" "elf" "kbuild"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns units (:require [arbace.string :as str] [host] [elf] [kbuild]))
 
 (defn- made-by "The unit whose object the archive holds as OBJECT: {:kind :source :object :command}, the source a path from SRC, or behind @out/." [out src object]
   (let [command (kbuild/command (kbuild/record out object)), from (re-find #"\S+$" command)]
@@ -14,7 +14,7 @@
         (update (made-by out src plain) :kind str " .pi")))))
 
 (defn- units "The units of vmlinux.a, in its order." [out src]
-  (for [object (str/split-lines (host/out-of {} "ar" "t" (str out "/vmlinux.a")))]
+  (for [object (elf/members (host/bytes-of (str out "/vmlinux.a")))]
     (made-by out src (if (str/starts-with? object "/") (host/relative object out) object))))
 
 (defn- digest "The SHA-256 of a C unit's text: its command run once more, for the preprocessor alone." [out {:keys [command object source]}]

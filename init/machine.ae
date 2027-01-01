@@ -3,7 +3,7 @@
 ;; diskfs.ae. The only other programs it starts are Arbace's own executable and the monitor (vmm/, Go), which it does not build: bin/kdvmm does.
 ;;
 ;;   arbace init/machine.ae STEP...      on the host, with bin/boot-user's environment (DIR, KERNEL, KERNEL_IMAGE, USER_MEM, KEPT, ARBACE_EXE, LISPM_STORE, AT):
-;;     first        the first program (init/first.c) made by Arbace's compiler and linker of AT, a checkout that has them
+;;     first        the first program (init/first.c.ae, C as forms) made by Arbace's compiler and linker of AT, a checkout that has them
 ;;     image        the machine's disk, DIR/prompt.img
 ;;     exe-disk     the disk that holds the executable alone
 ;;     run          a boot in which init/user.session is typed, judged against results/user/session.txt
@@ -44,9 +44,9 @@
 (def user-disk {:size (* 16 1048576) :block-size 4096 :inodes 16384 :label "user" :uuid (uuid-of 6) :hash-seed (uuid-of 7)})
 (def exe-disk-of {:block-size 4096 :inodes 16 :label "arbace" :uuid (uuid-of 8) :hash-seed (uuid-of 9)})
 
-(def root-files "The machine's own files in the disk's root, each by the name it has in init/; bin/boot-user has the same list."
+(def root-files "The machine's own files in the disk's root, each by the name it has in init/."
   (into [["init.ae" "user.ae"]] (map #(vector % %)) ["look.ae" "words.ae" "editor.ae" "prompt.ae" "serve.ae" "net.ae" "web.ae"]))
-(def command-places "Where the commands' forms lie below /commands, and which files of a place are meant where not all are; bin/commands --forms has the same." [["" ["look.ae" "regex.ae"]] ["regex/"] ["text/"]])
+(def command-places "Where the commands' forms lie below /commands, and which files of a place are meant where not all are; bin/commands --forms has the same." [["" ["look.ae" "regex.ae" "machine.ae" "net.ae"]] ["regex/"] ["text/"]])
 (defn- command-files "What the prompt's word (commands) loads, [NAME FILE]..., NAME as on a disk: the file MAIN, and the forms, which are in AT." [main at]
   (into [["commands/commands.ae" main]]
         (for [[d fs] command-places, f (or fs (sort (filter #(str/ends-with? % ".ae") (.list (File. (str at d))))))] [(str "commands/" d f) (str at d f)])))
@@ -105,7 +105,8 @@
        :image (env "KERNEL_IMAGE" (str work "/" kernel "/a/out/arch/x86/boot/bzImage"))
        :kept (if given (str given "/kept.img") (str store "/kept/user.img"))
        :go (env "LISPM_GO" (str (env "ARBACE_GOROOT" (str (.getParent (File. ^String arbace)) "/tamago-go")) "/bin/go"))})))
-(defn- place [k] (get @places k))
+(def ^:dynamic *kept* "The user's disk, where somebody else says which it is: bin/boot-user, that of the kernel it was asked for." (env "KEPT_IMAGE"))
+(defn- place [k] (or (when (= k :kept) *kept*) (get @places k)))
 
 (defn- self-exe "This program's own executable." [] (str (Files/readSymbolicLink (path "/proc/self/exe"))))
 
@@ -115,31 +116,41 @@
     (doseq [[k v] envs] (.put (.environment b) k v))
     (.waitFor (.start b))))
 
+(defn- first-exe "Our own first program, by what it is made of: checkouts with different ones share the store." []
+  (let [{:keys [repo shared]} @places, d (java.security.MessageDigest/getInstance "SHA-256")]
+    (doseq [f ["first.c.ae" "first.lds"]] (.update d (Files/readAllBytes (path (str repo "/init/" f)))))
+    (str shared "/first-" (subs (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest d))) 0 12))))
+
 (defn first-program
-  "init/first.c compiled and linked by Arbace's own back end and linker, those of the checkout AT, into the shared first."
+  "init/first.c.ae printed as C, compiled and linked by Arbace's own back end and linker, those of the checkout AT, into the shared first."
   []
   (let [{:keys [repo arbace shared exe]} @places
         at (.getCanonicalPath (File. ^String (env "AT" arbace)))
         _ (when-not (exists? (str at "/arbace/kernel/native/obj.ae")) (die "machine first: AT=" at " has no compiler of C into an object (arbace/kernel/native/obj.ae)"))
         o (str shared "/first.d." (sc/Getpid))
         _ (mkdirs o)
-        _ (spit (str o "/first.tsv") (str "first\t" repo "/init/first.c\t-std=gnu11 -ffreestanding\n"))
         envs {"ARBACE_PATH" at "root" at "REPR_ASM_TABLE" (str at "/asm/amd64/table.edn") "ARBACE_C_HOST" (str at "/c/target")}]
-    (when-not (zero? (start at envs exe "-m" "arbace.kernel.native.obj" "build" (str o "/first.tsv") o "--skip-rax-setup"))
-      (die "machine first: the compiler refused init/first.c"))
-    (when-not (zero? (start at envs exe "-m" "arbace.asm.gld" "link" "-T" (str repo "/init/first.lds") "-o" (str o "/first") (str o "/first.o")))
-      (die "machine first: the linker failed"))
-    (move! (str o "/first") (str shared "/first"))
-    (doseq [^File f (.listFiles (File. o))] (.delete f))
-    (delete! o)
-    (say (.length (File. (str shared "/first"))) " bytes: " shared "/first")))
+    (try
+      (when-not (zero? (let [b (doto (ProcessBuilder. ^java.util.List [exe "-m" "arbace.repr.c" (str at "/c/target") "print" (str repo "/init/first.c.ae")])
+                                 (.directory (File. at)) (.redirectOutput (File. (str o "/first.c"))) (.redirectError (File. (str o "/print.err"))))]
+                         (doseq [[k v] envs] (.put (.environment b) k v))
+                         (.waitFor (.start b))))
+        (err (slurp (str o "/print.err"))) (die "machine first: init/first.c.ae can't be printed as C"))
+      (spit (str o "/first.tsv") (str "first\t" o "/first.c\t-std=gnu11 -ffreestanding\n"))
+      (when-not (zero? (start at envs exe "-m" "arbace.kernel.native.obj" "build" (str o "/first.tsv") o "--skip-rax-setup"))
+        (die "machine first: the compiler refused init/first.c.ae"))
+      (when-not (zero? (start at envs exe "-m" "arbace.asm.gld" "link" "-T" (str repo "/init/first.lds") "-o" (str o "/first") (str o "/first.o")))
+        (die "machine first: the linker failed"))
+      (move! (str o "/first") (first-exe))
+      (finally (doseq [^File f (.listFiles (File. o))] (.delete f)) (.delete (File. o)))) ; (made by this run, whatever came of it)
+    (say (.length (File. ^String (first-exe))) " bytes: " (first-exe))))
 
 (defn image "The machine's disk, DIR/prompt.img." []
-  (let [{:keys [repo dir shared]} @places]
-    (when-not (exists? (str shared "/first")) (first-program))
+  (let [{:keys [repo dir]} @places]
+    (when-not (exists? (first-exe)) (first-program))
     (mkdirs dir)
     (write-disk (str dir "/prompt.img")
-                (user-tree (of-repo repo (str shared "/first")) {})
+                (user-tree (of-repo repo (first-exe)) {})
                 user-disk)
     (say (.length (File. (str dir "/prompt.img"))) " bytes: " dir "/prompt.img")))
 
@@ -153,12 +164,15 @@
         a (disk/attrs real), size (long (get a "size"))
         out (exe-image), tmp (str out "." (sc/Getpid))]
     (mkdirs shared)
-    (disk/make tmp
+    (try
+      (disk/make tmp
                (disk/dir {"arbace" (disk/host-file real :mode (bit-and (long (get a "mode")) 07777)
                                                    :mtime (.getEpochSecond (.toInstant ^java.nio.file.attribute.FileTime (get a "lastModifiedTime"))))})
                (assoc exe-disk-of :size (* (+ (quot size 1048576) 16) 1048576)))
-    (Files/setPosixFilePermissions (path tmp) (java.nio.file.attribute.PosixFilePermissions/fromString "r--r--r--"))
-    (move! tmp out)
+      (Files/setPosixFilePermissions (path tmp) (java.nio.file.attribute.PosixFilePermissions/fromString "r--r--r--"))
+      (move! tmp out)
+      (catch java.io.IOException _ (die "boot-user: the disk that holds Arbace, " out ", can't be made: is there room?"))
+      (finally (.delete (File. tmp)))) ; (half an Arbace would stay in the store; once it has its name there is no such file)
     (say (.length (File. out)) " bytes: " out)))
 
 ;; ---------------------------------------------------------------- the monitor
@@ -260,11 +274,11 @@
   for byte, and the next machine, booted from it, gives the recorded session."
   []
   (ready)
-  (let [{:keys [repo dir shared]} @places
+  (let [{:keys [repo dir]} @places
         self (str dir "/self.img"), talk (str dir "/self.typed")
         next (str dir "/next.img")]
     (write-disk self
-                (user-tree (of-repo repo (str shared "/first"))
+                (user-tree (of-repo repo (first-exe))
                            {"src" (disk/dir (into {} (for [f own-files] [f (disk/host-file (str repo "/init/" f))])))})
                 (assoc user-disk :size (* 64 1048576)))
     (spit talk "(load-file \"/src/machine.ae\")\n(machine/next-disk \"/next.img\")\n(halt)\n")
@@ -286,16 +300,21 @@
 (def kept-label "demo-kept-1")
 
 (defn- minor? "A fault that e2fsck only mentions: the superblock's own sums of what is free, which Linux makes anew." [fault] (str/starts-with? fault "the disk counts "))
+(def ^:dynamic *e2fsck* "Whether the host's e2fsck is asked about the user's disk in the place of our own check; it is where there is one."
+  (boolean (some #(.canExecute (File. (str % "/e2fsck"))) (str/split (env "PATH" "") #":"))))
+(defn- faults-of "What is wrong with the user's disk in FILE, and who says it: [WHO LINES]." [file]
+  (if *e2fsck* (let [p (.start (doto (ProcessBuilder. ^java.util.List ["e2fsck" "-fn" (str file)]) (.redirectErrorStream true))), said (slurp (.getInputStream p))] ["e2fsck" (when-not (zero? (.waitFor p)) (str/split-lines said))])
+      ["the check" (remove minor? (diskfs/check file))]))
 (defn kept-why "Why FILE can't be the user's disk; nil when it can. The label is the guest's to write, and a terminal shows it: nothing but plain letters of it is said." [file]
   (let [sb (try (with-open [f (RandomAccessFile. (str file) "r")] (diskfs/superblock f)) (catch Exception _ nil))]
     (cond (nil? sb) "it is no whole ext2 disk"
           (not= kept-label (:label sb)) (str "it is of another version of the machine: its label is '" (str/replace (:label sb) #"[^ -~]" "?") "', not '" kept-label "'")
           (not= (.length (File. (str file))) (* (long (:blocks sb)) (long (:bs sb)))) "it is cut short"
           (not= 1 (:state sb)) "it isn't marked closed: its machine did not halt, or could not close it"
-          :else (let [faults (remove minor? (diskfs/check file))]
+          :else (let [[who faults] (faults-of file)]
                   (when (seq faults)
                     (try (spit (str (place :kept) ".fsck") (str (str/join "\n" faults) "\n")) (catch java.io.IOException _)) ; (no room for that text is no fault)
-                    (str "the check finds faults in it (" (place :kept) ".fsck)"))))))
+                    (str who " finds faults in it (" (place :kept) ".fsck)"))))))
 
 (defn- relabel! "The label of the disk FILE, in its superblock and its copies." [file label]
   (diskfs/with-disk [d file true]
@@ -311,7 +330,7 @@
 
 (defn- boot-id [] (slurp "/proc/sys/kernel/random/boot_id"))
 
-(def ^:private raw "Does the terminal show a line feed as nothing more than that?" (atom false))
+(def ^:private raw "Does the terminal show a line feed as nothing more than that?" (atom (some? (env "KEPT_RAW" nil))))
 (defn- kept-say [& ws] (err "boot-user: " (apply str ws) (when @raw "\r")))
 (defn- mode-of "PATH's own mode, a link's not its file's; nil where nothing is." [p] (try (long (get (disk/attrs p) "mode")) (catch java.io.IOException _ nil)))
 (defn- real-file? [p] (= 0100000 (bit-and (or (mode-of p) 0) 0170000)))
@@ -364,7 +383,7 @@
 (defn- kept-aside
   "What a machine left and can't be gone on with, WHY, is somebody's work all the same. It is put aside beside the kept disk, as .left- and the name of its machine's start, unless it is empty or
   holds what a disk that is here holds. What a machine leaves later takes the place of what it left before only where nothing is worse in it (yields?); else it gets a
-  second name, and what was cut short has -cut in it. No program deletes one. bin/boot-user's kept_aside is the same."
+  second name, and what was cut short has -cut in it. No program deletes one."
   [why]
   (let [kept (place :kept), after (str kept ".after"), none? (zero? (.length (File. after))), same (when-not none? (same-as after))]
     (cond
@@ -428,21 +447,25 @@
 
 (def kept-files (into [["first" 0755]] (for [[n] root-files] [n 0644])))
 
+(defn- kept-new! "The disk FROM, copied beside the kept one, changed by CHANGE! and whole, takes its place; where that fails nothing is left of it, and WORDS say so." [from change! words]
+  (let [new (str (place :kept) ".new")]
+    (try (copy! from new) (change! new) (when-let [why (kept-why new)] (throw (ex-info why {}))) (kept-place new)
+         (catch Exception _ (try (delete! new) (catch Exception _)) (die "boot-user: " words)))))
+
 (defn- kept-renew
   "The machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their time is the image's, 0); with ALL,
   those too, the user's as NAME.yours, or NAME.yours-2 and so on where that name is taken: what an earlier renewing put there stays."
-  [all]
-  (let [{:keys [dir kept repo]} @places
-        t (str dir "/renew"), copy (str t "/disk")
+  [all prompt]
+  (let [repo (place :repo), kept (place :kept), t (str (.getParent (File. ^String prompt)) "/renew"), copy (str t "/disk")
         forms (map first (repo-commands repo)), folders ["/commands" "/commands/regex" "/commands/text"]]
     (mkdirs t)
-    (copy! kept copy)
-    (let [there (diskfs/with-disk [d copy] (into {} (for [f folders] [f (:type (diskfs/lookup d f))])))
+    (try (copy! kept copy) (catch java.io.IOException _ (.delete (File. copy)) (.delete (File. t)) (die "boot-user: your disk can't be copied beside " kept " to put the machine's newer files on it; it stays as it was: is there room?")))
+    (try (let [there (diskfs/with-disk [d copy] (into {} (for [f folders] [f (:type (diskfs/lookup d f))])))
           free? (every? #(contains? #{nil :dir} %) (vals there)) ; else a file of the user's has the folder's name
           _ (when-not free? (say "boot-user: your disk has a file of its own by the name /commands: the machine's folder of that name, and the word (commands), are left out"))
           _ (doseq [f folders :when (and free? (nil? (there f)))] (diskfs/with-disk [d copy true] (diskfs/mkdir! d f)))
           files (concat kept-files (when free? (for [f forms] [f 0644])))
-          done (diskfs/with-disk [image (str dir "/prompt.img")]
+          done (diskfs/with-disk [image prompt]
                  (reduce (fn [[new left beside] [f mode]]
                            (let [want (diskfs/file-bytes image (str "/" f))
                                  [there old date] (diskfs/with-disk [d copy] (let [n (diskfs/lookup d (str "/" f))] [(some? n) (when (= :file (:type n)) (diskfs/content d n)) (:mtime n)]))
@@ -465,29 +488,35 @@
           new (distinct (map #(if (str/starts-with? % "commands/") "/commands" %) new))]
       (when (seq new)
         (when-let [why (kept-why copy)] (die "boot-user: your disk with the machine's new files: " why "; it stays as it was: " kept))
-        (copy! copy (str kept ".new"))
-        (kept-place (str kept ".new"))
+        (kept-new! copy identity (str "your disk with the machine's new files can't be written beside " kept ", which stays as it was: is there room?"))
         (say "boot-user: the machine's own files on your disk are the new ones: " (str/join " " new))
         (when (seq beside) (say "boot-user: yours are beside them: " (str/join " " beside))))
       (when (seq left)
-        (say "boot-user: these of the machine's files are as you changed them, not the machine's: " (str/join " " left) " (bin/boot-user kept-renew puts the machine's in, yours beside them)"))
-      (delete! copy) (delete! t))))
+        (say "boot-user: these of the machine's files are as you changed them, not the machine's: " (str/join " " left) " (bin/boot-user kept-renew puts the machine's in, yours beside them)")))
+      (finally (.delete (File. copy)) (.delete (File. t)))))) ; (this run's copy, whatever came of it)
 
-(defn kept-ready "The lock, the disk of a program that was killed, a first disk, a refusal by name, the machine's own files." [all]
-  (let [{:keys [dir kept]} @places
-        fd (kept-lock)]
+(defn kept-ready "The lock, the disk of a program that was killed, a first disk, a refusal by name, the machine's own files. PROMPT: the machine's disk
+  as it is made now; HELD?: who asks has the lock." [all & [prompt held?]]
+  (let [kept (place :kept), prompt (or prompt (str (place :dir) "/prompt.img"))
+        fd (when-not held? (kept-lock))]
     (when (kept-adopt) (say "boot-user: the disk of your last machine, which halted, is kept"))
     (when (or (exists? (str kept ".after")) (exists? (str kept ".after.part"))) (die "boot-user: no machine is started: it would write over what your last one left"))
-    (spit (str kept ".boot") (boot-id))
-    (kept-named true)
+    (try (spit (str kept ".boot") (boot-id)) (kept-named true)
+         (catch java.io.IOException _ (die "boot-user: " kept ".start can't be written: is there room? No machine is started")))
     (when-not (exists? kept)
-      (copy! (str dir "/prompt.img") (str kept ".new"))
-      (relabel! (str kept ".new") kept-label)
-      (kept-place (str kept ".new")))
+      (kept-new! prompt #(relabel! % kept-label) (str "your first disk, " kept ", can't be made: is there room?")))
     (when-let [why (kept-why kept)]
       (die "boot-user: your disk can't be used, " why ": " kept "\nboot-user: it is left as it is; KEPT=0 bin/boot-user tty starts with a fresh disk, bin/boot-user kept-reset forgets this one"))
-    (kept-renew all)
+    (kept-renew all prompt)
     fd))
+
+(defn kept-reset "Forgets it, and what a machine left that hadn't taken its place; what was put aside stays." []
+  (let [fd (kept-lock), left (map #(str (place :kept) %) [".after" ".after.part"])]
+    (doseq [f left :when (exists? f)] (say "boot-user: what a machine left and had not taken your disk's place yet is deleted with it: " f))
+    (delete! (place :kept)) (run! delete! left)
+    (say "boot-user: the next start makes your disk anew")
+    (doseq [p (put-aside)] (say "boot-user: put aside earlier, and still there: " p))
+    (kept-end fd)))
 
 (defn kept-take "The monitor's, which holds the lock: the machine asked for its disk to be kept now ((keep), or the editor's save)." []
   (reset! raw true) (reset! taking true)
@@ -513,7 +542,7 @@
         (die "boot-user tty: this isn't the terminal's foreground program (a wrapper as timeout needs --foreground): the terminal can't be set")))
     (ready)
     (let [keep? (case (env "KEPT" "1") "0" false "1" true (die "boot-user tty: KEPT=" (env "KEPT") ": 0, a fresh disk, or 1, your own"))
-          {:keys [dir kept]} @places
+          dir (place :dir), kept (place :kept)
           lock (when keep? (kept-ready false))
           was (when keep? (stamp kept))
           _ (say (if keep?
@@ -561,7 +590,7 @@
   (let [{:keys [repo dir]} @places
         _ (mkdirs dir)
         out (str dir "/control.img")
-        tree (user-tree (of-repo repo (str repo "/init/first.c")) {})
+        tree (user-tree (of-repo repo (str repo "/init/first.c.ae")) {})
         options (assoc user-disk :block-size 1024 :inodes 1024)]
     (doseq [[fault needed] [[nil nil] [:free-count #"the disk counts \d+ free blocks and has \d+"] [:indirect #"is claimed twice"] [:link-count #"counts 2 links and has 1"]]]
       (disk/make out tree (assoc options :mutant fault))
@@ -591,13 +620,9 @@
            "tty" (do (tty) more)
            "control" (do (control) more)
            "kept-take" (do (kept-take) more)
+           "kept-adopt" (do (when-not (kept-adopt) (die "")) more)
            "kept-renew" (do (ready) (kept-end (kept-ready true)) more)
-           "kept-reset" (let [fd (kept-lock), left (map #(str (place :kept) %) [".after" ".after.part"])]
-                          (doseq [f left :when (exists? f)] (say "boot-user: what a machine left and had not taken your disk's place yet is deleted with it: " f))
-                          (delete! (place :kept)) (run! delete! left)
-                          (say "boot-user: the next start makes your disk anew")
-                          (doseq [p (put-aside)] (say "boot-user: put aside earlier, and still there: " p))
-                          (kept-end fd) more)
+           "kept-reset" (do (kept-reset) more)
            "check" (let [faults (diskfs/check (first more))]
                      (doseq [f faults] (say f))
                      (if (seq faults) (die "") (say (first more) ": no fault found"))

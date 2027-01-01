@@ -21,6 +21,12 @@
       (+ (strconv/Itoa whole) (subslice s (- n 1))))))
 (go/func behind "behind is S with blanks after it, WIDTH wide.\n" ^string [^string s ^int width]
   (if (>= (len s) width) (return s) (return (+ s (strings/Repeat " " (- width (len s)))))))
+(go/func inHex "inHex are the bytes of S, two hexadecimal digits each, BETWEEN between them.\n" ^string [^string s ^string between]
+  (let [out ""]
+    (range [i b (conv (slice byte) s)]
+      (when (> i 0) (set! out + between))
+      (set! out + (+ (subslice "0123456789abcdef" (>> b 4) (+ (>> b 4) 1)) (subslice "0123456789abcdef" (bit-and b 15) (+ (bit-and b 15) 1)))))
+    out))
 (go/func decimal ^string [^int64 v] (strconv/FormatInt v 10))
 
 (go/type people "The names that a file, /etc/passwd or /etc/group, has for numbers; it is read when the first is asked for.\n" (struct ^string file ^{:tag (map int64 string)} names))
@@ -92,3 +98,39 @@
   1)
 (go/func within "within is the place of NAME in the directory AT; none named is the one we are in.\n" ^string [^string at ^string name]
   (if (or (== at "") (strings/HasSuffix at "/")) (return (+ at name)) (return (+ at "/" name))))
+
+(go/func masked "masked is a name without what would steer a terminal: ? stands for each such byte, and for what is no character.\n" ^string [^string s]
+  (let [clean true]
+    (range [_ r s] (when (or (< r 32) (and (>= r 127) (< r 160)) (== r 0xfffd)) (set! clean false)))
+    (when clean (return s))
+    (let [^strings/Builder b (zero strings/Builder)]
+      (range [_ r s]
+        (if (or (< r 32) (and (>= r 127) (< r 160)) (== r 0xfffd)) (.WriteByte b \?) (.WriteRune b r)))
+      (.String b))))
+(go/func sixteens ^string [^uint32 v] (let [s (strconv/FormatUint (conv uint64 v) 16)] (+ (strings/Repeat "0" (- 8 (len s))) s)))
+;; ---- who
+(go/type person (struct ^string name ^int64 user ^int64 group))
+(go/func personOf "personOf is the user of that name in /etc/passwd.\n" [^string name] :results [person bool]
+  (let [(values text _) (look/Text "/etc/passwd")]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Split line ":")]
+        (when (and (> (len f) 6) (== (aget f 0) name))
+          (let [(values user e) (strconv/ParseUint (aget f 2) 10 32)
+                (values group e2) (strconv/ParseUint (aget f 3) 10 32)]
+            (when (and (== e nil) (== e2 nil)) (return (lit person name (conv int64 user) (conv int64 group)) true)))))))
+  (return (lit person) false))
+(go/func unameOf "unameOf is what the kernel says of itself, by uname's letters.\n" ^string [^byte letter]
+  (let [^syscall/Utsname u (zero syscall/Utsname)
+        said (fn ^string [^{:tag (slice int8)} s]
+               (let [^{:tag (slice byte)} b (zero (slice byte))]
+                 (range [_ x s] (when (== x 0) (break)) (set! b (append b (conv byte x))))
+                 (conv string b)))]
+    (syscall/Uname (addr u))
+    (switch letter
+      (case [\s] (return (said (subslice (.-Sysname u) _ _))))
+      (case [\n] (return (said (subslice (.-Nodename u) _ _))))
+      (case [\r] (return (said (subslice (.-Release u) _ _))))
+      (case [\v] (return (said (subslice (.-Version u) _ _))))
+      (case [\m] (return (said (subslice (.-Machine u) _ _))))
+      (case [\o] (return "Linux")))
+    "unknown"))

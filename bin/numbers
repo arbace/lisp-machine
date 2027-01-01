@@ -1,8 +1,9 @@
 #!/bin/bash
-# bin/numbers [--check | --controls]: the numbers of README.md that move, written from results/, ref/ and the files' own sizes between their marks
+# bin/numbers [--check | --controls | --forms]: the numbers of README.md that move, written from results/, ref/ and the files' own sizes between their marks
 # (<!-- numbers:NAME --> ... <!-- /numbers -->). Nothing else of the page is touched. Seconds; no build, no network, no guest. (bin/lib/numbers.ae)
 #   (nothing)   the blocks written
 #   --check     nothing written; exit 1, the block named, where the page doesn't say what the records say
+#   --forms     nothing written: the share of forms, counted now, for bin/first-impression
 #   --controls  on copies: a number changed in each block must be told, and a block without its mark
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)

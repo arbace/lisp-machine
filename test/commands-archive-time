@@ -1,0 +1,49 @@
+# Sourced by test/commands-archive --time: how long a start takes, and 100 MB of text and programs, by Alpine's and by ours; the best of three. $ours, $w, $repo and $exe are there.
+t=$w/time; mkdir -p "$t"; cd "$t"; export LC_ALL=C.UTF-8
+busybox() { /bin/busybox "$@"; }; ours() { "$ours" "$@"; }
+clock() { # COMMAND...: in milliseconds, the best of three, each in an empty folder x
+  local best= i a b; for i in 1 2 3; do rm -rf "${t:?}/x"; mkdir "$t/x"; a=$EPOCHREALTIME; "$@" > /dev/null 2> "$t/e" || true; b=$EPOCHREALTIME; a=$(((${b/./} - ${a/./}) / 10)); [ -n "$best" ] && [ "$best" -le "$a" ] || best=$a; done; echo "$best"; }
+beside() { # LABEL FUNCTION: the function takes one of the two as its first word
+  local a b; a=$(clock "$2" busybox); b=$(clock "$2" ours); printf '%-36s %9s ms %9s ms %6s\n' "$1" "$((a / 100)).$(printf %02d $((a % 100)))" "$((b / 100)).$(printf %02d $((b % 100)))" "$((b * 100 / (a + 1) / 100)).$(printf %02d $((b * 100 / (a + 1) % 100)))"; }
+printf '%-36s %12s %12s %6s\n' "" "busybox" "ours" "times"
+middle() { # COMMAND...: in microseconds, the middle one of 200 starts
+  local i a b; for i in {1..200}; do a=$EPOCHREALTIME; "$@" < none > /dev/null 2> "$t/e" || true; b=$EPOCHREALTIME; echo $((${b/./} - ${a/./})); done | sort -n | sed -n 100p; }
+starts() { local l a b words; for l; do read -r -a words <<< "$l"; a=$(middle busybox "${words[@]}"); b=$(middle ours "${words[@]}"); printf '%-36s %9s us %9s us %6s\n' "a start: $l" "$a" "$b" "$((b * 100 / a / 100)).$(printf %02d $((b * 100 / a % 100)))"; done; }
+: > none
+if [ "$SET" = rest ]; then # where the start is all there is, and the two that have work of their own
+  mkdir d many; printf '#!/bin/sh\n' > d/a; chmod 755 d/a; for i in $(seq 200); do cp d/a many/$i; done; head -c 100000 /bin/busybox > s
+  # nothing here changes the host: no account, no list of shells, no signal, no line for its log
+  starts "link s nofile/x" "unlink nofile" "mkfifo s" "chgrp 0 s" "fallocate -l 9 s" "readahead s" "volname s" hostid "linux32 true" "run-parts d" "time true" "logger -x" "pipe_progress" "cryptpw -m md5 a b" "cryptpw -m des a bb" "ipcs -q" "lsattr s" "findfs LABEL=none" "dnsdomainname" "blockdev --getsz s" "adduser -x" "ipcrm -x"
+  s() { "$1" run-parts many; }; beside "run-parts, 200 programs" s
+  s() { "$1" cryptpw secret ab; }; beside "cryptpw, sha512, 5,000 rounds" s
+  s() { "$1" cryptpw -m sha512 secret 'rounds=500000$ab'; }; beside "cryptpw, sha512, 500,000 rounds" s
+  s() { "$1" cryptpw -m sha256 secret 'rounds=500000$ab'; }; beside "cryptpw, sha256, 500,000 rounds" s
+  s() { for i in 1 2 3 4 5 6 7 8 9 10; do "$1" cryptpw -m md5 secret ab; done; }; beside "cryptpw, md5, ten times" s
+  s() { for i in 1 2 3 4 5 6 7 8 9 10; do "$1" cryptpw -m des secret ab; done; }; beside "cryptpw, des, ten times" s
+  s() { head -c 50000000 /dev/zero | "$1" pipe_progress; }; beside "pipe_progress, 50 MB" s
+  return 0
+fi
+while cat "$ours" "$repo"/cmd/go/lispm/text/*.ae /bin/busybox; do :; done 2> "$t/e" | head -c 100000000 > f || true
+echo ab > s; echo "1+1" > s.bc
+starts "gzip -c s" "tar cf - s" "dd if=s" uuidgen "bc s.bc"
+s() { "$1" gzip -c f; }; beside "gzip, 100 MB" s
+s() { "$1" bzip2 -c f; }; beside "bzip2" s
+/bin/busybox gzip -c f > f.gz; s() { "$1" gunzip -c f.gz; }; beside "gunzip" s; rm f.gz
+/bin/busybox bzip2 -c f > f.bz2; s() { "$1" bunzip2 -c f.bz2; }; beside "bunzip2" s; rm f.bz2
+s() { "$1" tar cf x/t f; }; beside "tar c, into a file" s
+s() { "$1" dd if=f of=x/f bs=64k; }; beside "dd bs=64k" s
+s() { "$1" dos2unix < f; }; beside "dos2unix" s
+s() { "$1" unix2dos < f; }; beside "unix2dos" s
+s() { "$1" makemime f; }; beside "makemime" s
+busybox tar cf f.tar f; mkdir m; (cd m; head -c 20000000 ../f | split -b 4000 -a 4 -); rm f
+s() { "$1" tar xf f.tar -C x; }; beside "tar x" s
+s() { "$1" tar tf f.tar; }; beside "tar t" s; rm f.tar
+find m | sort > names; busybox tar cf m.tar m; busybox cpio -oH newc < names > m.cpio 2> "$t/e"
+s() { "$1" tar cf - m; }; beside "tar c, 5,000 files of 4 kB" s
+s() { "$1" tar xf m.tar -C x; }; beside "tar x, the same" s
+s() { "$1" cpio -oH newc < names; }; beside "cpio -o, the same" s
+s() { (cd x; "$1" cpio -id < ../m.cpio); }; beside "cpio -i, the same" s
+s() { "$1" tree m; }; beside "tree, the same" s
+s() { echo 'for (i=0;i<300000;i++) { x = x + i*2 }; x' | "$1" bc; }; beside "bc, 300,000 rounds" s
+s() { echo 'scale=1000; 4*a(1)' | "$1" bc -l; }; beside "bc -l, 1,000 digits of pi" s
+s() { echo '[lx1+dsx 100000>a]sa 0sx lax lxp' | "$1" dc; }; beside "dc, 100,000 rounds" s

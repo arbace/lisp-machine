@@ -1,13 +1,4 @@
 #!/bin/bash
 # bin/user-serve [--record]: the services of the prompt (init/serve.ae, plan/SERVE.md) tried on this host without a kernel of their own, by init/serve-check.ae: programs that sleep or fail, started, watched, killed, stopped, given
 # up, and the table on the disk, in a directory of the test's own. Nothing listens: the server and the client are tried in the machine alone (bin/boot-user serve). Held to results/user/serve-host.txt.
-set -euo pipefail
-export LC_ALL=C
-repo=$(cd "$(dirname "$0")/.." && pwd)
-. "$repo/bin/lib/store.bash"
-exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
-w=$(mktemp -d "$TMPDIR/user-serve.XXXXXX"); mkdir "$w/trial"; trap 'rm -r "${w:?}"' EXIT
-(cd "$w/trial" && PROMPT_INIT=${PROMPT_INIT:-$repo/init} WORDS_TRIAL=$w/trial GOMEMLIMIT=700MiB timeout 120 "$exe" "$repo/init/serve-check.ae") > "$w/said" 2> "$w/err" || { echo "FAIL: user-serve: it ended early:"; tail -5 "$w/said"; tail -5 "$w/err"; exit 1; }
-want=$repo/results/user/serve-host.txt
-if [ "${1:-}" = --record ]; then cp "$w/said" "$want"; echo "recorded: $want, $(grep -c '' "$want") lines"; exit; fi
-diff "$want" "$w/said" && echo "ok: user-serve: $(grep -c '' "$want") lines, as recorded" || { echo "FAIL: user-serve: not as recorded"; exit 1; }
+exec "${0%/*}/lib/tool" --makes user-serve "$@"

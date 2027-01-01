@@ -11,7 +11,7 @@
 # --test [ARGS of go test]: the tests, vmm/go/kdvmm/*_test.ae, by go test on the printed text. They are in no list: each such file is one, and the program is built and run
 # without them. --go DIR: the text alone, the tests with it, laid out as gofmt does, for who would rather read Go.
 # --outside: Go's executable of a monitor in which -net outside is open, for the names of vmm/outside.names alone: the linker puts the list's SHA-256 in, which no source
-# has. It is built and its path and SHA-256 are printed, as by --build, never run from here. bin/boot-user internet is what takes it.
+# has, and the file that opens it (open.ae) is compiled there alone. It is built and its path and SHA-256 are printed, as by --build, never run from here. bin/boot-user internet is what takes it.
 # ARBACE_EXE prints and runs the forms (default: Arbace's stage 0).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -57,13 +57,14 @@ mkdir -p "$out"
 [ -x "$LISPM_GO" ] || { echo "kdvmm: no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)" >&2; exit 1; }
 gov=$("$LISPM_GO" env GOVERSION)
 key=$( (cd "$repo/vmm" && ls go/*.ae go/*/*.ae | grep -v _test | xargs sha256sum go.mod; cd "$ARBACE/arbace/repr" && sha256sum go/*.ae; echo "$gov") | sha256sum | cut -d' ' -f1)
-name=kdvmm ld=-buildid=; if [ "$how" = --outside ]; then ld="-buildid= -X main.outsideList=$(sha256sum < "$repo/vmm/outside.names" | cut -c1-64)" name=kdvmm-outside key=$(echo "$key $ld" | sha256sum); fi
+name=kdvmm ld=-buildid= tags=(); if [ "$how" = --outside ]; then tags=(-tags outside) ld="-buildid= -X main.outsideList=$(sha256sum < "$repo/vmm/outside.names" | cut -c1-64)" name=kdvmm-outside key=$(echo "$key $ld" | sha256sum); fi
 # one executable a key: checkouts at different vmm/ share the store without rebuilding each other's
 exe=$out/$name-${key:0:16}
 if [ ! -x "$exe" ]; then
+  echo "kdvmm: the monitor is built first, this once" >&2
   mkdir -p "$TMPDIR"; t=$(mktemp -d "$TMPDIR/kdvmm.XXXXXX"); trap 'rm -rf "$t"' EXIT
   printed "$at.ae" "$t/kdvmm" --layout lines --line-file
-  go_ "$t/kdvmm" build -trimpath -buildvcs=false "-ldflags=$ld" -o "$exe.$$" . >&2
+  go_ "$t/kdvmm" build "${tags[@]}" -trimpath -buildvcs=false "-ldflags=$ld" -o "$exe.$$" . >&2
   mv "$exe.$$" "$exe"; rm -rf "$t"; trap - EXIT
 fi
 if [ "$how" = --build ] || [ "$how" = --outside ]; then

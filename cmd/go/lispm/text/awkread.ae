@@ -1,0 +1,558 @@
+(in-ns 'go.lispm.text)
+(go/file "awkread.go" :doc "How awk reads a program: its text into tokens, the tokens into a tree, by POSIX's grammar. awkdo.ae does what the tree says.\n" :imports [[strings "strings"] [regex "lispm/regex"]])
+
+;; ---- tokens
+(go/type token "kind: 9 a number, \" a string, / an expression, a a name, ( a name with a ( right behind it, f a function of awk's own, k a word or a sign of the language; a line's end is one, and the text's end, which is empty.\n"
+  (struct ^byte kind ^string s ^float64 n ^int line ^string file))
+(go/type refusal "refusal is what ends a run: a wrong program, or something that can't be done.\n" (struct ^string what))
+(go/const unexpected "Unexpected token")
+(go/func faultAt ^{:tag (* refusal)} [^string file ^int line ^string what] (addr (lit refusal (+ file ":" (decimal (conv int64 line)) ": " what))))
+
+(go/const languageWords " BEGIN END function func if else while for do break continue next nextfile exit return delete in getline print printf ")
+(go/const ownFunctions " and atan2 close compl cos exp fflush gensub gsub index int length log lshift match mktime or rand rshift sin split sprintf sqrt srand strftime sub substr system systime tolower toupper xor ")
+(go/const allSigns " **= && || == != <= >= ++ -- += -= *= /= %= ^= >> ** !~ { } ( ) [ ] ; , + - * / % ^ ! < > | ? : ~ $ = ")
+
+(go/func nameByte ^bool [^byte c] (or (== c \_) (and (>= (bit-or c 0x20) \a) (<= (bit-or c 0x20) \z)) (and (>= c \0) (<= c \9))))
+(go/func nameLength "nameLength is how many of S's first bytes are a name.\n" ^int [^string s]
+  (when (or (== s "") (and (>= (aget s 0) \0) (<= (aget s 0) \9))) (return 0))
+  (let [n 0]
+    (while (and (< n (len s)) (nameByte (aget s n))) (inc! n))
+    n))
+
+(go/func plainText "plainText is what a string of a program means: behind a backslash n, t, 101, x41 and so on; before any other character it goes away.\n" ^string [^string s]
+  (when (not (strings/Contains s "\\")) (return s))
+  (let [b (make (slice byte) 0 (len s))]
+    (for [i 0] (< i (len s)) (inc! i)
+      (when (or (!= (aget s i) \\) (== (+ i 1) (len s))) (set! b (append b (aget s i))) (continue))
+      (inc! i)
+      (let [c (aget s i)
+            at (strings/IndexByte "abefnrtv" c)]
+        (cond (>= at 0) (set! b (append b (aget "\u0007\b\u001b\f\n\r\t\u000b" at)))
+              (and (>= c \0) (<= c \7))
+              (let [v 0 k 0]
+                (while (and (< k 3) (< (+ i k) (len s)) (>= (aget s (+ i k)) \0) (<= (aget s (+ i k)) \7)) (set! v (+ (* v 8) (conv int (- (aget s (+ i k)) \0)))) (inc! k))
+                (set! b (append b (conv byte v)))
+                (set! i + (- k 1)))
+              (and (== c \x) (< (+ i 1) (len s)) (hexDigit (aget s (+ i 1))))
+              (let [v 0 k 1]
+                (while (and (< k 3) (< (+ i k) (len s)) (hexDigit (aget s (+ i k))))
+                  (let [d (aget s (+ i k))]
+                    (if (<= d \9) (set! d - \0) (set! d (- (bit-or d 0x20) 87)))
+                    (set! v (+ (* v 16) (conv int d))))
+                  (inc! k))
+                (set! b (append b (conv byte v)))
+                (set! i + (- k 1)))
+              (!= c \newline) (set! b (append b c)))))
+    (conv string b)))
+
+(go/func expressionEnd "expressionEnd is where the expression that begins at I ends, at its /; one in brackets belongs to it. -1: nowhere on the line.\n" ^int [^string s ^int i]
+  (let [within false
+        from i]
+    (while (and (< i (len s)) (!= (aget s i) \newline))
+      (switch (aget s i)
+        (case [\\] (inc! i))
+        (case [\[] (when (not within)
+                     (set! within true)
+                     (when (and (< (+ i 1) (len s)) (== (aget s (+ i 1)) \^)) (inc! i))
+                     (when (and (< (+ i 1) (len s)) (== (aget s (+ i 1)) \])) (inc! i))))
+        (case [\]] (set! within false))
+        (case [\/] (when (not within) (return i))))
+      (inc! i))
+    (when within ; a [ that nothing closes
+      (let [n (strings/IndexByte (subslice s from) \/)] (when (>= n 0) (return (+ from n)))))
+    -1))
+
+(go/func expressionText "expressionText is what /S/ hands on to be read as an expression: \\t, \\n, \\101 and the like are the character they mean, in brackets too; another backslash stays.\n" ^string [^string s]
+  (let [out ""]
+    (while true
+      (let [i (strings/IndexByte s \\)]
+        (when (or (< i 0) (== (+ i 1) (len s))) (return (+ out s)))
+        (let [c (aget s (+ i 1))
+              n 2]
+          (cond (and (>= c \0) (<= c \7)) (while (and (< n 4) (< (+ i n) (len s)) (>= (aget s (+ i n)) \0) (<= (aget s (+ i n)) \7)) (inc! n))
+                (and (== c \x) (< (+ i 2) (len s)) (hexDigit (aget s (+ i 2)))) (while (and (< n 4) (< (+ i n) (len s)) (hexDigit (aget s (+ i n)))) (inc! n))
+                (< (strings/IndexByte "abefnrtv" c) 0) (set! n 0))
+          (set! out + (subslice s _ i))
+          (if (== n 0) (do (set! n 2) (set! out + (subslice s i (+ i 2)))) (set! out + (plainText (subslice s i (+ i n)))))
+          (set! s (subslice s (+ i n))))))))
+
+(go/func tokensOf "tokensOf cuts a program's text.\n" ^{:tag (slice token)} [^string s ^string file]
+  (let [^{:tag (slice token)} all (zero (slice token))
+        (values i line) (values 0 1)
+        put (fn [^byte kind ^string text ^float64 n] (set! all (append all (lit token kind text n line file))))
+        divides (fn ^bool [] ; whether a / here divides: behind a value
+                  (when (== (len all) 0) (return false))
+                  (let [t (addr (aget all (- (len all) 1)))]
+                    (if (== (.-kind t) \k) (return (strings/Contains " ) ] $ ++ -- " (+ " " (.-s t) " "))) (return true))))]
+    (while (< i (len s))
+      (let [c (aget s i)
+            rest (subslice s i)]
+        (cond
+          (or (== c \space) (== c \tab) (== c \return)) (inc! i)
+          (== c \newline) (do (put \k "\n" 0) (inc! i) (inc! line))
+          (strings/HasPrefix rest "\\\n") (do (set! i + 2) (inc! line))
+          (strings/HasPrefix rest "\\\r\n") (do (set! i + 3) (inc! line))
+          (== c \#) (while (and (< i (len s)) (!= (aget s i) \newline)) (inc! i))
+          (== c \")
+          (let [k (+ i 1) more 0]
+            (while (and (< k (len s)) (!= (aget s k) \") (!= (aget s k) \newline))
+              (when (and (== (aget s k) \\) (< (+ k 1) (len s))) (inc! k) (when (== (aget s k) \newline) (inc! more)))
+              (inc! k))
+            (when (or (>= k (len s)) (== (aget s k) \newline)) (panic (faultAt file line "Unexpected end of string")))
+            (put \" (plainText (subslice s (+ i 1) k)) 0)
+            (set! line + more)
+            (set! i (+ k 1)))
+          (and (== c \/) (not (divides)))
+          (let [k (expressionEnd s (+ i 1))]
+            (when (< k 0) (panic (faultAt file line "Unexpected end of string")))
+            (put \/ (expressionText (subslice s (+ i 1) k)) 0)
+            (set! i (+ k 1)))
+          (or (and (>= c \0) (<= c \9)) (and (== c \.) (> (len rest) 1) (>= (aget rest 1) \0) (<= (aget rest 1) \9)))
+          (let [(values v n) (leading rest)
+                eight 0]
+            (while (and (< eight n) (>= (aget rest eight) \0) (<= (aget rest eight) \7)) (inc! eight))
+            (when (and (== c \0) (== eight n)) ; 017, as in C
+              (set! v 0)
+              (for [k 0] (< k n) (inc! k) (set! v (+ (* v 8) (conv float64 (- (aget rest k) \0))))))
+            (put \9 "" v)
+            (set! i + n))
+          (nameByte c)
+          (let [n (nameLength rest)
+                name (subslice rest _ n)
+                wanted (+ " " name " ")
+                kind (conv byte \a)]
+            (cond (strings/Contains languageWords wanted) (set! kind \k)
+                  (strings/Contains ownFunctions wanted) (set! kind \f)
+                  (strings/HasPrefix (subslice rest n) "(") (set! kind \())
+            (when (== name "func") (set! name "function"))
+            (put kind name 0)
+            (set! i + n))
+          :else
+          (let [n (min 3 (len rest))]
+            (while (and (> n 0) (or (strings/Contains (subslice rest _ n) " ") (not (strings/Contains allSigns (+ " " (subslice rest _ n) " "))))) (dec! n))
+            (when (== n 0) (panic (faultAt file line unexpected)))
+            (put \k (strings/Replace (subslice rest _ n) "**" "^" 1) 0)
+            (set! i + n)))))
+    (put \k "\n" 0)
+    all))
+
+;; ---- the tree. What gives a value of any kind comes first, then what gives a number, then what is so or not.
+(go/const [^int opConst iota] [opGlobal] [opLocal] [opFields] [opField] [opIndex] [opAssign] [opChoice] [opCall] [opOwn] [opJoin] [opGroup] [opWithin]
+  [opUpdate] [opBefore] [opBehind] [opAdd] [opTake] [opTimes] [opOver] [opRest] [opPower] [opMinus] [opPlus] [opGetline]
+  [opIs] [opMatch] [opCompare] [opAnd] [opOr] [opNot] [opIn]
+  [opOnly] [opPrint] [opFormat] [opBlock] [opIf] [opWhile] [opDo] [opFor] [opEach] [opNext] [opNextFile] [opExit] [opReturn] [opBreak] [opContinue] [opDelete] [opEmpty])
+(go/type knot "slot: which variable, which sign, which function; v: a constant; a b c d and list: what it is made of.\n"
+  (struct ^int op ^int slot ^int line ^string file ^datum v ^{:tag (* knot)} a ^{:tag (* knot)} b ^{:tag (* knot)} c ^{:tag (* knot)} d ^{:tag (slice (* knot))} list ^{:tag (* regex/Pattern)} re ^{:tag (* routine)} f))
+(go/type routine "A function of the program's.\n" (struct ^string name ^{:tag (slice string)} names ^{:tag (* knot)} body))
+(go/type clause "A pattern, or two, and what to do; on: between the two.\n" (struct ^{:tag (* knot)} from ^{:tag (* knot)} till ^{:tag (* knot)} body ^bool on))
+
+(go/const [^int vNF iota] [vNR] [vFNR] [vFS] [vRS] [vOFS] [vORS] [vSUBSEP] [vCONVFMT] [vOFMT] [vIGNORECASE] [vFILENAME] [vRSTART] [vRLENGTH] [vRT] [vENVIRON] [vARGC] [vARGV])
+(go/const lastWatched vFILENAME) ; those before it do something when they are given a value
+(go/const ownVariables "NF NR FNR FS RS OFS ORS SUBSEP CONVFMT OFMT IGNORECASE FILENAME RSTART RLENGTH RT ENVIRON ARGC ARGV")
+
+(go/type grammar "The reading of one program. bare: a > isn't a comparison here, but where print writes to.\n"
+  (struct ^{:tag (slice token)} all ^int at ^bool bare ^int loops ^bool byByte
+          ^{:tag (map string int)} globals ^{:tag (slice string)} locals ^{:tag (map string (* routine))} routines
+          ^{:tag (slice (* knot))} begin ^{:tag (slice (* knot))} end ^{:tag (slice (* clause))} clauses))
+
+(go/method here ^{:tag (* token)} [^{:tag (* grammar)} g] (addr (aget (.-all g) (min (.-at g) (- (len (.-all g)) 1)))))
+(go/method over ^bool [^{:tag (* grammar)} g] (>= (.-at g) (len (.-all g))))
+(go/method is ^bool [^{:tag (* grammar)} g ^string s] (and (not (.over g)) (== (.-kind (.here g)) \k) (== (.-s (.here g)) s)))
+(go/method kind ^byte [^{:tag (* grammar)} g] (when (.over g) (return 0)) (.-kind (.here g)))
+(go/method take ^bool [^{:tag (* grammar)} g ^string s] (when (not (.is g s)) (return false)) (inc! (.-at g)) true)
+(go/method fail [^{:tag (* grammar)} g ^string what] (let [t (.here g)] (panic (faultAt (.-file t) (.-line t) what))))
+(go/method need [^{:tag (* grammar)} g ^string s] (when (not (.take g s)) (.fail g unexpected)))
+(go/method lines [^{:tag (* grammar)} g] (while (.take g "\n")))
+(go/method node ^{:tag (* knot)} [^{:tag (* grammar)} g ^int op ^{:tag (* knot)} a ^{:tag (* knot)} b]
+  (let [t (.here g)] (addr (lit knot :op op :a a :b b :line (.-line t) :file (.-file t)))))
+(go/method compiled [^{:tag (* grammar)} g ^string s] :results [(* regex/Pattern)]
+  (let [(values p wrong) (regex/Compile s (lit regex/How :Extended true :Bytes (.-byByte g)))]
+    (when (!= wrong "") (panic (addr (lit refusal (+ "bad regex '" s "': " wrong)))))
+    p))
+
+(go/method variable "variable is the node of a name: a parameter's, else a variable of all.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g ^string name]
+  (let [t (.node g opGlobal nil nil)]
+    (range [i n (.-locals g)] (when (== n name) (set! (.-op t) opLocal) (set! (.-slot t) i) (return t)))
+    (set! (.-slot t) (.global g name))
+    (when (== (.-slot t) vNF) (set! (.-op t) opFields))
+    t))
+(go/method global ^int [^{:tag (* grammar)} g ^string name]
+  (let [(values i ok) (aget (.-globals g) name)]
+    (when (not ok) (set! i (len (.-globals g))) (aset (.-globals g) name i))
+    i))
+
+(go/method expressions "expressions reads some, with commas between, up to END.\n" ^{:tag (slice (* knot))} [^{:tag (* grammar)} g ^string end]
+  (let [^{:tag (slice (* knot))} list (zero (slice (* knot)))
+        bare (.-bare g)]
+    (set! (.-bare g) false)
+    (.lines g)
+    (when (not (.is g end))
+      (while true
+        (set! list (append list (.expression g)))
+        (.lines g)
+        (when (not (.take g ",")) (break))
+        (.lines g)))
+    (.need g end)
+    (set! (.-bare g) bare)
+    list))
+
+(go/method expression ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.either g)]
+    (when (.take g "?")
+      (.lines g)
+      (set! t (.node g opChoice t (.expression g)))
+      (.lines g)
+      (.need g ":")
+      (.lines g)
+      (set! (.-c t) (.expression g)))
+    t))
+(go/method either ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.both g)] (while (.take g "||") (.lines g) (set! t (.node g opOr t (.both g)))) t))
+(go/method both ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.member g)] (while (.take g "&&") (.lines g) (set! t (.node g opAnd t (.member g)))) t))
+(go/method member ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.matching g)]
+    (while (.take g "in")
+      (when (!= (.kind g) \a) (.fail g unexpected))
+      (let [within (.node g opIn nil (.variable g (.-s (.here g))))]
+        (if (== (.-op t) opGroup) (set! (.-list within) (.-list t)) (set! (.-list within) (lit (slice (* knot)) t)))
+        (inc! (.-at g))
+        (set! t within)))
+    t))
+(go/method matching ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.comparing g)]
+    (while (or (.is g "~") (.is g "!~"))
+      (let [not1 (.take g "!~")]
+        (when (not not1) (inc! (.-at g)))
+        (set! t (.node g opMatch t (.comparing g)))
+        (when not1 (set! (.-slot t) 1))))
+    t))
+(go/const [^int cLess iota] [cLessOr] [cSame] [cOther] [cMore] [cMoreOr])
+(go/method comparing ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.joined g)]
+    (while (and (.is g "|") (< (+ (.-at g) 1) (len (.-all g))) (== (.-kind (aget (.-all g) (+ (.-at g) 1))) \k) (== (.-s (aget (.-all g) (+ (.-at g) 1))) "getline")) ; COMMAND | getline
+      (set! (.-at g) + 2)
+      (set! t (.node g opGetline (.target g) t))
+      (set! (.-slot t) 2))
+    (while true
+      (let [which -1]
+        (when (== (.kind g) \k)
+          (switch (.-s (.here g))
+            (case ["<"] (set! which cLess))
+            (case ["<="] (set! which cLessOr))
+            (case ["=="] (set! which cSame))
+            (case ["!="] (set! which cOther))
+            (case [">"] (when (not (.-bare g)) (set! which cMore)))
+            (case [">="] (set! which cMoreOr))))
+        (when (< which 0) (break))
+        (inc! (.-at g))
+        (set! t (.node g opCompare t (.joined g)))
+        (set! (.-slot t) which)))
+    t))
+(go/method target "target is what getline puts the line into, nil: $0.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (when (or (== (.kind g) \a) (.is g "$")) (return (.primary g true)))
+  nil)
+
+(go/method begins "begins says whether a value begins here, which then is joined to the one before.\n" ^bool [^{:tag (* grammar)} g]
+  (switch (.kind g)
+    (case [0] (return false))
+    (case [\k] (switch (.-s (.here g)) (case ["$" "!" "(" "++" "--"] (return true))) (return false)))
+  true)
+(go/method joined ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.adding g)]
+    (when (.begins g)
+      (let [all (.node g opJoin nil nil)]
+        (.single g t)
+        (set! (.-list all) (lit (slice (* knot)) t))
+        (while (.begins g) (set! (.-list all) (append (.-list all) (.single g (.adding g)))))
+        (return all)))
+    t))
+(go/method single "single refuses a list (a, b) where one value is meant.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g ^{:tag (* knot)} t]
+  (when (== (.-op t) opGroup) (.fail g unexpected))
+  t)
+(go/method adding ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.timing g)]
+    (while true
+      (cond (.take g "+") (set! t (.node g opAdd (.single g t) (.single g (.timing g))))
+            (.take g "-") (set! t (.node g opTake (.single g t) (.single g (.timing g))))
+            :else (return t)))
+    t))
+(go/method timing ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.signed g)]
+    (while true
+      (cond (.take g "*") (set! t (.node g opTimes (.single g t) (.single g (.signed g))))
+            (.take g "/") (set! t (.node g opOver (.single g t) (.single g (.signed g))))
+            (.take g "%") (set! t (.node g opRest (.single g t) (.single g (.signed g))))
+            :else (return t)))
+    t))
+(go/method signed ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (cond (.take g "!") (return (.node g opNot (.single g (.signed g)) nil))
+        (.take g "-") (return (.node g opMinus (.single g (.signed g)) nil))
+        (.take g "+") (return (.node g opPlus (.single g (.signed g)) nil)))
+  (let [t (.behind g)]
+    (when (.take g "^") (set! t (.node g opPower (.single g t) (.single g (.signed g))))) ; 2^3^2 is 2^9, 2^-1 a half
+    t))
+(go/method behind ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [t (.primary g false)]
+    (when (.holds t)
+      (let [by 0]
+        (cond (.take g "++") (set! by 1) (.take g "--") (set! by -1))
+        (when (!= by 0) (set! t (.node g opBehind t nil)) (set! (.-slot t) by))))
+    t))
+(go/method holds "holds says whether something can be put there.\n" ^bool [^{:tag (* knot)} t]
+  (switch (.-op t) (case [opGlobal opLocal opFields opField opIndex] (return true)))
+  false)
+
+(go/method put "put reads what is put into T, if anything is.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g ^{:tag (* knot)} t ^bool plain]
+  (when (or plain (!= (.kind g) \k)) (return t))
+  (let [s (.-s (.here g))
+        op -1]
+    (switch s
+      (case ["="] (set! op opAssign))
+      (case ["+="] (set! op opAdd))
+      (case ["-="] (set! op opTake))
+      (case ["*="] (set! op opTimes))
+      (case ["/="] (set! op opOver))
+      (case ["%="] (set! op opRest))
+      (case ["^="] (set! op opPower)))
+    (when (< op 0) (return t))
+    (inc! (.-at g))
+    (.lines g)
+    (if (== op opAssign) (set! t (.node g opAssign t (.expression g)))
+      (do (set! t (.node g opUpdate t (.expression g))) (set! (.-slot t) op)))
+    (.single g (.-b t))
+    t))
+
+(go/method primary "primary reads one value; PLAIN: nothing is put into it, = isn't for it.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g ^bool plain]
+  (when (.over g) (.fail g unexpected))
+  (let [t (.here g)]
+    (switch (.-kind t)
+      (case [\9 \"]
+        (let [n (.node g opConst nil nil)]
+          (if (== (.-kind t) \9) (set! (.-v n) (lit datum :kind isNumber :n (.-n t))) (set! (.-v n) (lit datum :kind isText :s (.-s t))))
+          (inc! (.-at g))
+          (return n)))
+      (case [\/]
+        (let [n (.node g opIs nil nil)]
+          (set! (.-re n) (.compiled g (.-s t)))
+          (set! (.-s (.-v n)) (.-s t))
+          (inc! (.-at g))
+          (return n)))
+      (case [\a]
+        (let [n (.variable g (.-s t))]
+          (inc! (.-at g))
+          (when (.take g "[")
+            (set! n (.node g opIndex n nil))
+            (set! (.-list n) (.expressions g "]"))
+            (when (== (len (.-list n)) 0) (.fail g unexpected)))
+          (return (.put g n plain))))
+      (case [\(]
+        (let [n (.node g opCall nil nil)]
+          (set! (.-f n) (.routine g (.-s t)))
+          (set! (.-at g) + 2)
+          (set! (.-list n) (.expressions g ")"))
+          (return n)))
+      (case [\f] (return (.own g))))
+    (cond
+      (.take g "$")
+      (let [n (.node g opField nil nil)]
+        (cond (.take g "-") (set! (.-a n) (.node g opMinus (.primary g true) nil))
+              (.take g "+") (set! (.-a n) (.primary g true))
+              (.take g "!") (set! (.-a n) (.node g opNot (.primary g true) nil))
+              :else (set! (.-a n) (.single g (.primary g true))))
+        (return (.put g n plain)))
+      (or (.is g "++") (.is g "--"))
+      (let [by 1]
+        (when (.is g "--") (set! by -1))
+        (inc! (.-at g))
+        (let [n (.node g opBefore (.primary g true) nil)]
+          (when (not (.holds (.-a n))) (.fail g unexpected))
+          (set! (.-slot n) by)
+          (return n)))
+      (.take g "(")
+      (let [n (.node g opGroup nil nil)]
+        (set! (.-list n) (.expressions g ")"))
+        (when (== (len (.-list n)) 0) (.fail g unexpected))
+        (when (> (len (.-list n)) 1) (return n))
+        (let [one (aget (.-list n) 0)]
+          (when (.holds one) (return (.node g opWithin one nil))) ; (x) isn't a place any more
+          (return one)))
+      (.take g "getline")
+      (let [n (.node g opGetline (.target g) nil)]
+        (when (.take g "<") (set! (.-slot n) 1) (set! (.-b n) (.single g (.joined g)))) ; < "a" "b" reads ab, as on Alpine
+        (return n)))
+    (.fail g unexpected)
+    nil))
+
+(go/const [^int fAnd iota] [fAtan2] [fClose] [fCompl] [fCos] [fExp] [fFflush] [fGensub] [fGsub] [fIndex] [fInt] [fLength] [fLog] [fLshift] [fMatch] [fMktime] [fOr] [fRand] [fRshift] [fSin] [fSplit] [fSprintf] [fSqrt] [fSrand] [fStrftime] [fSub] [fSubstr]
+  [fSystem] [fSystime] [fTolower] [fToupper] [fXor]) ; as they stand in ownFunctions
+(go/var ownCounts ; how many values each of awk's functions takes, at least and at most
+  (lit (map string (array 2 int)) ["and" (lit _ 2 2)] ["atan2" (lit _ 2 2)] ["close" (lit _ 1 2)] ["fflush" (lit _ 0 1)] ["gensub" (lit _ 3 4)] ["gsub" (lit _ 2 3)] ["index" (lit _ 2 2)] ["length" (lit _ 0 1)] ["lshift" (lit _ 2 2)]
+       ["match" (lit _ 2 2)] ["or" (lit _ 2 2)] ["rand" (lit _ 0 0)] ["rshift" (lit _ 2 2)] ["split" (lit _ 2 3)] ["sprintf" (lit _ 1 1000000)] ["srand" (lit _ 0 1)] ["strftime" (lit _ 0 3)] ["sub" (lit _ 2 3)] ["substr" (lit _ 2 3)]
+       ["systime" (lit _ 0 0)] ["xor" (lit _ 2 2)]))
+(go/method own "own reads a call of one of awk's own functions.\n" ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [name (.-s (.here g))
+        n (.node g opOwn nil nil)
+        (values many there) (aget ownCounts name)]
+    (when (not there) (set! many (lit (array 2 int) 1 1)))
+    (range [i one (strings/Fields ownFunctions)] (when (== one name) (set! (.-slot n) i)))
+    (inc! (.-at g))
+    (if (.take g "(") (set! (.-list n) (.expressions g ")"))
+      (when (!= name "length") (.fail g unexpected)))
+    (when (< (len (.-list n)) (aget many 0)) (.fail g "Too few arguments"))
+    (when (> (len (.-list n)) (aget many 1)) (.fail g "Too many arguments"))
+    (range [_ one (.-list n)] (.single g one))
+    (let [into -1]
+      (switch name (case ["sub" "gsub"] (set! into 2)) (case ["split"] (set! into 1)))
+      (when (and (>= into 0) (< into (len (.-list n))))
+        (let [one (aget (.-list n) into)]
+          (when (and (== name "split") (not (or (== (.-op one) opGlobal) (== (.-op one) opLocal)))) (.fail g unexpected))
+          (when (not (.holds one)) (set! (.-c n) (.node g opEmpty nil nil)))))) ; sub(/a/, "b", "text"): only the number counts
+    n))
+(go/method routine "routine is the function NAME, which may be written further behind.\n" ^{:tag (* routine)} [^{:tag (* grammar)} g ^string name]
+  (let [(values f ok) (aget (.-routines g) name)]
+    (when (not ok) (set! f (addr (lit routine :name name))) (aset (.-routines g) name f))
+    f))
+
+;; ---- what is done
+(go/method ended "ended reads what must stand behind something done: a ; or the line's end, unless a } follows.\n" [^{:tag (* grammar)} g]
+  (cond (.take g ";") (.lines g)
+        (.take g "\n") (.lines g)
+        (not (or (.is g "}") (.over g))) (.fail g unexpected)))
+(go/method block ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [n (.node g opBlock nil nil)]
+    (.need g "{")
+    (.lines g)
+    (while (not (.take g "}"))
+      (when (.over g) (.fail g unexpected))
+      (let [s (.statement g)] (when (!= (.-op s) opEmpty) (set! (.-list n) (append (.-list n) s))))
+      (.lines g))
+    n))
+(go/method inParens ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (.need g "(")
+  (let [list (.expressions g ")")]
+    (when (!= (len list) 1) (.fail g unexpected))
+    (aget list 0)))
+(go/method body ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (inc! (.-loops g))
+  (.lines g)
+  (let [b (.statement g)] (dec! (.-loops g)) b))
+
+(go/method statement ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [n (.node g opEmpty nil nil)]
+    (cond
+      (.is g "{") (let [b (.block g)] (.take g ";") (return b))
+      (.take g ";") (return n)
+      (.take g "if")
+      (do (set! (.-op n) opIf)
+          (set! (.-a n) (.inParens g))
+          (.lines g)
+          (set! (.-b n) (.statement g))
+          (.lines g)
+          (when (.take g "else") (.lines g) (set! (.-c n) (.statement g)))
+          (return n))
+      (.take g "while")
+      (do (set! (.-op n) opWhile)
+          (set! (.-a n) (.inParens g))
+          (if (.take g ";") (set! (.-b n) (.node g opEmpty nil nil)) (set! (.-b n) (.body g)))
+          (return n))
+      (.take g "do")
+      (do (set! (.-op n) opDo)
+          (set! (.-b n) (.body g))
+          (.lines g)
+          (.need g "while")
+          (set! (.-a n) (.inParens g)))
+      (.take g "for")
+      (do (.need g "(")
+          (let [at (.-at g)]
+            (when (and (< (+ at 3) (len (.-all g))) (== (.kind g) \a) (== (.-s (aget (.-all g) (+ at 1))) "in") (== (.-kind (aget (.-all g) (+ at 2))) \a) (== (.-s (aget (.-all g) (+ at 3))) ")"))
+              (set! (.-op n) opEach)
+              (set! (.-a n) (.variable g (.-s (aget (.-all g) at))))
+              (set! (.-c n) (.variable g (.-s (aget (.-all g) (+ at 2)))))
+              (set! (.-at g) + 4)
+              (if (.take g ";") (set! (.-b n) (.node g opEmpty nil nil)) (set! (.-b n) (.body g)))
+              (return n)))
+          (set! (.-op n) opFor)
+          (.lines g)
+          (when (not (.is g ";")) (set! (.-c n) (.simple g)))
+          (.need g ";")
+          (.lines g)
+          (when (not (.is g ";")) (set! (.-a n) (.expression g)))
+          (.need g ";")
+          (.lines g)
+          (when (not (.is g ")")) (set! (.-d n) (.simple g)))
+          (.lines g)
+          (.need g ")")
+          (if (.take g ";") (set! (.-b n) (.node g opEmpty nil nil)) (set! (.-b n) (.body g)))
+          (return n))
+      :else (set! n (.simple g)))
+    (.ended g)
+    n))
+
+(go/method stops "stops says whether nothing more of a statement follows.\n" ^bool [^{:tag (* grammar)} g] (or (.over g) (.is g ";") (.is g "\n") (.is g "}")))
+(go/method simple ^{:tag (* knot)} [^{:tag (* grammar)} g]
+  (let [n (.node g opOnly nil nil)
+        formatted (.is g "printf")]
+    (cond
+      (or (.take g "print") (.take g "printf"))
+      (let [bare (.-bare g)]
+        (set! (.-op n) opPrint)
+        (when formatted (set! (.-op n) opFormat))
+        (set! (.-bare g) true)
+        (when (not (or (.stops g) (.is g ">") (.is g ">>") (.is g "|")))
+          (while true
+            (set! (.-list n) (append (.-list n) (.expression g)))
+            (when (not (.take g ",")) (break))
+            (.lines g))
+          (when (and (== (len (.-list n)) 1) (== (.-op (aget (.-list n) 0)) opGroup)) (set! (.-list n) (.-list (aget (.-list n) 0))))
+          (range [_ one (.-list n)] (.single g one)))
+        (range [i sign (lit (slice string) ">" ">>" "|")]
+          (when (.take g sign) (set! (.-slot n) (+ i 1)) (set! (.-b n) (.single g (.expression g))) (break)))
+        (set! (.-bare g) bare))
+      (.take g "delete")
+      (do (when (!= (.kind g) \a) (.fail g unexpected))
+          (set! (.-op n) opDelete)
+          (set! (.-a n) (.primary g true)))
+      (.take g "next") (set! (.-op n) opNext)
+      (.take g "nextfile") (set! (.-op n) opNextFile)
+      (or (.is g "exit") (.is g "return"))
+      (do (if (.take g "exit") (set! (.-op n) opExit) (do (inc! (.-at g)) (set! (.-op n) opReturn)))
+          (when (not (.stops g)) (set! (.-a n) (.single g (.expression g)))))
+      (or (.is g "break") (.is g "continue"))
+      (do (when (== (.-loops g) 0) (.fail g (+ "'" (.-s (.here g)) "' not in a loop")))
+          (if (.take g "break") (set! (.-op n) opBreak) (do (inc! (.-at g)) (set! (.-op n) opContinue))))
+      :else (set! (.-a n) (.single g (.expression g))))
+    n))
+
+(go/method program "program reads all there is.\n" [^{:tag (* grammar)} g]
+  (while true
+    (while (or (.take g "\n") (.take g ";")))
+    (when (.over g) (return))
+    (cond
+      (.take g "BEGIN") (set! (.-begin g) (append (.-begin g) (.block g)))
+      (.take g "END") (set! (.-end g) (append (.-end g) (.block g)))
+      (.take g "function")
+      (let [kind (.kind g)
+            f (.routine g (.-s (.here g)))]
+        (when (not (or (== kind \a) (== kind \())) (.fail g unexpected))
+        (when (!= (.-body f) nil) (.fail g "Duplicate function"))
+        (inc! (.-at g))
+        (.need g "(")
+        (.lines g)
+        (while (not (.take g ")"))
+          (when (!= (.kind g) \a) (.fail g unexpected))
+          (set! (.-locals g) (append (.-locals g) (.-s (.here g))))
+          (inc! (.-at g))
+          (.lines g)
+          (when (not (.is g ")")) (.need g ",") (.lines g)))
+        (.lines g)
+        (set! (.-names f) (.-locals g))
+        (set! (.-body f) (.block g))
+        (set! (.-locals g) nil))
+      :else
+      (let [c (addr (lit clause))]
+        (when (not (.is g "{"))
+          (set! (.-from c) (.single g (.expression g)))
+          (when (.take g ",") (.lines g) (set! (.-till c) (.single g (.expression g)))))
+        (if (.is g "{") (set! (.-body c) (.block g)) (when (not (or (.over g) (.is g "\n") (.is g ";"))) (.fail g unexpected)))
+        (set! (.-clauses g) (append (.-clauses g) c))))))

@@ -1,64 +1,51 @@
 ;; The prompt's terminal (plan/USER.md, plan/SERVE.md): a line is edited here, in Arbace, and not by the kernel; so the arrows, the lines typed before, Tab and Ctrl-C work. One line, two prompts:
 ;; Ctrl-X exchanges them. Loaded by the first program (init/user.ae) into its own namespace, behind the words and the editor; nothing here changes a system, and bin/user-prompt tries it on a host.
-(ns go.term (:require [arbace.go :as go]))
-(go/file "term.go" :imports [[syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+;; What is asked of the terminal goes by kernel-call (look.ae); init/program.ae uses it too.
+(ns terminal (:refer-clojure :exclude [keys]) (:require [arbace.go :as go] [go.syscall :as sc] [kernel-call :refer [call clear! element! field! request waited]]))
+(def ^:private found "How the terminal was set before the first raw!, nil until then." (atom nil))
+(def ^:private when-out "TCSETSW: the settings, once all that was written is out." 0x5403)
+(defn- settings "[HOW THE TERMINAL IS SET, 0 or the error's number]" [] (let [t (go/new sc/Termios)] [t (request 0 sc/TCGETS t)]))
+(declare send!)
+(defn back! "Sets the terminal as raw! found it, once all that was written is out." [] (send!) (when-let [t @found] (request 0 when-out t)))
+(defn raw! "Has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number. back! undoes it." []
+  (let [[t e] (settings)]
+    (if-not (zero? e) e
+      (do (when-not @found (reset! found (first (settings))))
+          (clear! t "Lflag" sc/ICANON sc/ECHO sc/ISIG sc/IEXTEN) (clear! t "Iflag" sc/ICRNL sc/INLCR sc/IGNCR sc/IXON sc/ISTRIP)
+          (let [cc (:Cc t)] (when-not (= [1 0] [(nth cc sc/VMIN) (nth cc sc/VTIME)]) (element! t "Cc" sc/VMIN 1) (element! t "Cc" sc/VTIME 0)))
+          (request 0 sc/TCSETS t)))))
+(defn plain! "Has the line write what it is given as it is, as a program's own terminal has it ready; or, when PLAIN is false, a line's end as CR LF. What was written before goes out first." [plain]
+  (send!)
+  (let [[t e] (settings)] (when (zero? e) (if plain (clear! t "Oflag" sc/OPOST) (field! t "Oflag" #(bit-or % sc/OPOST))) (request 0 when-out t))))
+(defn keys "Waits for keys and is their bytes, each a character; \"\\u0100\", which no byte is, when the line is gone." ^String []
+  (let [b (byte-array 4096)]
+    (loop [] (let [[n e] (call sc/SYS_READ 0 b 4096)] (cond (= e sc/EINTR) (recur) (pos? n) (String. b 0 (int n) "ISO-8859-1") :else "\u0100")))))
+(defn soon? "Whether keys come within so many milliseconds." [ms] (waited 0 1 ms))
+(defn- write! "Writes the bytes B to the line: all of them." [^bytes b]
+  (loop [b b]
+    (when (pos? (alength b))
+      (let [[n e] (call sc/SYS_WRITE 1 b (alength b))]
+        (cond (pos? n) (recur (java.util.Arrays/copyOfRange b (int n) (alength b))) (or (= e 0) (= e sc/EINTR) (= e sc/EAGAIN)) (recur b))))))
 
-(go/var ^{:tag (* syscall/Termios) :doc "found is how the terminal was set before the first Raw, nil until then.\n"} found (zero (* syscall/Termios)))
-(go/func Back "Back sets the terminal as Raw found it, once all that was written is out.\n" []
-  (when (!= found nil) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 0x5403 (conv uintptr (conv unsafe/Pointer found)))))
-
-(go/func Raw
-  "Raw has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number. Back undoes it.\n"
-  ^int []
-  (let [t (lit syscall/Termios)
-        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
-    (when (!= e 0) (return (conv int e)))
-    (when (== found nil) (let [was (addr (lit syscall/Termios))] (set! (deref was) t) (set! found was)))
-    (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ICANON syscall/ECHO syscall/ISIG syscall/IEXTEN)))
-    (set! (.-Iflag t) (bit-and-not (.-Iflag t) (bit-or syscall/ICRNL syscall/INLCR syscall/IGNCR syscall/IXON syscall/ISTRIP)))
-    (set! (aget (.-Cc t) syscall/VMIN) 1)
-    (set! (aget (.-Cc t) syscall/VTIME) 0)
-    (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCSETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
-      (return (conv int e2)))))
-
-(go/func Plain
-  "Plain has the line write what it is given as it is, as a program's own terminal has it ready; or, when it is false, a line's end as CR LF. What was written before goes out first.\n"
-  [^bool plain]
-  (let [t (addr (lit syscall/Termios))
-        (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer t)))]
-    (when (!= e 0) (return))
-    (set! (.-Oflag t) (bit-or (.-Oflag t) syscall/OPOST))
-    (when plain (set! (.-Oflag t) (bit-and-not (.-Oflag t) syscall/OPOST)))
-    (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 0x5403 (conv uintptr (conv unsafe/Pointer t)))))
-
-(go/func Keys "Keys waits for keys and is their bytes, each a rune; \"\\u0100\", which no byte is, when the line is gone.\n"
-  ^string []
-  (let [b (make (slice byte) 4096)]
-    (while true
-      (let [(values n e) (syscall/Read 0 b)]
-        (when (== e syscall/EINTR) (continue))
-        (when (or (!= e nil) (<= n 0)) (return "\u0100"))
-        (let [r (make (slice rune) n)]
-          (range [i c (subslice b 0 n)] (aset r i (conv rune c)))
-          (return (conv string r)))))))
-
-(go/func Soon "Soon is whether keys come within ms milliseconds.\n"
-  ^bool [^int ms]
-  (let [p (addr (lit (array 1 uint64) (<< 1 32))) ; struct pollfd: 0, POLLIN
-        end (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
-    (while true
-      (let [left (syscall/NsecToTimespec (max 0 (.Nanoseconds (time/Until end)))) ; ppoll, for arm64 has no poll
-            (values n _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr (conv unsafe/Pointer (addr left))) 0 0 0)]
-        (when (!= e syscall/EINTR) (return (== n 1))))))) ; (a signal is no answer)
-
-(go/func Put "Put writes text, whose runes are bytes, to the line: all of it.\n"
-  [^string text]
-  (let [b (make (slice byte) 0 (len text))]
-    (range [_ r text] (set! b (append b (conv byte r))))
-    (while (> (len b) 0)
-      (let [(values n e) (syscall/Write 1 b)]
-        (when (and (!= e nil) (!= e syscall/EINTR) (!= e syscall/EAGAIN)) (return))
-        (when (> n 0) (set! b (subslice b n)))))))
+;; ---- what a prompt says is gathered and leaves in few writes: on a serial line each costs, and so does each line of one that the kernel ends, for it sends them one by one
+(def ^:private ^StringBuilder gathered "What is not written yet; held by whoever adds to it or writes it." (StringBuilder.))
+(def ^:private most "As much leaves at once." 4096)
+(def ^:private begun "A word for the sender, that something is gathered." (java.util.concurrent.LinkedBlockingQueue.))
+(defn send! "Writes what was gathered, now: before a key is waited for, before anybody else writes to the line, and when the machine ends. Where the terminal has the kernel make CR LF of a line's end, that is done here instead." []
+  (locking gathered
+    (when (pos? (.length gathered))
+      (let [s (str gathered), [t e] (settings), ends? (and (zero? e) (.contains s "\n") (not (zero? (bit-and (:Oflag t) sc/OPOST))))]
+        (.setLength gathered 0) (.flush System/out)
+        (if-not ends? (write! (.getBytes s "UTF-8"))
+          (do (clear! t "Oflag" sc/OPOST) (request 0 sc/TCSETS t)
+              (try (write! (.getBytes (.replace s "\n" "\r\n") "UTF-8")) (finally (field! t "Oflag" #(bit-or % sc/OPOST)) (request 0 sc/TCSETS t)))))))))
+(def ^:private sender "Sends 2 ms after the first of it what nobody has sent: a computation that goes on shows each line." (delay (doto (Thread. (fn [] (.take ^java.util.concurrent.LinkedBlockingQueue begun) (Thread/sleep 2) (send!) (recur)) "sender") (.setDaemon true) (.start))))
+(defn gather! "The text S, to leave soon." [^String s]
+  (locking gathered
+    (let [first? (zero? (.length gathered))]
+      (.append gathered s)
+      (cond (<= most (.length gathered)) (send!) first? (do @sender (.offer ^java.util.concurrent.LinkedBlockingQueue begun true))))))
+(defn put! "Writes the text S, whose characters are bytes, to the line: all of it, behind what was gathered." [^String s] (locking gathered (send!) (write! (.getBytes s "ISO-8859-1"))))
 
 (in-ns 'init)
 (defn- terminal
@@ -81,7 +68,7 @@
 (defn- out! "The text S to the line, or kept while the other prompt is in front or a program has the terminal; not kept of an editor, which is drawn anew." [t ^String s]
   (locking line
     (when-let [[_ on] (last (re-seq #"\u001b\[\?1049([hl])" s))] (reset! (:full t) (= on "h")))
-    (cond (and (identical? t @front) (nil? @(:program t))) (do (.print System/out s) (.flush System/out))
+    (cond (and (identical? t @front) (nil? @(:program t))) (terminal/gather! s)
           (not @(:full t)) (let [^StringBuilder b (:behind t)] (.append b s) (when (< (* 2 most) (.length b)) (.delete b 0 (- (.length b) most)))))))
 (defn- writer "What a prompt's *out* and *err* are." [t]
   (java.io.PrintWriter.
@@ -93,7 +80,7 @@
         (close [])))
     true))
 (defn- show [& s] (out! *terminal* (apply str s)))
-(defn- key! "The next key; an interrupt that comes while one is waited for is a Ctrl-C." [] (try (.take (typed)) (catch InterruptedException _ \u0003)))
+(defn- key! "The next key; an interrupt that comes while one is waited for is a Ctrl-C." [] (terminal/send!) (try (.take (typed)) (catch InterruptedException _ \u0003)))
 
 (defn- redraw
   "The line L again with the cursor at P, on one row: of a longer line the part about the cursor."
@@ -212,7 +199,7 @@
                                 (if-let [ps (seq (keys @words/unsaved))] (str "init: not saved, and kept: " (str/join " " (sort ps)) "; (edit) opens it\n") "")) (prompt-thread @(:here *terminal*)))))
       (.setDaemon true) (.start))))
 
-(defn- keys! "The bytes of the next keys; none is the line's end." [] (let [s (go.term/Keys)] (when (= s "\u0100") (throw (java.io.EOFException. "the console is gone"))) s))
+(defn- keys! "The bytes of the next keys; none is the line's end." [] (let [s (terminal/keys)] (when (= s "\u0100") (throw (java.io.EOFException. "the console is gone"))) s))
 
 ;; ---- a program leaves the screen: what a terminal still answers it is not to be typed at the prompt, where it would be evaluated
 (def ^:private dropping "Set while the keys are to be dropped: :over, a promise of the end of it, and :begun, whether any came." (atom nil))
@@ -224,26 +211,26 @@
   (let [now #(System/currentTimeMillis), end (+ (now) 500)]
     (loop [s s]
       (if (re-find #"\u001b\[\d+;\d+R" s)
-        (let [end (+ (now) 5000)] (while (and (< (now) end) (go.term/Soon 50)) (keys!)))
-        (let [left (- end (now))] (when (and (pos? left) (go.term/Soon left)) (recur (str s (keys!)))))))))
+        (let [end (+ (now) 5000)] (while (and (< (now) end) (terminal/soon? 50)) (keys!)))
+        (let [left (- end (now))] (when (and (pos? left) (terminal/soon? left)) (recur (str s (keys!)))))))))
 (defn- forget! "The same for another thread: returns when it is done." []
   (let [d {:over (promise) :begun (atom false)}]
-    (reset! dropping d) (go.term/Put where)
+    (reset! dropping d) (terminal/put! where)
     (when (= :none (deref (:over d) 500 :none)) (if @(:begun d) (deref (:over d) 6000 nil) (compare-and-set! dropping d nil)))))
 
 (defn- exchange "The other prompt in front: what it wrote meanwhile, and the line or the editor it was left with; at the first time it begins." []
   (let [was @front, t (first (remove #(identical? was %) terminals)), new? (nil? @(:asker t))]
     (locking line
       (if-let [p @(:program was)]
-        (do (go.term/Put ((:leaves p))) (go.term/Plain false) (.print System/out "\n\u001b[J") (.flush System/out) (go.term/Put where) (settled ""))
-        (.print System/out (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n")))
+        (do (terminal/put! ((:leaves p))) (terminal/plain! false) (terminal/gather! "\n\u001b[J") (terminal/send!) (terminal/put! where) (settled ""))
+        (terminal/gather! (if @(:full was) "\u001b[?2004l\u001b[?1049l" "\n")))
       (reset! front t)
       (let [^StringBuilder b (:behind t)]
-        (when-let [p @(:program t)] (.flush System/out) (go.term/Plain true) (go.term/Put ((:returns p))))
-        (when new? (.print System/out ";; a second prompt in the same world; Ctrl-X goes back\n"))
-        (when-not @(:program t) (.print System/out (str b)) (.setLength b 0))
-        (when @(:full t) (.print System/out "\u001b[?1049h\u001b[?2004h")))
-      (.flush System/out))
+        (when-let [p @(:program t)] (terminal/send!) (terminal/plain! true) (terminal/put! ((:returns p))))
+        (when new? (terminal/gather! ";; a second prompt in the same world; Ctrl-X goes back\n"))
+        (when-not @(:program t) (terminal/gather! (str b)) (.setLength b 0))
+        (when @(:full t) (terminal/gather! "\u001b[?1049h\u001b[?2004h")))
+      (terminal/send!))
     (cond @(:program t) nil                                            ; `measured`, by the thread of the keys
           new? (binding [*terminal* t] (prompt-thread (find-ns 'user)))
           @(:full t) (.put ^java.util.concurrent.LinkedBlockingQueue (:typed t) (char 12))             ; the editor's Ctrl-L: all of it, by the window's size now
@@ -256,11 +243,11 @@
 (defn- bytes-of "How many bytes the character has in UTF-8 that begins with the byte C." [c] (let [k (int c)] (cond (< k 0xC0) 1 (< k 0xE0) 2 (< k 0xF0) 3 :else 4)))
 (def ^:private window-told "What a terminal says of its window's size when DEC's mode 2048 is on: the monitor does with -tty (vmm/go/kdvmm/session.ae)." #"\u001b\[48;(\d+);(\d+);\d+;\d+t")
 (defn- measured "Asks the terminal for its size and tells the program P; the keys that came with the answer." [p]
-  (go.term/Put "\u001b7\u001b[999;999H\u001b[6n\u001b8")
+  (terminal/put! "\u001b7\u001b[999;999H\u001b[6n\u001b8")
   (loop [s ""]
     (if-let [[answer r c] (re-find #"\u001b\[(\d+);(\d+)R" s)]
       (do ((:sized p) (parse-long r) (parse-long c)) (str/replace-first s answer ""))
-      (if (go.term/Soon 500) (recur (str s (keys!))) (do ((:sized p) nil nil) s)))))
+      (if (terminal/soon? 500) (recur (str s (keys!))) (do ((:sized p) nil nil) s)))))
 
 (defn- console
   "The keys, taken as they come, for ever: characters for a prompt, bytes for a program. Ctrl-X exchanges the prompts; while a program has the terminal, a second one within a third of a second makes it one Ctrl-X for the program." []
@@ -273,13 +260,13 @@
         (let [[told r c] (re-find window-told s), p @(:program @front), now [(parse-long r) (parse-long c)]]
           (when (and p (not= now @(:size p))) ((:sized p) (now 0) (now 1)))
           (str/replace-first s told ""))
-        (and @(:program @front) (re-find #"\u001b(\[(4(8[;\d]{0,30})?)?)?$" s) (go.term/Soon 20)) (str s (keys!))      ; one that came in two pieces
+        (and @(:program @front) (re-find #"\u001b(\[(4(8[;\d]{0,30})?)?)?$" s) (terminal/soon? 20)) (str s (keys!))      ; one that came in two pieces
         @(:program @front)
         (let [p @(:program @front), at (.indexOf ^String s "\u0018")]
           (cond (nil? p) s
                 (neg? at) (do ((:keys p) s) "")
                 (pos? at) (do ((:keys p) (subs s 0 at)) (subs s at))
-                (and (= 1 (count s)) (go.term/Soon 330)) (str s (keys!))
+                (and (= 1 (count s)) (terminal/soon? 330)) (str s (keys!))
                 (.startsWith ^String s "\u0018\u0018") (do ((:keys p) "\u0018") (subs s 2))
                 :else (do (when-not @ending (exchange)) (if-let [q @(:program @front)] (measured q) ""))))
         :else

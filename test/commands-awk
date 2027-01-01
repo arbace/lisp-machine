@@ -1,0 +1,95 @@
+#!/bin/bash
+# test/commands-awk [--random N [SEED]] [--controls [NAME]] [--time] [--scripts [FILE...]]: awk of cmd/ beside the busybox installed here (plan/COMMANDS.md): the cases made by hand (test/commands-awk-made.ae) and N drawn programs (test/commands-awk.ae, default 500).
+# What each writes, complains of, its status and the files it leaves must be alike; for those that differ on purpose the list by hand says what ours must write, and busybox must differ there. Both run in folders of the test's own as an
+# ordinary user, 65534 when this is started by root. The default asks the prompt's awk (init/commands.ae) too. --controls: with each of the faults of test/commands-faults.ae planted by itself, or with that of NAME: the cases by hand of its kind must tell; some ten seconds each.
+# --scripts: the awk programs written in the scripts of this machine, or in FILEs, each over made inputs; only what they put in the order of an array's keys, and the random numbers, may differ. --time: how long both take over 20 MB, and a start.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=500 seed=1 want=default
+case ${1:-} in
+  --random) n=${2:?--random N} seed=${3:-1} want= ;;
+  --controls) want=faults n=0 only=${2:-} ;;
+  --time) want=time ;;
+  --scripts) want=scripts; shift ;;
+  '') ;;
+  *) echo "commands-awk: $1: no such word" >&2; exit 2 ;;
+esac
+[ -x /bin/busybox ] || { echo "commands-awk: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-awk.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+if [ "$want" = faults ]; then # each by itself: built, and the cases by hand of its kind must tell
+  bad=0 all=0; cp -r "$repo/cmd" "$w/cmd"
+  while IFS= read -r name; do [ -z "$only" ] || [ "$only" = "$name" ] || continue; all=$((all + 1)); rm -rf "$w/faulty"; mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$w/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+    "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" awk "$name"
+    made=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build); said=$(COMMANDS_AWK=$made "$0" --random 0 2>&1 || true)
+    if grep -aq "^DIFFERENT [0-9]* (${name%%:*}):" <<< "$said" || grep -aq "^DIFFERENT from what it must be: (${name%%:*})" <<< "$said"; then echo "ok: told: $name"; else bad=1; echo "FAIL: not told: $name"; head -c 600 <<< "$said"; fi
+    rm -rf "$w/store"; done < <("$exe" "$repo/test/commands-faults.ae" --names awk | tr -d '[]' | grep -oE '"[^"]*"' | tr -d '"')
+  [ $bad = 0 ] && [ $all -gt "$([ -n "$only" ] && echo 0 || echo 20)" ] && echo "ok: control: $all of $all planted faults told by the cases of their kind" || echo "FAIL: control: $all faults, not all told"; exit $bad
+fi
+ours=${COMMANDS_AWK:-$("$repo/bin/commands" --build)} # COMMANDS_AWK: one with a fault planted, for --controls
+if [ "$want" = time ]; then # the best of three, in ms, over 20 MB; then the middle of 200 starts, taken in turn; theirs and ours
+  t=$w/text; "$exe" "$repo/test/commands-awk.ae" text "$t" 20000000
+  best() { local b= t i; for i in 1 2 3; do t=$EPOCHREALTIME; "$@" > "$w/out" || true; t=$((${EPOCHREALTIME/./} - ${t/./})); [ -n "$b" ] && [ "$b" -le "$t" ] || b=$t; done; echo "$b"; }
+  while IFS= read -r p; do a=$(best busybox awk "$p" "$t"); theirs=$(sort "$w/out" | md5sum); b=$(best "$ours" awk "$p" "$t"); [ "$(sort "$w/out" | md5sum)" = "$theirs" ] || p="(not alike) $p"
+    printf 'busybox %6d ms   ours %6d ms   %5.2f times   %s\n' $((a / 1000)) $((b / 1000)) "$(busybox awk "BEGIN{print $b/$a}")" "$p"; done <<'P'
+{print $1}
+{print $3, $1}
+{s += $2 * $3} END {printf "%.2f\n", s}
+{a[$1]++} END {for (k in a) print k, a[k]}
+{a[$4] += $3} END {for (k in a) print k, a[k]}
+{gsub(/o/, "0")} 1
+{gsub(/[0-9]+/, "<&>")} 1
+/a[0-9]+ .*k4/ {n++} END {print n}
+{$2 = "x"} 1
+{n += split($6, p, "/")} END {print n}
+{print length($0), toupper($1), substr($6, 5, 6)}
+{printf "%s %d %.1f\n", $1, $2, $3}
+BEGIN {for (i = 0; i < 3000000; i++) s += i; print s}
+P
+  for i in $(seq 200); do for p in busybox "$ours"; do a=$EPOCHREALTIME; "$p" awk 'BEGIN{print 1}' > /dev/null; b=$EPOCHREALTIME; echo "$p $((${b/./} - ${a/./}))"; done; done | sort -k1,1 -k2,2n \
+    | busybox awk -v b=busybox '{v[$1, ++n[$1]] = $2} END {for (k in n) if (k == b) x = v[k, int(n[k] / 2)]; else y = v[k, int(n[k] / 2)]; printf "one start: busybox %.2f ms, ours %.2f ms, %.2f times\n", x / 1000, y / 1000, y / x}'
+  exit 0
+fi
+as=(); [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
+t=$w/trial; mkdir "$t" "$t/files"; cp "$ours" "$t/commands"
+printf '1\n2\n3\n' > "$t/files/f"; printf 'x y\nz\n' > "$t/files/g"; printf 'a,b c,d\n1,2\n\n,x\n' > "$t/files/t"; printf 'BEGIN{print "file"}\n' > "$t/files/p"
+cat > "$t/run" <<'P' # WHOSE, TO: the cases of $1, each in a folder; TO/N.{out,err,status,d}, and once TO/N.{kind,words,in,want}
+n=0 kind=
+s() { kind=$1; }
+i() { n=$((n + 1)); cp -r files box || exit 1; printf "$1" > "$TO/$n.in"; shift; note "$@"
+  (cd -P box && umask 022 && timeout -s KILL 10 $WHOSE awk "$@" < "../$TO/$n.in" > "../$TO/$n.out" 2> "../$TO/$n.err"; echo $? > "../$TO/$n.status") || exit 1; mv box "$TO/$n.d" || exit 1
+  [ "$(cat "$TO/$n.status")" != 1 ] || sed -i '/^BusyBox v\|^Usage: /,$d' "$TO/$n.err"; }
+a() { i '' "$@"; }
+m() { why=$1 what=$2; shift 2; i "$@"; echo "$why" > "$TO/$n.why"; printf "$what" > "$TO/$n.want"; }
+note() { echo "$kind" > "$TO/$n.kind"; for x; do printf '%s\001' "$x"; done > "$TO/$n.words"; }
+. ./$1
+P
+"$exe" "$repo/test/commands-awk.ae" made > "$t/made"
+if [ "$want" = scripts ]; then
+  mapfile -t from < <(if [ $# -gt 0 ]; then printf '%s\n' "$@"; else find /etc /usr/bin /usr/sbin /sbin /usr/share/abuild /usr/share/mkinitfs "$ARBACE/bin" -type f -size -200k 2> /dev/null | sort; fi)
+  printf '%s\n' "${from[@]}" > "$w/from"; "$exe" "$repo/test/commands-awk.ae" scripts "$w/from" "$t/made"
+  { cat /etc/passwd; printf 'a=1\nb = 2\n\n  lead  trail  \n10 9 abc\nk\tv\tw\n0x10 010 1e3\nso:libc.so=1.2\n#define X 3\n-5 +6 .5\n(define (f x) x)\n'; } > "$t/files/f"; { seq 1 40; cat /etc/inittab; printf 'x y z\nx y z\nlast without end'; } > "$t/files/g"
+else [ "$n" = 0 ] || "$exe" "$repo/test/commands-awk.ae" draw "$seed" "$n" >> "$t/made"; fi
+mkdir "$t/theirs" "$t/ours"; [ "$(id -u)" != 0 ] || chown -R 65534:65534 "$t"
+for who in "theirs /bin/busybox" "ours ../commands"; do (cd "$t" && env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 N=7 TO="${who% *}" WHOSE="${who#* }" "${as[@]}" /bin/busybox sh ./run made > "$w/${who% *}.log" 2>&1) || { cat "$w/${who% *}.log"; echo "FAIL: the cases didn't run to their end"; exit 1; }; done
+[ ! -s "$w/ours.log" ] || { head "$w/ours.log"; echo "FAIL: the shell of the cases complains"; exit 1; }
+all=$(find "$t/ours" -name '*.status' | wc -l); [ "$all" = "$(find "$t/theirs" -name '*.status' | wc -l)" ] && [ "$all" -gt 100 ] || { echo "FAIL: $all cases, not as many with both"; exit 1; }
+bad=0 meant=0 order=0 refused=0;
+mapfile -t odd < <({ diff -rq "$t/theirs" "$t/ours" || true; } | grep -oE '(theirs|ours)/?:? ?[0-9]+\.' | grep -oE '[0-9]+' | sort -nu)
+same() { cmp -s <(tr ' ,\t' '\n' < "$t/theirs/$1" | sort) <(tr ' ,\t' '\n' < "$t/ours/$1" | sort); }
+for k in $(find "$t/ours" -name '*.why' | sed 's|.*/||; s/\.why//' | sort -n); do # on purpose: ours as the list says, and busybox still otherwise
+  if cmp -s "$t/ours/$k.out" "$t/ours/$k.want" && [ ! -s "$t/ours/$k.err" ] && [ "$(cat "$t/ours/$k.status")" = 0 ] && [[ " ${odd[*]} " = *" $k "* ]]; then meant=$((meant + 1)); [ "$want" != default ] || echo "meant: $(cat "$t/ours/$k.why")"
+  else bad=$((bad + 1)); { echo "DIFFERENT from what it must be: ($(cat "$t/ours/$k.kind")) $(cat "$t/ours/$k.why")"; head -c 300 "$t/ours/$k.out" "$t/ours/$k.err"; }; fi
+done
+for k in "${odd[@]}"; do [ ! -e "$t/ours/$k.why" ] || continue
+  if [ "$want" = scripts ] && grep -aqE '\<in\>|rand\(' "$t/ours/$k.words" && { same "$k.out" || grep -aq 'rand(' "$t/ours/$k.words"; } && same "$k.status"; then order=$((order + 1)); continue; fi
+  if [ "$want" = scripts ] && grep -aqzE '\<in\>.*\<break\>' "$t/ours/$k.words" && same "$k.status"; then order=$((order + 1)); continue; fi
+  if [ "$want" = scripts ] && [ "$(cat "$t/theirs/$k.status" "$t/ours/$k.status" | tr '\n' ' ')" = "1 1 " ] && grep -aq '^awk: ' "$t/theirs/$k.err" && grep -aq '^awk: ' "$t/ours/$k.err"; then refused=$((refused + 1)); continue; fi
+  bad=$((bad + 1)); [ $bad -le 30 ] || continue
+  echo "DIFFERENT $k ($(cat "$t/ours/$k.kind")): $(head -c 200 "$t/ours/$k.in" | tr '\n' '~') $(tr '\001' ' ' < "$t/ours/$k.words" | head -c 700)"; for x in out err status; do diff -a "$t/theirs/$k.$x" "$t/ours/$k.$x" | head -n 6 | cut -c 1-300 || true; done; diff -r "$t/theirs/$k.d" "$t/ours/$k.d" | head -n 6 || true
+done
+[ "$want" != scripts ] || echo "$order differ in an order that awk leaves open, or in a random number; $refused more are refused by both, in other words or a moment sooner"
+[ $bad = 0 ] && echo "ok: $all of $all cases of awk as Alpine's, $meant of them different as meant" || echo "FAIL: $bad of $all cases of awk differ from Alpine's"
+if [ "$want" = default ]; then (cd "$t/files" && "$exe" "$repo/test/commands-awk.ae" prompt "$t/ours") || bad=1; fi
+[ $bad = 0 ]

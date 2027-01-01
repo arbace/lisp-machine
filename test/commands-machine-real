@@ -1,0 +1,28 @@
+#!/bin/bash
+# test/commands-machine-real: test/commands-machine-guest in two machines of their own (signals by name among them), one with the busybox installed here and one with the commands of cmd/: what the two say of their machine must be the same, but for
+# the cases that commands-machine-real.known lists, each with its reason. Nothing of this host is in the machines but copies, in their memory; the disk is an empty file of its own, the network the monitor's own.
+# A minute; 1 GiB each, one after the other. By hand, in no check: bin/heavy-lock with HEAVY_MEM_GIB=2 (Arbace's) around it. The kernel is Alpine's configuration by gcc (bin/gcc-kernel alp config build).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+a=$LISPM_WORK/alp kernel=$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage
+mods=("$a"/a/out/drivers/block/virtio_blk.ko "$a"/a/out/fs/mbcache.ko "$a"/a/out/fs/ext2/ext2.ko "$a"/net/modules/{failover,net_failover,virtio_net}.ko)
+for f in "$kernel" "${mods[@]}"; do [ -f "$f" ] || { echo "commands-machine-real: no $f (bin/gcc-kernel alp config build, and its modules)" >&2; exit 1; }; done
+w=$(mktemp -d "$TMPDIR/commands-real.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+t=$w/t; mkdir -p "$t"/{bin,lib,etc,proc,sys,dev,tmp/bound,m}; cp /bin/busybox "$("$repo/bin/commands" --build)" "$t/bin/"; cp /lib/ld-musl-x86_64.so.1 "$t/lib/"; cp "$repo/test/commands-machine-guest" "$t/guest"; : > "$t/init.ae"
+n=0; for f in "${mods[@]}"; do n=$((n + 1)); strip -g -o "$t/m/$n.ko" "$f"; done
+printf 'root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n' > "$t/etc/passwd"; printf 'root:x:0:\nnobody:x:65534:\n' > "$t/etc/group"; printf '127.0.0.1 localhost\n10.0.2.15 me\n10.0.2.2 gate\n0.0.0.0 0.0.0.0\n:: ::\n10.0.2.8 eight\n' > "$t/etc/hosts"; printf 'ssh 22/tcp\nafs3-callback 7001/tcp\nafs3-prserver 7002/tcp\n' > "$t/etc/services"
+cat > "$t/init" <<'END'
+#!/bin/busybox sh
+b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sys /sys; $b mount -t devtmpfs dev /dev
+$b sh /guest "/bin/$($b sed -n 's/.*guest\.program=\([a-z]*\).*/\1/p' /proc/cmdline)"; echo "guest: ended $?"; $b poweroff -f
+END
+chmod 755 "$t/init"; "$repo/bin/lib/tool" archive tree "$t" "$w/root.cpio"
+for p in busybox commands; do
+  truncate -s 16M "$w/$p.img"
+  "$repo/bin/kdvmm" -mem 1024 -acpi full -irq -timeout 300s -disk "$w/$p.img" -net inside -initrd "$w/root.cpio" -cmdline "console=ttyS0 quiet commands-machine-guest guest.program=$p" "$kernel" 2> "$w/$p.err" | tr -d '\r' > "$w/$p.txt" || true
+  grep -q '^guest: ended 0$' "$w/$p.txt" || { echo "FAIL: the machine with $p did not come to its end"; tail -3 "$w/$p.err" "$w/$p.txt"; exit 1; }
+done
+[ -z "${COMMANDS_REAL_KEEP:-}" ] || cp "$w"/{busybox,commands}.txt "$COMMANDS_REAL_KEEP/"
+"${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}" "$repo/test/commands-machine-real.ae" "$w/busybox.txt" "$w/commands.txt"

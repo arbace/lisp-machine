@@ -1,2 +1,0 @@
-(slurp "/proc/uptime")
-(halt)

@@ -1,0 +1,15 @@
+;; test/first-program-test, which says what it is: bin/diskimage run twice, on these files and on a copy with another word in the program.
+(load-file (str (.getParent (.getParentFile (java.io.File. ^String *file*))) "/bin/lib/toolchain.ae"))
+(ns first-program (:require [arbace.string :as str] [host] [toolchain]))
+(when-let [why (or (when-let [lost (last (toolchain/missing "disktools.edn"))] (str lost " (pin/disktools.edn) is not installed")) (:why (toolchain/gcc-or-why)) (when-not (toolchain/x86-64?) "no x86-64 assembler here"))] (host/not-run "first-program-test" why))
+(let [t (host/scratch "first-program-test"), fail (fn [& words] (host/say (apply str "FAIL: first-program-test: " words)) (host/end 1)), record (host/text (str host/repo "/ref/boot-b4.edn"))
+      want (for [k ["program" "archive" "image"]] (second (re-find (re-pattern (str ":" k "-sha256 \"([0-9a-f]*)\"")) record)))
+      made (fn [repo dir] (let [{:keys [exit out err]} (host/run {:env (assoc (into {} (System/getenv)) "LISPM_STORE" (str t "/store") "TMPDIR" t)} (str repo "/bin/diskimage") (str t "/" dir))]
+                            (when-not (zero? exit) (host/warn (str/trimr err)) (host/end exit)) (map #(re-find #"^\w+" %) (host/lines out))))
+      got (made host/repo "made"), other (str t "/other")]
+  (when-not (= got want) (fail "made " (str/join " " got) ", recorded " (str/join " " want)))
+  (doseq [d ["bin" "init" "pin"]] (host/copy-tree! (str host/repo "/" d) (str other "/" d)))
+  (host/made-of! (str other "/init/init4.c") #(str/replace % "put(\"what is there:\")" "put(\"what was there:\")"))
+  (when (= (second (made other "changed")) (second want)) (fail "the control passes"))
+  (host/say "first-program-test: 3 of 3, the program, its archive and its disk, are what the reference's boots were given; another word in it is told")
+  (host/end 0))

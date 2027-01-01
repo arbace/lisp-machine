@@ -1,2 +1,3 @@
 ;; The pseudo-terminal's forms are the machine's own, init/pty.ae (go.terminal): here for bin/lib/userkept.ae, user-prompt.ae and prompt-speed.ae.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../../init/look.ae"))
 (load-file (str (.getParent (java.io.File. ^String *file*)) "/../../init/pty.ae"))

@@ -1,0 +1,10 @@
+; the Claude Code program on a disk that has it (bin/boot-claude disk FILE PROGRAM), from Arbace's prompt as the machine's first program, no network, no sign-in (GUEST_INIT=arbace): what it says of itself
+(sh "claude --version")
+(time (sh "claude --version > /dev/null"))
+(sh "claude --help | head -12")
+(sh "claude --help | sha256sum")
+(time (sh "claude --help > /dev/null"))
+(sh "claude doctor < /dev/null 2>&1 | head -30")
+(sh "git --version; bash --version | head -1; curl --version | head -1")
+(sh "grep -c ^processor /proc/cpuinfo; grep -E '^(MemTotal|MemAvailable|Slab|KernelStack|PageTables)' /proc/meminfo; cat /proc/uptime")
+(halt)

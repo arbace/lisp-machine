@@ -1,0 +1,391 @@
+(in-ns 'go.lispm.text)
+(go/file "accounts.go" :doc "Who may use a machine, as /etc/passwd, /etc/group and /etc/shadow have it: adduser, addgroup, deluser, delgroup, chpasswd, passwd.\n"
+  :imports [[look "lispm/look"] [os "os"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+(go/const [usersAt "/etc/passwd"] [groupsAt "/etc/group"] [shadowAt "/etc/shadow"])
+
+;; ---- the three files: a line for each name, its columns between colons
+(go/type account (slice string))
+(go/method least "least is how many columns a line of a name has at least.\n" ^int [^{:tag (* accountFile)} e]
+  (when (== (.-at e) usersAt) (return 7))
+  4)
+(go/type accountFile "The lines of one of the files, as they stood and as they are to be; a line that holds no name stays as it is.\n" (struct ^string at ^string was ^{:tag (slice account)} lines))
+(go/func opened [^string at] :results [(* accountFile) error]
+  (let [(values text err) (look/Text at)
+        e (addr (lit accountFile :at at :was text))]
+    (when (!= err nil) (return e err))
+    (range [line (strings/Lines text)] (set! (.-lines e) (append (.-lines e) (strings/Split (strings/TrimSuffix line "\n") ":"))))
+    (return e nil)))
+(go/method named "named is the line of NAME, or nil.\n" ^account [^{:tag (* accountFile)} e ^string name]
+  (range [_ f (.-lines e)] (when (and (== (aget f 0) name) (>= (len f) (.least e))) (return f)))
+  nil)
+(go/method numberIs "numberIs is the line whose third column is N, or nil.\n" ^account [^{:tag (* accountFile)} e ^int n]
+  (range [_ f (.-lines e)] (when (and (>= (len f) 4) (== (aget f 2) (strconv/Itoa n))) (return f)))
+  nil)
+(go/method drop [^{:tag (* accountFile)} e ^string name]
+  (let [left (subslice (.-lines e) _ 0)]
+    (range [_ f (.-lines e)] (when (or (!= (aget f 0) name) (< (len f) (.least e))) (set! left (append left f))))
+    (set! (.-lines e) left)))
+(go/method add [^{:tag (* accountFile)} e & ^{:tag (slice string)} f] (set! (.-lines e) (append (.-lines e) f)))
+(go/method save "save writes the file anew, and what it held into one beside it, whose name has a - behind.\n" ^error [^{:tag (* accountFile)} e]
+  (let [^strings/Builder b (zero strings/Builder)
+        mode (conv uint32 0644)
+        (values uid gid) (values 0 0)]
+    (range [_ f (.-lines e)] (.WriteString b (strings/Join f ":")) (.WriteByte b \newline))
+    (let [(values f err) (look/File (.-at e) true)]
+      (when (== err nil) (set! (values mode uid gid) (values (conv uint32 (bit-and (aget f look/Mode) 0777)) (conv int (aget f look/User)) (conv int (aget f look/Group))))))
+    (let [err (rewrite (+ (.-at e) "-") (.-was e) mode)]
+      (when (== err nil) (syscall/Chown (+ (.-at e) "-") uid gid) (syscall/Chmod (+ (.-at e) "-") mode) (set! err (rewrite (.-at e) (.String b) mode)))
+      (set! (.-was e) (.String b))
+      err)))
+(go/func inTurn "inTurn keeps everybody else who changes accounts waiting until the command ends, when they ask as we do.\n" []
+  (let [(values fd err) (syscall/Open "/etc" (bit-or syscall/O_RDONLY syscall/O_DIRECTORY syscall/O_CLOEXEC) 0)]
+    (when (== err nil) (syscall/Flock fd syscall/LOCK_EX))))
+
+(go/method rooted "rooted says whether root asks; that somebody else does is told.\n" ^bool [^{:tag (* Call)} c]
+  (when (== (syscall/Geteuid) 0) (inTurn) (return true))
+  (.fail c "permission denied (are you root?)")
+  false)
+(go/method nameable "nameable says whether NAME may be a user's or a group's: letters, digits and _, and from the second on . and - too; a $ may end it. The first that isn't is told.\n" ^bool [^{:tag (* Call)} c ^string name]
+  (let [(values stem _) (strings/CutSuffix name "$")
+        i 0]
+    (for [] (< i (len stem)) (inc! i)
+      (let [b (aget stem i)]
+        (when (not (or (and (>= b \a) (<= b \z)) (and (>= b \A) (<= b \Z)) (and (>= b \0) (<= b \9)) (== b \_) (and (> i 0) (or (== b \.) (== b \-))))) (break))))
+    (when (and (> (len stem) 0) (== i (len stem))) (return true))
+    (let [code 0]
+      (when (< i (len name)) (set! code (conv int (aget name i))))
+      (.fail c (+ "illegal character with code " (strconv/Itoa code) " at position " (strconv/Itoa i)))))
+  false)
+(go/method missing "missing tells that an account file can't be read or written, if so it is.\n" ^bool [^{:tag (* Call)} c ^string at ^error err]
+  (when (== err nil) (return false))
+  (.complain c (+ at ": " (reason err)))
+  true)
+(go/func today ^string [] (decimal (/ (.Unix (time/Now)) 86400)))
+
+;; ---- groups
+(go/method newGroup "newGroup writes a group; N -1: the first number free, from 1000 on, or with SYSTEM from 100.\n" ^bool [^{:tag (* Call)} c ^string name ^int n ^bool system]
+  (let [(values g err) (opened groupsAt)]
+    (when (.missing c groupsAt err) (return false))
+    (when (!= (.named g name) nil) (.fail c (+ "group '" name "' in use")) (return false))
+    (cond (< n 0) (set! n (firstFree system (fn ^bool [^int i] (== (.numberIs g i) nil))))
+          (!= (.numberIs g n) nil) (do (.fail c (+ "gid '" (strconv/Itoa n) "' in use")) (return false)))
+    (when (< n 0) (.fail c "no more free numbers") (return false))
+    (.add g name "x" (strconv/Itoa n) "")
+    (not (.missing c groupsAt (.save g)))))
+(go/func firstFree ^int [^bool system ^{:tag (func [int] [bool])} free]
+  (let [(values from to) (values 1000 59999)]
+    (when system (set! (values from to) (values 100 999)))
+    (for [i from] (<= i to) (inc! i) (when (free i) (return i)))
+    -1))
+(go/method join "join makes NAME one of the group's.\n" ^bool [^{:tag (* Call)} c ^string name ^string group]
+  (let [(values g err) (opened groupsAt)]
+    (when (.missing c groupsAt err) (return false))
+    (let [f (.named g group)]
+      (when (== f nil) (.fail c (+ "unknown group " group)) (return false))
+      (range [_ one (strings/Split (aget f 3) ",")] (when (== one name) (return true)))
+      (when (!= (aget f 3) "") (set! (aget f 3) + ","))
+      (set! (aget f 3) + name)
+      (not (.missing c groupsAt (.save g))))))
+(go/func without "without takes NAME from a list parted by commas; whether it was there.\n" [^string list ^string name] :results [string bool]
+  (let [^{:tag (slice string)} left (zero (slice string))
+        was false]
+    (range [_ one (strings/Split list ",")] (if (== one name) (set! was true) (set! left (append left one))))
+    (return (strings/Join left ",") was)))
+(go/func isUser ^bool [^string name]
+  (let [(values u err) (opened usersAt)] (and (== err nil) (!= (.named u name) nil))))
+
+(go/func addgroup "addgroup makes a group, or makes a user one of it.\n" ^int [^{:tag (* Call)} c]
+  (when (not (.rooted c)) (return 1))
+  (let [words (.-Args c)
+        n -1]
+    (when (or (== (len words) 0) (> (len words) 2) (and (== (len words) 2) (.Has c \g))) (return (.wrong c "")))
+    (when (.Has c \g)
+      (let [(values v ok) (.whole c (.Last c \g "") 0 0x7fffffff)] (when (not ok) (return 1)) (set! n v)))
+    (when (== (len words) 2)
+      (when (not (isUser (aget words 0))) (return (.fail c (+ "unknown user " (aget words 0)))))
+      (.join c (aget words 0) (aget words 1))
+      (return 0))
+    (when (.nameable c (aget words 0)) (.newGroup c (aget words 0) n (.Has c \S)))
+    0))
+(go/func delgroup "delgroup takes a group away, or a user out of one.\n" ^int [^{:tag (* Call)} c]
+  (when (not (.rooted c)) (return 1))
+  (let [words (.-Args c)]
+    (when (or (== (len words) 0) (> (len words) 2)) (return (.wrong c "")))
+    (let [group (aget words (- (len words) 1))
+          (values g err) (opened groupsAt)
+          (values u _) (opened usersAt)]
+      (when (and (!= err nil) (!= err syscall/ENOENT)) (.missing c groupsAt err) (return 1))
+      (let [f (.named g group)]
+        (when (== f nil) (return (.fail c (+ "unknown group " group))))
+        (if (== (len words) 1)
+          (do (range [_ one (.-lines u)]
+                (when (and (>= (len one) 4) (== (aget one 3) (aget f 2))) (return (.fail c (+ "'" (aget one 0) "' still has '" group "' as their primary group!")))))
+              (.drop g group))
+          (let [(values left was) (without (aget f 3) (aget words 0))]
+            (when (not was) (.complain c (+ "can't find " (aget words 0) " in " groupsAt)) (set! (.-status c) 0) (return 0))
+            (set! (aget f 3) left))))
+      (.missing c groupsAt (.save g))
+      0)))
+
+;; ---- users
+(go/func adduser "adduser makes a user, with a group, a home and a password; USER GROUP is addgroup's.\n" ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        system (.Has c \S)
+        own (not (or system (.Has c \G))) ; a group of its own
+        group (.Last c \G "nogroup")
+        (values uid gid) (values -1 -1)
+        shell_ "/bin/sh"]
+    (when (or (== (len words) 0) (> (len words) 2)) (return (.wrong c "")))
+    (when (and (== (len words) 2) (== (len (.-given c)) 0))
+      (set! (.-Name c) "addgroup")
+      (return (addgroup c)))
+    (when (not (.rooted c)) (return 1))
+    (let [name (aget words 0)
+          home (.Last c \h (+ "/home/" name))
+          (values u err) (opened usersAt)
+          (values g none) (opened groupsAt)]
+      (when system (set! shell_ "/sbin/nologin"))
+      (set! shell_ (.Last c \s shell_))
+      (when (.missing c usersAt err) (return 1))
+      (when (.Has c \u)
+        (let [(values n ok) (.whole c (.Last c \u "") 0 0x7fffffff)] (when (not ok) (return 1)) (set! uid n)))
+      (when (not (.nameable c name)) (return 1))
+      (range [_ s (lit (slice string) home shell_ (.Last c \g ""))]
+        (when (strings/ContainsAny s ":\n") (return (.fail c (+ "a : or the end of a line can't be in '" (masked s) "': " usersAt " has them between its columns")))))
+      (when (!= (.named u name) nil) (return (.fail c (+ "user '" name "' in use"))))
+      (when (not own)
+        (let [f (.named g group)]
+          (cond (!= f nil) (set! gid (conv int (longOf (aget f 2))))
+                (.Has c \G) (return (.fail c (+ "unknown group " group)))
+                :else (set! gid 65533))))
+      (when (and own (!= (.named g name) nil)) (return (.fail c (+ "group '" name "' in use"))))
+      (let [free (fn ^bool [^int i] (and (== (.numberIs u i) nil) (or (not own) (== (.numberIs g i) nil))))]
+        (cond (< uid 0) (set! uid (firstFree system free))
+              (not (free uid)) (return (.fail c (+ "uid '" (strconv/Itoa uid) "' in use"))))
+        (when (< uid 0) (return (.fail c "no more free numbers"))))
+      (when own (set! gid uid))
+      (.add u name "x" (strconv/Itoa uid) (strconv/Itoa gid) (.Last c \g "") home shell_)
+      (when (.missing c usersAt (.save u)) (return 1))
+      (let [(values s err) (opened shadowAt)]
+        (when (== err nil)
+          (.add s name "!" (today) "0" "99999" "7" "" "" "")
+          (.missing c shadowAt (.save s))))
+      (let [row (deref (.-Command c))
+            as (addr (lit Call :Command (addr row) :In (.-In c) :Out (.-Out c) :Err (.-Err c)))]
+        (set! (.-Name as) "addgroup")
+        (cond own (.newGroup as name gid false) (== none nil) (.join as name group) :else (.missing as groupsAt none))
+        (when (not (.Has c \H)) (.settle c home (.Last c \k "/etc/skel") uid gid))
+        (set! (.-status c) 0)
+        (when (or (.Has c \D) system) (return 0))
+        (set! (.-Name as) "passwd")
+        (.renew as name "sha512")))))
+(go/method settle "settle gives a user a home; a new one gets what is in SKEL.\n" [^{:tag (* Call)} c ^string home ^string skel ^int uid ^int gid]
+  (let [err (syscall/Mkdir home 0755)]
+    (when (and (!= err nil) (!= err syscall/EEXIST)) (.complain c (+ home ": " (reason err))) (return))
+    (when (== err nil)
+      (let [(values _ none) (look/File skel true)]
+        (if (!= none nil) (.cant c (+ "stat '" skel "'") none) (.sow c skel home uid gid))))
+    (set! err (syscall/Chown home uid gid))
+    (when (== err nil) (set! err (syscall/Chmod home 02755)))
+    (when (!= err nil) (.complain c (+ home ": " (reason err))))))
+(go/method sow "sow copies what is in a directory, and gives it all to the user.\n" [^{:tag (* Call)} c ^string from ^string to ^int uid ^int gid]
+  (let [(values names err) (look/Names from)]
+    (when (!= err nil) (.closed c from err) (return))
+    (range [_ name names]
+      (let [(values a b) (values (within from name) (within to name))
+            (values f err) (look/File a false)]
+        (when (!= err nil) (.cant c (+ "stat '" a "'") err) (continue))
+        (let [mode (conv uint32 (bit-and (aget f look/Mode) 07777))]
+          (switch (look/Kind (aget f look/Mode))
+            (case [\d]
+              (set! err (syscall/Mkdir b 0700))
+              (when (== err nil) (.sow c a b uid gid) (set! err (syscall/Lchown b uid gid)))
+              (when (== err nil) (set! err (syscall/Chmod b mode))))
+            (case [\l]
+              (let [(values leads e) (look/Target a)]
+                (set! err e)
+                (when (== err nil) (set! err (syscall/Symlink leads b)))
+                (when (== err nil) (set! err (syscall/Lchown b uid gid)))))
+            (case [\-]
+              (let [(values in e) (.open c a)]
+                (set! err e)
+                (when (== err nil)
+                  (let [(values fd e) (syscall/Open b (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_EXCL syscall/O_CLOEXEC) 0600)]
+                    (set! err e)
+                    (when (== err nil)
+                      (set! err (pour in (To fd)))
+                      (syscall/Fchown fd uid gid)
+                      (syscall/Fchmod fd mode)
+                      (syscall/Close fd)))
+                  (shut in)))))
+          (when (!= err nil) (.complain c (+ b ": " (reason err)))))))))
+
+(go/func deluser "deluser takes a user away: from the three files, out of all groups, and the group of the same name; with the option the home too.\n" ^int [^{:tag (* Call)} c]
+  (when (not (.rooted c)) (return 1))
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [name (aget (.-Args c) 0)
+        (values u err) (opened usersAt)
+        (values s none) (opened shadowAt)
+        (values g nogroups) (opened groupsAt)
+        home ""
+        member false]
+    (when (.missing c usersAt err) (return 1))
+    (let [f (.named u name)]
+      (when (== f nil) (return (.fail c (+ "unknown user " name))))
+      (when (> (len f) 5) (set! home (aget f 5))))
+    (when (.Has c \R)
+      (if (or (== (strings/Trim home "/") "") (not (strings/HasPrefix home "/")) (strings/Contains (+ home "/") "/../") (strings/Contains (+ home "/") "/./")) (.complain c (+ "the home '" home "' stays: it is no directory of one user's"))
+        (let [r (addr (lit remover :Call c :inward true :forced true))] (.gone r working home home))))
+    (.drop u name)
+    (.missing c usersAt (.save u))
+    (when (== none nil) (.drop s name) (.missing c shadowAt (.save s)))
+    (when (not (.missing c groupsAt nogroups))
+      (range [_ f (.-lines g)]
+        (when (< (len f) 4) (continue))
+        (let [(values left was) (without (aget f 3) name)]
+          (when was (set! member true) (set! (aget f 3) left))))
+      (.drop g name)
+      (.missing c groupsAt (.save g))
+      (when (not member) (.Say (.-Err c) (+ (.-Name c) ": can't find " name " in " groupsAt "\n"))))
+    0))
+
+;; ---- passwords
+(go/method put "put gives a user what a password is kept as: in /etc/shadow, or in /etc/passwd where that has no line for them.\n" ^bool [^{:tag (* Call)} c ^string name ^string kept]
+  (let [(values s none) (opened shadowAt)
+        (values u err) (opened usersAt)
+        f (.named s name)]
+    (when (.missing c usersAt err) (return false))
+    (cond (and (== none nil) (== f nil) (== (.-Name c) "passwd")) (.Say (.-Err c) (+ (.-Name c) ": no record of " name " in " shadowAt ", using " usersAt "\n"))
+          (and (== none nil) (!= f nil)) (do (set! (aget f 1) kept) (set! (aget f 2) (today)) (when (.missing c shadowAt (.save s)) (return false))))
+    (when (== f nil)
+      (let [f (.named u name)] (when (== f nil) (.fail c (+ "unknown user " name)) (return false)) (set! (aget f 1) kept)))
+    (not (.missing c usersAt (.save u)))))
+(go/func keptOf "keptOf is what a user's password is kept as, and the user's line in /etc/passwd.\n" [^string name] :results [string account]
+  (let [(values u _) (opened usersAt)
+        (values s _) (opened shadowAt)
+        f (.named u name)]
+    (when (or (== f nil) (< (len f) 7)) (return "*" nil))
+    (let [g (.named s name)] (when (!= g nil) (return (aget g 1) f)))
+    (return (aget f 1) f)))
+(go/func right "right says whether that is the user's password.\n" ^bool [^string password ^string kept]
+  (let [is (crypted password kept)] (and (!= is "*") (== is kept))))
+
+(go/func chpasswd ^int [^{:tag (* Call)} c]
+  (when (not (.rooted c)) (return 1))
+  (when (and (.Has c \e) (or (.Has c \m) (.Has c \c))) (return (.wrong c "")))
+  (let [way (.Last c \c "sha512")
+        (values _ _ ok) (wayOf way)]
+    (when (.Has c \m) (set! way "md5"))
+    (when (not ok) (.setting_ c way "") (return 1))
+    (when (.Has c \R)
+      (let [to (.Last c \R "")
+            err (syscall/Chroot to)]
+        (when (== err nil) (set! err (syscall/Chdir "/")))
+        (when (!= err nil) (return (.fail c (+ "can't change root directory to '" to "': " (reason err)))))))
+    (while true
+      (let [(values line _ ok) (.Line (.-In c) \newline)]
+        (when (not ok) (break))
+        (let [(values name password both) (strings/Cut (conv string line) ":")]
+          (when (not both) (return (.fail c "missing new password")))
+          (when (not (isUser name)) (return (.fail c (+ "unknown user " name))))
+          (if (not (.Has c \e)) (set! password (crypted password (.setting_ c way "")))
+            (when (strings/Contains password ":") (return (.fail c (+ "a : can't be in what is kept for '" name "'")))))
+          (when (== password "*") (return (.fail c (+ "the password for '" name "' is too long"))))
+          (when (not (.put c name password)) (return 1))
+          (.Say (.-Err c) (+ (.-Name c) ": password for '" name "' changed\n")))))
+    0))
+
+(go/func passwd ^int [^{:tag (* Call)} c]
+  (let [me (syscall/Getuid)
+        (values name ok) (loginName me)
+        words (.-Args c)
+        by name]
+    (when (!= (syscall/Geteuid) 0) (return (.fail c "must be suid to work properly")))
+    (when (not ok) (return (.fail c (+ "unknown user with the number " (strconv/Itoa me)))))
+    (inTurn)
+    (when (> (len words) 0) (set! name (aget words 0)))
+    (let [(values kept f) (keptOf name)
+          new kept
+          does (.last c "dlu")]
+      (when (and (.Has c \l) (.Has c \u)) (set! does \l))
+      (when (and (!= does 0) (or (!= me 0) (== (len words) 0))) (return (.wrong c "")))
+      (when (== f nil) (return (.fail c (+ "unknown user " name))))
+      (when (and (!= me 0) (!= (aget f 2) (strconv/Itoa me))) (return (.fail c (+ by " can't change password for " name))))
+      (switch does
+        (case [0]
+          (when (and (!= me 0) (strings/HasPrefix kept "!")) (return (.fail c (+ "can't change locked password for " name))))
+          (return (.renew c name (.Last c \a "sha512"))))
+        (case [\d] (set! new ""))
+        (case [\l]
+          (when (strings/HasPrefix kept "!") (return (.fail c (+ "password for " name " is already locked"))))
+          (set! new (+ "!" kept)))
+        (case [\u]
+          (when (not (strings/HasPrefix kept "!")) (return (.fail c (+ "password for " name " is already unlocked"))))
+          (set! new (subslice kept 1))))
+      (when (not (.put c name new)) (return 1))
+      (.noted c 37 (+ "password for " name " changed by " by))
+      0)))
+(go/func loginName [^int uid] :results [string bool]
+  (let [(values u _) (opened usersAt)
+        f (.numberIs u uid)]
+    (when (== f nil) (return "" false))
+    (return (aget f 0) true)))
+(go/method noted "noted tells at the error output and in the machine's log.\n" [^{:tag (* Call)} c ^int what ^string line]
+  (.Say (.-Err c) (+ (.-Name c) ": " line "\n"))
+  (flush (.-Err c))
+  (tell what (+ (.-Name c) "[" (strconv/Itoa (os/Getpid)) "]") line))
+(go/method renew "renew asks for a new password, of one who isn't root for the old one first, and keeps it.\n" ^int [^{:tag (* Call)} c ^string name ^string way]
+  (let [me (syscall/Getuid)
+        (values by _) (loginName me)
+        (values kept _) (keptOf name)
+        setting (.setting_ c way "")
+        ask (fn [^string question] :results [string bool] (let [(values s ok) (.secret c (.-In c) question (.-Out c) true)] (return s ok)))
+        stays (fn ^int [^string why]
+                (when (!= why "") (.Say (.-Out c) (+ why "\n")) (flush (.-Out c)))
+                (.noted c 36 (+ "password for " name " is unchanged"))
+                1)]
+    (when (== setting "") (return 1))
+    (.Say (.-Out c) (+ "Changing password for " name "\n"))
+    (when (and (!= me 0) (!= kept ""))
+      (let [(values old ok) (ask "Old password: ")]
+        (when (not ok) (return (stays "")))
+        (when (not (right old kept)) (return (stays "Incorrect password")))))
+    (let [(values new ok) (ask "New password: ")]
+      (when (not ok) (return (stays "")))
+      (let [why (weakness new name)]
+        (when (!= why "")
+          (.Say (.-Out c) (+ "Bad password: " why "\n"))
+          (when (!= me 0) (return (stays "")))))
+      (let [(values again ok) (ask "Retype password: ")]
+        (when (not ok) (return (stays "")))
+        (when (!= again new) (return (stays "Passwords don't match"))))
+      (let [kept (crypted new setting)]
+        (when (== kept "*") (return (stays "Too long")))
+        (when (not (.put c name kept)) (return 1))))
+    (.noted c 37 (+ "password for " name " changed by " by))
+    0))
+(go/func weakness "weakness is what is bad about a password: that it is short, like the user's name or the machine's, of one letter for half, or of too few kinds of letters for its length; \"\" when nothing is.\n" ^string [^string s ^string name]
+  (let [low (strings/ToLower s)
+        back (conv (slice byte) low)
+        ^{:tag (array 256 int)} times (zero (array 256 int))
+        ^{:tag (array 4 int)} kinds (zero (array 4 int))
+        most 0
+        need 14]
+    (when (< (len s) 6) (return "too short"))
+    (range [i back] (set! (aget back i) (aget low (- (len low) i 1))))
+    (range [i one (lit (slice string) name (unameOf \n))]
+      (let [one (strings/ToLower one)]
+        (when (and (!= one "") (or (strings/Contains low one) (strings/Contains (conv string back) one) (strings/Contains one low)))
+          (if (== i 0) (return "similar to username") (return "similar to hostname")))))
+    (range [_ b (conv (slice byte) s)]
+      (inc! (aget times b))
+      (set! most (max most (aget times b)))
+      (cond (and (>= b \a) (<= b \z)) (set! (aget kinds 0) 1)
+            (and (>= b \A) (<= b \Z)) (set! (aget kinds 1) 1)
+            (and (>= b \0) (<= b \9)) (set! (aget kinds 2) 1)
+            :else (set! (aget kinds 3) 1)))
+    (when (>= (* most 2) (len s)) (return "too many similar characters"))
+    (range [_ k kinds] (set! need - (* 2 k)))
+    (when (< (len s) need) (return "too weak"))
+    ""))

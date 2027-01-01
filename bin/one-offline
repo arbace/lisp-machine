@@ -1,0 +1,12 @@
+#!/bin/bash
+# bin/one-offline [DIR]: the one machine (plan/ONE.md) started without any network, for a program to read, bin/first-impression for one: which kernel runs and who built it, whether process 1 is Arbace, what the
+# Claude Code program on the disk answers, and an answer of the prompt. Standard output is one form and nothing else; words for people go to standard error. DIR keeps what the machine said; else nothing is kept.
+#   {:image SHA-256 of the kernel's file  :record what lies beside it (bin/lib/image-record.ae)  :by "arbace" or "gcc", nil where no record fits  :linux VERSION  :version its first line, /proc/version, which must name the Arbace of the record
+#    :process-1 {:pid 1 :sha256 of the program that runs  :arbace its version}  :claude "N.N.N (Claude Code)" or nil  :file its file on the disk  :prompt {:asked "(* 6 7)" :answer "42"}
+#    :network ["lo"]  :seconds from the monitor's start to the prompt  :said all of it  :faults [in words]  :met true or false}
+# Exit 0: met. 1: not met, each reason in :faults; a kernel by gcc is that. 3: not run, no form, and the reason on standard error.
+#   --controls   its judge with right facts, and with each of these planted: a record that doesn't fit the image, gcc's kernel given as Arbace's, a disk without the program, and more. No guest
+# The kernel is init/one.edn's, or GUEST_KERNEL=FILE. The disk is ONE_DISK (the store's offline/claude.img), made with PROGRAM, a file of Claude Code's, where it isn't there; the machine gets a copy. The kept disk of a
+# person is refused. What is believed: the record says who built the kernel, and it is held to the image; one that somebody forged whole is told only by making the kernel again.
+# Needs /dev/kvm, 4 GiB for the guest and, for the disk, root.
+exec "${0%/*}/lib/tool" --makes one-offline "$@"

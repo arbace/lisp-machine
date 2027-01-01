@@ -1,0 +1,209 @@
+(in-ns 'go.lispm.text)
+(go/file "shared.go" :doc "ipcs and ipcrm: the memory, the semaphores and the queues of messages that programs share by System V's calls, as the kernel lists them in /proc/sysvipc.\n"
+  :imports [[look "lispm/look"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+(go/type commons "One kind of what is shared: its letter, the kernel's list of it, its calls, and how ipcs heads its tables.\n"
+  (struct ^byte letter ^string list ^uintptr get ^uintptr ctl ^string ctlName ^string id ^string title ^string times ^string pids ^string makers ^string row))
+(go/var ^{:tag (slice commons)} kindsShared
+  (lit (slice commons)
+    (lit _ \q "msg" 68 71 "msgctl" "msqid" "Message Queues" "Message Queues Send/Recv/Change Times" "Message Queues PIDs" "Message Queues: Creators/Owners" "used-bytes   messages    ")
+    (lit _ \m "shm" 29 31 "shmctl" "shmid" "Shared Memory Segments" "Shared Memory Attach/Detach/Change Times" "Shared Memory Creator/Last-op" "Shared Memory Segment Creators/Owners" "bytes      nattch     status      ")
+    (lit _ \s "sem" 64 66 "semctl" "semid" "Semaphore Arrays" "Semaphore Operation/Change Times" "" "Semaphore Arrays Creators/Owners" "nsems     ")))
+(go/type sharing "One run of ipcs.\n" (struct (* Call) ^{:tag (* people)} users ^{:tag (* people)} groups))
+(go/func sharedRows "sharedRows is the kernel's list of a kind: for each its columns by name.\n" ^{:tag (slice (map string string))} [^string kind]
+  (let [(values text _) (look/Text (+ "/proc/sysvipc/" kind))
+        ^{:tag (slice string)} names nil
+        ^{:tag (slice (map string string))} all (zero (slice (map string string)))]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)
+            one (make (map string string))]
+        (when (== names nil) (set! names f) (continue))
+        (range [i v f] (when (< i (len names)) (set! (aget one (aget names i)) v)))
+        (set! all (append all one))))
+    all))
+(go/func longOf ^int64 [^string s] (let [(values v _) (strconv/ParseInt s 10 64)] v))
+(go/func whenWas "whenWas is a moment as the C library's ctime has it; from its byte FROM on, if that isn't 0, and without the year; 0 is never.\n" ^string [^string seconds ^int from]
+  (when (== seconds "0") (return "Not set"))
+  (let [all (dated (longOf seconds) 0 time/ANSIC)]
+    (when (== from 0) (return all))
+    (subslice all from 19))) ; without the year
+
+(go/func ipcs ^int [^{:tag (* Call)} c]
+  (let [u (addr (lit sharing :Call c :users (addr (lit people :file "/etc/passwd")) :groups (addr (lit people :file "/etc/group"))))
+        all (or (.Has c \a) (not (or (.Has c \m) (.Has c \q) (.Has c \s))))]
+    (when (.Has c \i)
+      (when all (return (.wrong c "")))
+      (let [(values id ok) (.whole c (.Last c \i "") 0 0x7fffffff)]
+        (when (not ok) (return 1))
+        (range [_ letter (lit (slice byte) \m \q \s)]
+          (when (.Has c letter) (.single u letter id) (set! (.-status c) 0) (return 0)))))
+    (range [_ k kindsShared]
+      (when (or all (.Has c (.-letter k)))
+        (let [rows (sharedRows (.-list k))]
+          (cond (.Has c \u) (.summary c (.-letter k) rows)
+                (.Has c \l) (.limits c (.-letter k))
+                (and (.Has c \p) (== (.-pids k) "")) (.Byte (.-Out c) \newline) ; no list has them
+                (.Has c \p) (.table u (.-pids k) k rows \p)
+                (.Has c \c) (.table u (.-makers k) k rows \c)
+                (.Has c \t) (.table u (.-times k) k rows \t)
+                :else (.table u (.-title k) k rows \space)))))
+    (.Byte (.-Out c) \newline)
+    0))
+(go/func cells "cells are WORDS in columns of ten.\n" ^string [& ^{:tag (slice string)} words]
+  (let [s ""]
+    (range [i w words] (when (> i 0) (set! s + " ")) (set! s + (behind w 10)))
+    s))
+(go/func cutTo ^string [^string s ^int n] (when (> (len s) n) (return (subslice s _ n))) s)
+(go/method user ^string [^{:tag (* sharing)} u ^{:tag (map string string)} f ^string key] (cutTo (.of (.-users u) (longOf (aget f key)) (aget f key)) 10))
+(go/method table [^{:tag (* sharing)} u ^string title ^commons k ^{:tag (slice (map string string))} rows ^byte what]
+  (let [put (fn [^string s] (.Say (.-Out u) (+ s "\n")))
+        id (.-id k)]
+    (put (+ "\n------ " title " --------"))
+    (switch what
+      (case [\space] (put (+ (cells "key" id "owner" "perms") " " (.-row k))))
+      (case [\c] (put (cells id "perms" "cuid" "cgid" "uid" "gid")))
+      (case [\p] (if (== (.-letter k) \q) (put (cells id "owner" "lspid" "lrpid")) (put (cells id "owner" "cpid" "lpid"))))
+      (case [\t]
+        (switch (.-letter k)
+          (case [\q] (put "msqid    owner      send                 recv                 change              "))
+          (case [\m] (put "shmid      owner      attached             detached             changed             "))
+          (default (put "semid    owner      last-op                    last-changed              ")))))
+    (range [_ f rows]
+      (let [(values mode _) (strconv/ParseInt (aget f "perms") 8 64)
+            perms (strconv/FormatInt (bit-and mode 0777) 8)
+            n (aget f id)
+            owner (.user u f "uid")]
+        (switch what
+          (case [\space]
+            (let [first (+ "0x" (sixteens (conv uint32 (longOf (aget f "key")))) " " (cells n owner perms) " ")]
+              (switch (.-letter k)
+                (case [\q] (put (+ first (behind (aget f "cbytes") 12) " " (behind (aget f "qnum") 12))))
+                (case [\m]
+                  (let [(values dest locked) (values "" "")]
+                    (when (!= (bit-and mode 01000) 0) (set! dest "dest"))
+                    (when (!= (bit-and mode 02000) 0) (set! locked "locked"))
+                    (put (+ first (cells (aget f "size") (aget f "nattch")) " " (behind dest 6) " " (behind locked 6)))))
+                (default (put (+ first (behind (aget f "nsems") 10)))))))
+          (case [\c]
+            (let [group (fn ^string [^string key] (cutTo (.of (.-groups u) (longOf (aget f key)) (aget f key)) 10))]
+              (put (cells n perms (.user u f "cuid") (group "cgid") owner (group "gid")))))
+          (case [\p]
+            (if (== (.-letter k) \q) (put (+ (behind n 8) " " (behind owner 10) "  " (padded (aget f "lspid") 5) "     " (padded (aget f "lrpid") 5)))
+              (put (cells n owner (aget f "cpid") (aget f "lpid")))))
+          (case [\t]
+            (switch (.-letter k)
+              (case [\q] (put (+ (behind n 8) " " (behind owner 10) " " (behind (whenWas (aget f "stime") 4) 20) " " (behind (whenWas (aget f "rtime") 4) 20) " " (behind (whenWas (aget f "ctime") 4) 20))))
+              (case [\m] (put (+ (cells n owner) " " (behind (whenWas (aget f "atime") 4) 20) " " (behind (whenWas (aget f "dtime") 4) 20) " " (behind (whenWas (aget f "ctime") 4) 20))))
+              (default (put (+ (behind n 8) " " (behind owner 10) "  " (behind (whenWas (aget f "otime") 0) 26) " " (behind (whenWas (aget f "ctime") 0) 26)))))))))))
+(go/method summary [^{:tag (* Call)} c ^byte letter ^{:tag (slice (map string string))} rows]
+  (let [total (fn ^int64 [^string key] (let [n (conv int64 0)] (range [_ f rows] (set! n + (longOf (aget f key)))) n))
+        put (fn [^string what ^int64 n ^string more] (.Say (.-Out c) (+ what (decimal n) more "\n")))
+        count_ (conv int64 (len rows))]
+    (switch letter
+      (case [\q]
+        (put "\n------ Messages: Status --------\nallocated queues = " count_ "")
+        (put "used headers = " (total "qnum") "")
+        (put "used space = " (total "cbytes") " bytes"))
+      (case [\m]
+        (let [pages (conv int64 0)]
+          (range [_ f rows] (set! pages + (/ (+ (longOf (aget f "size")) 4095) 4096)))
+          (put "\n------ Shared Memory Status --------\nsegments allocated " count_ "")
+          (put "pages allocated " pages "")
+          (put "pages resident  " (/ (total "rss") 4096) "")
+          (put "pages swapped   " (/ (total "swap") 4096) "")
+          (.Say (.-Out c) "Swap performance: 0 attempts\t0 successes\n"))) ; the kernel doesn't count them any more
+      (default
+        (put "\n------ Semaphore Status --------\nused arrays = " count_ "")
+        (put "allocated semaphores = " (total "nsems") "")))))
+(go/method limits [^{:tag (* Call)} c ^byte letter]
+  (let [of (fn ^{:tag (slice string)} [^string name] (let [(values text _) (look/Text (+ "/proc/sys/kernel/" name))] (strings/Fields (+ text " 0 0 0 0"))))
+        put (fn [^string what ^string n] (.Say (.-Out c) (+ what n "\n")))]
+    (switch letter
+      (case [\q]
+        (put "\n------ Messages: Limits --------\nmax queues system wide = " (aget (of "msgmni") 0))
+        (put "max size of message (bytes) = " (aget (of "msgmax") 0))
+        (put "default max size of queue (bytes) = " (aget (of "msgmnb") 0)))
+      (case [\m]
+        (let [(values most _) (strconv/ParseUint (aget (of "shmmax") 0) 10 64)]
+          (put "\n------ Shared Memory Limits --------\nmax number of segments = " (aget (of "shmmni") 0))
+          (put "max seg size (kbytes) = " (strconv/FormatUint (/ most 1024) 10))
+          (put "max total shared memory (pages) = " (aget (of "shmall") 0))
+          (put "min seg size (bytes) = " "1")))
+      (default
+        (let [f (of "sem")]
+          (put "\n------ Semaphore Limits --------\nmax number of arrays = " (aget f 3))
+          (put "max semaphores per array = " (aget f 0))
+          (put "max semaphores system wide = " (aget f 1))
+          (put "max ops per semop call = " (aget f 2))
+          (put "semaphore max value = " "32767"))))))
+
+(go/method single "single tells all of one that is shared, by its number.\n" [^{:tag (* sharing)} u ^byte letter ^int id]
+  (range [_ k kindsShared]
+    (when (!= (.-letter k) letter) (continue))
+    (range [_ f (sharedRows (.-list k))]
+      (when (!= (aget f (.-id k)) (strconv/Itoa id)) (continue))
+      (let [(values mode _) (strconv/ParseInt (aget f "perms") 8 64)
+            at (fn ^string [^string key] (behind (whenWas (aget f key) 0) 26))
+            whose (fn ^string [^string gap] (+ "uid=" (aget f "uid") "\t" gap "gid=" (aget f "gid") "\t" gap "cuid=" (aget f "cuid") "\t" gap "cgid=" (aget f "cgid")))
+            rights (+ "0" (strconv/FormatInt (bit-and mode 07777) 8))
+            access (+ "access_perms=0" (strconv/FormatInt (bit-and mode 0777) 8) "\n")
+            s ""]
+        (switch letter
+          (case [\m]
+            (set! s (+ "\nShared memory Segment shmid=" (strconv/Itoa id) "\n" (whose "") "\nmode=" rights "\t" access "bytes=" (aget f "size") "\tlpid=" (aget f "lpid") "\tcpid=" (aget f "cpid") "\tnattch=" (aget f "nattch")
+                       "\natt_time=" (at "atime") "\ndet_time=" (at "dtime") "\nchange_time=" (at "ctime") "\n")))
+          (case [\q]
+            (let [^{:tag (array 15 uint64)} b (zero (array 15 uint64))]
+              (syscall/Syscall (.-ctl k) (conv uintptr id) 2 (conv uintptr (conv unsafe/Pointer (addr b)))) ; IPC_STAT: how many bytes it may hold stands in no list
+              (set! s (+ "\nMessage Queue msqid=" (strconv/Itoa id) "\n" (whose "") "\tmode=" rights "\ncbytes=" (aget f "cbytes") "\tqbytes=" (strconv/FormatUint (aget b 11) 10) "\tqnum=" (aget f "qnum") "\tlspid=" (aget f "lspid") "\tlrpid=" (aget f "lrpid")
+                         "\nsend_time=" (at "stime") "\nrcv_time=" (at "rtime") "\nchange_time=" (at "ctime") "\n"))))
+          (default
+            (set! s (+ "\nSemaphore Array semid=" (strconv/Itoa id) "\n" (whose " ") "\nmode=" rights ", " access "nsems = " (aget f "nsems") "\notime = " (at "otime") "\nctime = " (at "ctime") "\nsemnum     value      ncount     zcount     pid       \n"))
+            (for [i (conv int64 0)] (< i (longOf (aget f "nsems"))) (inc! i)
+              (let [line (decimal i)]
+                (range [n what (lit (slice uintptr) 12 14 15 11)] ; GETVAL, GETNCNT, GETZCNT, GETPID
+                  (let [(values v _ e) (syscall/Syscall6 (.-ctl k) (conv uintptr id) (conv uintptr i) what 0 0 0)]
+                    (when (!= e 0) (.complain u (+ "semctl: " (reason e))) (return))
+                    (set! line (+ (behind line (- (* (+ n 1) 11) 1)) " " (decimal (conv int64 v))))))
+                (set! s + (+ (behind line 54) "\n"))))))
+        (.Say (.-Out u) (+ s "\n"))
+        (return)))
+    (.complain u (+ (.-ctlName k) ": " (reason syscall/EINVAL)))))
+
+(go/func ipcrm "ipcrm takes away what is shared, by its number or, with a great letter, its key; the status is how many couldn't be.\n" ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        failed 0
+        gone (fn ^error [^commons k ^uintptr id]
+               (let [(values _ _ e) (syscall/Syscall (.-ctl k) id 0 0)] ; IPC_RMID is 0, wherever a call has it
+                 (when (!= e 0) (return e))
+                 nil))]
+    (when (and (> (len words) 1) (== (len (.-given c)) 0))
+      (range [_ k kindsShared]
+        (when (!= (.-list k) (aget words 0)) (continue))
+        (range [_ w (subslice words 1)]
+          (let [(values n err) (strconv/ParseUint w 10 31)]
+            (if (!= err nil) (.complain c (+ "invalid id: " w))
+              (let [err (gone k (conv uintptr n))] (when (!= err nil) (.complain c (+ "can't remove id " w ": " (reason err))))))))
+        (when (== (.-status c) 0) (.Say (.-Out c) "resource(s) deleted\n"))
+        (return 0)))
+    (range [_ o (.-given c)]
+      (let [by (bit-or (.-letter o) 0x20)
+            key (!= by (.-letter o))
+            base 10]
+        (when key (set! base 0))
+        (let [(values n err) (strconv/ParseUint (.-value o) base 32)
+              id (conv uintptr n)]
+          (when (!= err nil) (return (.fail c (+ "invalid number '" (.-value o) "'"))))
+          (when (and key (== n 0)) (inc! failed) (.complain c "illegal key (0)") (continue))
+          (range [_ k kindsShared]
+            (when (!= (.-letter k) by) (continue))
+            (when key
+              (let [(values got _ e) (syscall/Syscall (.-get k) id 0 0)]
+                (when (!= e 0) (inc! failed) (.complain c (+ "invalid key (" (.-value o) ")")) (break))
+                (set! id got)))
+            (let [err (gone k id)]
+              (cond (== err syscall/EPERM) (do (inc! failed) (.complain c (+ "permission denied for id (" (.-value o) ")")))
+                    (!= err nil) (do (inc! failed) (.complain c (+ "invalid id (" (.-value o) ")")))))))))
+    (when (and (> (len words) 0) (== failed 0)) (return (.wrong c "")))
+    (set! (.-status c) (max failed (.-status c)))
+    (.-status c)))

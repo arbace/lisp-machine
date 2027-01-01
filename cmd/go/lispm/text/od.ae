@@ -63,7 +63,7 @@
           k (min (len piece) (- n (len b)))]
       (when (== (len piece) 0)
         (when (!= (.-Err (.-in s)) nil) (.complain s (+ (.-Name (.-in s)) ": " (reason (.-Err (.-in s))))))
-        (.Close (.-in s))
+        (shut (.-in s))
         (set! (.-in s) nil)
         (continue))
       (set! b (append b (spread (subslice piece _ k))))

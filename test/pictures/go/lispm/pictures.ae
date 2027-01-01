@@ -1,0 +1,5 @@
+(ns go.lispm.pictures (:require [arbace.go :as go]))
+(go/package main :path "lispm/pictures" :files ["screen.go" "run.go" "main.go"])
+(load "pictures/screen")
+(load "pictures/run")
+(load "pictures/main")

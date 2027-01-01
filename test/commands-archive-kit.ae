@@ -1,0 +1,98 @@
+;; The archives for test/commands-archive, made by hand from the formats' descriptions: most of them such as no honest program writes. {NAME BYTES}, the bytes as characters below 256.
+(ns commands-archive.kit (:require [arbace.string :as str]) (:import (java.util.zip Deflater CRC32)))
+(defn latin [s] (.getBytes ^String s "ISO-8859-1"))
+(defn zeros [n] (apply str (repeat n \u0000)))
+(defn times [n s] (apply str (repeat n s)))
+(defn filled "S with zeros up to a multiple of N." [n s] (str s (zeros (mod (- (count s)) n))))
+(defn put [^StringBuilder b at s] (.replace b at (+ at (count s)) s))
+
+;; ---- tar
+(defn header [name & {:keys [size type link mode uid gid mtime magic uname gname dev prefix sum raw] :or {size 0 type "0" link "" mode "0000644" uid "0000000" gid "0000000" mtime "14524770400" magic "ustar  \u0000" uname "" gname "" dev ["" ""] prefix ""}}]
+  (let [b (StringBuilder. ^String (zeros 512))]
+    (doseq [[at s] [[0 name] [100 mode] [108 uid] [116 gid] [124 (or raw (format "%011o" size))] [136 mtime] [148 "        "] [156 type] [157 link] [257 magic] [265 uname] [297 gname] [329 (dev 0)] [337 (dev 1)] [345 prefix]]] (put b at s))
+    (put b 148 (str (format "%06o" (or sum (reduce + (map int (str b))))) "\u0000 "))
+    (str b)))
+(defn file [name data & more] (str (apply header name :size (count data) more) (filled 512 data)))
+(defn folder [name & more] (apply header name :type "5" :mode "0000755" more))
+(defn link [name to & more] (apply header name :type "2" :link to more))
+(defn hard [name to] (header name :type "1" :link to))
+(def end (zeros 1024))
+(def posix "ustar\u000000")
+(defn pax "A header of pax that says these things of the next entry." [type & kvs]
+  (file "x" (apply str (for [[k v] (partition 2 kvs)] (let [n (+ 3 (count k) (count v)) m (+ n (count (str n))) m (+ n (count (str m)))] (str m " " k "=" v "\n")))) :type type :magic posix))
+(defn long-name [type s] (file "././@LongLink" (str s "\u0000") :type type))
+(def ok (file "ok" "b"))
+(def tars
+  {"ok" (str ok (file "two" (times 300 "hello")) end)
+   "abs" (str (file "/abs" "a") ok end)
+   "dotdot" (str (file "../up" "a") (file "a/../../up2" "b") ok (file "x/../y" "c") end)
+   "dots" (str (folder "..") (folder "x/..") (folder ".") (folder "./") ok end)
+   "link" (str (link "l" "..") (file "l/in" "x") ok end), "link2" (str (link "l" "/") (file "l/in" "x") end), "link3" (str (link "l" "sub") (folder "sub/") (file "l/in" "x") end), "link4" (str (link "l" "target") (file "l" "over") end)
+   "link5" (str (folder "sub/") (link "sub/l" "../ok") (file "sub/l" "over") end), "link6" (str (link "l" "../out") (link "m" "l/../../x") ok end), "link7" (str (link "l" "../out") (folder "l/") (file "l/in" "x") end)
+   "chain" (str (link "a" ".") (link "a/b" "..") (link "a/b/c" "..") (file "a/b/c/in" "x") ok end), "linkhard" (str (link "l" "../secret") (hard "h" "l") (file "h" "over") ok end)
+   "loop" (str (link "l" "l") (file "l/in" "x") end)
+   "hard" (str (hard "h" "../secret") ok end), "hard2" (str (hard "h" "/etc/hostname") ok end), "hard3" (str (hard "h" "nofile") ok end), "hard4" (str (file "a" "aa") (hard "b" "a") (hard "c" "./a") end), "hardself" (str (file "a" "aa") (hard "a" "a") ok end), "hardfolder" (str (folder "d/") (hard "h" "d") ok end)
+   "pax" (str (pax "x" "path" (str "long/" (times 120 "n")) "mtime" "1600000000.5") (file "short" "b" :magic posix) (file "after" "c" :magic posix) end)
+   "paxg" (str (pax "g" "comment" "hi") ok end), "paxsize" (str (pax "x" "size" "3") (header "s" :magic posix) (filled 512 "abc") (file "after" "c") end), "paxlink" (str (pax "x" "linkpath" "some/where" "path" "ln") (link "q" "zz" :magic posix) end)
+   "paxup" (str (pax "x" "path" "../../up") (file "q" "x") (pax "x" "linkpath" "../../up" "path" "/l") (link "q" "zz") ok end), "paxbad" (str (pax "x" "size" "-3") ok end), "paxbad2" (str (pax "x" "size" "99999999999999999999") ok end), "paxodd" (str (file "x" "12 path=q" :type "x") (file "x" "999 path=q\n" :type "x") (file "x" "0 a=b\n" :type "x") ok end)
+   "prefix" (str (file "name" "b" :magic posix :prefix "dir/two") end), "prefixup" (str (file "name" "b" :magic posix :prefix "../two") end)
+   "v7" (str (file "old" "b" :type "\u0000" :magic "") (header "olddir/" :type "\u0000" :magic "" :mode "0000755") end)
+   "badsum" (str ok (file "bad" "b" :sum 5) (file "after" "c") end), "badfirst" (str (file "bad" "b" :sum 5) end), "junk" (times 40 "this is no archive at all ")
+   "cuthead" (str ok (subs (file "two" "b") 0 300)), "cutdata" (str ok (header "two" :size 2000) (times 700 "x")), "noend" (str ok (file "two" "b")), "oneend" (str ok (zeros 512)), "onezero" (str ok (zeros 512) (file "after" "c") end)
+   "empty" end, "zero" "", "hole" (str ok (zeros 512) (times 300 "junk"))
+   "huge" (str (header "big" :raw "77777777777") (filled 512 "x")), "b256" (str (header "big" :raw (str "\u0080" (zeros 10) "\u0003")) (filled 512 "abc") ok end), "b256neg" (str (header "big" :raw (times 12 "\u00ff")) (filled 512 "abc") ok end), "b256huge" (str (header "big" :raw (str "\u0080" (times 11 "\u007f"))) (filled 512 "abc") ok end)
+   "badnum" (str (file "ok" "b" :mode "zzzzzzz") end), "badsize" (str (header "ok" :raw "00000000abc") end), "spacenum" (str (header "ok" :raw "          1 " :mode "   644 ") (filled 512 "b") end)
+   "nodes" (str (header "n" :type "3" :dev ["0000001" "0000003"]) (header "b" :type "4" :dev ["0000001" "0000003"]) (header "p" :type "6") ok end)
+   "seven" (str (file "c" "b" :type "7") end), "odd" (str (file "c" "b") (file "D" "junk" :type "D") ok end), "oddq" (str (file "q" "b" :type "Q") ok end), "volume" (str (header "V" :type "V") ok end), "multi" (str (file "M" "b" :type "M") ok end), "sparse" (str (file "S" "b" :type "S") ok end), "names2" (str (file "N" "b" :type "N") ok end), "paxsun" (str (pax "X" "path" "sun") (file "S" "b") ok end)
+   "gnulong" (str (long-name "L" (times 150 "n")) (file (times 100 "n") "b") (long-name "K" (times 150 "t")) (link "lnk" (times 100 "t")) (file "after" "c") end)
+   "gnulongbig" (str (header "././@LongLink" :raw "17777777777" :type "L") (times 1024 "n")), "gnulongup" (str (long-name "L" (str "../" (times 150 "n"))) (file (times 100 "n") "b") ok end), "gnulongcut" (str (header "././@LongLink" :size 3000 :type "L") (times 1024 "n"))
+   "modes" (str (file "su" "b" :mode "0006755") (file "all" "b" :mode "0000666") (file "ro" "b" :mode "0000400") (folder "st/" :mode "0001777") (folder "ro2/" :mode "0000555") end), "shut" (str (folder "dir/" :mode "0000000") (file "dir/in" "b") ok end)
+   "owner" (str (file "o" "b" :uid "0001750" :gid "0001750" :uname "nobody" :gname "daemon") (file "o2" "b" :uid "0001750" :gid "0001750" :uname "nosuch" :gname "nosuch") end)
+   "twice" (str (file "a" "first") (file "a" "second") end), "filedir" (str (file "a" "first") (file "a/b" "second") ok end), "dirfile" (str (folder "a/") (file "a" "second") ok end), "dirfull" (str (file "a/b" "x") (file "a" "second") ok end), "filefolder" (str (file "a" "x") (folder "a/") ok end), "linkfolder" (str (folder "r/") (link "a" "r") (folder "a/") (file "a/in" "x") end)
+   "names" (str (file "a\nb\u001b[1m" "x") (file "\u00c3\u00a4" "y") (file "\u00e4" "y") (file "sp ace" "z") end), "emptyname" (str (file "" "x") ok end), "slashes" (str (file "a//b" "x") (file "./c" "y") (file ".//d" "z") (file "//e" "z") end), "deep" (str (file (times 49 "d/") "x") (file (str (times 48 "e/") "f") "x") end)
+   "dirdata" (str (file "d/" "some data" :type "5" :mode "0000755") ok end), "linkdata" (str (file "l" "some data" :type "2" :link "x") ok end)})
+
+;; ---- cpio
+(def ^:private number (atom 10))
+(defn cp [name data & {:keys [mode nlink ino uid gid mtime magic size length sum rdev] :or {mode 0100644 nlink 1 uid 0 gid 0 mtime 1700000000 magic "070701" sum 0 rdev [0 0]}}]
+  (str (filled 4 (str magic (apply str (map #(format "%08X" %) [(or ino (swap! number inc)) mode uid gid nlink mtime (or size (count data)) 0 0 (rdev 0) (rdev 1) (or length (inc (count name))) sum])) name "\u0000")) (filled 4 data)))
+(def last-one (cp "TRAILER!!!" "" :mode 0 :ino 0 :mtime 0))
+(def okc (cp "ok" "b"))
+(def cpios
+  {"ok" (filled 512 (str (cp "dir" "" :mode 040755) (cp "dir/a" "hello") (cp "b" "x") (cp "l" "b" :mode 0120777) last-one))
+   "abs" (str (cp "/abs" "a") okc last-one), "dotdot" (str (cp "../up" "a") (cp "a/../../up2" "b") okc last-one), "dots" (str (cp ".." "" :mode 040755) (cp "." "" :mode 040755) (cp "./a" "b") (cp "d//e" "b") last-one)
+   "link" (str (cp "l" ".." :mode 0120777) (cp "l/in" "x") okc last-one), "link2" (str (cp "l" "/" :mode 0120777) okc last-one), "link3" (str (cp "l" "sub" :mode 0120777) (cp "sub" "" :mode 040755) (cp "l/in" "x") last-one), "link4" (str (cp "l" "target" :mode 0120777) (cp "l" "over" :mtime 2000000000) last-one)
+   "hard" (str (cp "h1" "" :nlink 3 :ino 7) (cp "h2" "" :nlink 3 :ino 7) (cp "h3" "data" :nlink 3 :ino 7) okc last-one), "hardlost" (str (cp "h1" "" :nlink 3 :ino 7) okc last-one), "hardup" (str (cp "../../h1" "" :nlink 2 :ino 7) (cp "h2" "data" :nlink 2 :ino 7) last-one)
+   "crc" (str (cp "ok" "b" :magic "070702" :sum 0x62) last-one), "badcrc" (str (cp "ok" "b" :magic "070702" :sum 0x62) (cp "bad" "b" :magic "070702" :sum 0x63) okc last-one)
+   "noend" okc, "cutdata" (str okc (subs (cp "two" (times 100 "x")) 0 160)), "cuthead" (str okc (subs (cp "two" "x") 0 60)), "junk" (times 20 "this is no archive"), "zero" ""
+   "hugename" (str (cp "ok" "b" :length 0x7fffffff) last-one), "hugesize" (str (cp "ok" "b" :size 0xfffffff0) last-one), "noname" (str (cp "" "b" :length 0) okc last-one), "emptyname" (str (cp "" "b") okc last-one), "badhex" (str (str/replace okc "000081A4" "0000zzzz") last-one)
+   "nodes" (str (cp "n" "" :mode 020644 :rdev [1 3]) (cp "p" "" :mode 010644) okc last-one), "odd" (str (cp "q" "x" :mode 0170644) okc last-one)
+   "two" (str (filled 512 (str okc last-one)) (cp "later" "c") last-one), "nodir" (str (cp "x/y/z" "b") last-one), "biglink" (str (cp "l" (times 5000 "t") :mode 0120777) okc last-one), "modes" (str (cp "su" "b" :mode 0106755) (cp "ro" "b" :mode 0100400) (cp "all" "b" :mode 0100666) last-one)
+   "odc" (str "070707" "000001" "000002" "100644" "000000" "000000" "000001" "000000" "14524770400" "000003" "00000000001" "ok\u0000b" "070707" (times 36 "0") "000001" "000000" (times 11 "0") "000013" (times 11 "0") "TRAILER!!!\u0000")})
+
+;; ---- zip
+(defn le [n v] (apply str (map #(char (bit-and 255 (bit-shift-right (long v) (* 8 %)))) (range n))))
+(defn sum32 [s] (.getValue (doto (CRC32.) (.update (latin s)))))
+(defn deflated [s] (let [d (doto (Deflater. 6 true) (.setInput (latin s)) (.finish)) b (byte-array (+ 100 (* 2 (count s)))) n (.deflate d b)] (String. b 0 n "ISO-8859-1")))
+(defn zip [files & {:keys [comment] :or {comment ""}}]
+  (loop [[[name data & {:keys [m raw crc cs us fl time by attr at local extra] :or {m 8 fl 0 time [0x6000 0x576e] by 0x031e attr 0100644 extra ""}}] & more] files, out "", list ""]
+    (if (nil? name)
+      (str out list (le 4 0x06054b50) (le 4 0) (le 2 (count files)) (le 2 (count files)) (le 4 (count list)) (le 4 (count out)) (le 2 (count comment)) comment)
+      (let [packed (or raw (if (= m 8) (deflated data) data)) crc (or crc (sum32 data)) cs (or cs (count packed)) us (or us (count data)) stream (pos? (bit-and fl 8))
+            parts (fn [a b c] (str (le 2 fl) (le 2 m) (le 2 (time 0)) (le 2 (time 1)) (le 4 a) (le 4 b) (le 4 c) (le 2 (count name)) (le 2 (count extra))))]
+        (recur more
+               (str out (le 4 0x04034b50) (le 2 20) (if stream (parts 0 0 0) (parts crc cs us)) (or local name) extra packed (when stream (str (le 4 0x08074b50) (le 4 crc) (le 4 cs) (le 4 us))))
+               (str list (le 4 0x02014b50) (le 2 by) (le 2 20) (parts crc cs us) (le 2 0) (le 2 0) (le 2 0) (le 4 (bit-shift-left attr 16)) (le 4 (or at (count out))) name extra))))))
+(def okz ["ok" "b"])
+(def zips
+  {"ok" (zip [["dir/" "" :attr 040755] ["dir/a" (times 30 "hello ")] ["b" "stored" :m 0] ["e" ""]])
+   "abs" (zip [["/abs" "a"] okz]), "dotdot" (zip [["../up" "a"] ["a/../../up2" "b"] okz]), "dots" (zip [["../" ""] ["./" ""] ["./a" "b"] ["d//e" "b"]]), "dots2" (zip [[".." "x"] okz])
+   "link" (zip [["l" ".." :attr 0120777 :m 0] ["l/in" "x"] okz]), "link2" (zip [["l" "b" :attr 0120777 :m 0] ["b" "x"]]), "link3" (zip [["l" "/" :attr 0120777 :m 0] okz])
+   "crc" (zip [["bad" "hello" :crc 5] okz]), "size" (zip [["big" (times 100 "hello") :us 5] okz]), "size2" (zip [["big" (times 100 "hello") :us 5000] okz]), "csize" (zip [["big" (times 100 "hello") :cs 5] okz]), "csize2" (zip [["big" (times 100 "hello") :cs 0x7fffffff] okz]), "stored" (zip [["big" "hello" :m 0 :us 50] okz])
+   "method" (zip [["odd" "hello" :m 99] okz]), "stream" (zip [["s" (times 20 "hello") :fl 8] ["ok" "b" :fl 8]]), "enc" (zip [["s" (times 20 "hello") :fl 1] okz]), "raw" (zip [["bad" (times 10 "hello") :raw "\u00ff\u00ff\u00ff\u00ff"] okz])
+   "comment" (zip [okz] :comment "a remark"), "junk" (times 20 "no zip file"), "zero" "", "front" (str (times 100 "x") (zip [okz])), "cut" (subs (zip [okz ["two" "hello"]]) 0 60), "empty" (zip [])
+   "names" (zip [["a\nb" "x"] ["\u00c3\u00a4" "y"] ["sp ace" "z"] ["dos\\name" "w" :by 20]]), "local" (zip [["ok" "b" :local "zz"]]), "modes" (zip [["su" "b" :attr 0106755] ["ro" "b" :attr 0100400] ["x" "b" :attr 0100755] ["all" "b" :attr 0100666] ["dos" "b" :by 20 :attr 0]])
+   "at" (zip [["ok" "b" :at 99999]]), "twice" (zip [okz ["ok" "c"]]), "full" (zip [["a" (apply str (map #(str "line " % "\n") (range 9000)))]]), "deep" (zip [["a/b/c/d" "b"]]), "filedir" (zip [["a" "b"] ["a/b" "c"] okz]), "dirfile" (zip [["a/" ""] ["a" "c"] okz]), "many" (zip (for [i (range 300)] [(format "f%03d" i) (times i "x")]))
+   "overlap" (let [one (zip [["a" (times 5000 "x")]]) n (- (str/index-of one "PK\u0001\u0002") 0) entry (subs one n (str/index-of one "PK\u0005\u0006"))] ; a hundred names for one packed piece
+               (str (subs one 0 n) (times 100 entry) (le 4 0x06054b50) (le 4 0) (le 2 100) (le 2 100) (le 4 (* 100 (count entry))) (le 4 n) (le 2 0)))})
+(defn all [] (into {} (concat (for [[n b] tars] [(str n ".tar") b]) (for [[n b] cpios] [(str n ".cpio") b]) (for [[n b] zips] [(str n ".zip") b]))))

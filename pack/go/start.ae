@@ -1,0 +1,18 @@
+(ns go.start
+  (:require [arbace.go :as go]))
+
+(go/package main
+  :path "start"
+  :files ["ask.go" "fetch.go" "list.go" "main.go" "run.go" "unpack.go" "xz.go"]
+  :test-files ["ask_test.go" "parts_test.go" "xz_test.go"])
+
+(load "start/ask")
+(load "start/fetch")
+(load "start/list")
+(load "start/main")
+(load "start/run")
+(load "start/unpack")
+(load "start/xz")
+(load "start/ask_test")
+(load "start/parts_test")
+(load "start/xz_test")

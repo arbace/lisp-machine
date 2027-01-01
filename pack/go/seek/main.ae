@@ -1,0 +1,230 @@
+;; What must not go out with the download: seek WORDS ALLOWED NAME=FILE... looks through each file, byte by byte and through what is packed in it (gzip, zip, zlib, a kernel's own), for
+;;
+;;   - the lines of the file WORDS: this host's names, addresses and directories (bin/lib/pack.ae writes them);
+;;   - a path below /root or /home, whoever's;
+;;   - a private key, as a text or as DER, and a certificate as DER, as a kernel carries the one that signs its modules: those are counted (a text with certificates is a list of public ones, and is let through).
+;;
+;; A line for each thing found, its name, the place and the words about it. ALLOWED has `NAME TEXT` a line: what a file may have all the same, for a reason that stands there; the found words begin
+;; with TEXT. What can't be looked into, a kernel packed otherwise, is told too. Status 1 when something is told.
+(in-ns 'go.seek)
+
+(go/file "main.go"
+  :imports [[bytes "bytes"] [flate "compress/flate"] [gzip "compress/gzip"] [zlib "compress/zlib"] [binary "encoding/binary"] [hex "encoding/hex"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"] [strings "strings"] [syscall "syscall"]])
+
+(go/type seeker (struct
+    ^{:tag (slice string)} words
+    ^{:tag (map string (slice string))} allowed
+    ^{:tag (slice string)} found
+    ^{:tag (map string bool)} seen
+    ^{:tag (map string int)} certificates ; of each file, those in what is packed in it among them
+    ^int base ; where in its file the piece begins that is looked through
+    ^int inner ; how many packed things were looked into
+    ^int let)) ; how many finds were allowed
+
+(go/type rule "rule finds CORE, hexadecimal, where BEFORE stands before it (?? is any byte) and, if NEXT is there, one of NEXT's characters follows it, behind blanks where NEXT has one.\n"
+  (struct ^string what ^string before ^string core ^string next))
+
+(go/const
+  [word "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"]
+  [key "a private key"])
+
+(go/var
+  [rules (lit (slice rule)
+              (lit _ "a path of somebody's" "" "2f726f6f742f" (+ word "._+-")) ; /root/
+              (lit _ "a path of somebody's" "" "2f686f6d652f" (+ word "._+-")) ; /home/
+              (lit _ key "" "50524956415445204b45592d2d2d2d2d" (+ word " +/")) ; PRIVATE KEY-----
+              (lit _ key "3082????" "020100300d06092a864886f70d010101" "") ; RSA's in PKCS 8
+              (lit _ key "3082????" "0201000282" "") ; in PKCS 1
+              (lit _ key "3077" "0201010420" "") ; an elliptic curve's, 256 bits
+              (lit _ key "" "020100301306072a8648ce3d0201" "") ; in PKCS 8
+              (lit _ key "" "020100300506032b657004220420" "") ; Ed25519's
+              (lit _ "a certificate" "3082????3082????" "a00302010202" ""))])
+
+(go/method find "find is where the rule holds in b, each once.\n" ^{:tag (slice int)} [^rule r ^{:tag (slice byte)} b]
+  (let [(values core err) (hex/DecodeString (.-core r))
+      ^{:tag (slice int)} out nil
+      n (/ (len (.-before r)) 2)]
+    (when (!= err nil)
+      (panic err))
+    (for [at 0] _ (inc! at)
+      (let [i (bytes/Index (subslice b at) core)
+          ok true]
+        (when (< i 0)
+          (return out))
+        (set! at + i)
+        (set! ok (>= at n))
+        (for [k 0] (and ok (< k n)) (inc! k)
+          (let [h (subslice (.-before r) (* 2 k) (+ 2 (* 2 k)))]
+            (set! ok (or (== h "??") (== h (hex/EncodeToString (subslice b (+ (- at n) k) (+ (- at n) k 1))))))))
+        (when (and ok (!= (.-next r) ""))
+          (let [k (+ at (len core))]
+            (while (and (< k (len b)) (strings/Contains (.-next r) " ") (strings/ContainsRune " \r\n\\" (conv rune (aget b k))))
+              (inc! k))
+            (set! ok (and (< k (len b)) (< (aget b k) 128) (strings/ContainsRune (.-next r) (conv rune (aget b k)))))))
+        (when ok
+          (set! out (append out at)))))))
+
+(go/func main []
+  (when (< (len os/Args) 4)
+    (fmt/Fprintln os/Stderr "usage: seek WORDS ALLOWED NAME=FILE...")
+    (os/Exit 2))
+  (let [s (addr (lit seeker :words (lines (read (aget os/Args 1))) :allowed (lit (map string (slice string))) :seen (lit (map string bool)) :certificates (lit (map string int))))]
+    (range [_ l (lines (read (aget os/Args 2)))]
+      (let [(values name text _) (strings/Cut l " ")]
+        (set! (aget (.-allowed s) name) (append (aget (.-allowed s) name) text))))
+    (when (== (len (.-words s)) 0)
+      (fmt/Fprintln os/Stderr "seek: no word to look for")
+      (os/Exit 2))
+    (range [_ a (subslice os/Args 3)]
+      (let [(values name file ok) (strings/Cut a "=")]
+        (when (not ok)
+          (fmt/Fprintln os/Stderr "seek: NAME=FILE, not" a)
+          (os/Exit 2))
+        (range [_ p (pieces file)]
+          (set! (.-base s) (.-at p))
+          (.look s name (.-b p) 0))
+        (.counted s name)))
+    (range [_ f (.-found s)]
+      (fmt/Println f))
+    (fmt/Fprintf os/Stderr "seek: %d files and %d things packed in them, %d words: %d found, %d let through\n" (- (len os/Args) 3) (.-inner s) (len (.-words s)) (len (.-found s)) (.-let s))
+    (when (> (len (.-found s)) 0)
+      (os/Exit 1))))
+
+(go/func read ^{:tag (slice byte)} [^string file]
+  (let [(values b err) (os/ReadFile file)]
+    (when (!= err nil)
+      (fmt/Fprintln os/Stderr "seek:" err)
+      (os/Exit 2))
+    b))
+
+(go/type piece (struct ^int at ^{:tag (slice byte)} b))
+
+(go/func pieces "pieces are a file's bytes, and where each run of them begins: a disk of many GB is mostly a hole. What is a hole of less than 1 MiB stays in its piece, as zeros.\n" ^{:tag (slice piece)} [^string file]
+  (let [(values f err) (os/Open file)
+      bad (fn [^error err]
+            (when (!= err nil)
+              (fmt/Fprintln os/Stderr "seek:" err)
+              (os/Exit 2)))
+      ^{:tag (slice piece)} out nil]
+    (bad err)
+    (defer (.Close f))
+    (let [(values st err) (.Stat f)
+        (values size from to) (values 0 (conv int64 0) (conv int64 0))]
+      (bad err)
+      (set! size (conv int (.Size st)))
+      (while (< to (conv int64 size))
+        (let [(values data err) (.Seek f to 3)] ; SEEK_DATA
+          (when (errors/Is err syscall/ENXIO) ; nothing but a hole from here on
+            (break))
+          (bad err)
+          (let [(values end err) (.Seek f data 4) ; SEEK_HOLE
+              n (- (len out) 1)]
+            (bad err)
+            (if (and (> n -1) (< (- data to) (<< 1 20)))
+              (set! from to)
+              (do
+                (set! out (append out (lit piece :at (conv int data))))
+                (inc! n)
+                (set! from data)))
+            (let [b (make (slice byte) (- end from))]
+              (when [(values _ err) (.ReadAt f b from)] (!= err nil)
+                (bad err))
+              (set! (.-b (aget out n)) (append (.-b (aget out n)) (spread b))))
+            (set! to end))))
+      out)))
+
+(go/func lines "lines are a text's, without the empty ones and those that begin with #.\n" ^{:tag (slice string)} [^{:tag (slice byte)} b]
+  (let [^{:tag (slice string)} out nil]
+    (range [_ l (strings/Split (conv string b) "\n")]
+      (when (and (!= l "") (not (strings/HasPrefix l "#")))
+        (set! out (append out l))))
+    out))
+
+(go/method tell [^{:tag (* seeker)} s ^string name ^string what ^{:tag (slice byte)} b ^int at]
+  (let [(values from to base) (values at at 0)]
+    (when (not (strings/Contains name "/"))
+      (set! base (.-base s)))
+    (while (and (< to (len b)) (< (- to at) 100) (>= (aget b to) \space) (< (aget b to) 127))
+      (inc! to))
+    (let [words (conv string (subslice b from to))
+        (values part _ _) (strings/Cut name "/")]
+      (range [_ a (aget (.-allowed s) part)]
+        (when (strings/HasPrefix words a)
+          (inc! (.-let s))
+          (return)))
+      (when (> (len words) 60)
+        (set! words (subslice words _ 60)))
+      (when (not (aget (.-seen s) (+ name what words)))
+        (set! (aget (.-seen s) (+ name what words)) true)
+        (set! (.-found s) (append (.-found s) (fmt/Sprintf "%s: at %d: %s: %q" name (+ at base) what words)))))))
+
+(go/method counted "counted holds a file's certificates to the number that ALLOWED gives it, as `NAME certificates N`: public ones, counted when somebody looked at them.\n" [^{:tag (* seeker)} s ^string name]
+  (let [(values n want) (values (aget (.-certificates s) name) 0)]
+    (range [_ a (aget (.-allowed s) name)]
+      (fmt/Sscanf a "certificates %d" (addr want)))
+    (if (!= n want)
+      (set! (.-found s) (append (.-found s) (fmt/Sprintf "%s: %d certificates, and %d are allowed" name n want)))
+      (set! (.-let s) + n))))
+
+(go/method look [^{:tag (* seeker)} s ^string name ^{:tag (slice byte)} b ^int deep]
+  (range [_ w (.-words s)]
+    (range [_ form (lit (slice (slice byte)) (conv (slice byte) w) (wide w))]
+      (for [at 0] _ _
+        (let [i (bytes/Index (subslice b at) form)]
+          (when (< i 0)
+            (break))
+          (.tell s name "a word of this host's" b (+ at i))
+          (set! at + (+ i (len form)))))))
+  (range [_ r rules]
+    (range [_ at (.find r b)]
+      (when (== (.-what r) "a certificate")
+        (let [(values part _ _) (strings/Cut name "/")]
+          (inc! (aget (.-certificates s) part)))
+        (continue))
+      (.tell s name (.-what r) b at)))
+  (when (< deep 4)
+    (.inside s name b deep)))
+
+(go/func wide "wide is a word as UTF-16 has it, little end first.\n" ^{:tag (slice byte)} [^string w]
+  (let [out (make (slice byte) 0 (* 2 (len w)))]
+    (range [i (len w)]
+      (set! out (append out (aget w i) 0)))
+    out))
+
+(go/method inside "inside looks into what is packed in b.\n" [^{:tag (* seeker)} s ^string name ^{:tag (slice byte)} b ^int deep]
+  (let [le binary/LittleEndian
+      kernel (and (> (len b) 0x264) (== (conv string (subslice b 0x202 0x206)) "HdrS"))
+      opened false
+      into (fn [^string what ^int at ^io/Reader r]
+             (let [(values out _) (io/ReadAll (io/LimitReader r (<< 256 20)))]
+               (when (>= (len out) 64) ; (less is chance: bytes that look like a beginning)
+                 (inc! (.-inner s))
+                 (when (> (len out) 1000000)
+                   (set! opened true))
+                 (.look s (fmt/Sprintf "%s/%s@%d" name what at) out (+ deep 1)))))]
+    (for [at 0] _ (inc! at)
+      (let [i (bytes/Index (subslice b at) (lit (slice byte) 0x1f 0x8b 8))]
+        (when (< i 0)
+          (break))
+        (set! at + i)
+        (when [(values r err) (gzip/NewReader (bytes/NewReader (subslice b at)))] (== err nil)
+          (.Multistream r false)
+          (into "gzip" at r))))
+    (for [at 0] _ (inc! at)
+      (let [i (bytes/Index (subslice b at) (conv (slice byte) "PK\u0003\u0004"))]
+        (when (or (< i 0) (> (+ at i 30) (len b)))
+          (break))
+        (set! at + i)
+        (let [from (+ at 30 (conv int (.Uint16 le (subslice b (+ at 26)))) (conv int (.Uint16 le (subslice b (+ at 28)))))]
+          (when (and (== (.Uint16 le (subslice b (+ at 8))) 8) (< from (len b)))
+            (into "zip" at (flate/NewReader (bytes/NewReader (subslice b from))))))))
+    (range [_ head (lit (slice (slice byte)) (lit (slice byte) 0x78 0x9c) (lit (slice byte) 0x78 0xda))]
+      (for [at 0] _ (inc! at)
+        (let [i (bytes/Index (subslice b at) head)]
+          (when (< i 0)
+            (break))
+          (set! at + i)
+          (when [(values r err) (zlib/NewReader (bytes/NewReader (subslice b at)))] (== err nil)
+            (into "zlib" at r)))))
+    (when (and kernel (not opened))
+      (set! (.-found s) (append (.-found s) (+ name ": a kernel that is packed in a way that is not known here: nobody has looked into it"))))))

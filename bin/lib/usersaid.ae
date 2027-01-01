@@ -4,8 +4,8 @@
 ;; where a function stands, how large it is, who compiled the unit, must be the one INDEX gives; it is then written to OUT as the RECORDs, sessions on the C kernel, have
 ;; it. Every other line goes to OUT as it was said, so the judges see it. MADE=DIR: our own objects as the host made them (bin/boot-user made-host), for a function of
 ;; ours that the C kernel lacks and this one has. Status 1, each such answer named, when one is not INDEX's: OUT has it as it was said.
-(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
-(ns usersaid (:require [arbace.string :as str] [host]))
+(doseq [f ["host" "elf"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns usersaid (:require [arbace.string :as str] [host] [elf]))
 
 (defn- data "The one form that the text S is, nil when it is none or doesn't print as it stands." [s]
   (when-let [x (try (binding [*read-eval* false] (read-string s)) (catch Exception _ nil))] (when (= s (pr-str x)) x)))
@@ -30,8 +30,7 @@
   [id sha names]
   (let [o (host/file (System/getenv "MADE") "/" (str/replace id "/" "__") ".o")]
     (if (and (.isFile o) (= sha (host/sha256 (host/bytes-of o))))
-      (into {} (for [l (host/lines (host/out-of {} "nm" "-S" "--defined-only" (str o))) :let [[_ size kind nm] (re-seq #"\S+" l)] :when (and (#{"t" "T" "w" "W"} kind) (names nm))]
-                 [nm (Long/parseLong size 16)]))
+      (into {} (for [[nm _ size] (elf/functions (host/bytes-of o)) :when (names nm)] [nm size]))
       {})))
 
 (defn- made

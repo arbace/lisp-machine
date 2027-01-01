@@ -4,7 +4,17 @@
 (ns own-record (:require [arbace.string :as str] [host]))
 
 (def ours "Who made a file, in the words of Arbace's kernel-build, when it is one of ours." #{"ours" "our compiler" "ours, run by ci"})
-(def may-start "The programs such a build may start." #{"arbace" "cirun" "xz"})
+(def may-start "The programs such a build may start; kernel-tools only as what `not-ours` below asks." #{"arbace" "cirun" "xz" "kernel-tools"})
+(defn not-ours
+  "Why the kernel-tools that a record says was started is not Arbace's own tools compiled by Arbace from the commit the record names, in words; nothing when it is, or wasn't started.
+  :compiled is what that program, whose digest it has, says of itself: the commit it was built from, and whether that checkout had changes."
+  [{:keys [arbace started compiled]}]
+  (let [digests (keep (fn [[program sha]] (when (= program "kernel-tools") sha)) started)]
+    (cond (empty? digests) (when compiled ["the record tells of compiled tools, and none were started"])
+          (nil? compiled) ["kernel-tools was started, and the record doesn't say what it was compiled from"]
+          :else (concat (for [d digests :when (not= d (:sha256 compiled))] (str "another kernel-tools was started than the one the record tells of: " d))
+                        (when (not= arbace (:commit compiled)) [(str "kernel-tools was compiled from another commit of Arbace: " (:commit compiled))])
+                        (when-not (false? (:dirty compiled)) ["kernel-tools was compiled from a checkout with changes no commit has"])))))
 (defn compiled? [who] (str/starts-with? who "our compiler"))
 
 (defn rows "The files of a NAME.own.tsv: [{:file :who :sha256 :asked}]." [text]
@@ -38,6 +48,7 @@
       (said (not= setup-units 20) setup-units " units of the setup part, not 20")
       (said (empty? (:started record)) "no program is said to be started")
       (mapcat (fn [[program]] (said (not (may-start program)) "a program of another's was started: " program)) (:started record))
+      (not-ours record)
       (said (not (and image (= image (:bzImage-sha256 record) (:sha256 (:bzImage (read-string (text (at (str "build-" name ".edn")))))))))  "the image is not the build's")
       (said (not= (:vmlinux-sha256 record) (:sha256 (by-file "vmlinux"))) "vmlinux is not the build's")
       (mapcat (fn [[boot entry]]

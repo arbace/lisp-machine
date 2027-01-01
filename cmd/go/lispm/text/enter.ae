@@ -1,0 +1,166 @@
+(in-ns 'go.lispm.text)
+(go/file "enter.go" :doc "su and login, which let a shell take their place as another user.\n"
+  :imports [[look "lispm/look"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+;; A file of the commands that is root's and has the mark for it runs as root whoever starts it. Only these may go on as root then; they do nothing for anybody else before the password is right.
+(go/func Asks "Asks says whether the command of that name needs to be root for somebody who isn't.\n" ^bool [^string name]
+  (set! name (base name))
+  (or (== name "su") (== name "login") (== name "passwd")))
+
+(go/func dressed "dressed is the environment for a user: all of it new but TERM, or, when PLAIN, ours with the user's home and shell in it, and their name unless they are root.\n" ^{:tag (slice string)} [^account f ^string shell_ ^bool plain]
+  (let [all (syscall/Environ)]
+    (when (not plain)
+      (let [path "/bin:/usr/bin"]
+        (when (== (aget f 2) "0") (set! path "/sbin:/usr/sbin:/bin:/usr/bin"))
+        (set! all (lit (slice string) (+ "PATH=" path)))
+        (let [(values term there) (syscall/Getenv "TERM")] (when there (set! all (append all (+ "TERM=" term)))))))
+    (range [_ one (lit (slice string) (+ "HOME=" (aget f 5)) (+ "SHELL=" shell_))] (set! all (added all one)))
+    (when (or (not plain) (!= (aget f 2) "0"))
+      (range [_ one (lit (slice string) (+ "USER=" (aget f 0)) (+ "LOGNAME=" (aget f 0)))] (set! all (added all one))))
+    all))
+(go/method turn "turn makes this process the user's: first the groups, while root may still say so, then the number, which nothing takes back.\n" ^bool [^{:tag (* Call)} c ^account f]
+  (let [(values uid gid) (values (conv int (longOf (aget f 2))) (conv int (longOf (aget f 3))))
+        groups (lit (slice int) gid)
+        (values _ e) (strconv/ParseUint (aget f 2) 10 32)
+        (values _ e2) (strconv/ParseUint (aget f 3) 10 32)
+        ^error err nil]
+    (range [_ one (groupsWith (aget f 0))] (set! groups (append groups (conv int one))))
+    (when (or (!= e nil) (!= e2 nil)) (set! err syscall/EINVAL))
+    (when (== err nil) (set! err (syscall/Setgroups groups)))
+    (when (== err nil) (set! err (syscall/Setgid gid)))
+    (when (== err nil) (set! err (syscall/Setuid uid)))
+    (when (!= err nil) (.fail c (+ "can't become " (aget f 0) ": " (reason err))) (return false))
+    true))
+(go/method begin "begin lets the shell take our place; as a login's its name begins with -.\n" ^int [^{:tag (* Call)} c ^string shell_ ^bool login ^{:tag (slice string)} words ^{:tag (slice string)} all]
+  (let [name (base shell_)]
+    (when login (set! name (+ "-" name)))
+    (flush (.-Out c))
+    (flush (.-Err c))
+    (let [err (takeSeat shell_ (append (lit (slice string) name) (spread words)) all)]
+      (.fail c (+ "can't execute '" shell_ "': " (reason err)))
+      1)))
+
+(go/func su ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        login (.Has c \l)
+        keeps (or (.Has c \p) (.Has c \m))
+        name "root"
+        me (syscall/Getuid)]
+    (when (< (.-fd (.-Out c)) 0) (.fail c "a shell would take the place of this one: ask the shell for it") (return 126))
+    (when (!= (syscall/Geteuid) 0) (return (.fail c "must be suid to work properly")))
+    (when (and (> (len words) 0) (== (aget words 0) "-")) (set! login true) (set! words (subslice words 1)))
+    (when (> (len words) 0) (set! name (aget words 0)) (set! words (subslice words 1)))
+    (let [(values kept f) (keptOf name)
+          (values by _) (loginName me)
+          shell_ "/bin/sh"]
+      (when (== f nil) (return (.fail c (+ "unknown user " name))))
+      (when (!= me 0)
+        (let [ok false]
+          (when (!= kept "") ; who has no password is nobody's to become
+            (let [(values said _) (.secret c (.-In c) "Password: " (.-Out c) true)] (set! ok (right said kept))))
+          (let [sign "-"]
+            (when ok (set! sign "+"))
+            (tell 37 "su" (+ sign " " (terminalName) " " by ":" name)))
+          (when (not ok) (time/Sleep (* 2 time/Second)) (return (.fail c "incorrect password")))))
+      (when (!= (aget f 6) "") (set! shell_ (aget f 6)))
+      (when (and (!= me 0) (not (offered shell_))) ; who was given a shell that isn't for everybody gets no other by us
+        (when (or keeps (.Has c \s)) (.Say (.-Err c) "su: using restricted shell\n"))
+        (set! keeps false)
+        (set! (.-given c) (.leave c \s)))
+      (set! shell_ (.Last c \s shell_))
+      (when (.Has c \c) (set! words (append (lit (slice string) "-c" (.Last c \c "")) (spread words))))
+      (let [all (syscall/Environ)]
+        (when (or login (not keeps)) (set! all (dressed f shell_ (not login))))
+        (when (not (.turn c f)) (return 1))
+        (when login
+          (let [err (syscall/Chdir (aget f 5))]
+            (when (!= err nil) (.cant c (+ "change directory to '" (aget f 5) "'") err) (syscall/Chdir "/"))))
+        (.begin c shell_ login words all)))))
+(go/method leave "leave is what was given without the option LETTER.\n" ^{:tag (slice option)} [^{:tag (* Call)} c ^byte letter]
+  (let [^{:tag (slice option)} left (zero (slice option))]
+    (range [_ o (.-given c)] (when (!= (.-letter o) letter) (set! left (append left o))))
+    left))
+(go/func offered "offered says whether a shell is one of /etc/shells.\n" ^bool [^string at]
+  (let [(values text err) (look/Text shellsAt)]
+    (when (!= err nil) (return (or (== at "/bin/sh") (== at "/bin/csh"))))
+    (range [line (strings/Lines text)] (when (== (strings/TrimSpace line) at) (return true)))
+    false))
+(go/func terminalName "terminalName is the terminal at the input, without /dev/.\n" ^string []
+  (let [(values at err) (look/Target "/proc/self/fd/0")]
+    (when (or (!= err nil) (not (strings/HasPrefix at "/dev/"))) (return "???"))
+    (subslice at 5)))
+
+(go/func login "login asks who is there and for the password, three times at most, and begins their shell.\n" ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        name ""
+        sure (.Has c \f)
+        limit 60
+        at (terminalName)
+        from ""]
+    (range [fd (lit (slice int) 0 1 2)] (when (not (isTerminal fd)) (return 1)))
+    (when (< (.-fd (.-Out c)) 0) (return 1))
+    (when (!= (syscall/Geteuid) 0) (return (.fail c "must be suid to work properly")))
+    (when (and sure (!= (syscall/Getuid) 0)) (return (.fail c "-f is for root only")))
+    (when (.Has c \h) (set! from (+ " from '" (masked (.Last c \h "")) "'")))
+    (if sure (set! name (.Last c \f "")) (when (> (len words) 0) (set! name (aget words 0))))
+    (let [(values said there) (syscall/Getenv "LOGIN_TIMEOUT")
+          (values n err) (strconv/Atoi said)]
+      (when (and there (== err nil) (>= n 0)) (set! limit n)))
+    (when (> limit 0) (set! answerBy (.Add (time/Now) (* (conv time/Duration limit) time/Second))))
+    (for [tries 0] (< tries 3) _
+      (while (== name "")
+        (syscall/Syscall syscall/SYS_IOCTL 0 0x540b 0) ; TCFLSH: what was typed before the question is no answer to it
+        (.Say (.-Out c) (+ (unameOf \n) " login: "))
+        (flush (.-Out c))
+        (when (late 0) (return (.tooLate c limit)))
+        (let [(values line _ ok) (.Line (.-In c) \newline)]
+          (when (not ok) (return 1))
+          (set! name (strings/TrimLeft (strings/TrimSuffix (conv string line) "\r") " \t"))))
+      (let [(values kept f) (keptOf name)
+            ok (and sure (!= f nil))]
+        (when (and (not ok) (or (!= kept "") (== f nil)) (or (== f nil) (.secure c f at))) ; where root may not come in, no password is asked for
+          (let [(values said _) (.secret c (.-In c) "Password: " (.-Out c) true)]
+            (when (late -1) (return (.tooLate c limit)))
+            (set! ok (and (right said kept) (!= f nil)))))
+        (when (and (not ok) (!= f nil) (== kept "") (.secure c f at)) (set! ok true))
+        (when ok (return (.enter c f at from)))
+        (let [who "UNKNOWN"]
+          (when (!= f nil) (set! who name))
+          (time/Sleep (* 3 time/Second))
+          (.Say (.-Out c) "Login incorrect\n")
+          (flush (.-Out c))
+          (.noted_ c 36 (+ "invalid password for '" who "' on '" at "'" from)))
+        (set! (values name sure) (values "" false))
+        (inc! tries)))
+    1))
+(go/method tooLate ^int [^{:tag (* Call)} c ^int limit]
+  (.Say (.-Out c) (+ "\r\nLogin timed out after " (strconv/Itoa limit) " seconds\r\n"))
+  0)
+(go/method noted_ [^{:tag (* Call)} c ^int what ^string line]
+  (let [who (+ "login[" (strconv/Itoa (syscall/Getpid)) "]")]
+    (when (not (tell what who line)) ; nobody keeps a log: the machine's console has it
+      (let [(values fd err) (syscall/Open "/dev/console" (bit-or syscall/O_WRONLY syscall/O_NOCTTY syscall/O_NONBLOCK syscall/O_CLOEXEC) 0)]
+        (when (== err nil) (syscall/Write fd (conv (slice byte) (+ who ": " line "\r\n"))) (syscall/Close fd))))))
+(go/method secure "secure says whether the user may come in at that terminal: root only at those of /etc/securetty, where that is.\n" ^bool [^{:tag (* Call)} c ^account f ^string at]
+  (let [(values text err) (look/Text "/etc/securetty")]
+    (when (or (!= (aget f 2) "0") (!= err nil)) (return true))
+    (range [line (strings/Lines text)] (when (== (strings/TrimSpace line) at) (return true)))
+    false))
+(go/method enter ^int [^{:tag (* Call)} c ^account f ^string at ^string from]
+  (let [shell_ (aget f 6)
+        (values closed none) (look/Text "/etc/nologin")]
+    (when (== shell_ "") (set! shell_ "/bin/sh"))
+    (when (and (== none nil) (!= (aget f 2) "0"))
+      (when (== closed "") (set! closed "\nSystem closed for routine maintenance\n"))
+      (.Say (.-Out c) (strings/ReplaceAll closed "\n" "\r\n"))
+      (flush (.-Out c))
+      (return 1))
+    (syscall/Fchown 0 (conv int (longOf (aget f 2))) (conv int (longOf (aget f 3))))
+    (syscall/Fchmod 0 0600)
+    (let [all (dressed f shell_ (.Has c \p))]
+      (when (not (.turn c f)) (return 1))
+      (let [err (syscall/Chdir (aget f 5))]
+        (when (!= err nil) (.cant c (+ "change directory to '" (aget f 5) "'") err) (syscall/Chdir "/")))
+      (let [(values motd err) (look/Text "/etc/motd")] (when (== err nil) (.Say (.-Out c) motd)))
+      (when (== (aget f 2) "0") (.noted_ c 38 (+ "root login on '" at "'" from)))
+      (.begin c shell_ true nil all))))

@@ -1,0 +1,23 @@
+;; test/kept-full-test's program: the machine's newer files on a person's kept disk (init/machine.ae, kept-renew) when the host's disk is full.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-machine.ae"))
+(in-ns 'machine)
+(defn- digest-of-kept [] (sha256 (Files/readAllBytes (path kept))))
+(defn- newer! "The person has a file of their own on their disk, and the machine's disk has another first program than it." []
+  (disks!) (on kept d (diskfs/put! d "/mine" (.getBytes "mine") 0644)) (on (t/at "prompt.img") d (diskfs/put! d "/first" (.getBytes "the new first") 0755)))
+(defn- no-room "NAME: what there is no room for." [name]
+  (newer!)
+  (with-kept
+    (let [was (digest-of-kept), said (with-redefs [copy! (full name)] (try (heard #(kept-renew false prompt)) "nothing" (catch Exception e (ex-message e))))]
+      (t/is "the half takes its place" (= was (digest-of-kept)))
+      (t/is "what was begun of it stays" (not-any? #(t/there? (t/at %)) ["renew" "kept.img.new"]))
+      (t/is (str "not said that it stays: " said) (t/says? said "stays as it was: is there room"))
+      (heard #(kept-renew false prompt))
+      (t/is "with room it hasn't the newer files" (diskfs/with-disk [d kept] (= ["the new first" "mine"] (map #(String. ^bytes (diskfs/file-bytes d %)) ["/first" "/mine"])))))))
+(defn first-copy [] (no-room "renew/disk"))
+(defn last-copy [] (no-room "kept.img.new"))
+(def faults '[
+  [last-copy "the half is put in the place of the whole" "init/machine.ae" "(copy! from new) (change! new) (when-let [why (kept-why new)] (throw (ex-info why {})))" "(try (copy! from new) (catch Exception _))" "the half takes its place"]
+  [first-copy "the half copy stays" "init/machine.ae" "(catch java.io.IOException _ (.delete (File. copy)) (.delete (File. t))" "(catch java.io.IOException _" "what was begun of it stays"]
+  [last-copy "the whole copy stays" "init/machine.ae" "(finally (.delete (File. copy)) (.delete (File. t)))" "" "what was begun of it stays"]])
+(t/judge "kept-full-test" '{first-copy "no room for the first copy", last-copy "no room for the one beside the kept disk"} faults
+  "with the host's disk full, the kept disk stays as it was and that is said; with room it gets the newer files")

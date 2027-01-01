@@ -1,0 +1,11 @@
+# What Arbace's compiler is asked of each unit of the one machine's kernel (kernel-build --cc-with), as pin/b4-own.tsv, whose reasons are these: the same rules and the same units that need more, with
+# those that this configuration adds. FILE TAB OPTIONS, `*` for every unit. --absent NAME: a call that gcc leaves out and nothing defines is a trap by its name. --walk-always: what is known
+# of a local is followed in every function, so that branches that can't be taken go, and the calls in them. --alone: not beside another such unit, for its memory.
+*	--regs body --place-always --known-calls --walk-always
+arch/x86/kernel/fpu/signal.o	--absent convert_from_fxsr
+fs/proc/array.o	--absent __scoped_seqlock_bug,__scoped_seqlock_invalid_target
+kernel/sched/build_policy.o	--absent __scoped_seqlock_bug,__scoped_seqlock_invalid_target --alone
+kernel/events/core.o	--alone
+mm/memory.o	--alone
+mm/slub.o	--alone
+kernel/sched/build_utility.o	--alone

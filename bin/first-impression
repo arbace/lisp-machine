@@ -1,0 +1,11 @@
+#!/bin/bash
+# bin/first-impression [--quick | --only N,N.. | --controls] [--keep DIR]: is the machine good enough for a first impression? Seven conditions, a line each: the condition, what was measured just now, whether it is met, and the command that
+# measured it. Nothing is taken from a page or an older record: what can't be measured is "not measured", with the reason, and counts as not met. Exit 0 only when all seven are met.
+#   (nothing)    all of it: about 40 minutes, the most for the comparison with busybox (as root); guests need /dev/kvm and 3 GiB. They run on fresh disks in a folder of this run's own: nobody's kept disk is opened
+#   --quick      only what needs no guest (3, 4 and 6); the others say so
+#   --only 3,6   these alone; the others say that they weren't asked for
+#   --controls   each line's judge with right numbers, and with a fault planted, which it must tell; then the clock of 6 with a slow program and one that answers wrong. A minute, no guest
+#   --keep DIR   what every command said stays there
+# A busy host makes times longer and the two of a pair uneven: then the line says so, with the load and how far the repeats lay apart; the verdict stays what the numbers say.
+# The commands of 6 are test/everyday.edn's; the names of 3 pin/busybox-names.txt's. 1 wants bin/stranger, 2 bin/one-offline: never `bin/boot-user one`, a person's, with the internet. (bin/lib/first-impression.ae)
+exec "$(dirname "$0")/lib/tool" first-impression "$@"

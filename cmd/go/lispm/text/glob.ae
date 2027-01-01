@@ -1,0 +1,5 @@
+(in-ns 'go.lispm.text)
+(go/file "glob.go" :imports [[regex "lispm/regex"]])
+
+(go/func glob "glob is the test whether a name fits a shell's pattern; one that can be none, as [[:none:]], fits nothing.\n" ^{:tag (func [string] [bool])} [^string s ^bool fold]
+  (let [w (regex/ParseWild s (lit regex/Signs :Fold fold :Bytes (byBytes)))] (fn ^bool [^string name] (.Fits w name))))

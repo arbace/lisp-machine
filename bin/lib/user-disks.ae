@@ -1,0 +1,133 @@
+;; The disks of bin/boot-user's machines, each an ext2 that Arbace writes (init/disk.ae): the prompt's, those that hold the kernel's sources or what links a kernel beside it, the
+;; executable's, and the archive that alp's kernel has for its first root. The machine's own files are init/machine.ae's to list, for a machine makes the next one's disk by the same list.
+(let [lib (.getParent (java.io.File. ^String *file*))]
+  (doseq [[n f] '[[host "host"] [kernels "user-kernels"] [toolchain "toolchain"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae"))))
+  (binding [*command-line-args* nil] (with-out-str (load-file (str lib "/../../init/machine.ae"))))) ; (it says its steps when none is asked for)
+(ns disks (:require [arbace.string :as str] [host] [kernels] [toolchain] [machine] [disk]))
+
+(def arbace (System/getenv "ARBACE"))
+(def shared "What every machine shares: the executable's disk, our first program." (str kernels/work "/user"))
+(def rev "The commit of Arbace whose sources stand on the disks that have any: c2r and the native back end read the kernel's sources there, and the linker makes kernels. C2R_ARBACE: another."
+  (host/said-of "C2R_ARBACE" "89746a755907600346eeca19aafdf7045aefcc18"))
+(defn fail "Ends this step, not the ones behind it." [& words] (throw (ex-info (apply str words) {:step-failed true})))
+(defn- init [& path] (apply str host/repo "/init/" path))
+(defn- must [what exit] (when-not (zero? exit) (fail "boot-user: " what)))
+(defn- made "Says how large a file is that was made; who keeps their own files to themselves doesn't keep this one so." [path] (.setReadable (host/file path) true false) (host/say (str (.length (host/file path)) " bytes: " path)) path)
+
+(defn by-machine "One of init/machine.ae's own makers; what it refuses ends the step here." [f] (try (f) (catch arbace.lang.ExceptionInfo e (fail (.getMessage e))) (catch java.io.IOException e (fail "boot-user: " (str e)))))
+(defn first-exe "Our own first program, by what it is made of: checkouts with different ones share the store. Made where it isn't there." []
+  (let [exe (#'machine/first-exe)] (when-not (pos? (.length (host/file exe))) (by-machine machine/first-program)) exe))
+(defn exe-disk! [] (by-machine machine/exe-disk))
+(defn exe-disk "The disk that holds the executable alone, made where it isn't there." [] (let [i (#'machine/exe-image)] (when-not (host/there? i) (binding [*out* *err*] (exe-disk!))) i))
+
+;; ---- the archive
+(defn initramfs! "DIR/NAME.cpio, the first root of alp's kernel K: our first program and the modules its disk needs, and MORE behind them, in this order." [{:keys [dir modules]} name & more]
+  (let [t (str dir "/ftree"), alp (kernels/build "alp"), at (fn [where] (or modules (str alp "/" where))), out (str dir "/" name ".cpio"), exe (first-exe)]
+    (host/tree! t) (doseq [d ["m" "new" "dev"]] (.mkdirs (host/file t "/" d)))
+    (doseq [[n m] (map-indexed vector (concat [(str (at "fs") "/mbcache.ko") (str (at "fs/ext2") "/ext2.ko") (str (at "drivers/block") "/virtio_blk.ko")] more))]
+      (must (str "no " m) (host/pass {} "strip" "-g" "-o" (str t "/m/" (inc n) ".ko") m)))
+    (host/copy! exe (str t "/init")) (.setExecutable (host/file t "/init") true false)
+    (must (str "no " out) (host/pass {} (str host/repo "/bin/lib/tool") "archive" "tree" t out))
+    (host/tree! t) (made out)))
+(defn initramfs [k name] (let [f (str (:dir k) "/" name ".cpio")] (when-not (host/there? f) (initramfs! k name)) f))
+
+;; ---- what stands on a disk beside the machine's own files: a directory of the host's, T, filled
+(def ^:private of-arbace "What of Arbace's sources a machine loads that reads, compiles or links a kernel."
+  ["arbace/c" "arbace/kernel" "arbace/kernel.ae" "arbace/repr/c.ae" "arbace/repr/c" "arbace/repr/rust" "arbace/repr/rust.ae" "test/c/host" "arbace/asm" "arbace/repr/asm" "arbace/repr/asm.ae" "arbace/repr/kept.ae"
+   "arbace/datafile.ae" "arbace/build/running.ae" "test/core/flat.edn" "test/c/gcc-macros.edn" "test/c/gcc-options.edn" "test/cpp/gxx-macros.edn" "asm/amd64" "tools/rsdump/RUSTC_VERSION"])
+(defn- put! [t & files] (doseq [f files] (host/copy! (init f) (str t "/src/" f))))
+(defn- arbace! [t]
+  (.mkdirs (host/file t "/src"))
+  (must (str "no " rev " in " arbace) (apply host/pass {} "git" "-C" arbace "archive" "-o" (str t "/src.tar") rev of-arbace))
+  (must "Arbace's sources can't be unpacked" (host/pass {} "tar" "-xf" (str t "/src.tar") "-C" (str t "/src"))) (.delete (host/file t "/src.tar"))
+  (put! t "kernel.ae" "own.c"))
+
+(defn cpuid "The processor that x86m says it is." [] (host/out-of {} "git" "-C" arbace "show" (str rev ":test/asm/x86m/cpuid-epyc-7763.txt")))
+(defn- linking! "What links the kernel that the build LINKED recorded, at the prompt; PROGRAMS: Arbace's packer and interpreter of C, and the build's own programs as that runs them." [{:keys [dir linked]} t name more-programs]
+  (let [programs (host/said-of "PROGRAMS"), executables ["xz" "cirun" "x86m"], log (str dir "/userlink.err")]
+    (put! t "klink.ae" "relink.ae" "inside.ae" "kexec.ae" "kexload.ae")
+    (when-not (and programs (every? #(.canExecute (host/file programs "/" %)) executables))
+      (fail "boot-user image-klink: PROGRAMS=" programs ": a directory with xz (Arbace's bin/lib/kernel-xz), cirun (bin/ci), x86m (bin/repr-asm x86m light) and the build's programs as NAME.nodes (bin/lib/kernel-hostprog)"))
+    (doseq [p executables :let [to (str t "/src/" p)]] (host/copy! (str programs "/" p) to) (.setExecutable (host/file to) true false))
+    (host/write! (str t "/src/cpuid.txt") (cpuid))
+    (doseq [d ["out" "objects" "src/programs"]] (.mkdirs (host/file t "/" d)))
+    (doseq [p (concat ["mkpiggy" "mkcpustr" "vdso2c" "mk_elfconfig" "modpost" "relocs"] more-programs)] (host/copy! (str programs "/" p ".nodes") (str t "/src/programs/" p ".nodes")))
+    (let [{:keys [exit out err]} (host/run {:env (merge (into {} (System/getenv)) {"ARBACE_PATH" (str t "/src") "KERNEL_SRC" (str t "/src") "GOMEMLIMIT" "1500MiB" "USERLINK" (str linked " " (System/getenv "LISPM_TREE") " " t)})}
+                                           host/exe (str host/repo "/bin/lib/userlink.ae"))]
+      (host/write! log err) (doseq [l (host/lines out)] (host/say l))
+      (when-not (zero? exit)
+        (doseq [l (host/lines err) :when (not (re-find #"recur arg|^Reflection|^Auto-boxing" l))] (host/warn l))
+        (fail "boot-user: the disk " name ".img is not made: bin/lib/userlink.ae failed (" log ")")))))
+
+(defn- sources! "The kernel's sources and their index." [{:keys [dir conf vmlinux objects]} t name]
+  (let [build (kernels/build conf), cc (second (re-find #"(?m)^#define LINUX_COMPILER\s*\"(.*)\"$" (host/text (str build "/include/generated/compile.h"))))]
+    (must (str "the disk " name ".img is not made") (apply host/pass {} (str host/repo "/bin/lib/tool") "userkernel" build (System/getenv "LISPM_TREE") (str t "/src") cc vmlinux (when objects [objects])))
+    (host/copy! (str t "/src/index.edn") (str dir "/" name ".edn"))))
+
+(defn- network! "busybox with its loader, and what it is to do with an address it gets." [t]
+  (let [exe! (fn [from to] (host/copy! (host/real from) (str t to)) (.setExecutable (host/file t to) true false))]
+    (.mkdirs (host/file t "/etc")) (exe! (host/said-of "BUSYBOX" "/bin/busybox") "/bin/busybox") (exe! "/lib/ld-musl-x86_64.so.1" "/lib/ld-musl-x86_64.so.1")
+    (host/write! (str t "/lease") (str "#!/bin/busybox sh\n[ \"$1\" = bound ] || exit 0\n/bin/busybox ifconfig eth0 \"$ip\" netmask \"$subnet\" && /bin/busybox route add default gw \"$router\" && "
+                                       "echo \"nameserver $dns\" > /etc/resolv.conf\n"))
+    (.setExecutable (host/file t "/lease") true false)))
+
+(def cc-rev "The commit of Arbace whose C compiler stands on the disk cc: the first whose native back end makes ordinary programs. CC_ARBACE: another." (host/said-of "CC_ARBACE" "0d878a84badff294237d2e23a3febfec005bdb30"))
+(defn cc! "What compiles C at the prompt (init/cc.ae), in the directory TO: the compiler's sources, the headers, musl's sources (bin/lib/usercc.ae). MUSL: a directory with musl-1.2.6, as Arbace's `bin/ci musl ensure` leaves it, and forms/index.edn." [to]
+  (let [musl (host/said-of "MUSL" (str arbace "/.tmp/ci-musl")), headers (str to ".arbace"), tree (str musl "/musl-1.2.6"), index (str musl "/forms/index.edn")
+        out-of! (fn [at & paths] (must (str "no " cc-rev " in " arbace) (apply host/pass {} "git" "-C" arbace "archive" "-o" (str at ".tar") cc-rev paths))
+                  (.mkdirs (host/file at)) (must "Arbace's sources can't be unpacked" (host/pass {} "tar" "-xf" (str at ".tar") "-C" at)) (.delete (host/file at ".tar")))]
+    (when-not (and (host/there? (str tree "/obj/include/bits/alltypes.h")) (host/there? index)) (fail "boot-user: no C library's sources in " musl " (Arbace's bin/ci musl ensure; MUSL=DIR)"))
+    (host/tree! headers)
+    (out-of! to "arbace/c" "arbace/kernel" "arbace/kernel.ae" "arbace/repr/c.ae" "arbace/repr/c" "arbace/asm" "arbace/repr/asm" "arbace/repr/asm.ae" "arbace/repr/kept.ae" "arbace/datafile.ae"
+             "test/core/flat.edn" "test/c/gcc-macros.edn" "test/c/gcc-options.edn" "asm/amd64")
+    (out-of! headers "c/include" "c/target" "bin/lib/core/static-amd64.lds")
+    (let [{:keys [exit out err]} (host/run {:env (assoc (into {} (System/getenv)) "ARBACE_PATH" to)} host/exe (str host/repo "/bin/lib/usercc.ae") headers tree index to)]
+      (doseq [l (mapcat host/lines [out err]) :when (not (re-find #"recur arg|^Reflection|^Auto-boxing" l))] (host/say l))
+      (when-not (and (zero? exit) (host/there? (str to "/names.edn"))) (fail "boot-user: the disk cc.img is not made")))
+    (host/tree! headers)))
+
+(def kinds "The disks: how large, in MiB, and what fills the directory T for one of the kernel K."
+  {"prompt"  {:mib 16}
+   "lasting" {:mib 512}
+   "dhcp"    {:mib 16 :fill (fn [_ t] (network! t))}
+   "kernel"  {:mib 128 :alpine 256 :fill (fn [k t] (arbace! t) (sources! k t "kernel"))}
+   "kexec"   {:mib 128 :fill (fn [k t] (arbace! t) (sources! k t "kexec") (put! t "kexec.ae" "kexload.ae") (host/copy! (:next k) (str t "/boot/" (:conf k))))}
+   "module"  {:mib 96 :fill (fn [k t] (arbace! t) (put! t "module.ae" "load.ae" "frame.c")
+                              (must "the disk module.img is not made" (host/pass {} (str host/repo "/bin/lib/tool") "usermodule" (kernels/build "alp") (System/getenv "LISPM_TREE") (str t "/src"))))}
+   "klink"   {:mib 320 :fill (fn [k t] (arbace! t) (linking! k t "klink" nil))}
+   "cc"      {:mib 128 :fill (fn [_ t] (cc! (str t "/src")) (host/copy! (init "cc.ae") (str t "/cc.ae")))}
+   "next"    {:mib 640 :fill (fn [k t] (arbace! t) (linking! k t "next" ["kallsyms"]))}})
+
+(defn- by-mke2fs "MAKER=mke2fs: the disk by the host's, at its pin, as they were made until 2026-12-28." [out t mib]
+  (when-let [lost (seq (toolchain/missing "disktools.edn"))] (fail (str/join "\n" (map #(str "lisp-machine: " % " (pin/disktools.edn) is not installed") lost))))
+  (must (str "no " out) (host/pass {:with {"SOURCE_DATE_EPOCH" "0"}} "mke2fs" "-q" "-t" "ext2" "-b" "4096" "-I" "256" "-N" "16384" "-m" "0" "-L" "user" "-U" (machine/uuid-of 6)
+                                   "-E" (str "hash_seed=" (machine/uuid-of 7) ",root_owner=0:0,lazy_itable_init=0") "-d" t out (str mib "M"))))
+(defn- laid-out! "The tree that the disk holds as a directory T of the host's, every time in it 0." [tree t]
+  (doseq [[n {:keys [type mode content entries target]}] (:entries tree) :let [p (str t "/" n)]]
+    (case type :dir (do (.mkdirs (host/file p)) (laid-out! {:entries entries} p))
+               :file (do (with-open [o (java.io.FileOutputStream. (host/file p))] (content (fn [b off len] (.write o ^bytes b (int off) (int len))))) (.setExecutable (host/file p) (= 0111 (bit-and mode 0111)) false))
+               :link (java.nio.file.Files/createSymbolicLink (.toPath (host/file p)) (.toPath (host/file target)) (make-array java.nio.file.attribute.FileAttribute 0))))
+  (must (str "the times of " t) (host/pass {} "find" t "-exec" "touch" "-h" "-d" "@0" "{}" "+")))
+
+(defn- plain "TREE with the modes that a file of everybody's has, whatever umask the one who makes it has, and all of it root's." [{:keys [type mode entries] :as tree}]
+  (cond-> tree true (assoc :uid 0 :gid 0) (= type :dir) (assoc :mode 0755 :entries (into {} (for [[n x] entries] [n (plain x)]))) (= type :file) (assoc :mode (if (zero? (bit-and mode 0100)) 0644 0755))))
+
+(defn image! "DIR/NAME.img, a disk of `kinds` for a machine with the kernel K: whole, and then given its name. A step whose disk isn't made ends." [{:keys [dir] :as k} name]
+  (let [{:keys [mib alpine fill]} (kinds name), mib (if (kernels/alpine? k) (or alpine mib) mib), t (str dir "/tree"), out (str dir "/" name ".img"), maker (host/said-of "MAKER" "arbace")
+        exe (first-exe)]
+    (host/tree! t) (.mkdirs (host/file t))
+    (when fill (fill k t))
+    (let [tree (machine/user-tree (#'machine/of-repo host/repo exe) (:entries (plain (disk/from-host t :mtime 0))))]
+      (if (= maker "mke2fs") (let [m (str dir "/mtree")] (host/tree! m) (.mkdirs (host/file m)) (laid-out! tree m) (by-mke2fs (str dir "/new.img") m mib) (host/tree! m) (#'machine/move! (str dir "/new.img") out))
+          (#'machine/write-disk out tree (assoc machine/user-disk :size (* mib 1048576)))))
+    (host/tree! t) (made out)))
+(defn image "The same, made only where it isn't there." [k name] (let [f (str (:dir k) "/" name ".img")] (when-not (host/there? f) (image! k name)) f))
+(defn- of-now? "Is the disk IMAGE there, and no older than the machine's own files, the commands' forms and MORE?" [image & more]
+  (let [f (host/file image)] (and (.exists f) (not-any? #(> (.lastModified (host/file %)) (.lastModified f)) (concat [(init "first.c.ae")] (map init (map second machine/root-files)) (map second (machine/repo-commands host/repo)) more)))))
+(defn prompt "The prompt's disk of the files as they are now." [k]
+  (let [f (str (:dir k) "/prompt.img")] (when-not (of-now? f) (image! k "prompt")) f))
+(defn cc "The disk cc.img of the files as they are now and of that commit of Arbace; ANEW?: in any case." [k & [anew?]]
+  (let [f (str (:dir k) "/cc.img"), of (str (:dir k) "/cc.of")]
+    (when (or anew? (not (host/there? of)) (not= cc-rev (str/trim (host/text of))) (not (of-now? f (init "cc.ae") (str host/repo "/bin/lib/usercc.ae")))) (.delete (host/file of)) (image! k "cc") (host/write! of (str cc-rev "\n")))
+    f))
+(defn kept "F, with init/machine.ae told that the user's disk is that of the kernel K; what it refuses ends the step." [k f] (binding [machine/*kept* (:kept k)] (by-machine f)))

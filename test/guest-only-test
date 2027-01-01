@@ -1,6 +1,6 @@
 #!/bin/bash
 # test/guest-only-test: the programs of init/ that change a running system can't do it on a host: which files may hold such calls, and that each refuses first. Read as text, nothing of
-# them is loaded; twenty-eight faults are planted, each of which must be told (test/guest-only.ae).
+# them is loaded; thirty-six faults are planted, each of which must be told (test/guest-only.ae).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 exec "$repo/bin/lib/tool" test/guest-only

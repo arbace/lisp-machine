@@ -61,7 +61,7 @@
 (defn- forms "How much of this repository's code is forms, and how much of it Arbace's own Lisp, in bytes. A link is counted where it leads." []
   (let [sizes (for [path (str/split (host/out-of {:in host/repo} "git" "ls-files" "-z") #"\x00") :let [f (host/file (here path))] :when (and (code? path) (.isFile f) (not (java.nio.file.Files/isSymbolicLink (.toPath f))))] [(.length f) (kind path)])
         all (reduce + (map first sizes)), share (fn [of?] (host/decimals 1 (/ (* 100.0 (reduce + (map first (filter (comp of? second) sizes)))) all)))]
-    (str (share some?) " % of the " (with-commas all) " bytes of this repository's code are forms; " (share #{:lisp}) " % are Arbace's own Lisp, the other forms hold programs in Go")))
+    (str (share some?) " % of the " (with-commas all) " bytes of this repository's code are forms; " (share #{:lisp}) " % are Arbace's own Lisp, the other forms hold programs in Go, and one in C, as they are, not rewritten in Lisp")))
 
 (defn- typed "[LINE MS] of the short lines typed at the prompt of KERNEL, the middle one of each line's times; (run ...) starts a program and is none of them." [kernel]
   (let [times (for [[k _ _ line ms] (cells "results/speed/prompt-1229.tsv") :when (and (= k kernel) (str/starts-with? line "(") (not (str/starts-with? line "(run ")))] [line (parse-double ms)]), by-line (group-by first times)]
@@ -102,6 +102,7 @@
       ["--check"] (let [ok (= page (written page))]
                     (host/say (str "numbers: README.md: " (if ok "4 of 4 blocks are the records'" "a block is NOT what the records say, \"forms\", \"speed\", \"prompt\" or \"today\" (bin/numbers)"))) (if ok 0 1))
       ["--controls"] (controls page)
-      (do (host/warn "usage: bin/numbers [--check | --controls]") 2))))
+      ["--forms"] (do (host/say (forms)) 0)
+      (do (host/warn "usage: bin/numbers [--check | --controls | --forms]") 2))))
 
 (host/end (try (answered *command-line-args*) (catch Exception e (if (:told (ex-data e)) (do (host/warn (ex-message e)) 1) (throw e)))))

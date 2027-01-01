@@ -8,7 +8,7 @@
 (defn- start-of [sha] (if sha (subs sha 0 16) "none"))
 
 ;; ---- --records: the committed records against the pins and each other
-(def program "What B4's first program, its archive and its disk are made of." ["init/init.c" "init/init4.c" "init/cpio.ae" "bin/diskimage"])
+(def program "What B4's first program, its archive and its disk are made of." ["init/init.c" "init/init4.c" "init/cpio.ae" "bin/lib/diskimage.ae"])
 (defn- program-digest [] (host/sha256 (host/latin-bytes (str/join (map #(host/text (here %)) program)))))
 
 (defn- records-of "The records KIND, build or boot, of the kernel WHICH: the reference's own and those beside it." [which kind]

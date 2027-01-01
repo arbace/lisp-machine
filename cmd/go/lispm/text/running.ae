@@ -1,0 +1,305 @@
+(in-ns 'go.lispm.text)
+(go/file "running.go" :doc "Who runs, and what each has: pstree, pidof, pgrep, pmap, lsof, fuser. None of them touches a process.\n"
+  :imports [[slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [look "lispm/look"] [machine "lispm/machine"] [net "lispm/net"] [regex "lispm/regex"]])
+
+(go/func everyone "everyone is all processes as /proc has them, but for this one.\n" ^{:tag (slice running)} []
+  (let [^{:tag (slice running)} all (zero (slice running))]
+    (range [_ n (look/Processes "/proc")]
+      (let [at (+ "/proc/" (decimal n))
+            (values name state row) (processAt at)]
+        (when (and (!= row nil) (!= n (conv int64 (syscall/Getpid)))) (set! all (append all (lit running at n name state row))))))
+    all))
+(go/func firstWord "firstWord is the first word a process was begun with, as it was; \"\" when there is none.\n" ^string [^{:tag (* running)} p]
+  (let [(values word _ _) (strings/Cut (look/Words (.-at p)) "\u0000")] word))
+(go/type branch "A process or a thread, and those it began.\n" (struct ^string name ^int64 number ^int64 owner ^{:tag (slice (* branch))} below ^string drawn ^bool on))
+(go/func byName ^int [^{:tag (* branch)} x ^{:tag (* branch)} y] (strings/Compare (.-name x) (.-name y)))
+(go/method lines "lines are the lines of the tree of B, its name first; equal ones beside each other are one, N*[...], when they have no numbers.\n"
+  ^{:tag (slice string)} [^{:tag (* branch)} b ^bool numbers]
+  (let [name (.-name b)
+        ^{:tag (slice string)} all (zero (slice string))
+        ^{:tag (slice (* branch))} below (zero (slice (* branch)))
+        ^{:tag (slice (slice string))} trees (zero (slice (slice string)))
+        ^{:tag (slice int)} times (zero (slice int))
+        known (make (map string int))]
+    (when (.-on b) (return (lit (slice string) name))) ; it began itself, by its parent's number
+    (set! (.-on b) true)
+    (defer ((fn [] (set! (.-on b) false))))
+    (when numbers (set! name + (+ "(" (decimal (.-number b)) ")")))
+    (set! below (append below (spread (.-below b))))
+    (slices/SortStableFunc below byName)
+    (range [_ one below]
+      (let [tree (.lines one numbers)
+            key (strings/Join tree "\n")
+            (values at there) (aget known key)]
+        (when there (inc! (aget times at)) (continue))
+        (set! (aget known key) (len trees))
+        (set! trees (append trees tree))
+        (set! times (append times 1))))
+    (when (== (len trees) 0) (return (lit (slice string) name)))
+    (let [(values _ width) (seen name)
+          room (strings/Repeat " " width)]
+      (range [i tree trees]
+        (let [(values first next) (values " |-" " | ")
+              (values begin end) (values "" "")]
+          (when (== i (- (len trees) 1)) (set! (values first next) (values " `-" "   ")))
+          (cond (== (len trees) 1) (set! first "---")
+                (== i 0) (set! first "-+-"))
+          (when (> (aget times i) 1) (set! (values begin end) (values (+ (strconv/Itoa (aget times i)) "*[") "]")))
+          (range [k line tree]
+            (cond (> k 0) (set! all (append all (+ room next (strings/Repeat " " (len begin)) line end)))
+                  (== i 0) (set! all (append all (+ name first begin line end)))
+                  :else (set! all (append all (+ room first begin line end))))))))
+    all))
+
+(go/func pstree ^int [^{:tag (* Call)} c]
+  (let [^{:tag (map int64 (* branch))} all (make (map int64 (* branch)))
+        ^{:tag (slice (* branch))} order (zero (slice (* branch)))
+        ^{:tag (slice (* branch))} roots (zero (slice (* branch)))
+        width (.columns (.-Out c))
+        (values top whose) (values (conv int64 1) (conv int64 -1))
+        parents (make (map int64 int64))]
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (<= width 0) (set! width 80))
+    (when (== (len (.-Args c)) 1)
+      (let [who (aget (.-Args c) 0)]
+        (if (> (digits who) 0)
+          (let [(values n ok) (.numbered c who)]
+            (when (not ok) (return 1))
+            (set! top n))
+          (let [(values p ok) (personOf who)]
+            (when (not ok) (return (.fail c (+ "unknown user " who))))
+            (set! (values top whose) (values 0 (.-user p)))))))
+    (range [_ n (look/Processes "/proc")]
+      (let [at (+ "/proc/" (decimal n))
+            (values name _ row) (processAt at)
+            (values f err) (look/File at true)]
+        (when (and (!= row nil) (== err nil))
+          (let [(values shown _) (seen name)
+                one (addr (lit branch :name shown :number n :owner (aget f look/User)))]
+            (set! (aget all n) one)
+            (set! (aget parents n) (aget row look/Parent))
+            (set! order (append order one))
+            (when (> (aget row look/Threads) 1)
+              (range [_ t (look/Processes (+ at "/task"))]
+                (when (!= t n)
+                  (let [(values name _ row) (processAt (+ at "/task/" (decimal t)))
+                        (values shown _) (seen name)]
+                    (when (!= row nil) (set! (.-below one) (append (.-below one) (addr (lit branch :name (+ "{" shown "}") :number t :owner -1)))))))))))))
+    (range [_ one order]
+      (let [(values above there) (aget all (aget parents (.-number one)))]
+        (when there (set! (.-below above) (append (.-below above) one)))))
+    (if (< whose 0)
+      (let [(values one there) (aget all top)] (when there (set! roots (append roots one))))
+      (let [(values one there) (aget all 1)
+            seek (fn [^{:tag (* branch)} b] (do))]
+        (set! seek (fn [^{:tag (* branch)} b] ; the first of theirs below each other's
+                     (when (.-on b) (return))
+                     (when (== (.-owner b) whose) (set! roots (append roots b)) (return))
+                     (set! (.-on b) true)
+                     (slices/SortStableFunc (.-below b) byName)
+                     (range [_ k (.-below b)] (seek k))
+                     (set! (.-on b) false)))
+        (when there (seek one))))
+    (when (and (>= whose 0) (== (len roots) 0)) (return (.fail c "no processes found")))
+    (range [i one roots]
+      (when (> i 0) (.Byte (.-Out c) \newline))
+      (range [_ line (.lines one (.Has c \p))]
+        (.Say (.-Out c) (+ (toWidth line width) "\n"))))
+    0))
+(go/func toWidth "toWidth is LINE when it is no wider than that; else what of it is, its last column a +.\n" ^string [^string line ^int width]
+  (let [(values _ all) (seen line)
+        took 0]
+    (when (<= all width) (return line))
+    (range [i r line]
+      (when (> (+ took (breadth r)) (- width 1)) (return (+ (subslice line _ i) "+")))
+      (set! took + (breadth r)))
+    line))
+
+;; ---- pidof, pgrep
+(go/func isProgram "isProgram tells whether a process runs a file of this name, whole or its last part.\n" ^bool [^{:tag (* running)} p ^string name]
+  (let [(values file err) (look/Target (+ (.-at p) "/exe"))] (and (== err nil) (or (== file name) (== (base file) name)))))
+(go/func answers "answers says whether the process is the program NAME, by its first word, its name or its file.\n" ^bool [^{:tag (* running)} p ^string name]
+  (and (!= name "")
+       (or (== (base (firstWord p)) name) (and (== (.-name p) name) (< (len name) 15)) ; of a name that long the kernel may keep only a part
+           (isProgram p name))))
+(go/func pidof ^int [^{:tag (* Call)} c]
+  (let [left (make (map int64 bool))
+        all (everyone)
+        some false]
+    (range [_ o (.-given c)]
+      (when (== (.-letter o) \o)
+        (if (== (.-value o) "%PPID") (set! (aget left (conv int64 (syscall/Getppid))) true)
+          (let [(values n ok) (.numbered c (.-value o))]
+            (when (not ok) (return 1))
+            (set! (aget left n) true)))))
+    (range [_ name (.-Args c)]
+      (for [i (- (len all) 1)] (>= i 0) (dec! i)
+        (let [p (addr (aget all i))]
+          (when (or (aget left (.-number p)) (not (answers p name)))
+            (continue))
+          (when some (.Byte (.-Out c) \space))
+          (.Say (.-Out c) (decimal (.-number p)))
+          (set! some true)
+          (when (.Has c \s) (break)))))
+    (when (not some) (return 1))
+    (.Byte (.-Out c) \newline)
+    0))
+
+(go/method chosen "chosen are the processes that the options and the pattern are about, and for each what was compared; status: 1 when the call was wrong, which it has told.\n"
+  [^{:tag (* Call)} c] :results [^{:tag (slice running)} found ^{:tag (slice string)} texts ^int status]
+  (let [asked false
+        ^{:tag (* regex/Pattern)} pattern nil
+        (values parent session) (values (conv int64 -1) (conv int64 -1))
+        (values user real) (values (conv int64 -1) (conv int64 -1))]
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\P \s]
+          (let [(values n ok) (.numbered c (.-value o))]
+            (when (not ok) (return nil nil 1))
+            (if (== (.-letter o) \P) (set! parent n) (set! session n))
+            (when (and (== (.-letter o) \s) (== n 0)) (let [(values _ _ row) (look/Process "/proc/self")] (when (!= row nil) (set! session (aget row look/Session)))))))
+        (case [\u \U]
+          (let [(values n err) (strconv/ParseUint (.-value o) 10 32)]
+            (when (!= err nil)
+              (let [(values p ok) (personOf (.-value o))]
+                (when (not ok) (return nil nil (.fail c (+ "unknown user " (.-value o)))))
+                (set! n (conv uint64 (.-user p)))))
+            (if (== (.-letter o) \u) (set! user (conv int64 n)) (set! real (conv int64 n)))))
+        (default (continue)))
+      (set! asked true))
+    (when (or (and (== (len (.-Args c)) 0) (not asked)) (and (> (len (.-Args c)) 1) (not asked))) (return nil nil (.wrong c "")))
+    (when (> (len (.-Args c)) 0)
+      (let [(values p why) (regex/Compile (aget (.-Args c) 0) (lit regex/How :Extended true :Line (.Has c \x)))]
+        (when (!= why "") (return nil nil (.fail c (+ "bad regex '" (aget (.-Args c) 0) "': " why))))
+        (set! pattern p)))
+    (range [_ p (everyone)]
+      (let [words (strings/TrimRight (look/Words (.-at p)) "\u0000")
+            word (firstWord (addr p))
+            fits true]
+        (set! words (strings/ReplaceAll words "\u0000" " "))
+        (when (== words "") (set! (values words word) (values (.-name p) (.-name p))))
+        (let [(values text within) (values word word)]
+          (when (.Has c \f) (set! within words))
+          (when (or (and (>= parent 0) (!= (aget (.-row p) look/Parent) parent)) (and (>= session 0) (!= (aget (.-row p) look/Session) session))
+                    (and (>= user 0) (!= (look/Owner (.-at p)) user)) (and (>= real 0) (!= (look/RealUser (.-at p)) real)))
+            (set! fits false))
+          (when (and fits (!= pattern nil) (not (.Has pattern within false)))
+            (set! text (.-name p)) ; the name was the last it was held against
+            (set! fits (.Has pattern text false)))
+          (when (== fits (.Has c \v)) (continue))
+          (when (.Has c \a) (set! text words))
+          (set! found (append found p))
+          (set! texts (append texts text)))))
+    (when (and (> (len found) 0) (or (.Has c \n) (.Has c \o)))
+      (let [at 0]
+        (range [i p found] ; the number tells when two began in one hundredth of a second
+          (let [(values a b) (values (aget (.-row p) look/Begun) (aget (.-row (aget found at)) look/Begun))
+                later (or (> a b) (and (== a b) (> (.-number p) (.-number (aget found at)))))]
+            (when (== later (.Has c \n)) (set! at i))))
+        (set! (values found texts) (values (subslice found at (+ at 1)) (subslice texts at (+ at 1))))))
+    (return found texts 0)))
+(go/func pgrep ^int [^{:tag (* Call)} c]
+  (let [(values found texts bad) (.chosen c)]
+    (when (!= bad 0) (return bad))
+    (range [i p found]
+      (.Say (.-Out c) (decimal (.-number p)))
+      (when (or (.Has c \l) (.Has c \a)) (.Say (.-Out c) (+ " " (aget texts i))))
+      (.Byte (.-Out c) \newline))
+    (when (== (len found) 0) (return 1))
+    0))
+
+;; ---- pmap, lsof, fuser
+(go/func pmap ^int [^{:tag (* Call)} c]
+  (let [status 0
+        whole (.Has c \x)
+        named (fn ^string [^string s] (if (== s "") (return "  [ anon ]") (return s)))]
+    (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+    (range [_ who (.-Args c)]
+      (let [(values n ok) (.numbered c who)]
+        (when (not ok) (return 1))
+        (let [at (+ "/proc/" (decimal n))
+              words (strings/TrimRight (strings/ReplaceAll (look/Words at) "\u0000" " ") " ")
+              (values _ gone) (look/File at true)
+              (values all err) (machine/Maps at)
+              sum (make (slice int64) 4)]
+          (when (!= gone nil) (set! status 42) (continue))
+          (when (== words "") (set! words "[?]"))
+          (.Say (.-Out c) (+ (decimal n) ": " words "\n"))
+          (when (!= err nil) (set! status 42) (continue))
+          (when (and whole (not (.Has c \q))) (.Say (.-Out c) "Address\t\t  Kbytes     PSS   Dirty    Swap  Mode  Mapping\n"))
+          (range [_ m all]
+            (.Say (.-Out c) (zeros (strconv/FormatUint (conv uint64 (aget (.-Row m) machine/From)) 16) 16))
+            (range [i v (subslice (.-Row m) machine/Held)]
+              (set! (aget sum i) + v)
+              (when whole (.Say (.-Out c) (+ " " (padded (decimal v) 7)))))
+            (if whole (.Say (.-Out c) "  ") (.Say (.-Out c) (+ " " (padded (decimal (aget (.-Row m) machine/Held)) 7) "K ")))
+            (.Say (.-Out c) (+ (.-Rights m) "  " (named (.-Name m)) "\n")))
+          (cond (.Has c \q) (do)
+                whole (do (.Say (.-Out c) "----------------  ------  ------  ------  ------\ntotal kB")
+                          (range [i v sum] (if (== i 0) (.Say (.-Out c) (padded (decimal v) 16)) (.Say (.-Out c) (+ " " (padded (decimal v) 7)))))
+                          (.Byte (.-Out c) \newline))
+                :else (.Say (.-Out c) (+ " total " (padded (decimal (aget sum 0)) 17) "K\n"))))))
+    status))
+
+(go/func lsof ^int [^{:tag (* Call)} c]
+  (range [_ p (everyone)]
+    (let [(values names _) (look/Names (+ (.-at p) "/fd"))
+          (values file err) (look/Target (+ (.-at p) "/exe"))]
+      (when (!= err nil) (set! file (+ "[" (.-name p) "]")))
+      (range [_ n names]
+        (let [(values to _) (look/Target (+ (.-at p) "/fd/" n))]
+          (when (!= to "") (.Say (.-Out c) (+ (decimal (.-number p)) "\t" file "\t" n "\t" to "\n")))))))
+  0)
+
+(go/func fuser ^int [^{:tag (* Call)} c]
+  (let [wanted (make (map (array 2 int64) bool)) ; device and number; the number 0 for all of a file system
+        some false]
+    (when (or (.Has c \k) (== (len (.-Args c)) 0)) (return (.wrong c "")))
+    (range [_ name (.-Args c)]
+      (let [(values port kind has) (strings/Cut name "/")]
+        (when (and has (> (len port) 0) (== (digits port) (len port)))
+          (let [(values n _) (strconv/Atoi port)
+                there false]
+            (range [_ version (lit (slice string) "" "6")]
+              (when (or (and (== version "") (.Has c \6) (not (.Has c \4))) (and (== version "6") (.Has c \4) (not (.Has c \6)))) (continue))
+              (let [(values all err) (net/Sockets (+ kind version))]
+                (when (== err nil)
+                  (set! there true)
+                  (range [_ s all]
+                    (when (and (== (aget (.-Row s) net/OurPort) (conv int64 n)) (!= (aget (.-Row s) net/Inode) 0)) (set! (aget wanted (lit (array 2 int64) -1 (aget (.-Row s) net/Inode))) true))))))
+            (when there (continue))))
+        (let [(values f err) (look/File name true)]
+          (when (!= err nil) (return (.fail c (+ "can't stat '" name "': " (reason err)))))
+          (if (.Has c \m) (set! (aget wanted (lit (array 2 int64) (aget f look/On) 0)) true)
+            (set! (aget wanted (lit (array 2 int64) (aget f look/On) (aget f look/Number))) true)))))
+    (let [hit (fn ^bool [^int64 device ^int64 number] (or (aget wanted (lit (array 2 int64) device number)) (aget wanted (lit (array 2 int64) device 0))))
+          has (fn ^bool [^string at]
+                (range [_ one (lit (slice string) "cwd" "exe" "root")] ; (without the /: with it these letters stand in the program before others that begin with /, and a disk's judge, which looks for the host's own paths, takes them for one)
+                  (let [(values f err) (look/File (+ at "/" one) true)] (when (and (== err nil) (hit (aget f look/On) (aget f look/Number))) (return true))))
+                (let [(values names _) (look/Names (+ at "/fd"))]
+                  (range [_ n names]
+                    (let [(values to _) (look/Target (+ at "/fd/" n))
+                          (values inode socket) (strings/CutPrefix to "socket:[")]
+                      (when socket
+                        (let [(values v _) (strconv/ParseInt (strings/TrimSuffix inode "]") 10 64)] (when (aget wanted (lit (array 2 int64) -1 v)) (return true))))
+                      (let [(values f err) (look/File (+ at "/fd/" n) true)] (when (and (== err nil) (hit (aget f look/On) (aget f look/Number))) (return true))))))
+                (let [(values text _) (look/Text (+ at "/maps"))]
+                  (range [line (strings/Lines text)]
+                    (let [f (strings/Fields line)]
+                      (when (> (len f) 4)
+                        (let [(values a b _) (strings/Cut (aget f 3) ":")
+                              (values high _) (strconv/ParseUint a 16 32)
+                              (values low _) (strconv/ParseUint b 16 32)
+                              (values number _) (strconv/ParseInt (aget f 4) 10 64)]
+                          (when (and (!= number 0) (hit (joined high low) number)) (return true)))))))
+                false)]
+      (range [_ p (everyone)]
+        (when (has (.-at p))
+          (set! some true)
+          (when (.Has c \s) (return 0))
+          (.Say (.-Out c) (+ (decimal (.-number p)) " ")))))
+    (when (not some) (return 1))
+    (.Byte (.-Out c) \newline)
+    0))
+(go/func joined "joined is a device's number of its two parts, as the kernel gives it.\n" ^int64 [^uint64 high ^uint64 low]
+  (conv int64 (bit-or (<< (bit-and high 0xfff) 8) (bit-and low 0xff) (<< (>> low 8) 20) (<< (>> high 12) 44))))

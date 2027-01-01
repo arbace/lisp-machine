@@ -1,83 +1,21 @@
 #!/bin/bash
 # bin/own-kernel STEP... [NAME]: B4's kernel from its configuration file with nothing foreign on the way: no gcc, as, ld, objcopy, make, perl, awk or sed, no shell script of the
-# kernel's; Arbace's compiler, assembler, linker and packer, and the build's own C programs run by Arbace's interpreter of C (its bin/lib/kernel-build). NAME: b4-own. STEPs:
+# kernel's; Arbace's compiler, assembler, linker and packer, and the build's own C programs run by Arbace's interpreter of C (its bin/lib/kernel-build). NAME: b4-own, or one-own, the one machine's
+# (plan/one.config, pin/one-own.tsv, plan/ONE.md), whose steps are ready, build and made (one-own-nofortify: without the line CONFIG_FORTIFY_SOURCE=y, for a compiler that refuses it): the sessions of bin/boot-claude judge it, no reference boot. STEPs:
+#   config    its configuration file, by the kernel's own program conf, which Arbace compiled (bin/own-config), held to the digest of what gcc's conf wrote (ref/build-b4.edn). An Arbace that compiles no program
+#             over its musl yet takes the file of gcc's build, and that is said. The other steps do this first where the file isn't there
 #   ready     Arbace's packer and interpreter, built when they aren't there (minutes)
 #   build     the kernel, in slices: SLICE seconds each (1500), JOBS units at once (4), and begun again where it stopped (KEEP_GOING=1: past what cannot be made, which is named). For b4-own that took 37 job-hours: 2.8 hours in 3 slices, 8 to 14 jobs at a time.
+#             one-own says in its first line who made it, "Arbace's C compiler at COMMIT, its own linker"; b4-own says gcc, whose line it is held to. GOAL=FILE,...: these files of it alone, for a trial
 #             Under a lock or a limit of
-#             memory of yours: OWN_CMD is put before the command of each slice
+#             memory of yours: OWN_CMD is put before the command of each slice. KERNEL_EXE=compiled: with Arbace's tools compiled ahead of time, which must be of the very commit of ARBACE
 #   record    who made each file and its digest, what was started, whose bytes the image has: results/k3/NAME.own.{tsv,edn}; the image's payload held to vmlinux; what the build took, from its slices, said here and in plan/OWN.md
 #   boot      two boots on kdvmm, judged against ref/boot-b4.txt: entered at the setup part, in real mode, with a BIOS that answers (NAME-setup), and behind it (NAME); then its vDSO called (bin/vdso-check)
 #   control   lib/sort.c compiled the same way but for one turned branch, put into a copy of the build, linked by the same command and booted: the judge must refuse it (NAME-fault);
 #             and a build whose C units aren't Arbace's to compile: refused before a file is made, each named
+#   made      one-own: what of its files who made, what was started, the image's digest and size, said: DIR.made; and the record that goes with the image, bzImage.files.tsv and bzImage.record.edn beside it (bin/lib/image-record.ae)
 #   all       these, one after another
 # What `make check` holds of the record: test/own-kernel-test, which takes nothing but the committed files.
-# Needs the pinned tree (bin/fetch), B4's .config, first program and disk (bin/gcc-kernel b4), Arbace (ARBACE) and, to boot, /dev/kvm. The configuration file is what bin/gcc-kernel made:
-# writing it from the fragment is the kernel's conf, and the names of a compiler and a linker in it, and so in the kernel's banner, are those that conf asked there.
-set -euo pipefail
-export LC_ALL=C
-repo=$(cd "$(dirname "$0")/.." && pwd); cd "$repo"
-usage() { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-[ $# -gt 0 ] || usage
-slice=; [ "$1" != --slice ] || { slice=1; shift; }
-steps=() name=b4-own
-[ -n "$slice" ] || for a in "$@"; do case $a in ready | build | record | boot | control) steps+=("$a") ;; all) steps+=(ready build record boot control) ;; -*) usage ;; *) name=$a ;; esac; done
-[ -n "$slice" ] || [ ${#steps[@]} -gt 0 ] || usage
-. "$repo/bin/lib/store.bash"
-w=${OWN_WORK:-$LISPM_STORE/own}; src=${LISPM_SRC:-$LISPM_STORE/src/linux-$(edn_str pin/linux.edn version)-r0}; ref=${LISPM_WORK:-$LISPM_STORE/work/$(edn_str pin/linux.edn version)}/b4/a/out
-out=$w/$name; mkdir -p "$w"
-say() { echo "own-kernel: $(date -u +%H:%M:%S) $*"; }
-die() { echo "own-kernel: $*" >&2; exit 1; }
-[ "$(sha256sum < "$ref/.config" | cut -d ' ' -f 1)" = "$(edn_str ref/build-b4.edn dotconfig-sha256)" ] || die "$ref/.config is not B4's (ref/build-b4.edn)"
-for k in VERSION TIMESTAMP USER HOST; do export "KBUILD_BUILD_$k=$(edn_str ref/build-b4.edn "KBUILD_BUILD_$k")"; done
-# make's variables: the compiler's name says which of its answers hold (Arbace's asm/kbuild/answers.edn); no such program is started, or need be there
-vars=(CC=gcc RUSTC=no-rustc PAHOLE=no-pahole)
-# kbuild DIR WITH ARG...: a build into DIR, its units asked for as the file WITH says
-kbuild() { local d=$1 f=$2; shift 2; "$ARBACE/bin/lib/kernel-build" "$src" "$ref/.config" "$d" "${vars[@]}" --own-cc --cc-with="$f" --programs --only-ours --xz="$w/xz" "$@"; }
-# (--slice DIR WITH ARG...: one slice, a command of its own so that OWN_CMD can hold it)
-# What it took goes into DIR.slices: when it began, seconds, jobs, seconds of the processor, how it ended, the host's load then
-if [ -n "$slice" ]; then
-  st=0 t=$(date +%s) j=; for a in "$@"; do case $a in --jobs=*) j=${a#*=} ;; esac; done
-  kbuild "$@" || st=$?
-  times > "$1.times" # (of this shell: another one's in a pipe would have none)
-  cpu=$(awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); s += 60 * a[1] + a[2] } printf "%d", s }' "$1.times")
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ)" $(($(date +%s) - t)) "$j" "$cpu" "$st" "$(cut -d ' ' -f 1 /proc/loadavg)" >> "$1.slices"
-  exit $st
-fi
-# sliced DIR WITH ARG...: begun, or gone on with, until all is made
-sliced() {
-  local d=$1 f=$2 st n=0; shift 2
-  while :; do
-    st=0; more=(); [ ! -e "$d/.kernel-build.with" ] || more=(--resume)
-    ${OWN_CMD:-} "$0" --slice "$d" "$f" "$@" "--jobs=${JOBS:-4}" "--seconds=${SLICE:-1500}" ${KEEP_GOING:+--keep-going} ${more[@]+"${more[@]}"} || st=$?
-    n=$((n + 1)); say "slice $n of $(basename "$d"): exit $st"
-    [ $st = 3 ] || return $st
-  done
-}
-records() { "$repo/bin/lib/tool" own-kernel "$@"; } # bin/lib/own-kernel.ae
-export OWN_OUT=$w OWN_REF=$ref OWN_SRC=$src
-for s in "${steps[@]}"; do
-  say "$s $name"
-  case $s in
-    ready) [ -x "$w/xz" ] || ${OWN_CMD:-} "$ARBACE/bin/lib/kernel-xz" "$w/xz"; (cd "$ARBACE" && bin/ci cirun-build --ensure) ;;
-    build)
-      [ -z "$(git -C "$ARBACE" status --porcelain 2>/dev/null)" ] || die "$ARBACE has changes no commit has"
-      if [ ! -e "$out.arbace" ]; then git -C "$ARBACE" rev-parse HEAD > "$out.arbace"; fi
-      [ "$(cat "$out.arbace")" = "$(git -C "$ARBACE" rev-parse HEAD)" ] || die "$out was begun by Arbace $(cat "$out.arbace")"
-      sliced "$out" "$repo/pin/b4-own.tsv" ;;
-    record) records record "$name"; [ "$name" != b4-own ] || records took "$name" ;;
-    boot) records boot "$name" "$name" ""; records boot "$name" "$name-setup" -setup; "$repo/bin/vdso-check" "$out/arch/x86/boot/bzImage" "$name" ;;
-    control)
-      f=$name-fault; { grep '^[*#]' pin/b4-own.tsv; printf 'lib/sort.o\t--mutant branch:__sort_r:1\n'; } > "$w/$f.asked"
-      sliced "$w/$f.unit" "$w/$f.asked" --goal=lib/sort.o
-      cmp -s "$w/$f.unit/lib/sort.o" "$out/lib/sort.o" && die "the fault changes nothing of lib/sort.o"
-      # the whole build once more but for that object, by the command of the build itself: what is made of it is made again
-      [ -e "$w/$f/.kernel-build.with" ] || { rm -rf "${w:?}/$f.part"; cp -a "$out" "$w/$f.part"; cp "$w/$f.unit/lib/sort.o" "$w/$f.part/lib/sort.o"; : > "$w/$f.part/.fault"; mv "$w/$f.part" "$w/$f"; }
-      if [ -e "$w/$f/.fault" ]; then ${OWN_CMD:-} "$0" --slice "$w/$f" "$repo/pin/b4-own.tsv" --jobs=1 --changed=lib/sort.o; rm "$w/$f/.fault"; fi
-      cp "$out.arbace" "$w/$f.arbace"; records record "$f"; records refused "$f" "$f"
-      # who compiles isn't said to be Arbace: gcc would be, and so nothing is made
-      rm -rf "${w:?}/$name-gcc"; st=0
-      "$ARBACE/bin/lib/kernel-build" "$src" "$ref/.config" "$w/$name-gcc" "${vars[@]}" --programs --only-ours --xz="$w/xz" > "$w/$name-gcc.said" 2>&1 || st=$?
-      [ $st = 1 ] || die "a build with gcc's units under --only-ours: exit $st"
-      records foreign "$name" "$w/$name-gcc" "$w/$name-gcc.said" ;;
-  esac
-done
+# Needs the pinned tree (bin/fetch), B4's first program and disk (bin/gcc-kernel b4) and, for conf, the lexer and the parser that flex and bison made in that build, Arbace (ARBACE) and, to boot, /dev/kvm.
+# The names of a compiler and a linker in the configuration, and so in the kernel's banner, are gcc's and ld's: pin/conf-answers.tsv answers conf for them.
+exec "${0%/*}/lib/tool" --makes own-kernel "$@"

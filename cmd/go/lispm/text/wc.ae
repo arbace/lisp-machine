@@ -54,6 +54,7 @@
                  (let [^counts n (zero counts)
                        name ""]
                    (tally in (addr n) (strings/ContainsAny asked "wm") (strings/Contains asked "L"))
+                   (when (byBytes) (set! (aget n 2) (aget n 3)))
                    (range [k v n] (if (== k 4) (set! (aget sum k) (max (aget sum k) v)) (set! (aget sum k) + v)))
                    (when (> (len (.-Args c)) 0) (set! name (aget (.-Args c) i)))
                    (write n name))))

@@ -9,14 +9,32 @@
   {"text"   [["wc" "sort" "uniq" "cut" "tr" "escape" "printf" "seq"] ["basename" "cat" "cut" "dirname" "echo" "false" "head" "printf" "seq" "sort" "tail" "tee" "tr" "true" "uniq" "wc"]]
    "grep"   [["show" "grep"] ["egrep" "fgrep" "grep"]]
    "sed"    [["show" "grep" "script" "sed"] ["sed"]]
-   "find"   [["show" "grep" "start" "find"] ["find"]]
+   "find"   [["show" "grep" "start" "glob" "find"] ["find"]]
+   "xargs"  [["start" "xargs"] ["xargs"]]
+   "edit"   [["show" "start" "screen" "vi" "vimove" "vido" "viline"] ["vi"]] ; which says that there is no terminal: that is the prompt's, and its editor is (edit "FILE")
+   "awk"    [["show" "grep" "escape" "sort" "uniq" "texts" "date" "printf" "start" "awk" "awkread" "awkdo"] ["awk"]]
    "look"   [["show" "sort" "uniq" "od" "ls" "stat" "space" "ps"] ["df" "du" "ls" "ps" "stat"]]
    "files"  [["show" "alter" "place"] ["chmod" "chown" "cp" "ln" "mkdir" "mktemp" "mv" "readlink" "realpath" "rm" "rmdir" "touch"]]
    "lines"  [["show" "escape" "sort" "uniq" "stat" "texts" "diff"] ["cmp" "comm" "diff" "expand" "fold" "nl" "paste" "rev" "shuf" "split" "tac" "unexpand"]]
    "bytes"  [["show" "escape" "sort" "uniq" "texts" "printf" "od" "hex"] ["hd" "hexdump" "od" "strings" "xxd"]]
    "small"  [["show" "sort" "uniq" "small"] ["[" "[[" "expr" "factor" "sleep" "test" "usleep" "yes"]]
    "system" [["show" "escape" "sort" "uniq" "texts" "date" "tell"] ["arch" "cal" "date" "env" "free" "groups" "hostname" "id" "nproc" "printenv" "pwd" "tty" "uname" "uptime" "which" "whoami"]]
-   "sums"   [["show" "escape" "sort" "uniq" "texts" "date" "printf" "od" "hex" "sums"] ["base64" "cksum" "md5sum" "sha1sum" "sha256sum" "sha384sum" "sha3sum" "sha512sum" "sum" "uudecode" "uuencode"]]})
+   "machine" [["show" "escape" "sort" "uniq" "texts" "date" "counters" "devices"] ["blkid" "dmesg" "iostat" "last" "lsblk" "lsmod" "mountpoint" "mpstat" "sysctl" "vmstat" "who"]]
+   "running" [["show" "od" "ps" "running" "network" "links"] ["arp" "fuser" "ifconfig" "ip" "ipaddr" "iplink" "ipneigh" "iproute" "iprule" "lsof" "netstat" "pgrep" "pidof" "pmap" "pstree" "route"]]
+   "steer"  [["show" "escape" "sort" "uniq" "texts" "date" "printf" "od" "ps" "running" "network" "counters" "small" "grep" "tell" "start" "screen" "less" "console" "top" "steer" "share"]
+             ["chrt" "clear" "flock" "ionice" "kill" "killall" "less" "more" "nice" "nohup" "pkill" "renice" "reset" "resize" "setsid" "stty" "taskset" "timeout" "top" "ttysize" "watch"]]
+   "sums"   [["show" "escape" "sort" "uniq" "texts" "date" "printf" "od" "hex" "sums"] ["base64" "cksum" "md5sum" "sha1sum" "sha256sum" "sha384sum" "sha3sum" "sha512sum" "sum" "uudecode" "uuencode"]]
+   "pack"   [["show" "alter" "place" "pack" "bzip" "xz"] ["bunzip2" "bzcat" "bzip2" "gunzip" "gzip" "lzcat" "lzma" "unlzma" "unxz" "xzcat" "zcat"]]
+   "archives" [["show" "grep" "glob" "escape" "sort" "uniq" "texts" "date" "alter" "place" "pack" "bzip" "xz" "archive" "tar" "cpio" "zip"] ["cpio" "tar" "unzip"]]
+   "disk"   [["show" "escape" "sort" "uniq" "texts" "alter" "place" "disk"] ["dd" "fsync" "shred" "sync" "truncate"]]
+   "more"   [["show" "escape" "sort" "uniq" "texts" "alter" "place" "files"] ["dos2unix" "install" "pwdx" "tree" "unix2dos" "uuidgen"]]
+   "letters" [["show" "escape" "sort" "uniq" "texts" "date" "printf" "od" "hex" "sums" "alter" "place" "words" "mail"] ["getopt" "ipcalc" "makemime" "reformime"]]
+   "calculators" [["sort" "uniq" "decimal" "dc" "bc"] ["bc" "dc"]]
+   "nodes"  [["show" "escape" "sort" "uniq" "texts" "alter" "place" "disk" "nodes"] ["chgrp" "fallocate" "link" "mkfifo" "mknod" "readahead" "unlink" "volname"]]
+   "marks"  [["show" "escape" "sort" "uniq" "texts" "date" "alter" "place" "disk" "devices" "nodes" "attrs"] ["blkdiscard" "blockdev" "chattr" "fatattr" "findfs" "lsattr"]]
+   "keeping" [["show" "escape" "sort" "uniq" "texts" "date" "od" "ps" "running" "small" "grep" "script" "sed" "alter" "place" "tell" "start" "screen" "steer" "little"] ["add-shell" "dnsdomainname" "hostid" "killall5" "linux32" "linux64" "logger" "nologin" "pipe_progress" "remove-shell" "run-parts" "time"]]
+   "shared" [["show" "escape" "sort" "uniq" "texts" "alter" "place" "shared"] ["ipcrm" "ipcs"]]
+   "people" [["show" "escape" "sort" "uniq" "texts" "date" "od" "ps" "running" "small" "grep" "script" "sed" "alter" "place" "tell" "start" "screen" "steer" "shared" "little" "crypt" "accounts" "enter"] ["addgroup" "adduser" "chpasswd" "cryptpw" "delgroup" "deluser" "login" "mkpasswd" "passwd" "su"]]})
 (def ^:private part-of (into {} (for [[p [_ ns]] parts n ns] [n p])))
 
 ;; ---- loading
@@ -30,7 +48,7 @@
 (defn- where "The file that the check's complaint E is about, of those in the directory DIR." [dir]
   (fn [e] (str at "/" dir (when-let [[_ f] (re-find #"(?m)^(\w+)\.go:\d+" (str (ex-message e)))] (str f ".ae")))))
 (defn- after "Package PATH is all there, and is checked; or not OK, and is forgotten." [path ok] (arbace.lang.RT/afterLoad (str "/go/" path) ok))
-(defn- lib! "Loads the package lispm/P, look or regex, unless it is there: the prompt's own words have loaded look." [p]
+(defn- lib! "Loads the package lispm/P, look, regex, machine or net, unless it is there." [p]
   (when (empty? (some-> (find-ns (symbol (str "go.lispm." p))) ns-publics))
     (let [ok (volatile! false), path (str "lispm/" p), file (str at "/" p ".ae")]
       (try (binding [*ns* *ns*]
@@ -50,8 +68,10 @@
   (let [files (distinct (concat shared (mapcat #(first (parts %)) ps))), names (set (mapcat #(second (parts %)) ps))
         nm (str/join "-" ps), path (str "lispm/commands/" nm), in (symbol (str "go.lispm.commands." nm)), ok (volatile! false)]
     (require 'arbace.go) ; what its forms mean; not at the start, for it takes time
-    (when (some #{"show" "stat" "find"} files) (lib! "look"))
-    (when (some #{"grep" "small"} files) (lib! "regex"))
+    (when (some #{"show" "stat" "find" "start"} files) (lib! "look"))
+    (when (some #{"glob" "grep" "small" "running"} files) (lib! "regex"))
+    (when (some #{"running" "counters" "devices"} files) (lib! "machine"))
+    (when (some #{"running"} files) (lib! "net"))
     (try
       (binding [*ns* (create-ns in) *file* "NO_SOURCE_PATH"]
         (eval (list 'arbace.go/package (symbol (last ps)) :path path :files (conj (mapv #(str % ".go") files) "said.go")))
@@ -87,12 +107,15 @@
 
 ;; ---- calling
 (defn- base [n] (let [n (str n)] (subs n (inc (.lastIndexOf n "/")))))
-(defn- started "The names of ours that WORDS, find's, start: each is done in this process, so its part is in one package with find's." [words]
-  (for [[a b] (partition 2 1 words) :when (and (#{"-exec" "-ok"} a) (part-of (base b)))] (base b)))
+(defn- started "The names of ours that the command N, find or xargs, starts with WORDS: each is done in this process, so its part is in one package with N's." [n words]
+  (filter part-of (map base (if (= n "find") (for [[a b] (partition 2 1 words) :when (#{"-exec" "-ok"} a)] b)
+                              (take 1 (concat (loop [[w & more :as ws] words] ; xargs's program stands behind its options and their values
+                                                (cond (nil? w) nil (= w "--") more (re-matches #"-[0rtpxo]*[aEInsP]" w) (recur (next more)) (re-matches #"-.+" w) (recur more) :else ws))
+                                              ["echo"]))))))
 (defn run "The command NAME with the words WORDS, IN on its standard input: {:out :err :status}." [name words in]
   (let [n (base name) words (map str words)]
     (if-let [p (part-of n)]
-      (let [[out err status] (apply (need! n (into [p] (sort (disj (set (when (= n "find") (map part-of (started words)))) p)))) in (str name) words)] {:out out :err err :status status})
+      (let [[out err status] (apply (need! n (into [p] (sort (disj (set (when (#{"find" "xargs"} n) (map part-of (started n words)))) p)))) in (str name) words)] {:out out :err err :status status})
       {:out "" :err (str name ": applet not found\n") :status 127})))
 (defn- text "What a command wrote; what it complained of is thrown." [[out err status]]
   (if (= "" err) out (throw (ex-info (str/trimr err) {:out out :status status}))))
@@ -106,13 +129,13 @@
                        [n (str n (when line (str " " (str/trim line))) "\n" (or help (str "As Alpine's " n ".")))])))
 (when-let [odd (seq (concat (remove part-of (keys rows)) (remove rows (keys part-of))))] (throw (ex-info (str "init/commands.ae: without a part, or without a row in the table: " (str/join " " odd)) {})))
 (defn names "The commands of Alpine that are here in Arbace's forms, by their names: (commands/grep \"-n\" \"root\" \"/etc/passwd\") gives the text, (doc commands/grep) what it takes." [] (vec (keys rows)))
-(def ^:private kinds "The parts as a person is told of them." [["text" "text"] ["searching" "grep" "sed" "find"] ["lines" "lines"] ["bytes" "bytes"] ["sums" "sums"] ["what is there" "look"] ["files" "files"] ["the system" "system"] ["small" "small"]])
+(def ^:private kinds "The parts as a person is told of them." [["text" "text"] ["searching" "grep" "sed" "find" "xargs" "awk"] ["lines" "lines"] ["bytes" "bytes"] ["sums" "sums"] ["what is there" "look"] ["files" "files" "more" "nodes" "marks"] ["archives" "archives" "pack"] ["disks" "disk"] ["the system" "system"] ["the machine" "machine"] ["what runs, net" "running"] ["screen, steer" "steer"] ["people" "people"] ["its keeping" "keeping" "shared"] ["letters" "letters"] ["calculators" "calculators"] ["the editor" "edit"] ["small" "small"]])
 (defn listed "Prints the names by kind: what the word (commands) of a machine's prompt does (init/user.ae)." []
   (doseq [[kind & ps] kinds, [i line] (map-indexed vector (re-seq #"\S.{0,62}(?= |$)" (str/join " " (sort (mapcat #(second (parts %)) ps)))))] (println (format "  %-14s %s" (if (zero? i) kind "") line)))
   (println "(commands/head \"-n\" \"2\" \"/proc/meminfo\") gives the text; the first of a kind\ntakes some seconds. (help 'commands/head) tells the use."))
 (def ^:private words "The words, each a var of this namespace, by their names." (atom {}))
 (defn- real! "From now on the words of part P are F's own." [p f]
-  (doseq [n (second (parts p)) :when (not= n "find")] ; find's depends on what it starts
+  (doseq [n (second (parts p)) :when (not (#{"find" "xargs"} n))] ; theirs depends on what they start
     (alter-var-root (@words n) (constantly (fn [& ws] (text (apply f "" n (map str ws))))))))
 (doseq [[n doc] rows :let [s (symbol n) v (get (ns-map 'commands) s)]]
   (when (and (var? v) (= 'commands (ns-name (:ns (meta v)))) (not (::word (meta v)))) (throw (ex-info (str "init/commands.ae: its own name " n " is a command's") {})))

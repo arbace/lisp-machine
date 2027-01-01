@@ -1,0 +1,140 @@
+;; test/kept-own-test's program: what of a person's own is the shell's on their own host. The rules of their kept disk are init/machine.ae's (test/machine-left.ae).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(ns kept-own (:require [arbace.string :as str] [host] [trials :refer :all]))
+
+(def kept "The functions of the kept disk that stay shell." "bin/lib/kept.bash")
+(defn- image [] (at "kept.img"))
+
+;; ---- two starts on one disk
+(defn- started "A start of boot-claude's that takes the lock and, once it has it, calls WORDS: {:process :end :has?}." [& words]
+  (let [has (promise), {:keys [process end]} (apply begin-call {:from [["bin/boot-claude" "hold"]], :vars {"disk" (at "disk") "run" (at "disk.run")}
+                                                           :played {"sleep" (fn [_] (Thread/sleep 20)), "has" (fn [] (deliver has true) nil), "began" (fn [pid] (spit (at "child") pid) nil)}}
+                                                    "hold" ";" "has" ";" words)]
+    {:process process :end end :has? (do (future @end (deliver has false)) @has)}))
+(defn- kill! [pid] (host/run {} "kill" "-9" (str pid)))
+(defn- child [] (loop [i 0] (cond (there? (at "child")) (slurp (at "child")) (< i 500) (do (Thread/sleep 20) (recur (inc i))))))
+(defn- free? "A start that has the lock and gives it back at its end." [] (let [{:keys [has? end]} (started)] @end has?))
+(defn lock []
+  (put! (at "disk") "x\n")
+  (let [first (started "/bin/sleep" "30" "&" "wait" ";"), pid (.pid ^Process (:process first)), its (child)]
+    (try
+      (is "the first is refused" (:has? first))
+      (let [second (started)] (is "the second isn't refused" (and (not (:has? second)) (says? (:err @(:end second)) (str "begun as process " pid ", has " (at "disk"))))))
+      (is "the lock can be read" (= ["600"] (modes (at "disk.run.lock"))))
+      (finally (kill! pid) (kill! its))))
+  (is "the lock of a killed one holds" (free?))
+  (put! (at "disk.run.lock") "1\n") ; one from before a restart, that names a process which is there, and another
+  (is "the file alone holds somebody out" (free?))
+  ;; killed, but what it started lives on: that still has it, until its end
+  (gone! (at "child"))
+  (let [first (started "/bin/sleep" "30" "&" "wait" ";"), its (child)]
+    (try (kill! (.pid ^Process (:process first))) (is "a machine whose script was killed doesn't hold the disk" (and (:has? first) (not (:has? (started)))))
+         (finally (kill! its))))
+  (is "its end doesn't give it back" (free?)))
+(defn first-step "In each step that takes a person's disk the lock is the first thing that is done to it." []
+  (let [[_ & steps] (str/split (last (str/split (source "bin/boot-claude") #"\ncase \$step in\n")) #"(?m)^  (?=[a-z |]+\))"), body (fn [step] (second (first (filter #(some #{(str step)} (str/split (first %) #" \| ")) (map #(str/split % #"\)" 2) (cons (str/triml (last (str/split (source "bin/boot-claude") #"\ncase \$step in\n"))) steps))))))]
+    (doseq [step '[person reset online session tty]]
+      (is (str step ": the lock isn't the first step") (= "hold" (some->> (body step) (re-find #"(?<![\w\"$.-])(hold|free|private|forms|at_terminal|rm)\b") second))))))
+
+;; ---- a place where files can't be locked: nothing starts on Claude's disk, which is written in place, and nothing on the kept disk, whose two machines would take each other's
+(defn- lockless [[_ function :as from] & words]
+  (let [waited (atom false)
+        {:keys [exit err]} (call {:from [from] :vars {"run" (at "run") "disk" (at "disk") "kept" (image)}
+                                  :played {"flock" (fn [& _] {:exit 1 :err "flock: No locks available\n"}), "sleep" (fn [_] (reset! waited true) nil)}} function)]
+    (is "no locks is taken for somebody who has it" (and (not (zero? exit)) (apply says? err "can't be locked where it lies (flock: No locks available)" words) (not @waited)))))
+(defn lockless-claude [] (lockless ["bin/boot-claude" "hold"]))
+(defn lockless-user [] (lockless [kept "kept_lock"] "KEPT=0"))
+
+;; ---- for their person alone
+(defn older-files []
+  (doseq [[f m] {"a" 0644 "b" 0666 "c" 0600 "d" 0644}] (put! (at f) (str f "\n") m))
+  (link! (at "d") (at "e"))
+  (let [private #(call {:from [["bin/lib/private.bash" "private"]]} "private" "boot-user" (at "a") (at "b") (at "c") (at "e") (at "none")), said (private)]
+    (is "other files than one's own are changed" (= ["600" "600" "600" "644"] (modes (at "a") (at "b") (at "c") (at "d"))))
+    (is "it isn't said which could be read" (= (str "boot-user: others on this computer could read these files of yours, now only you can: " (at "a") " (was 644) " (at "b") " (was 666)\n") (all-said said)))
+    (is "it is said again" (= "" (all-said (private))))))
+(defn new-files "What is made under the lock, and the umask that the starter had again afterwards." []
+  (let [own (at "own/kept.img"), locked #(apply call {:from [["bin/lib/private.bash" "private"] [kept "kept_lock" "kept_end"]] :vars {"kept" own} :umask "022"} "kept_lock" ";" %)]
+    (is "the lock isn't to be had" (good? (locked ["touch" own (str own ".after") ";" "kept_end" ";" "touch" (at "other")])))
+    (is "the kept disk can be read by others" (= ["700" "600" "600" "600"] (modes (at "own") own (str own ".after") (str own ".lock"))))
+    (is "the starter's umask isn't given back" (= ["644"] (modes (at "other"))))
+    (chmod! 0644 own (str own ".after"))
+    (let [said (all-said (locked ["kept_end"]))]
+      (is "older ones stay open" (and (= ["600" "600"] (modes own (str own ".after"))) (says? said (str "now only you can: " own " (was 644) " own ".after (was 644)\n")))))))
+
+;; ---- what is said, and what is never lost
+(defn ends "How it ended, by the monitor's words." []
+  (doseq [[line ended? said] [["system halted; x" true "The machine halted, but its disk can't take the place of yours (above)."]
+                              ["the machine ended (system halted), and its disk could not be written: x" true "The machine ended, and its disk could not be written whole (above)."]
+                              ["the plug is pulled; x" false "The machine did not halt."]]]
+    (put! (at "err") (str "kdvmm: " line "\n"))
+    (let [asked #(call {:from [[kept "kept_ended" "kept_end_said"]]} % (at "err"))]
+      (is (str "the end is said otherwise: " line) (and (= ended? (good? (asked "kept_ended"))) (= (str said "\n") (:out (asked "kept_end_said"))))))))
+(defn guest-label "The guest's label can't speak to the terminal." []
+  (let [{:keys [out]} (call {:from [[kept "kept_why"]] :vars {"kept_label" "demo-kept-1"} :played {"dumpe2fs" (fn [& _] "Filesystem volume name:   a\u001b]0;b\u0007c\u009b\n")}} "kept_why" "x")]
+    (is "the label is said as it is" (= out "it is of another version of the machine: its label is 'a?]0;b?c?', not 'demo-kept-1'\n"))))
+;; ---- what a shell takes by itself: one that is whole, of a machine that halted since this computer's last start, with nothing beside it. Else the forms are asked, by the program $exe
+(defn- adopted "kept_adopt, what a machine left being whole unless it says bad: [STATUS WHAT-THE-FORMS-WERE-ASKED]." []
+  (let [asked (atom []), {:keys [exit]} (call {:from [[kept "kept_say" "kept_adopt"]] :vars {"kept" (image) "taking" "" "tools" "1"}
+                                               :played {"kept_why" (fn [f] (when (str/starts-with? (slurp f) "bad") "it has faults\n")), "sync" (fn [& _]), "kept_forms" (fn [& ws] (swap! asked into ws) {:exit 1})}} "kept_adopt")]
+    [exit @asked]))
+(defn- leaves! [what] (put! (image) "the kept one") (put! (str (image) ".after") what) (must {} "cp" "/proc/sys/kernel/random/boot_id" (str (image) ".boot")))
+(defn plain []
+  (leaves! "whole") (is "a whole one isn't taken" (and (= [0 []] (adopted)) (holds? (image) "whole") (not (there? (str (image) ".after")))))
+  (doseq [[what change] [["one with faults" #(put! (str (image) ".after") "bad")] ["one from before a restart" #(put! (str (image) ".boot") "another\n")] ["one beside what was cut short" #(put! (str (image) ".after.part") "cut")]]]
+    (leaves! "whole") (change)
+    (is (str what " is taken without a question") (and (= [1 ["kept-adopt"]] (adopted)) (holds? (image) "the kept one") (there? (str (image) ".after"))))
+    (gone! (str (image) ".after.part"))))
+(defn no-arbace "What a machine left can't be gone on with, and there is no Arbace that could say more: the kept disk is as it was, and the other lies there still." []
+  (leaves! "bad")
+  (let [said (call {:from [[kept "kept_say" "kept_forms" "kept_adopt"]] :vars {"kept" (image) "taking" "" "raw" "" "tools" "1" "repo" checkout "exe" (at "no-arbace")} :played {"kept_why" (fn [_] "it has faults\n"), "sync" (fn [& _])}} "kept_adopt")]
+    (is "it is taken for the kept one" (and (not (good? said)) (holds? (image) "the kept one")))
+    (is "what the machine left is gone" (holds? (str (image) ".after") "bad"))))
+(defn begun "The record of a start: no name that something put aside begins with, be it a link that leads nowhere; and no machine without a record." []
+  (let [id (subs (slurp "/proc/sys/kernel/random/boot_id") 0 8), begin! #(call {:from [[kept "kept_begin"]] :vars {"kept" (image)} :played {"date" (fn [& _] "20270101T000000Z\n")}} "kept_begin")
+        named (fn [n] (and (good? (begin!)) (holds? (str (image) ".start") (str "20270101T000000Z-" id n))))]
+    (is "the start has another name" (named ""))
+    (put! (str (image) ".left-20270101T000000Z-" id "-MINE") "mine") (link! "nowhere" (str (image) ".left-20270101T000000Z-" id ".2"))
+    (is "the same name twice" (named ".3"))
+    (gone! (str (image) ".start")) (folder! (str (image) ".start"))
+    (is "a start without a record of it is called one" (not (good? (begin!))))))
+(defn told "What the monitor is told of a save: taken, put aside (3), or still there." []
+  (doseq [[what taken left? want] [["taken" 0 false 0] ["put aside" 1 false 3] ["still there" 1 true 1]]]
+    (gone! (str (image) ".after")) (when left? (put! (str (image) ".after") "x"))
+    (is (str "a save is told otherwise: " what) (= want (:exit (call {:from [[kept "kept_take"]] :vars {"kept" (image)} :played {"kept_adopt" (fn [& _] {:exit taken})}} "kept_take"))))))
+
+;; ---- the trials in guests (bin/lib/userkept.ae) run seldom: each text that a control of theirs takes out stands once in its file, which is a script without it too, and each reason they wait for is said there
+(defn texts []
+  (let [forms (with-open [r (java.io.PushbackReader. (java.io.StringReader. (host/text (here "bin/lib/userkept.ae"))))] (doall (take-while #(not= ::end %) (repeatedly #(read {:eof ::end :read-cond :allow} r)))))
+        calls (fn [op] (for [f (tree-seq coll? seq forms) :when (and (seq? f) (= op (first f)) (string? (second f)))] (rest f)))
+        controls (calls 'faulty), reasons (distinct (map second (calls 'refused)))]
+    (is (str (count controls) " controls, " (count reasons) " reasons read") (and (<= 4 (count controls)) (<= 6 (count reasons))))
+    (doseq [[file old new] controls :let [without (once (source file) old new)]]
+      (is (str "not once: " old) without)
+      (when (str/ends-with? file ".bash") (put! (at "without") without) (let [{:keys [exit err]} (host/run {} "bash" "-n" (at "without"))] (is (str "no script without it: " old err) (zero? exit)))))
+    (doseq [why reasons] (is (str "not said: " why) (str/includes? (source kept) (str "echo \"" (str/replace why #"'(demo-kept-0|user)'$" "")))))))
+
+(def faults '[
+  [lock "two start at once" "bin/boot-claude" "said=$(flock -n 8 2>&1) ||" "said= ||" "the second isn't refused"]
+  [lock "a file that is there is the lock" "bin/boot-claude" "exec 8<> \"$run.lock\"" "exec 8<> \"$run.lock\"; [ ! -s \"$run.lock\" ] || exit 1" "the second isn't refused"]
+  [lockless-claude "somebody else is said to have it" "bin/boot-claude" "[ $st = 1 ] && [ -z \"$said\" ] || {" "true || {" "no locks is taken for somebody who has it"]
+  [lockless-user "somebody else is said to have the kept disk" "bin/lib/kept.bash" "{ [ $st = 1 ] && [ -z \"$said\" ]; } || {" "true || {" "no locks is taken for somebody who has it"]
+  [first-step "a start without it" "bin/boot-claude" "hold; free; private boot-claude" "free; private boot-claude" "the lock isn't the first step"]
+  [older-files "a file is changed through a link" "bin/lib/private.bash" "[ ! -L \"$f\" ] && " "" "other files than one's own are changed"]
+  [new-files "the kept disk can be read by others" "bin/lib/kept.bash" "kept_mask=$(umask); umask 077" "kept_mask=$(umask)" "the kept disk can be read by others"]
+  [new-files "the starter's umask isn't given back" "bin/lib/kept.bash" "kept_end() { umask \"$kept_mask\";" "kept_end() {" "the starter's umask isn't given back"]
+  [ends "a refused halt is called none" "bin/lib/kept.bash" "echo \"The machine halted, but" "echo \"The machine did not halt.\"; : \"" "the end is said otherwise: system halted"]
+  [guest-label "the label goes to the terminal raw" "bin/lib/kept.bash" "$(tr -c '\\040-\\176\\n' '?' <<< \"$label\")" "$label" "the label is said as it is"]
+  [no-arbace "what a machine left is deleted" "bin/lib/kept.bash" "kept_forms \"${taking:-kept-adopt}\"" "kept_forms \"${taking:-kept-adopt}\" || { rm -f \"$kept.after\"; return 1; }" "what the machine left is gone"]
+  [plain "one from before a restart is taken" "bin/lib/kept.bash" " && cmp -s \"$kept.boot\" /proc/sys/kernel/random/boot_id" "" "one from before a restart is taken without a question"]
+  [plain "what was cut short is passed over" "bin/lib/kept.bash" "[ ! -e \"$kept.after.part\" ] && cmp" "cmp" "one beside what was cut short is taken without a question"]
+  [begun "the same name twice" "bin/lib/kept.bash" "[ -e \"$f\" ] || [ -L \"$f\" ] || f=; break; done; [" "f=; break; done; [" "the same name twice"]
+  [begun "a link that leads nowhere is no name" "bin/lib/kept.bash" "[ -e \"$f\" ] || [ -L \"$f\" ] || f=; break; done; [" "[ -e \"$f\" ] || f=; break; done; [" "the same name twice"]
+  [told "the machine isn't told that it is put aside" "bin/lib/kept.bash" " || st=3; exit $st" "; exit $st" "a save is told otherwise: put aside"]
+  [texts "a text of a control is there no more" "bin/lib/kept.bash" "said=$(flock -n 7 2>&1) || st=$?" "said=$(flock -n 7 2>&1) || st=1" "not once: said=$(flock"]
+  [texts "a reason is said otherwise" "bin/lib/kept.bash" "it isn't marked closed: its machine" "it is not marked closed: its machine" "not said: it isn't marked closed"]])
+
+(judge "kept-own-test"
+  '{lock "the lock", first-step "the lock's place", lockless-claude "no locks, Claude's disk", lockless-user "no locks, the kept disk", older-files "older files", new-files "new files",
+    ends "how it ended", guest-label "a label with control characters", plain "what a shell takes by itself", no-arbace "a host without Arbace", begun "the record of a start", told "what the monitor is told of a save", texts "the texts of the trials in guests"}
+  faults "one start at a time, and no dead one holds the lock; the files are for their person alone; what a machine left is never lost; what the trials in guests rest on is there")

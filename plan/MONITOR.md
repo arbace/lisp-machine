@@ -1,7 +1,7 @@
 # The monitor, and how to change it
 
 The monitor (`kdvmm`) is what the kernel sees as its machine: processor, memory, serial line, disks, network card, clock. It is a Go program written as Arbace's forms, in
-`vmm/go/kdvmm/`, 31 files that each say at their head what they are, and their tests. Begin with `main.ae`'s head; `virtio.ae`, `disk.ae` and `store.ae` show how a device is made.
+`vmm/go/kdvmm/`, 33 files that each say at their head what they are, and their tests. Begin with `main.ae`'s head; `virtio.ae`, `disk.ae` and `store.ae` show how a device is made.
 
 ## Processors
 
@@ -65,7 +65,7 @@ So neither the host's own page nor the alignment is what costs, but the exit. Al
 
 ## Files that two programs share
 
-The monitor for arm64 is a program of its own. What isn't a PC's in this one, it takes from here: the files of `vmm/go/kdvmm/` without an `in-ns`, sixteen of the devices, the network and the session, a
+The monitor for arm64 is a program of its own. What isn't a PC's in this one, it takes from here: the files of `vmm/go/kdvmm/` without an `in-ns`, eighteen of the devices, the network and the session, a
 flush and the cage for Linux with the calls' numbers on x86-64 and arm64, and twelve of their tests. Each program lists and loads them where they lie, `(load "../../go/kdvmm/disk")` from `vmm/arm64/go/`. Such a file belongs to whichever package loads it.
 Arbace's printer and `bin/kdvmm --forms` go by the package's head and pass over an `in-ns`; a `(require 'go.vmm64)` at Arbace's prompt doesn't, and with one would put the declarations into `go.kdvmm`. No name is exported for it, and nothing moved.
 

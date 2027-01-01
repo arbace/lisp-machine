@@ -1,0 +1,40 @@
+;; The one machine for the download (bin/pack; plan/ONE.md): Arbace the first program on a kernel of its own, with Alpine's files, on a disk that lasts. init/one.edn says the same of it for this host.
+;; {machine} is the folder of the parts on the stranger's computer, {disk} the person's own disk, {reached} the monitor's list of where it went (pack/go/start/run.ae).
+;; {kernel-by} is what the record beside the kernel says, {names} the monitor's list vmm/outside.names (bin/lib/pack.ae): neither is written here.
+;; The disk is written in place. What a program writes is on it within ten seconds: three by the two sysctl words, where Linux has half a minute, and five until ext4's journal has the file's name.
+{:from "https://github.com/arbace/lisp-machine/releases/download/first/lisp-machine-x86_64"
+ :memory 2600 ; MB free: what it was seen to take with the Claude Code program running, and a little
+ :disk "first-disk" :kernel "one" :page "page.md"
+ :parts {"monitor" "monitor", "one" "one", "one.record.edn" "one.record.edn", "one.files.tsv" "one.files.tsv", "first-root.cpio" "claude.cpio", "first-disk" "first-disk", "arbace.img" "arbace.img",
+         "LICENSES.txt" "LICENSES.txt", "arbace-LICENSE.md" "arbace-LICENSE.md", "monitor-outside" "monitor-outside", "outside.names" "outside.names", "claude.session" "claude.session"}
+ :ways
+ [{:name "start" :run "monitor"
+   :args ["-mem" "4096" "-disk-file" "{disk}" "-disk2" "{machine}/arbace.img" "-initrd" "{machine}/first-root.cpio"
+          "-cmdline" "console=ttyS0 quiet sysctl.vm.dirty_expire_centisecs=200 sysctl.vm.dirty_writeback_centisecs=100 lispm.term={term} lispm.color={color} lispm.rows={rows} lispm.cols={cols} lispm.init=arbace"
+          "-timeout" "8760h" "-tty" "{machine}/one"]
+   :say ["The Lisp machine: a Linux kernel, {kernel-by}; on it Arbace, a Lisp, as the first program; and Alpine Linux's files. What you type is an expression, and its value comes back."
+         "It is a computer of its own in this window, and sees nothing of yours: no files, no network. What you make in it is on its disk ten seconds later, and stays."
+         ""
+         "  (+ 1 2)                  a value"
+         "  (ls \"/\")                 files; (map :name (ls \"/\")) goes on with them"
+         "  (defn twice [n] (* 2 n)) a function of yours; then (twice 21)"
+         "  (edit \"my.ae\")           editor: Ctrl-T evaluates, Ctrl-S saves, Ctrl-Q quits"
+         "  (sh)                     a shell with Alpine's commands; (help) has our other words"
+         ""
+         "  (halt) ends it. When nothing answers any more, Ctrl-] pulls the plug. Claude Code runs in it too: after (halt), sh lisp-machine.sh claude."
+         ""
+         "It starts now; in 5 to 20 seconds the prompt is there."]}
+  {:name "claude" :run "monitor-outside" :room 1000
+   :args ["-mem" "4096" "-disk-file" "{disk}" "-disk2" "{machine}/arbace.img" "-initrd" "{machine}/first-root.cpio"
+          "-cmdline" "console=ttyS0 quiet sysctl.vm.dirty_expire_centisecs=200 sysctl.vm.dirty_writeback_centisecs=100 lispm.term={term} lispm.color={color} lispm.rows={rows} lispm.cols={cols} lispm.init=arbace"
+          "-net" "outside" "-net-names" "{machine}/outside.names" "-net-log" "{reached}" "-session" "{machine}/claude.session" "-prompt" "user=> "
+          "-timeout" "8760h" "-tty" "{machine}/one"]
+   :ask ["The word claude gives the machine a network card for this start, and for each that has the word. It leads to {names-count} places, each by port 443, and to nothing else:"
+         "  {names}."
+         ""
+         "The machine then fetches the Claude Code program, some 320 MB, by its maker's own installer, https://claude.ai/install.sh, and starts it. It is Anthropic's, under Anthropic's terms, and not part of this download."
+         "Signing in is yours: it shows an address for the browser of this computer. What you type to Claude, and what it reads in the machine, goes to Anthropic. The sign-in lies on the machine's disk; /logout in claude ends it."
+         "The machine's kernel has no protections against processor faults of the Spectre kind: another program in the machine might read the sign-in out of its memory. Your computer is guarded by its own kernel, as against any program you run."
+         ""]
+   :say ["The machine starts with its network card, and types one line for you: it fetches Claude Code where it isn't there yet, and starts it. Ctrl-X goes to Arbace's prompt and back; (halt) there ends the machine."
+         ""]}]}

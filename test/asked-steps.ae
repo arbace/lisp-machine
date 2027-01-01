@@ -1,0 +1,75 @@
+;; test/asked-steps-test's program: functions of bin/ called where bash doesn't stop at a failure, a step of each failing; the forms that took the place of such a function, where a step of theirs fails; and every script read for two shapes of that fault.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-machine.ae"))
+(ns asked-steps (:require [arbace.string :as str] [host] [machine] [disk] [trials :refer :all]))
+
+;; ---- a person's kept disk, and what stays in the store
+(defn left "What a machine left is whole, and can't take the kept disk's place: it stays, and the next start takes it." []
+  (let [image (at "kept.img"), after (str image ".after"), room? (atom false)
+        adopt #(call {:from [["bin/lib/kept.bash" "kept_say" "kept_adopt"]] :vars {"kept" image "taking" "" "tools" "1"}
+                      :played {"kept_why" (fn [& _]), "kept_forms" (fn [& _] {:exit 1}), "sync" (fn [& _]), "mv" (fn [& _] (if @room? :real {:exit 1}))}} "kept_adopt")]
+    (put! image "before\n") (put! after "after\n") (must {} "cp" "/proc/sys/kernel/random/boot_id" (str image ".boot"))
+    (let [said (adopt)] (is "what a machine left is gone" (and (not (good? said)) (holds? image "before") (holds? after "after"))))
+    (reset! room? true)
+    (is "the next start doesn't take it" (and (good? (adopt)) (holds? image "after") (not (there? after))))))
+(defmacro refused "Whether BODY ends with a word of why." [& body] `(try (machine/heard (fn [] ~@body)) false (catch Exception _# true)))
+(defn arbaces-disk "No room for the disk with Arbace." []
+  (let [early (atom false)]
+  (put! (at "arbace") "a whole Arbace\n") (folder! (at "store"))
+  (with-redefs [machine/places (atom {:shared (at "store") :exe (at "arbace")})
+                disk/make (fn [to & _] (spit to "half") (reset! early (there? (#'machine/exe-image))) (throw (java.io.IOException. "No space left on device")))]
+    (is "it is called made" (refused (machine/exe-disk)))
+    (is "it is written under its own name" (not @early))
+    (is "half an Arbace is taken for the whole" (not (there? (#'machine/exe-image))))
+    (is "half an Arbace stays in the store" (= [] (names (at "store")))))))
+(defn first-program "The first program, half linked." []
+  (put! (at "at/arbace/kernel/native/obj.ae") "")
+  (let [steps (atom 0)]
+    (with-redefs [machine/places (atom {:repo checkout :arbace (at "at") :shared (at "store") :exe "true"})
+                  machine/start (fn [& ws] (if (= 1 (swap! steps inc)) 0 (do (spit (second (drop-while #(not= "-o" %) ws)) "half") 1)))]
+      (is "one that is half linked is called linked" (refused (machine/first-program)))
+      (is "one that is half linked stays in the store" (= [] (names (at "store")))))))
+(defn pinned "A pinned file copied by half." []
+  (put! (at "place/f") "a pinned file\n")
+  (let [there? (machine/taken (source "bin/lib/fetch.ae") 'asked-steps.fetched ["file?" "name!" "there?"] {'check? false 'places (atom [(at "place")]) 'say (fn [& _]) 'warn (fn [& _])})
+        digest (host/digest (at "place/f")), find #(there? 'there? "f" digest (at "src/f"))]
+    (with-redefs [host/copy! (fn [_ to] (put! to "a p") (throw (java.io.IOException. "No space left on device")))]
+      (is "half of it takes its place" (and (not (true? (find))) (= [] (names (at "src"))))))
+    (is "with room it isn't there" (and (true? (find)) (holds? (at "src/f") "a pinned file")))))
+(defn closed "A disk that can't be read is not called closed." []
+  (let [ask (machine/taken (source "bin/lib/boot-claude.ae") 'asked-steps.closed ["closed?"] {}), good? identity, said #(let [closed (volatile! nil), words (atom ""), _ (with-redefs [host/say (fn [l] (reset! words l))] (vreset! closed (ask 'closed? (at "disk"))))] (is "what isn't closed is passed over" (or @closed (says? @words "the machine ended without closing its disk"))) @closed)
+        header #(put! (at "disk") (str (str/join (repeat 1120 "\u0000")) % "\u0000\u0000\u0000"))]
+    (is "one that can't be read is called closed" (not (good? (said))))
+    (header "\u0000") (is "a closed one isn't called so" (good? (said)))
+    (header "\u0004") (is "an open one is called closed" (not (good? (said))))))
+
+;; ---- every script: a copy nobody asks about with a rename as the next statement, and a function whose last word is an `rm`, which hides the failure before it
+(defn- shapes "FILE:LINE of the two in TEXT." [file text]
+  (loop [[line & more] (str/split-lines text), n 1, last "", copied "", found []]
+    (cond (nil? line) found
+          (re-find #"^[ \t]*#" line) (recur more (inc n) last copied found)
+          :else (let [hidden (when (and (str/starts-with? line "}") (re-find #"(&&|\|\|)[^;]*; rm [^;&|]*$" last)) [(str file ":" (dec n) ": " last)])
+                      [copied found] (reduce (fn [[copied found] part]
+                                               (let [s (str/replace part #"^(?:[ \t({]|then |do |else )*" "")]
+                                                 (if (re-find #"^[ \t]*$" s) [copied found]
+                                                   [(if (and (not (re-find #"&&|\|\|" s)) (or (re-find #"^(cp|dd|install|tar|strip|curl) " s) (re-find #"^(cat|gunzip|gzip|zcat|sed|head|printf|echo) .*[^2&]>" s))) s "")
+                                                    (if (and (re-find #"^(mv|kept_place) " s) (not= "" copied)) (conj found (str file ":" n ": " copied ";" part)) found)])))
+                                             [copied (into found hidden)] (str/split line #";"))]
+                  (recur more (inc n) line copied found)))))
+(def scripts "All that are shell." (sort (for [d ["bin" "init/claude" "test" "vmm"], ^java.io.File f (file-seq (host/file (here d))) :when (and (.isFile f) (or (str/ends-with? (str f) ".bash") (re-find #"^#!.*sh" (host/text (str f)))))] (host/relative (str f) checkout))))
+(defn every-script []
+  (is (str "only " (count scripts) " scripts found") (and (< 10 (count scripts)) (some #{"bin/boot-claude"} scripts)))
+  (is "the two shapes aren't told" (= ["3" "5" "7"] (map #(second (str/split % #":")) (shapes "planted" "#!/bin/bash\nf() {\n  cp \"$1\" \"$2.new\"; mv \"$2.new\" \"$2\"\n  cat \"$1\" > \"$2.new\"\n  mv \"$2.new\" \"$2\"\n  cp \"$1\" \"$2.new\" && mv \"$2.new\" \"$2\"\n  make && mv a b; rm -rf \"$t\"\n}\n"))))
+  (let [found (mapcat #(shapes % (source %)) scripts)] (is (str "a failure that nobody hears of: " (str/join "\n" found)) (empty? found))))
+
+(def faults '[
+  [left "what a machine left is deleted" "bin/lib/kept.bash" "mv -f \"$kept.after\" \"$kept\" && sync" "rm -f \"$kept.after\" && sync" "what a machine left is gone"]
+  [arbaces-disk "the disk is written in its place" "init/machine.ae" "tmp (str out \".\" (sc/Getpid))" "tmp out" "it is written under its own name"]
+  [arbaces-disk "half an Arbace stays in the store" "init/machine.ae" "(finally (.delete (File. tmp)))" "" "half an Arbace stays in the store"]
+  [first-program "one that is half linked stays in the store" "init/machine.ae" "(die \"machine first: the linker failed\")" "nil" "one that is half linked is called linked"]
+  [first-program "what was begun of it stays" "init/machine.ae" "(finally (doseq [^File f (.listFiles (File. o))] (.delete f)) (.delete (File. o)))" "" "one that is half linked stays in the store"]
+  [pinned "half of it takes its place" "bin/lib/fetch.ae" "(.delete (host/file to \".new\"))" "(name! (str to \".new\") to)" "half of it takes its place"]
+  [closed "one that can't be read is" "bin/lib/boot-claude.ae" "(catch java.io.IOException _ true)" "(catch java.io.IOException _ false)" "one that can't be read is called closed"]
+  [every-script "a copy nobody asks about, and a rename" "bin/boot-user" "rm -f \"$new\" \"$new.said\" \"$at\"; exit $why; }" "cp \"$new\" \"$at\"; mv \"$at\" \"$new\"; exit $why; }" "a failure that nobody hears of: bin/boot-user:"]])
+(judge "asked-steps-test"
+  '{left "what a machine left", arbaces-disk "Arbace's disk", first-program "the first program", pinned "a pinned file", closed "whether a disk is closed", every-script "every script"}
+  faults (str "functions that are called where bash doesn't stop at a failure lose nothing, keep no half and say no false word; in " (count scripts) " scripts neither shape of it"))

@@ -1,0 +1,2 @@
+;; The first program of the download (plan/PACK.md): Go forms, built by bin/pack.
+{:module "start"}

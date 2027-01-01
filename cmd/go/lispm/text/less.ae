@@ -1,0 +1,905 @@
+(in-ns 'go.lispm.text)
+(go/file "less.go" :imports [[bytes "bytes"] [regex "lispm/regex"] [strings "strings"] [syscall "syscall"] [utf8 "unicode/utf8"]])
+
+;; less: a text a screenful at a time. What is on the screen is a list of rows, each a place in the text: where its line begins and the how manieth row of that line it is. The text is read only as far as it is asked
+;; for; of a file that can be read anywhere little is kept, of a pipe all. The judge, test/commands-screen, compares the screen after each key with less's own.
+
+;; ---- the text
+(go/type document "A text to look at, in blocks.\n"
+  (struct ^string name ^int fd ^bool anywhere ^{:tag (map int64 (slice byte))} blocks ^int64 have ^bool over ^bool known ; known: its end was found, though there may be more since; have: how much of a pipe was read; over: the last read found the end
+          ^bool broken ^{:tag (func [] [bool])} idle ^int64 atLine ^int64 line ; broken: an interrupt came; idle waits for what can be read there, false when one comes; atLine, line: a line's place and its number
+          ^{:tag (map int64 (* laid))} lines ^spot top ^bool shown ^{:tag (map int spot)} marks)) ; where it was left
+(go/const block 65536)
+(go/method piece "piece is the text from AT to the end of its block; empty at the end of all.\n" ^{:tag (slice byte)} [^{:tag (* document)} s ^int64 at]
+  (let [i (/ at block)
+        from (conv int (% at block))]
+    (while true
+      (let [b (aget (.-blocks s) i)]
+        (when (< from (len b)) (return (subslice b from)))
+        (when (or (.-broken s) (== (.-fd s) -1)) (return nil))
+        (if (.-anywhere s)
+          (do (when (and (== (len b) 0) (> (len (.-blocks s)) 64)) (set! (.-blocks s) (lit (map int64 (slice byte)))))
+              (let [wider (make (slice byte) block)
+                    have (copy wider b)
+                    (values n err) (syscall/Pread (.-fd s) (subslice wider have) (+ (* i block) (conv int64 have)))]
+                (when (== err syscall/EINTR) (continue))
+                (when (or (!= err nil) (<= n 0)) (return nil))
+                (set! (aget (.-blocks s) i) (subslice wider _ (+ have n)))))
+          (when (not (.grow s)) (return nil)))))))
+(go/method grow "grow reads on in a pipe; false at its end.\n" ^bool [^{:tag (* document)} s]
+  (when (or (.-over s) (.-broken s) (== (.-fd s) -1)) (return false))
+  (when (and (!= (.-idle s) nil) (not ((.-idle s)))) (set! (.-broken s) true) (return false))
+  (let [i (/ (.-have s) block)
+        b (aget (.-blocks s) i)]
+    (when (== b nil) (set! b (make (slice byte) 0 block)))
+    (let [(values n err) (read (.-fd s) (subslice b (len b) block))]
+      (when (or (!= err nil) (<= n 0)) (set! (values (.-over s) (.-known s)) (values true true)) (return false))
+      (set! (aget (.-blocks s) i) (subslice b _ (+ (len b) n)))
+      (set! (.-have s) + (conv int64 n))
+      (set! (.-known s) false)
+      true)))
+(go/method size "size is how long the text is, as far as that is known; false while a pipe goes on.\n" [^{:tag (* document)} s] :results [int64 bool]
+  (when (.-anywhere s)
+    (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+      (syscall/Fstat (.-fd s) (addr st))
+      (return (.-Size st) true)))
+  (return (.-have s) (or (.-known s) (== (.-fd s) -1))))
+(go/func readWhole "readWhole reads a pipe to its end.\n" [^{:tag (* document)} s] (when (not (.-anywhere s)) (while (.grow s))))
+(go/method there "there says whether there is text at AT.\n" ^bool [^{:tag (* document)} s ^int64 at] (> (len (.piece s at)) 0))
+(go/method next "next is where the line that AT is in ends: behind its newline, or the end of all.\n" ^int64 [^{:tag (* document)} s ^int64 at]
+  (while true
+    (let [b (.piece s at)
+          n (bytes/IndexByte b 10)]
+      (cond (>= n 0) (return (+ at (conv int64 n) 1))
+            (== (len b) 0) (return at))
+      (set! at + (conv int64 (len b))))))
+(go/method begin "begin is where the line begins that AT is in.\n" ^int64 [^{:tag (* document)} s ^int64 at]
+  (while (> at 0)
+    (let [from (* (/ (- at 1) block) block)
+          b (.piece s from)]
+      (when (> (conv int64 (len b)) (- at from)) (set! b (subslice b _ (- at from))))
+      (let [n (bytes/LastIndexByte b 10)]
+        (when (>= n 0) (return (+ from (conv int64 n) 1))))
+      (set! at from)))
+  0)
+(go/method bytesOfLine "bytesOfLine is the line from AT to END without its newline, and the return before that.\n" ^{:tag (slice byte)} [^{:tag (* document)} s ^int64 at ^int64 end]
+  (let [^{:tag (slice byte)} all nil]
+    (while (< at end)
+      (let [b (.piece s at)]
+        (when (== (len b) 0) (break))
+        (when (> (conv int64 (len b)) (- end at)) (set! b (subslice b _ (- end at))))
+        (set! at + (conv int64 (len b)))
+        (if (and (== all nil) (== at end)) (set! all b) (set! all (append (subslice all _ (len all) (len all)) (spread b))))))
+    (bytes/TrimSuffix (bytes/TrimSuffix all (lit (slice byte) 10)) (lit (slice byte) 13))))
+(go/method number "number is the number of the line that begins at AT.\n" ^int64 [^{:tag (* document)} s ^int64 at]
+  (when (== (.-line s) 0) (set! (.-line s) 1))
+  (when (< at (/ (.-atLine s) 2)) (set! (values (.-atLine s) (.-line s)) (values 0 1)))
+  (while (!= (.-atLine s) at)
+    (if (< (.-atLine s) at)
+      (let [b (.piece s (.-atLine s))]
+        (when (== (len b) 0) (break))
+        (when (> (conv int64 (len b)) (- at (.-atLine s))) (set! b (subslice b _ (- at (.-atLine s)))))
+        (set! (.-line s) + (conv int64 (bytes/Count b (lit (slice byte) 10))))
+        (set! (.-atLine s) + (conv int64 (len b))))
+      (let [from (* (/ (- (.-atLine s) 1) block) block)]
+        (when (< from at) (set! from at))
+        (let [b (.piece s from)]
+          (when (== (len b) 0) (break))
+          (when (> (conv int64 (len b)) (- (.-atLine s) from)) (set! b (subslice b _ (- (.-atLine s) from))))
+          (set! (.-line s) - (conv int64 (bytes/Count b (lit (slice byte) 10))))
+          (set! (.-atLine s) from)))))
+  (.-line s))
+(go/method numbered "numbered is where line N begins; false when there is none.\n" [^{:tag (* document)} s ^int64 n] :results [int64 bool]
+  (when (or (== (.-line s) 0) (< n (.-line s))) (set! (values (.-atLine s) (.-line s)) (values 0 1)))
+  (.number s (.begin s (.-atLine s)))
+  (while (< (.-line s) n)
+    (let [to (.next s (.-atLine s))]
+      (when (not (.there s to)) (return 0 false))
+      (set! (values (.-atLine s) (.-line s)) (values to (+ (.-line s) 1)))))
+  (return (.-atLine s) (.there s (.-atLine s))))
+
+;; ---- a line as it is shown
+(go/type spot (struct ^int64 line ^int row))
+(go/const nowhere -1) (go/const behindAll -2) ; what a row's line is when there is no text: above all when a short text came in from below; under the last line, where a ~ stands
+(go/type cell "A character as it is seen: at is its place in the text that is searched.\n" (struct ^string text ^int width ^int at ^byte look ^string color))
+(go/const [^byte bold (<< 1 iota)] [underlined] [reversed])
+(go/type laid (struct ^{:tag (slice cell)} cells ^string plain ^{:tag (slice int)} rows ^int64 next))
+
+(go/type pager "less at work.\n"
+  (struct (* document) (* terminal) ^{:tag (* Call)} c ^{:tag (slice string)} names ^{:tag (slice (* document))} sources ^int which
+          ^{:tag (slice spot)} screen ^{:tag (slice string)} painted ^bool fresh ^bool plainly ; fresh: nothing of the screen is known; plainly: not on a screen of its own
+          ^{:tag (array 128 bool)} options ^int shift ^int window ^int half ^int sideways
+          ^string asked ^{:tag (* regex/Pattern)} pattern ^{:tag (* regex/Pattern)} only ^bool unlike ^bool onlyUnlike ^bool backwards ^bool hidden ^bool borrowed ^{:tag (slice string)} before
+          ^spot last ^string message ^bool first ^int ends ^int status ^bool quit))
+
+(go/func cellsOf "cellsOf reads a line: a byte that is no character, or one that can't be seen, is named, reversed; what was struck over itself is bold, what has a _ under it underlined; COLORS: the sequences that colour stay what they are.\n"
+  [^{:tag (slice byte)} line ^bool colors] :results [(slice cell) string]
+  (let [cells (make (slice cell) 0 (len line))
+        plain (make (slice byte) 0 (len line))
+        color ""]
+    (while (> (len line) 0)
+      (let [(values r n) (utf8/DecodeRune line)
+            at (len plain)
+            one (lit cell :at at :width 1 :color color)]
+        (cond (and (== r 27) colors)
+              (let [k (sequence line)]
+                (when (> k 0)
+                  (when (== (aget line (- k 1)) \m)
+                    (let [s (conv string (subslice line _ k))]
+                      (if (or (== s "\u001b[m") (== s "\u001b[0m")) (set! color "") (set! color + s))))
+                  (set! line (subslice line k))
+                  (continue))
+                (set! (values (.-text one) (.-width one) (.-look one)) (values "ESC" 3 reversed)))
+              (and (== r 8) (> (len cells) 0) (> (len line) 1))
+              (let [(values over m) (utf8/DecodeRune (subslice line 1))
+                    k (- (len cells) 1)
+                    under (aget cells k)
+                    s (conv string (subslice line 1 (+ 1 m)))]
+                (when (< over 32) (set! line (subslice line 1)) (continue))
+                (set! cells (subslice cells _ k))
+                (set! plain (subslice plain _ (.-at under)))
+                (set! (values (.-at one) (.-text one) (.-width one) (.-look one)) (values (.-at under) s (breadth over) (.-look under)))
+                (cond (and (== s "_") (!= (.-text under) "_")) (do (set! (values (.-text one) (.-width one)) (values (.-text under) (.-width under))) (set! (.-look one) bit-or underlined))
+                      (and (== (.-text under) "_") (!= s "_")) (set! (.-look one) bit-or underlined)
+                      (== s (.-text under)) (set! (.-look one) bit-or bold))
+                (set! cells (append cells one))
+                (set! plain (append plain (spread (.-text one))))
+                (set! line (subslice line (+ 1 m)))
+                (continue))
+              (== r 9)
+              (do
+                (set! (values (.-text one) (.-width one)) (values "\t" 8)) ; how wide it is its place will tell
+                (set! cells (append cells one))
+                (set! plain (append plain 9))
+                (set! line (subslice line 1))
+                (continue))
+              (== r 27) (set! (values (.-text one) (.-width one) (.-look one)) (values "ESC" 3 reversed))
+              (or (< r 32) (== r 127)) (set! (values (.-text one) (.-width one) (.-look one)) (values (+ "^" (conv string (bit-xor r 64))) 2 reversed))
+              (and (== r utf8/RuneError) (<= n 1)) (set! (values (.-text one) (.-width one) (.-look one)) (values (+ "<" (strings/ToUpper (inHex (conv string (subslice line _ 1)) "")) ">") 4 reversed))
+              (unseen r) (let [s (+ "<U+" (codeOf r) ">")] (set! (values (.-text one) (.-width one) (.-look one)) (values s (len s) reversed)))
+              :else (set! (values (.-text one) (.-width one)) (values (conv string (subslice line _ n)) (breadth r))))
+        (set! plain (append plain (spread (subslice line _ n))))
+        (set! line (subslice line n))
+        (if (and (== (.-width one) 0) (> (len cells) 0)) (set! (.-text (aget cells (- (len cells) 1))) + (.-text one))
+          (set! cells (append cells one)))))
+    (return cells (conv string plain))))
+(go/func unseen "unseen says whether a character has no shape: the second row of control characters, what parts lines, what is no character.\n" ^bool [^rune r]
+  (or (and (>= r 0x80) (< r 0xa0)) (== r 0x2028) (== r 0x2029) (and (>= r 0xe000) (<= r 0xf8ff)) (and (>= r 0xfdd0) (<= r 0xfdef)) (== (bit-and r 0xfffe) 0xfffe) (>= r 0xf0000)))
+(go/func codeOf ^string [^rune r]
+  (let [s ""]
+    (for [] (or (> r 0) (< (len s) 4)) (set! r >> 4) (set! s (+ (subslice "0123456789ABCDEF" (bit-and r 15) (+ (bit-and r 15) 1)) s)))
+    s))
+(go/func sequence "sequence is how long the sequence is that LINE begins with and that only colours, or names a link; 0 when it is another.\n" ^int [^{:tag (slice byte)} line]
+  (when (< (len line) 3) (return 0))
+  (when (== (aget line 1) \[)
+    (for [i 2] (< i (len line)) (inc! i)
+      (let [c (aget line i)]
+        (cond (or (and (>= c \0) (<= c \9)) (== c \;) (== c \:)) (continue)
+              (or (== c \m) (== c \K)) (return (+ i 1)))
+        (return 0))))
+  (when (and (== (aget line 1) \]) (== (aget line 2) \8))
+    (for [i 3] (< i (len line)) (inc! i)
+      (cond (== (aget line i) 7) (return (+ i 1))
+            (and (== (aget line i) 27) (< (+ i 1) (len line)) (== (aget line (+ i 1)) 92)) (return (+ i 2)))))
+  0)
+
+(go/method Option ^bool [^{:tag (* pager)} l ^byte letter] (aget (.-options l) letter))
+(go/method room "room is how many columns a line has: beside its number, when it has one.\n" ^int [^{:tag (* pager)} l]
+  (when (.Option l \N) (return (max 1 (- (.-columns l) 8))))
+  (.-columns l))
+(go/method chops ^bool [^{:tag (* pager)} l] (or (.Option l \S) (> (.-shift l) 0)))
+(go/method lay "lay is the line that begins at AT as it is shown; nil when there is none.\n" ^{:tag (* laid)} [^{:tag (* pager)} l ^int64 at]
+  (when (< at 0) (return nil))
+  (when [(values known ok) (aget (.-lines (.-document l)) at)] ok (return known))
+  (when (not (.there (.-document l) at)) (return nil))
+  (let [next (.next (.-document l) at)
+        (values cells plain) (cellsOf (.bytesOfLine (.-document l) at next) (or (.Option l \R) (.Option l \r)))
+        d (addr (lit laid :cells cells :plain plain :rows (lit (slice int) 0) :next next))]
+    (let [used 0 wide (.room l) whole (not (.chops l)) cells (make (slice cell) 0 (len cells))]
+      (range [_ one (.-cells d)]
+        (when (== (.-text one) "\t") (set! (.-width one) (- 8 (% used 8))))
+        (when (and whole (> (+ used (.-width one)) wide) (> used 0))
+          (set! (.-rows d) (append (.-rows d) (len cells)))
+          (set! used 0)
+          (when (== (.-text one) "\t") (set! (.-width one) 8)))
+        (set! used + (.-width one))
+        (if (!= (.-text one) "\t") (set! cells (append cells one))
+          (let [n (.-width one)] (set! (values (.-text one) (.-width one)) (values " " 1)) (for [] (> n 0) (dec! n) (set! cells (append cells one))))))
+      (set! (.-cells d) cells))
+    (when (> (len (.-lines (.-document l))) 512) (forgetRows l))
+    (when (.there (.-document l) next) (set! (aget (.-lines (.-document l)) at) d)) ; the last one may still grow
+    d))
+(go/func forgetRows "forgetRows drops how the lines are laid, since that will be another way now.\n" [^{:tag (* pager)} l] (set! (.-lines (.-document l)) (lit (map int64 (* laid)))))
+
+(go/method skipped "skipped says whether the line at AT isn't to be seen: a blank one behind another (-s), or one that & leaves out.\n" ^bool [^{:tag (* pager)} l ^int64 at]
+  (when (and (.Option l \s) (> at 0) (.blankLine l at) (.blankLine l (.begin (.-document l) (- at 1)))) (return true))
+  (when (!= (.-only l) nil)
+    (let [d (.lay l at)] (return (and (!= d nil) (== (.Has (.-only l) (.-plain d) false) (.-onlyUnlike l))))))
+  false)
+(go/method blankLine ^bool [^{:tag (* pager)} l ^int64 at] (let [b (.piece (.-document l) at)] (return (and (> (len b) 0) (== (aget b 0) 10)))))
+(go/method seenFrom "seenFrom is the first line to be seen from the one at AT on.\n" [^{:tag (* pager)} l ^int64 at] :results [int64 bool]
+  (while (.there (.-document l) at)
+    (when (.-broken (.-document l)) (return at false))
+    (when (not (.skipped l at)) (return at true))
+    (set! at (.next (.-document l) at)))
+  (return at false))
+(go/method after "after is the row behind P.\n" [^{:tag (* pager)} l ^spot p] :results [spot bool]
+  (let [d (.lay l (.-line p))]
+    (when (== d nil) (return p false))
+    (when (< (+ (.-row p) 1) (len (.-rows d))) (return (lit spot (.-line p) (+ (.-row p) 1)) true))
+    (let [(values at ok) (.seenFrom l (.-next d))] (return (lit spot at 0) ok))))
+(go/method prior "prior is the row before P.\n" [^{:tag (* pager)} l ^spot p] :results [spot bool]
+  (when (> (.-row p) 0) (return (lit spot (.-line p) (- (.-row p) 1)) true))
+  (let [at (.-line p)]
+    (while (> at 0)
+      (set! at (.begin (.-document l) (- at 1)))
+      (when (.-broken (.-document l)) (return p false))
+      (when (not (.skipped l at))
+        (let [d (.lay l at)]
+          (when (== d nil) (return p false))
+          (return (lit spot at (- (len (.-rows d)) 1)) true))))
+    (return p false)))
+(go/method ending "ending is the last row of all.\n" [^{:tag (* pager)} l] :results [spot bool]
+  (readWhole (.-document l))
+  (let [(values end _) (.size (.-document l))] (return (.prior l (lit spot end 0)))))
+
+;; ---- moving
+(go/method height ^int [^{:tag (* pager)} l] (- (.-rows l) 1))
+(go/method from "from fills the screen from the row P on.\n" [^{:tag (* pager)} l ^spot p]
+  (let [rows (make (slice spot) 0 (.height l)) ok (.there (.-document l) (.-line p))]
+    (for [] (< (len rows) (.height l)) _
+      (if ok (do (set! rows (append rows p)) (set! (values p ok) (.after l p)))
+        (set! rows (append rows (lit spot behindAll 0)))))
+    (set! (.-screen l) rows)))
+(go/method upTo "upTo fills the screen so that P is its last row; what is above the first line stays empty.\n" [^{:tag (* pager)} l ^spot p]
+  (let [rows (make (slice spot) (.height l)) ok true]
+    (for [i (- (len rows) 1)] (>= i 0) (dec! i)
+      (if ok (do (set! (aget rows i) p) (set! (values p ok) (.prior l p))) (set! (aget rows i) (lit spot behindAll 0))))
+    (set! (.-screen l) rows)))
+(go/method bounds "bounds is which rows of the screen are the first and the last with text; -1, -1 without one.\n" [^{:tag (* pager)} l] :results [^int top ^int bottom]
+  (set! (values top bottom) (values -1 -1))
+  (range [i p (.-screen l)] (when (>= (.-line p) 0) (when (< top 0) (set! top i)) (set! bottom i)))
+  (return))
+(go/method topPlace ^spot [^{:tag (* pager)} l] (let [(values top _) (.bounds l)] (when (< top 0) (return (lit spot))) (aget (.-screen l) top)))
+(go/method forward "forward goes N rows on; false when not one came.\n" ^bool [^{:tag (* pager)} l ^int n]
+  (let [(values _ bottom) (.bounds l)
+        ok true
+        ^spot p (zero spot)]
+    (for [i 0] (< i n) (inc! i)
+      (if (< bottom 0) (do (set! p (lit spot)) (set! ok (.there (.-document l) 0)))
+        (set! (values p ok) (.after l (aget (.-screen l) bottom))))
+      (when (not ok) (return (> i 0)))
+      (if (and (>= bottom 0) (< (+ bottom 1) (len (.-screen l)))) (inc! bottom)
+        (do (copy (.-screen l) (subslice (.-screen l) 1)) (set! bottom (- (len (.-screen l)) 1))))
+      (set! (aget (.-screen l) bottom) p))
+    true))
+(go/method backward "backward goes N rows back; false when not one came.\n" ^bool [^{:tag (* pager)} l ^int n]
+  (let [(values top _) (.bounds l)]
+    (when (< top 0) (return false))
+    (for [i 0] (< i n) (inc! i)
+      (let [(values p ok) (.prior l (aget (.-screen l) top))]
+        (when (not ok) (return (> i 0)))
+        (if (> top 0) (dec! top) (copy (subslice (.-screen l) 1) (.-screen l)))
+        (set! (aget (.-screen l) top) p)))
+    true))
+(go/func noteLeft "noteLeft notes the place that '' goes back to.\n" [^{:tag (* pager)} l] (set! (.-last l) (.topPlace l)))
+(go/method atEnd "atEnd says whether the last row is on the screen.\n" ^bool [^{:tag (* pager)} l]
+  (let [(values _ bottom) (.bounds l)]
+    (when (< bottom 0) (return true))
+    (let [p (aget (.-screen l) bottom)
+          d (.lay l (.-line p))]
+      (when (== d nil) (return true))
+      (when (!= (.-row p) (- (len (.-rows d)) 1)) (return false))
+      (when (and (not (.-anywhere (.-document l))) (>= (.-next d) (.-have (.-document l)))) (return (or (.-over (.-document l)) (== (.-fd (.-document l)) -1)))) ; what a pipe still brings isn't waited for
+      (let [(values _ more) (.seenFrom l (.-next d))] (return (not more))))))
+(go/method rowAt "rowAt is the row of its line that AT, a place in the text, is in.\n" ^spot [^{:tag (* pager)} l ^int64 at]
+  (let [line (.begin (.-document l) at)] (return (lit spot line 0))))
+
+;; ---- what the screen shows
+(go/method rowText "rowText is a row of the screen as it is written.\n" ^string [^{:tag (* pager)} l ^spot p]
+  (cond (== (.-line p) nowhere) (return "")
+        (== (.-line p) behindAll) (do (when (.Option l \~) (return "")) (return "\u001b[1m~\u001b[m")))
+  (let [d (.lay l (.-line p))
+        out (To -1)
+        now (lit cell)
+        wide (.room l)
+        used 0 left (.-shift l) cut false]
+    (when (== d nil) (return ""))
+    (when (.Option l \N) (.Say out (+ "\u001b[1m" (padded (decimal (.number (.-document l) (.-line p))) 7) "\u001b[m ")))
+    (let [from (aget (.-rows d) (min (.-row p) (- (len (.-rows d)) 1)))
+          to (len (.-cells d))
+          spans (.found l (.-plain d))]
+      (when (< (+ (.-row p) 1) (len (.-rows d))) (set! to (aget (.-rows d) (+ (.-row p) 1))))
+      (for [i from] (< i to) (inc! i)
+        (let [one (aget (.-cells d) i)]
+          (when (>= left (.-width one)) (set! left - (.-width one)) (continue))
+          (when (> left 0) ; half of it is before the first column
+            (set! (.-width one) - left)
+            (if (== (len (.-text one)) (+ left (.-width one))) (set! (.-text one) (subslice (.-text one) left)) (set! (values (.-text one) (.-look one)) (values " " reversed)))
+            (set! left 0))
+          (when (.chops l)
+            (when (or (> (+ used (.-width one)) wide) (and (== (+ used (.-width one)) wide) (< (+ i 1) to))) (set! cut true) (break)))
+          (range [_ s spans] (when (and (>= (.-at one) (aget s 0)) (< (.-at one) (aget s 1))) (set! (.-look one) bit-or reversed)))
+          (when (or (!= (.-look one) (.-look now)) (!= (.-color one) (.-color now)))
+            (when (or (!= (.-look now) 0) (!= (.-color now) "")) (.Say out "\u001b[m"))
+            (.Say out (.-color one))
+            (when (!= (bit-and (.-look one) bold) 0) (.Say out "\u001b[1m"))
+            (when (!= (bit-and (.-look one) underlined) 0) (.Say out "\u001b[4m"))
+            (when (!= (bit-and (.-look one) reversed) 0) (.Say out "\u001b[7m"))
+            (set! now one))
+          (.Say out (.-text one))
+          (set! used + (.-width one))))
+      (when (or (!= (.-look now) 0) (!= (.-color now) "")) (.Say out "\u001b[m"))
+      (when cut
+        (for [] (< used (- wide 1)) (inc! used) (.Say out " "))
+        (.Say out "\u001b[7m>\u001b[m")))
+    (.Text out)))
+(go/method found "found are the matches in a line that are to be marked.\n" ^{:tag (slice (array 2 int))} [^{:tag (* pager)} l ^string plain]
+  (let [^{:tag (slice (array 2 int))} spans nil at 0]
+    (when (or (== (.-pattern l) nil) (.-unlike l) (.-hidden l) (.-borrowed l) (.Option l \G)) (return nil))
+    (while (<= at (len plain))
+      (let [(values from to) (.Find (.-pattern l) plain at false)]
+        (when (< from 0) (break))
+        (when (> to from) (set! spans (append spans (lit (array 2 int) from to))))
+        (set! at (max to (+ from 1)))))
+    spans))
+
+(go/method paint "paint brings the screen to what it should show: what moved is moved, and only rows that changed are written. Then the prompt.\n" [^{:tag (* pager)} l ^string prompt]
+  (let [anew false rows (make (slice string) (len (.-screen l)))
+        out (.-to (.-terminal l)) n (len rows)]
+    (range [i p (.-screen l)] (set! (aget rows i) (.rowText l p)))
+    (cond (and (.-fresh l) (.-plainly l)) ; from the last row on, as if it were printed
+          (range [i p (.-screen l)] (when (!= (.-line p) nowhere) (.Say out (+ "\r" (aget rows i) "\u001b[K\r\n"))))
+          (.-fresh l) (do (.Say out "\u001b[H\u001b[2J") (range [i row rows] (when (!= row "") (.goTo (.-terminal l) (+ i 1) 1) (.Say out row))))
+          :else
+          (let [moved (.moved l rows)]
+            (when (> moved 0)
+              (.goTo (.-terminal l) (.-rows (.-terminal l)) 1)
+              (.Say out (+ "\u001b[K" (strings/Repeat "\n" moved)))
+              (set! (.-painted l) (append (subslice (.-painted l) moved) (spread (make (slice string) moved)))))
+            (range [i row rows]
+              (when (!= row (aget (.-painted l) i)) (.goTo (.-terminal l) (+ i 1) 1) (.Say out (+ "\u001b[K" row))))))
+    (when (not (and (.-fresh l) (.-plainly l))) (.goTo (.-terminal l) (+ n 1) 1))
+    (.Say out (+ "\r\u001b[K" prompt))
+    (when (!= (.-message l) "") (let [(values _ wide) (seen (.-message l))] (set! anew (>= wide (.-columns l))))) ; a long message moved the rows
+    (set! (values (.-painted l) (.-fresh l)) (values rows anew))))
+(go/method moved "moved is by how many rows what was on the screen went up; 0 when that is no help.\n" ^int [^{:tag (* pager)} l ^{:tag (slice string)} rows]
+  (when (== (same rows (.-painted l)) (len rows)) (return 0))
+  (for [k 1] (< k (len rows)) (inc! k)
+    (when (== (same rows (subslice (.-painted l) k)) (- (len rows) k)) (return k)))
+  0)
+(go/func same "same is how many of B's first rows are A's.\n" ^int [^{:tag (slice string)} a ^{:tag (slice string)} b]
+  (range [i row b] (when (!= row (aget a i)) (return i)))
+  (len b))
+
+(go/func inverse ^string [^string s] (+ "\u001b[7m" s "\u001b[m"))
+(go/method fitted "fitted is S cut at its front, so that the cursor fits behind it.\n" ^string [^{:tag (* pager)} l ^string s]
+  (let [(values s wide) (seen s)]
+    (while (and (> wide (- (.-columns l) 1)) (!= s ""))
+      (let [(values r n) (utf8/DecodeRuneInString s)] (set! wide - (breadth r)) (set! s (subslice s n))))
+    s))
+(go/method ofMany ^string [^{:tag (* pager)} l] (when (< (len (.-names l)) 2) (return "")) (+ " (file " (numeral (+ (.-which l) 1)) " of " (numeral (len (.-names l))) ")"))
+(go/method where "where is how far the screen is in the text: the lines and the bytes it shows, of how many, in percent.\n" ^string [^{:tag (* pager)} l ^bool lines ^bool bytes]
+  (let [(values top bottom) (.bounds l)
+        ended (.atEnd l)
+        (values size known) (.size (.-document l))
+        s "" end (conv int64 0)]
+        (when (>= top 0)
+      (let [p (aget (.-screen l) bottom)
+            d (.lay l (.-line p))]
+        (when (!= d nil)
+          (set! end (.-next d))
+          (when (< (+ (.-row p) 1) (len (.-rows d))) (set! end (+ (.-line p) (conv int64 (.-at (aget (.-cells d) (aget (.-rows d) (+ (.-row p) 1)))))))))))
+    (when (and lines (>= top 0))
+      (set! s + (+ " lines " (decimal (.number (.-document l) (.-line (aget (.-screen l) top)))) "-" (decimal (.number (.-document l) (.-line (aget (.-screen l) bottom))))))
+      (when known (set! s + (+ "/" (decimal (.total l))))))
+    (when (or bytes (and lines (< top 0))) (set! s + (+ " byte " (decimal end))) (when known (set! s + (+ "/" (decimal size)))))
+    (cond ended (do (set! s + " (END)") (when (and (not bytes) (< (+ (.-which l) 1) (len (.-names l)))) (set! s + (+ " - Next: " (aget (.-names l) (+ (.-which l) 1))))))
+          (not known) (when (not (or lines bytes)) (set! s + (+ " byte " (decimal end))))
+          (> size 0) (set! s + (+ " " (decimal (/ (+ (* 100 end) (/ size 2)) size)) "%")))
+    s))
+(go/method total "total is the number of the last line.\n" ^int64 [^{:tag (* pager)} l]
+  (let [(values size _) (.size (.-document l)) (values at line) (values (.-atLine (.-document l)) (.-line (.-document l)))
+        n (.number (.-document l) (.begin (.-document l) (max 0 (- size 1))))]
+    (set! (values (.-atLine (.-document l)) (.-line (.-document l))) (values at line))
+    n))
+(go/method prompt "prompt is what stands under the screen.\n" ^string [^{:tag (* pager)} l]
+  (when (!= (.-message l) "") (return (inverse (.-message l))))
+  (let [s "" more "" name (.-name (.-document l))]
+    (when (and (.-first l) (!= name "-")) (set! s (+ name (.ofMany l))))
+    (cond (.Option l \M) (do (when (and (== s "") (!= name "-")) (set! s name)) (set! s + (.aside l (.where l true false))))
+          (or (.Option l \m) (.atEnd l)) (set! s + (.where l false false)))
+    (when (!= (.-only l) nil) (set! more "& "))
+    (set! s (strings/TrimPrefix s " "))
+    (when (== s "") (return (+ more ":")))
+    (+ more (inverse (.fitted l s)))))
+
+;; ---- asking
+(go/method ask "ask reads a line under the screen: what was typed, or false when it was given up.\n" [^{:tag (* pager)} l ^string before ^string typed ^bool old] :results [string bool]
+  (let [line (conv (slice rune) typed) out (.-to (.-terminal l)) at (len (.-before l))]
+    (while true
+      (.goTo (.-terminal l) (.-rows (.-terminal l)) 1)
+      (.Say out (+ "\u001b[K" (.fitted l (+ before (conv string line)))))
+      (let [k (.key (.-terminal l) -1)]
+        (cond (or (== k 13) (== k 10)) (return (conv string line) true)
+              (== k gone) (do (set! (.-quit l) true) (return "" false))
+              (== k resized) (resizePages l)
+              (or (== k 3) (== k 7) (== k (+ afterEsc 27)) (== k 27)) (return "" false)
+              (or (== k 8) (== k 127)) (do (when (== (len line) 0) (return "" false)) (set! line (subslice line _ (- (len line) 1))))
+              (== k 21) (set! line (subslice line _ 0))
+              (== k 23) (let [n (len line)]
+                          (while (and (> n 0) (== (aget line (- n 1)) 32)) (dec! n))
+                          (while (and (> n 0) (!= (aget line (- n 1)) 32)) (dec! n))
+                          (set! line (subslice line _ n)))
+              (and old (or (== k keyUp) (== k 16)) (> at 0)) (do (dec! at) (set! line (conv (slice rune) (aget (.-before l) at))))
+              (and old (or (== k keyDown) (== k 14)) (< at (len (.-before l))))
+              (do (inc! at) (if (< at (len (.-before l))) (set! line (conv (slice rune) (aget (.-before l) at))) (set! line (subslice line _ 0))))
+              (and (>= k 32) (< k 128)) (set! line (append line (conv rune k)))
+              (and (>= k 0xc0) (< k 0x100))
+              (let [b (lit (slice byte) (conv byte k))]
+                (while (and (not (utf8/FullRune b)) (< (len b) 4)) (let [more (.key (.-terminal l) 200)] (when (or (< more 0x80) (> more 0xbf)) (break)) (set! b (append b (conv byte more)))))
+                (let [(values r _) (utf8/DecodeRune b)] (set! line (append line r)))))))))
+
+;; ---- searching
+(go/method compiled "compiled reads a pattern as -i and -I have it; false when it is wrong, which the message tells.\n" [^{:tag (* pager)} l ^string s ^bool literal] :results [(* regex/Pattern) bool]
+  (let [fold (or (.Option l \I) (and (.Option l \i) (== s (strings/ToLower s))))
+        (values p wrong) (regex/Compile s (lit regex/How :Extended (not literal) :Literal literal :Fold fold))]
+    (when (!= wrong "") (set! (.-message l) "Invalid pattern  (press RETURN)") (return nil false))
+    (return p true)))
+(go/method look "look asks for a pattern and goes to the Nth line with it.\n" [^{:tag (* pager)} l ^bool back ^int n]
+  (let [sign "/" literal false unlike false far false]
+    (when back (set! sign "?"))
+    (let [(values s ok) (.ask l sign "" true)]
+      (when (not ok) (return))
+      (while (!= s "")
+        (cond (or (== (aget s 0) 14) (== (aget s 0) \!)) (set! unlike true) ; not with it
+              (== (aget s 0) 18) (set! literal true)
+              (== (aget s 0) \*) (set! far true)
+              :else (break))
+        (set! s (subslice s 1)))
+      (when (== s "") (set! s (.-asked l)) (when (== s "") (set! (.-message l) "No previous regular expression  (press RETURN)") (return)))
+      (let [(values p ok) (.compiled l s literal)]
+        (when (not ok) (return))
+        (set! (values (.-asked l) (.-pattern l) (.-unlike l) (.-backwards l) (.-hidden l) (.-borrowed l)) (values s p unlike back false false))
+        (when (or (== (len (.-before l)) 0) (!= (aget (.-before l) (- (len (.-before l)) 1)) s)) (set! (.-before l) (append (.-before l) s))))
+      (.again l back n far true))))
+(go/method again "again goes to the Nth line from here with the pattern that was asked for.\n" [^{:tag (* pager)} l ^bool back ^int n ^bool files ^bool fresh]
+  (let [p (.topPlace l) at (.-line p) ok false which (.-which l)]
+    (when (== (.-pattern l) nil) (set! (.-message l) "No previous regular expression  (press RETURN)") (return))
+    (when (.-borrowed l) (set! (values fresh (.-borrowed l)) (values true false)))
+    (cond (and back fresh) (let [(values _ bottom) (.bounds l)] (when (>= bottom 0) (set! (values at ok) (values (.-line (aget (.-screen l) bottom)) true))))
+          back (set! (values at ok) (.lineBefore l at))
+          fresh (do (set! ok (.there (.-document l) at))
+                    (when (> (.-row p) 0) ; the top row is within its line: what is before it isn't asked
+                      (let [d (.lay l at) i (.-at (aget (.-cells d) (aget (.-rows d) (.-row p))))
+                            (values from _) (.Find (.-pattern l) (.-plain d) i (> i 0))]
+                        (when (and (== n 1) (not (.-unlike l)) (>= from 0)) (return))
+                        (set! (values at ok) (.seenFrom l (.-next d))))))
+          :else (when [d (.lay l at)] (!= d nil) (set! (values at ok) (.seenFrom l (.-next d)))))
+    (while (> n 0)
+      (when (not ok)
+        (when (and files (not back) (.open l (+ (.-which l) 1))) (set! (values at ok) (.seenFrom l 0)) (when ok (continue)))
+        (when (!= which (.-which l)) (.open l which))
+        (when (not (.-broken (.-document l))) (set! (.-message l) (+ "Pattern not found: " (.-asked l) "  (press RETURN)")))
+        (return))
+      (let [d (.lay l at)]
+        (when (and (!= d nil) (!= (.Has (.-pattern l) (.-plain d) false) (.-unlike l))) (dec! n) (when (== n 0) (break)))
+        (if (or back (== d nil)) (set! (values at ok) (.lineBefore l at)) (set! (values at ok) (.seenFrom l (.-next d))))))
+    (noteLeft l)
+    (.from l (lit spot at 0))
+    (.reach l at)))
+(go/method reach "reach moves the text to the side, if long lines are cut and what was found in the line at AT isn't to be seen otherwise.\n" [^{:tag (* pager)} l ^int64 at]
+  (let [d (.lay l at) column 0]
+    (when (or (not (.Option l \S)) (== d nil) (.-unlike l)) (return))
+    (let [(values from _) (.Find (.-pattern l) (.-plain d) 0 false)]
+      (range [_ one (.-cells d)] (when (>= (.-at one) from) (break)) (set! column + (.-width one)))
+      (when (and (>= column (.-shift l)) (< column (- (+ (.-shift l) (.room l)) 1))) (return))
+      (let [to 0]
+        (when (>= column (- (.room l) 1)) (set! to (- column (/ (.room l) 2))))
+        (.side l to)))))
+(go/method lineBefore [^{:tag (* pager)} l ^int64 at] :results [int64 bool]
+  (let [(values p ok) (.prior l (lit spot at 0))] (return (.-line p) ok)))
+(go/method bracket "bracket goes from the first OPEN in the top line to its CLOSE, or from the last CLOSE in the bottom line back to its OPEN.\n" [^{:tag (* pager)} l ^byte open ^byte close ^bool back]
+  (let [depth 0]
+    (let [at (.-line (aget (.-screen l) 0))]
+      (when back (set! at (.-line (aget (.-screen l) (- (len (.-screen l)) 1)))))
+      (when (< at 0)
+        (if back (set! (.-message l) "Nothing in bottom line  (press RETURN)") (set! (.-message l) "Nothing in top line  (press RETURN)"))
+        (return))
+      (let [d (.lay l at) k -1]
+        (when (!= d nil) (if back (set! k (strings/LastIndexByte (.-plain d) close)) (set! k (strings/IndexByte (.-plain d) open))))
+        (when (< k 0)
+          (if back (set! (.-message l) "No bracket in bottom line  (press RETURN)") (set! (.-message l) "No bracket in top line  (press RETURN)"))
+          (return))
+        (while (!= d nil)
+          (while (and (>= k 0) (< k (len (.-plain d))))
+            (let [c (aget (.-plain d) k)]
+              (cond (== c open) (inc! depth) (== c close) (dec! depth))
+              (when (== depth 0)
+                (noteLeft l)
+                (if back (.from l (lit spot at 0)) (.upTo l (lit spot at (- (len (.-rows d)) 1))))
+                (return)))
+            (if back (dec! k) (inc! k)))
+          (let [ok false]
+            (if back (set! (values at ok) (.lineBefore l at)) (set! (values at ok) (.seenFrom l (.-next d))))
+            (when (not ok) (break))
+            (set! d (.lay l at))
+            (if (and back (!= d nil)) (set! k (- (len (.-plain d)) 1)) (set! k 0))))
+        (when (not (.-broken (.-document l))) (set! (.-message l) "No matching bracket  (press RETURN)"))))))
+
+;; ---- files
+(go/method sourced "sourced opens the Ith file; why it can't.\n" [^{:tag (* pager)} l ^int i] :results [(* document) string]
+  (when (!= (aget (.-sources l) i) nil) (return (aget (.-sources l) i) ""))
+  (let [name (aget (.-names l) i)
+        s (addr (lit document :name name :blocks (lit (map int64 (slice byte))) :lines (lit (map int64 (* laid))) :marks (lit (map int spot))))
+        ^syscall/Stat_t st (zero syscall/Stat_t)]
+    (when (!= name "-")
+      (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC syscall/O_NONBLOCK) 0)]
+        (when (!= err nil) (return nil (+ name ": " (reason err))))
+        (set! (.-fd s) fd)))
+    (syscall/Fstat (.-fd s) (addr st))
+    (let [kind (bit-and (.-Mode st) syscall/S_IFMT)]
+      (when (== kind syscall/S_IFDIR) (syscall/Close (.-fd s)) (return nil (+ name " is a directory")))
+      (set! (.-anywhere s) (and (== kind syscall/S_IFREG) (> (.-Size st) 0))) ; one of /proc says 0 and still has text
+      (let [at (conv int64 0)]
+        (when (and (.-anywhere s) (== name "-")) (set! (values at _) (syscall/Seek 0 0 1)) (when (!= at 0) (set! (.-anywhere s) false)))))
+    (set! (.-idle s) (fn ^bool [] (.idling l s)))
+    (set! (aget (.-sources l) i) s)
+    (return s "")))
+(go/method idling "idling waits for a pipe's next text; what is there already is shown meanwhile. False when an interrupt came first.\n" ^bool [^{:tag (* pager)} l ^{:tag (* document)} s]
+  (let [ms 150]
+    (when (== (.-terminal l) nil) (return true))
+    (while true
+      (let [which (.wait (.-terminal l) (.-fd s) ms false)]
+        (when (!= (bit-and which aSignal) 0)
+          (let [k (.signal (.-terminal l))] (cond (== k 3) (return false) (== k resized) (set! (.-fresh l) true)))
+          (continue))
+        (when (!= (bit-and which other) 0) (return true))
+        (when (and (== ms 150) (.-first l) (== (.-document l) s) (== (len (.-screen l)) 0)) (.soFar l s))
+        (set! ms -1)))))
+(go/method soFar "soFar shows the lines of a slow pipe that have come.\n" [^{:tag (* pager)} l ^{:tag (* document)} s]
+  (let [idle (.-idle s)]
+    (when (or (== (.-have s) 0) (.Option l \F)) (return))
+    (set! (.-idle s) (fn ^bool [] (return false)))
+    (startText l)
+    (.paint l "")
+    (flush (.-to (.-terminal l)))
+    (set! (values (.-screen l) (.-idle s) (.-broken s)) (values nil idle false))
+    (forgetRows l)))
+(go/method open "open goes to the Ith file; false when there is none that can be read, which is told.\n" ^bool [^{:tag (* pager)} l ^int i]
+  (when (or (< i 0) (>= i (len (.-names l)))) (return false))
+  (when (and (!= (.-document l) nil) (== (.-document l) (aget (.-sources l) i))) (return true))
+  (let [(values s wrong) (.sourced l i)]
+    (when (!= wrong "") (set! (.-message l) (+ wrong "  (press RETURN)")) (return false))
+    (when (and (!= (.-document l) nil) (> (len (.-screen l)) 0)) (set! (.-top (.-document l)) (.topPlace l)) (set! (.-shown (.-document l)) true))
+    (set! (values (.-document l) (.-which l) (.-first l) (.-screen l) (.-shift l)) (values s i true nil 0))
+    (forgetRows l)
+    (if (.-shown s) (.from l (.-top s)) (when (> (.-rows l) 0) (.from l (lit spot))))
+    true))
+(go/func startText "startText shows a text from its beginning, as it comes: one that is shorter than the screen stands at the foot of it.\n" [^{:tag (* pager)} l]
+  (let [(values at ok) (.seenFrom l 0) rows (make (slice spot) 0 (.height l)) p (lit spot at 0)]
+    (for [] (and ok (< (len rows) (.height l))) _ (set! rows (append rows p)) (set! (values p ok) (.after l p)))
+    (set! (.-screen l) (make (slice spot) (.height l)))
+    (range [i (.-screen l)] (set! (.-line (aget (.-screen l) i)) nowhere))
+    (copy (subslice (.-screen l) (- (.height l) (len rows))) rows)))
+(go/func resizePages [^{:tag (* pager)} l]
+  (let [p (.topPlace l)]
+    (forgetRows l)
+    (when [d (.lay l (.-line p))] (!= d nil) (set! (.-row p) (min (.-row p) (- (len (.-rows d)) 1))))
+    (.from l p)
+    (set! (.-fresh l) true)
+    (.paint l "")))
+
+(go/func followEnd "followEnd shows the end of the text, and what comes to it, until an interrupt or Ctrl-X.\n" [^{:tag (* pager)} l]
+  (let [s (.-document l) seen (conv int64 -1)]
+    (noteLeft l)
+    (when [(values p ok) (.ending l)] ok (.upTo l p))
+    (while true
+      (set! (.-over s) false)
+      (let [(values size _) (.size s)]
+        (when (and (.-anywhere s) (< size seen)) ; it was cut: what is there now is shown from its beginning
+          (set! (.-blocks s) (lit (map int64 (slice byte))))
+          (set! (values (.-atLine s) (.-line s)) (values 0 1))
+          (forgetRows l)
+          (.from l (lit spot))))
+      (.forward l (<< 1 40))
+      (let [(values size _) (.size s)] (set! seen size))
+      (.paint l (inverse (.fitted l "Waiting for data... (^X or interrupt to abort)")))
+      (when (.-broken s) (set! (.-broken s) false) (return))
+      (let [k (.key (.-terminal l) 500)]
+        (cond (or (== k 3) (== k 24) (== k \q)) (return)
+              (== k gone) (do (set! (.-quit l) true) (return))
+              (== k resized) (resizePages l))))))
+
+;; ---- the options
+;; What is said when an option is changed: off, on.
+(go/var ^{:tag (map byte (array 2 string))} toggled
+  (lit (map byte (array 2 string))
+       [\S (lit _ "Fold long lines" "Chop long lines")] [\N (lit _ "Don't use line numbers" "Constantly display line numbers")]
+       [\i (lit _ "Case is significant in searches" "Ignore case in searches")] [\I (lit _ "Case is significant in searches" "Ignore case in searches and in patterns")]
+       [\s (lit _ "Display all blank lines" "Squeeze multiple blank lines")] [\R (lit _ "Display control characters as ^X" "Display ANSI sequences directly, other control characters as ^X")]
+       [\M (lit _ "Short prompt" "Long prompt")] [\m (lit _ "Short prompt" "Medium prompt")] [\~ (lit _ "Show tildes after end of file" "Don't show tildes after end of file")]
+       [\G (lit _ "Highlight matches for search commands" "No highlighting of matches")] [\e (lit _ "Don't quit at end-of-file" "Quit at end-of-file")] [\E (lit _ "Don't quit at end-of-file" "Quit immediately at end-of-file")]))
+(go/method toggle "toggle changes an option while less is at work.\n" [^{:tag (* pager)} l ^bool only]
+  (.goTo (.-terminal l) (.-rows (.-terminal l)) 1)
+  (.Say (.-to (.-terminal l)) "\u001b[K-")
+  (let [k (.key (.-terminal l) -1)]
+    (when (or (< k 32) (> k 126)) (return))
+    (let [(values said ok) (aget toggled (conv byte k))]
+      (when (not ok) (set! (.-message l) (+ "There is no " (conv string (conv rune k)) " option (\"less --help\" for help)  (press RETURN)")) (return))
+      (when (not only)
+        (set! (aget (.-options l) k) (not (aget (.-options l) k)))
+        (cond (== k \m) (set! (aget (.-options l) \M) false) (== k \M) (set! (aget (.-options l) \m) false))) ; one prompt
+      (if (aget (.-options l) k) (set! (.-message l) (aget said 1)) (set! (.-message l) (aget said 0)))
+      (set! (.-message l) + "  (press RETURN)")
+      (when (and (or (== k \i) (== k \I)) (!= (.-pattern l) nil)) (let [(values p ok) (.compiled l (.-asked l) false)] (when ok (set! (.-pattern l) p))))
+      (let [p (.topPlace l) at -1]
+        (when [d (.lay l (.-line p))] (and (!= d nil) (< (.-row p) (len (.-rows d)))) (set! at (aget (.-rows d) (.-row p))))
+        (forgetRows l)
+        (set! (.-row p) 0)
+        (when [d (.lay l (.-line p))] (!= d nil) (range [i from (.-rows d)] (when (<= from at) (set! (.-row p) i))))
+        (when (or (== k \S) (== k \N) (== k \s) (== k \R)) (.from l p))))))
+
+(go/const lessKeys "less: a text, a screenful at a time. q leaves this, or less.\n\n  q  :q  ZZ          leave\n  h  H               this\n\nA number N may stand before a key marked *.\n\n  j  e  ^N  Return * a line on, or N         k  y  ^P  ^K  * a line back\n  f  Space  ^F  ^V * a screenful on          b  ^B  Esc-v  * a screenful back\n  z                * the same, and N is the screenful from now on; w back\n  d  ^D            * half a screen on        u  ^U         * back; N is the half from now on\n  Right  Esc-)     * half a screen to the side, Left  Esc-( back\n  g  <  Home       * to the first line, or line N\n  G  >  End        * to the last line, or line N\n  p  %             * to N percent of the text\n  P                * to byte N\n  {  (  [            to the bracket that closes the first one in the top line\n  }  )  ]            to the bracket that opens the last one in the bottom line\n  F                  to the end, and wait for more; ^C or ^X ends that\n  r  ^L  R           the screen anew\n\n  /PATTERN         * to the Nth line with it, an extended regular expression; before it\n                       ! a line without it, * in the files behind too, ^R a text, no expression\n  ?PATTERN         * the same backwards\n  n  N             * the next one, the one before; Esc-n, Esc-N in all files\n  Esc-u              marks what was found, or no longer\n  &PATTERN           only the lines with it; & and Return: all\n\n  mX  'X             a mark by the name of the letter X; to it. '' back to where you were, '^ '$ first and last\n  :n  :p  :x       * the next file, the one before, the first\n  :e FILE            another file          :d  not this one any more\n  =  ^G  :f          which file, and where in it\n  -X  _X             changes the option X: S N i I s R M m ~ G e E; says how it is set\n")
+(go/func showKeys "showKeys shows the keys.\n" [^{:tag (* pager)} l]
+  (let [s (.-document l) screen (.-screen l) first (.-first l) only (.-only l)
+        text (conv (slice byte) lessKeys)
+        h (addr (lit document :name "HELP -- q when done" :fd -1 :blocks (lit (map int64 (slice byte)) [0 text]) :have (conv int64 (len text)) :over true :lines (lit (map int64 (* laid))) :marks (lit (map int spot))))]
+    (when (== (.-fd s) -1) (return))
+    (set! (values (.-document l) (.-only l)) (values h nil))
+    (.from l (lit spot))
+    (.work l true)
+    (set! (values (.-document l) (.-screen l) (.-first l) (.-only l)) (values s screen first only))
+    (when (!= (len screen) (.height l)) (resizePages l))
+    (when (!= (.-ends l) -1) (set! (.-quit l) false))))
+
+;; ---- the keys
+(go/method work "work does what the keys say until less is left.\n" [^{:tag (* pager)} l ^bool helping]
+  (while (not (.-quit l))
+    (set! (.-first l) (or helping (.-first l)))
+    (.paint l (.prompt l))
+    (when (and (.Option l \E) (not helping) (== (+ (.-which l) 1) (len (.-names l))) (.atEnd l)) (return))
+    (let [k (.key (.-terminal l) -1)]
+      (when (!= (.-message l) "")
+        (set! (.-message l) "")
+        (when (or (== k 13) (== k 10) (== k 32)) (set! (.-first l) false) (continue)))
+      (set! (.-over (.-document l)) (== (.-fd (.-document l)) -1)) ; there may be more by now
+      (.do l k)
+      (set! (.-broken (.-document l)) false))))
+(go/method do "do does what one key says, with the keys that belong to it.\n" [^{:tag (* pager)} l ^int k]
+  (let [n 0 given false point "" ok true top (.topPlace l)
+        first (.-first l)]
+    (when (!= k resized) (set! (.-first l) false))
+    (while (or (and (>= k \0) (<= k \9)) (and given (or (== k \.) (== k 8) (== k 127))))
+      (cond (or (== k 8) (== k 127)) (do (set! n (/ n 10)) (when (== n 0) (return)))
+            (or (== k \.) (!= point "")) (set! point + (conv string (conv rune k)))
+            (< n 100000000000) (set! n (+ (* n 10) (- k \0))))
+      (set! given true)
+      (.goTo (.-terminal l) (.-rows (.-terminal l)) 1)
+      (.Say (.-to (.-terminal l)) (+ "\u001b[K:" (numeral n) point))
+      (set! k (.key (.-terminal l) -1)))
+    (when (and (!= k \q) (!= k \:) (or (not (ahead k)) (not (.there (.-document l) 0)))) (toTopLine l)) ; a short text goes to the top with the first key
+    (when (== n 0) (set! given (and given (or (== k \%) (== k \p)))))
+    (let [times (max n 1) page (.-window l)]
+      (when (<= page 0) (set! page (.height l)))
+      (switch k
+        (case [\q \Q] (set! (.-quit l) true))
+        (case [gone] (do (set! (values (.-quit l) (.-ends l)) (values true -1))))
+        (case [\Z] (when (== (.key (.-terminal l) -1) \Z) (set! (.-quit l) true)))
+        (case [\j \e 5 14 13 10 keyDown] (set! ok (.forward l times)))
+        (case [\J] (set! ok (.forward l times)))
+        (case [\k \y 25 11 16 keyUp \K \Y] (set! ok (.backward l times)))
+        (case [\f \space 6 22 keyPageDown] (do (when given (set! page times)) (set! ok (.forward l page))))
+        (case [\z] (do (when given (set! page times) (set! (.-window l) times)) (set! ok (.forward l page))))
+        (case [\b 2 keyPageUp (+ afterEsc \v)] (do (when given (set! page times)) (set! ok (.backward l page))))
+        (case [\w] (do (when given (set! page times) (set! (.-window l) times)) (set! ok (.backward l page))))
+        (case [\d 4] (do (when given (set! (.-half l) times)) (set! ok (.forward l (.halfPage l)))))
+        (case [\u 21] (do (when given (set! (.-half l) times)) (set! ok (.backward l (.halfPage l)))))
+        (case [(+ afterEsc \space)] (set! ok (.forward l page)))
+        (case [\r 12 18] (set! (.-fresh l) true))
+        (case [\R] (do (set! (.-fresh l) true)
+                       (when (.-anywhere (.-document l)) (set! (.-blocks (.-document l)) (lit (map int64 (slice byte)))) (set! (values (.-atLine (.-document l)) (.-line (.-document l))) (values 0 1)))
+                       (forgetRows l)
+                       (.from l top)))
+        (case [resized] (do (resizePages l) (return)))
+        (case [\g \< keyHome (+ afterEsc \<) \G \> keyEnd (+ afterEsc \>)]
+          (do (noteLeft l)
+              (cond given (let [(values at there) (.numbered (.-document l) (conv int64 times))]
+                            (if there (.from l (lit spot at 0)) (when (not (.-broken (.-document l))) (set! (.-message l) (+ "Cannot seek to line number " (numeral n) "  (press RETURN)")))))
+                    (or (== k \g) (== k \<) (== k keyHome) (== k (+ afterEsc \<))) (let [(values at _) (.seenFrom l 0)] (.from l (lit spot at 0)))
+                    :else (let [(values p there) (.ending l)] (if there (.upTo l p) (set! ok false))))))
+        (case [\p \%] (do (readWhole (.-document l))
+                          (let [(values size _) (.size (.-document l))
+                                at (/ (+ (* size (conv int64 (min n 100))) 50) 100)]
+                            (noteLeft l)
+                            (if (>= at size) (let [(values p there) (.ending l)] (when there (.upTo l p))) (.from l (.rowAt l at))))))
+        (case [\P] (do (noteLeft l)
+                       (if (.there (.-document l) (conv int64 n)) (.from l (.rowAt l (conv int64 n))) (set! (.-message l) "Cannot seek to that file position  (press RETURN)"))))
+        (case [\{] (.bracket l \{ \} false))
+        (case [\(] (.bracket l \( \) false))
+        (case [\[] (.bracket l \[ \] false))
+        (case [\}] (.bracket l \{ \} true))
+        (case [\)] (.bracket l \( \) true))
+        (case [\]] (.bracket l \[ \] true))
+        (case [keyRight (+ afterEsc \))] (do (when given (set! (.-sideways l) n)) (.side l (+ (.-shift l) (.halfWidth l)))))
+        (case [keyLeft (+ afterEsc \()] (do (when given (set! (.-sideways l) n)) (.side l (max 0 (- (.-shift l) (.halfWidth l))))))
+        (case [\F (+ afterEsc \F)] (followEnd l))
+        (case [\/] (.look l false times))
+        (case [\?] (.look l true times))
+        (case [\n] (.again l (.-backwards l) times false false))
+        (case [\N] (.again l (not (.-backwards l)) times false false))
+        (case [(+ afterEsc \n)] (.again l (.-backwards l) times true false))
+        (case [(+ afterEsc \N)] (.again l (not (.-backwards l)) times true false))
+        (case [(+ afterEsc \u) (+ afterEsc \U)] (if (== (.-pattern l) nil) (set! (.-message l) "No previous regular expression  (press RETURN)") (set! (.-hidden l) (not (.-hidden l)))))
+        (case [\&] (askFilter l))
+        (case [\m \M] (let [c (.small l "set mark: ")]
+                        (when (letter c)
+                          (set! (aget (.-marks (.-document l)) c) top)
+                          (when (== k \M) (let [(values _ bottom) (.bounds l)] (when (>= bottom 0) (set! (aget (.-marks (.-document l)) c) (aget (.-screen l) bottom))))))))
+        (case [\' 24]
+          (let [c (.small l "goto mark: ")
+                p (.-last l)]
+            (when (or (> c 255) (< c 32) ) (when (!= c 24) (return)))
+            (cond (== c \^) (set! p (lit spot))
+                  (== c \$) (let [(values end _) (.ending l)] (noteLeft l) (.upTo l end) (return))
+                  (and (!= c \') (!= c 24))
+                  (let [(values m known) (aget (.-marks (.-document l)) c)]
+                    (when (not known) (if (or (letter c) (== c \#)) (set! (.-message l) "Mark not set  (press RETURN)") (set! (.-message l) (+ "Invalid mark letter " (conv string (conv rune c)) "  (press RETURN)"))) (return))
+                    (set! p m)))
+            (noteLeft l)
+            (.from l p)))
+        (case [\- \_] (.toggle l (== k \_)))
+        (case [\= 7] (tellPlace l))
+        (case [\h \H] (showKeys l))
+        (case [\V] (set! (.-message l) "less of the Lisp machine  (press RETURN)"))
+        (case [\:] (do (.colon l times)))
+        (case [\! \| \v \s] (set! (.-message l) "No other program is started here, and nothing written  (press RETURN)"))
+        (case [3] (do))
+        (case [noKey] (set! (.-first l) first))
+        (default (set! ok false)))
+      (when (not ok)
+        (when (and (or (.Option l \e) (.Option l \E)) (.atEnd l) (not (.-broken (.-document l))) (ahead k))
+          (when (not (.open l (+ (.-which l) 1))) (set! (.-quit l) true)) (return))
+        (when (not (.Option l \Q)) (.Say (.-to (.-terminal l)) "\u0007"))))))
+(go/func toTopLine [^{:tag (* pager)} l] (when (== (.-line (aget (.-screen l) 0)) nowhere) (.from l (.topPlace l))))
+(go/func ahead "ahead says whether the key K only goes on.\n" ^bool [^int k]
+  (switch k (case [\j \J \e 5 14 13 10 keyDown \f \space 6 22 keyPageDown \z \d 4 (+ afterEsc \space) \F (+ afterEsc \F) 3 noKey resized gone] (return true)))
+  false)
+(go/func letter ^bool [^int c] (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+(go/method halfPage ^int [^{:tag (* pager)} l] (when (> (.-half l) 0) (return (.-half l)))
+  (/ (+ (.-rows l) 1) 2))
+(go/method halfWidth ^int [^{:tag (* pager)} l] (when (> (.-sideways l) 0) (return (.-sideways l)))
+  (/ (.-columns l) 2))
+(go/method small "small asks for one key more.\n" ^int [^{:tag (* pager)} l ^string what]
+  (.goTo (.-terminal l) (.-rows (.-terminal l)) 1)
+  (.Say (.-to (.-terminal l)) (+ "\u001b[K" what))
+  (.key (.-terminal l) -1))
+(go/method side "side shows the text from the column SHIFT on.\n" [^{:tag (* pager)} l ^int shift]
+  (let [p (.topPlace l) one true]
+    (for [i 0] (< i 2) (inc! i) ; where no line has several rows, before and after, the lines stay where they are
+      (range [_ q (.-screen l)] (when [d (.lay l (.-line q))] (and (!= d nil) (> (len (.-rows d)) 1)) (set! one false)))
+      (set! (.-shift l) shift)
+      (forgetRows l))
+    (when (not one) (.from l (lit spot (.-line p) 0)))))
+(go/method aside "aside is S, and which column is the first on the screen when it isn't the line's.\n" ^string [^{:tag (* pager)} l ^string s]
+  (when (== (.-shift l) 0) (return s))
+  (when (not (or (strings/HasSuffix s "%") (strings/Contains s " - Next: "))) (set! s + " "))
+  (+ s " (column " (numeral (+ (.-shift l) 1)) ")"))
+(go/func tellPlace "tellPlace says which file this is and where in it the screen.\n" [^{:tag (* pager)} l]
+  (let [name (.-name (.-document l))]
+    (when (== name "-") (set! name ""))
+    (set! (.-message l) (+ (.aside l (strings/TrimPrefix (+ name (.ofMany l) (.where l true true)) " ")) "  (press RETURN)"))))
+(go/func askFilter "askFilter asks which lines are to be seen.\n" [^{:tag (* pager)} l]
+  (let [(values s ok) (.ask l "&/" "" true)
+        unlike false]
+    (when (not ok) (return))
+    (while (and (!= s "") (or (== (aget s 0) 14) (== (aget s 0) \!))) (set! unlike true) (set! s (subslice s 1)))
+    (if (== s "") (set! (.-only l) nil)
+      (let [(values p ok) (.compiled l s false)]
+        (when (not ok) (return))
+        (set! (values (.-only l) (.-onlyUnlike l)) (values p unlike))
+        (when (== (.-pattern l) nil) (set! (values (.-asked l) (.-pattern l) (.-unlike l)) (values s p unlike)) (set! (.-borrowed l) true))))
+    (let [(values at there) (.seenFrom l (.-line (.topPlace l)))]
+      (when (not there) (let [(values before ok) (.lineBefore l at)] (when ok (set! at before))))
+      (.from l (lit spot at 0)))))
+(go/method colon "colon does what stands behind a colon.\n" [^{:tag (* pager)} l ^int n]
+  (let [k (.small l " :")]
+    (when (and (!= k \x) (!= k \q)) (toTopLine l))
+    (switch k
+      (case [\q \Q] (set! (.-quit l) true))
+      (case [\f] (tellPlace l))
+      (case [\n] (when (and (not (.open l (+ (.-which l) n))) (== (.-message l) "")) (.none l n "No next file" "No (N-th) next file")))
+      (case [\p] (when (and (not (.open l (- (.-which l) n))) (== (.-message l) "")) (.none l n "No previous file" "No (N-th) previous file")))
+      (case [\x] (when (and (not (.open l (- n 1))) (== (.-message l) "")) (set! (.-message l) "No such file  (press RETURN)")))
+      (case [\d] (if (< (len (.-names l)) 2) (.Say (.-to (.-terminal l)) "\u0007")
+                   (let [i (.-which l) to (+ i 1)]
+                     (when (== to (len (.-names l))) (set! to (- i 1)))
+                     (when (.open l to)
+                       (syscall/Close (.-fd (aget (.-sources l) i)))
+                       (set! (.-names l) (append (subslice (.-names l) _ i) (spread (subslice (.-names l) (+ i 1)))))
+                       (set! (.-sources l) (append (subslice (.-sources l) _ i) (spread (subslice (.-sources l) (+ i 1)))))
+                       (when (> to i) (dec! (.-which l)))))))
+      (case [\e 24]
+        (let [(values name ok) (.ask l "Examine: " "" false)
+              i (+ (.-which l) 1)]
+          (when (or (not ok) (== (strings/TrimSpace name) "")) (return))
+          (set! (.-names l) (append (subslice (.-names l) _ i i) (spread (append (lit (slice string) (strings/TrimSpace name)) (spread (subslice (.-names l) i))))))
+          (set! (.-sources l) (append (subslice (.-sources l) _ i i) (spread (append (lit (slice (* document)) nil) (spread (subslice (.-sources l) i))))))
+          (when (not (.open l i))
+            (set! (.-names l) (append (subslice (.-names l) _ i i) (spread (subslice (.-names l) (+ i 1)))))
+            (set! (.-sources l) (append (subslice (.-sources l) _ i i) (spread (subslice (.-sources l) (+ i 1))))))))
+      (default (.Say (.-to (.-terminal l)) "\u0007")))))
+(go/method none [^{:tag (* pager)} l ^int n ^string one ^string more]
+  (if (== n 1) (set! (.-message l) one) (set! (.-message l) more))
+  (set! (.-message l) + "  (press RETURN)"))
+
+;; ---- the command
+(go/func less ^int [^{:tag (* Call)} c]
+  (let [l (addr (lit pager :c c :names (.-Args c) :first true :fresh true))
+        begin ""]
+    (range [_ o (strings/Fields (variable "LESS"))] ; LESS="-R -S", or FRX
+      (range [_ k (strings/TrimPrefix o "-")] (when (< k 128) (set! (aget (.-options l) k) true))))
+    (range [_ o (.-given c)] (set! (aget (.-options l) (.-letter o)) true))
+    (let [^{:tag (slice string)} names nil]
+      (range [_ name (.-names l)] (if (and (> (len name) 1) (== (aget name 0) \+)) (set! begin (strings/TrimLeft name "+")) (set! names (append names name))))
+      (set! (.-names l) names))
+    (let [input (or (== (len (.-names l)) 0) (== (aget (.-names l) 0) "-"))]
+      (when (== (len (.-names l)) 0)
+        (when (and (>= (.-fd (.-In c)) 0) (isTerminal (.-fd (.-In c)))) (.Say (.-Err c) "Missing filename (\"less --help\" for help)\n") (return 1))
+        (set! (.-names l) (lit (slice string) "-")))
+      (when (not (isTerminal (.-fd (.-Out c)))) ; no screen: the files as they are
+        (set! (.-Args c) (.-names l))
+        (.each c (fn [^{:tag (* In)} in ^int _] (while true (let [b (.Piece in)] (when (== (len b) 0) (return)) (.Write (.-Out c) b)))))
+        (return 0))
+      (set! (.-sources l) (make (slice (* document)) (len (.-names l))))
+      (set! (.-window l) (numberOr (.Last c \z "") 0))
+      ;; a file that can't be read is told before anything is shown, and is no longer one of them
+      (let [told false]
+        (for [i 0] (< i (len (.-names l))) _
+          (let [(values _ wrong) (.sourced l i)]
+            (when (== wrong "") (if told (do (inc! i) (continue)) (break)))
+            (.Say (.-Err c) (+ wrong "\n"))
+            (set! told true)
+            (set! (.-names l) (append (subslice (.-names l) _ i) (spread (subslice (.-names l) (+ i 1)))))
+            (set! (.-sources l) (append (subslice (.-sources l) _ i) (spread (subslice (.-sources l) (+ i 1)))))))
+        (when (== (len (.-names l)) 0) (return 1))
+        (let [keys (keysOf (not input))]
+          (when (< keys 0) (return (.fail c "no terminal to take keys from")))
+          (let [t (take keys (.-Out c))]
+            (when (== t nil) (return (.fail c "the terminal can't be set")))
+            (defer (setBack t))
+            (set! (.-terminal l) t)
+            (when told (.Say (.-Err c) "Press RETURN to continue ") (flush (.-Err c)) (.key t -1) (.Say (.-Err c) "\n") (flush (.-Err c))))))
+      (.show l (.-terminal l) begin)
+      (.-status l))))
+(go/method show "show is less on its terminal.\n" [^{:tag (* pager)} l ^{:tag (* terminal)} t ^string begin]
+  (let [(values s _) (.sourced l 0)
+        alone (fn [] (if (.-plainly l) (.goTo t (.-rows t) 1) (.Say (.-to t) "\u001b[?1049h")) (.Say (.-to t) "\u001b[?1h\u001b="))]
+    (set! (values (.-document l) (.-plainly l)) (values s (.Option l \X)))
+    (when (.Option l \F) ; what fits is written, and that is all
+      (startText l)
+      (when (and (.atEnd l) (== (len (.-names l)) 1) (not (.-broken s)))
+        (range [_ p (.-screen l)] (when (!= (.-line p) nowhere) (.Say (.-to t) (+ (.rowText l p) "\r\n"))))
+        (setBack t)
+        (return)))
+    (alone)
+    (set! (.-leave t) (fn [] (.goTo t (.-rows t) 1) (.Say (.-to t) "\u001b[K\u001b[?1l\u001b>") (when (not (.-plainly l)) (.Say (.-to t) "\u001b[?1049l"))))
+    (set! (.-again t) (fn [] (alone) (set! (.-fresh l) true)))
+    (when (== (len (.-screen l)) 0) (startText l))
+    (set! (.-broken s) false)
+    (when (.Option l \p) ; the first line with it
+      (let [(values p ok) (.compiled l (.Last (.-c l) \p "") false)]
+        (when ok
+          (set! (values (.-asked l) (.-pattern l)) (values (.Last (.-c l) \p "") p))
+          (.again l false 1 false true)
+          (set! (.-first l) true))))
+    (when (!= begin "")
+      (let [(values n err) (values (numberOr begin -1) 0)]
+        (set! _ err)
+        (if (>= n 0) (let [(values at there) (.numbered s (conv int64 n))] (if there (.from l (lit spot at 0)) (set! (.-message l) (+ "Cannot seek to line number " begin "  (press RETURN)"))))
+          (do (set! (.-typed t) (append (.-typed t) (spread begin)))
+              (when (or (== (aget begin 0) \/) (== (aget begin 0) \?)) (set! (.-typed t) (append (.-typed t) 13)))
+              (.do l (.key t -1))
+              (set! (.-first l) true)))))
+    (.work l false)
+    (setBack t)))

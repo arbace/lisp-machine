@@ -1,116 +1,47 @@
-;; A pseudo-terminal of our own, as Go forms: a program started at it has it as a person's program has theirs, and what it writes there is heard here (the word `sh`, init/program.ae; the tests of bin/lib).
-(ns go.terminal (:require [arbace.go :as go]))
-(go/file "terminal.go" :imports [[syscall "syscall"] [strconv "strconv"] [strings "strings"] [time "time"] [unsafe "unsafe"]])
+;; A pseudo-terminal of our own: a program started at it has it as a person's program has theirs, and what it writes there is heard here (the word `sh`, init/program.ae; the tests of bin/lib, by
+;; bin/lib/terminal.ae). By kernel-call, init/look.ae, which is loaded before it. (The namespace has the name, and its functions have those, that they had as Go forms.)
+(ns go.terminal (:require [arbace.go :as go] [arbace.string :as str] [go.reflect :as reflect] [go.syscall :as sc] [kernel-call :refer [call clear! element! little request waited whole]]))
 
-(go/func control "control asks the terminal at fd by the request, with a number's address.\n"
-  ^bool [^int fd ^uintptr request ^{:tag unsafe/Pointer} at]
-  (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) request (conv uintptr at))] (return (== e 0))))
+(defn- with-field! "Sets a field of the structure at S to the value V, or to the texts or numbers of a list, each put by PUT." [s nm v & [put]]
+  (let [f (reflect/Value.FieldByName (reflect/Value.Elem (reflect/ValueOf s)) nm)]
+    (reflect/Value.Set f (if put (let [all (reflect/MakeSlice (reflect/Value.Type f) (count v) (count v))] (dorun (map-indexed #(put (reflect/Value.Index all %1) %2) v)) all) (reflect/ValueOf v)))
+    f))
+(defn Close "Closes an end; ours closed is the terminal gone." [fd] (sc/Close fd) nil)
+(defn Open "Makes a terminal of so many lines and columns: our end of it, which never waits, and the program's; nil where the host has none." [lines columns]
+  (let [[ours e] (sc/Open "/dev/ptmx" (bit-or sc/O_RDWR sc/O_NOCTTY sc/O_CLOEXEC sc/O_NONBLOCK) 0), number (byte-array 4)]
+    (when-not e
+      (let [[its e] (if (= 0 (request ours sc/TIOCSPTLCK (byte-array 4)) (request ours sc/TIOCGPTN number)) (sc/Open (str "/dev/pts/" (whole number)) (bit-or sc/O_RDWR sc/O_NOCTTY sc/O_CLOEXEC) 0) [nil true])]
+        (if e (Close ours) (do (request its sc/TIOCSWINSZ (little 2 lines columns 0 0)) [(long ours) (long its)]))))))
+(defn Given "Makes the terminal its the user's, as login does: whether it could." [its user group] (and (nil? (sc/Fchown its user group)) (nil? (sc/Fchmod its 0620))))
 
-(go/func Open "Open makes a terminal of so many lines and columns: our end of it, which never waits, and the program's; nil where the host has none.\n"
-  ^{:tag (slice int)} [^int lines ^int columns]
-  (let [(values ours e) (syscall/Open "/dev/ptmx" (bit-or syscall/O_RDWR syscall/O_NOCTTY syscall/O_CLOEXEC syscall/O_NONBLOCK) 0)
-        locked (addr (lit (array 1 int32)))
-        number (addr (lit (array 1 int32)))
-        size (addr (lit (array 4 uint16) (conv uint16 lines) (conv uint16 columns) 0 0))]
-    (when (!= e nil) (return nil))
-    (when (or (not (control ours syscall/TIOCSPTLCK (conv unsafe/Pointer locked))) (not (control ours syscall/TIOCGPTN (conv unsafe/Pointer number)))) (syscall/Close ours) (return nil))
-    (let [(values its e2) (syscall/Open (+ "/dev/pts/" (strconv/Itoa (conv int (aget number 0)))) (bit-or syscall/O_RDWR syscall/O_NOCTTY syscall/O_CLOEXEC) 0)]
-      (when (!= e2 nil) (syscall/Close ours) (return nil))
-      (control its syscall/TIOCSWINSZ (conv unsafe/Pointer size))
-      (return (lit (slice int) ours its)))))
+(defn StartAs "Does as Start in the directory AT, or here, as the user of the group, and of no other group; as this one's user where USER is below 0." [its args environment at user group]
+  (let [how (go/new sc/SysProcAttr), what (go/new sc/ProcAttr), argv (go/new sc/ProcAttr), text! #(reflect/Value.SetString %1 %2), number! #(reflect/Value.SetUint %1 %2), words #(str/split % #"\u0000" -1)]
+    (with-field! how "Setsid" true) (with-field! how "Setctty" true)
+    (when-not (neg? user)
+      (let [who (go/new sc/Credential), f #(reflect/Value.FieldByName (reflect/Value.Elem (reflect/ValueOf who)) %)] (number! (f "Uid") user) (number! (f "Gid") group) (with-field! how "Credential" who)))
+    (with-field! what "Dir" at) (with-field! what "Env" (words environment) text!) (with-field! what "Files" [its its its] number!) (with-field! what "Sys" how)
+    (let [[pid e] (sc/ForkExec (first (words args)) (reflect/Value.Interface (with-field! argv "Env" (words args) text!)) what)] (if e -1 (long pid)))))
+(defn Start "Starts the program of the words in ARGS at the terminal its, in a session of its own; words and the environment's lines have a zero byte between them. Its number, or -1." [its args environment]
+  (StartAs its args environment "" -1 -1))
 
-(go/func Given "Given makes the terminal its the user's, as login does: whether it could.\n"
-  ^bool [^int its ^int user ^int group] (return (and (== (syscall/Fchown its user group) nil) (== (syscall/Fchmod its 8r620) nil))))
+(defn Hear "What came since: its bytes, each a character; nothing yet is \"\", and the end \"\\u0100\", which no byte is." ^String [ours]
+  (let [b (byte-array 65536), [n e] (call sc/SYS_READ ours b 65536)] (cond (or (= e sc/EAGAIN) (= e sc/EINTR)) "" (pos? n) (String. b 0 (int n) "ISO-8859-1") :else "\u0100")))
+(defn Wait "Waits until there is something to hear, or the end, MS milliseconds at most: whether there is." [ours ms] (waited ours 1 ms))
+(defn Raw "Has the terminal at FD hand over each byte as it is, both ways, and echo none: whether it does." [fd]
+  (let [t (go/new sc/Termios)]
+    (and (= 0 (request fd sc/TCGETS t))
+         (do (clear! t "Iflag" 0xffffffff) (clear! t "Oflag" sc/OPOST) (clear! t "Lflag" sc/ICANON sc/ECHO sc/ISIG sc/IEXTEN) (element! t "Cc" sc/VMIN 1) (element! t "Cc" sc/VTIME 0)
+             (= 0 (request fd sc/TCSETS t))))))
+(defn- write [fd ^String text] (let [b (.getBytes text "ISO-8859-1")] (call sc/SYS_WRITE fd b (alength b))))
+(defn Say "Types TEXT, whose characters are bytes: whether the terminal took it whole." [ours text] (= (count text) (first (write ours text))))
+(defn Put "Types what the terminal takes now of TEXT, whose characters are bytes, after waiting MS milliseconds at most until it takes any: how many, or -1 when it is gone." [ours text ms]
+  (waited ours 4 ms) (let [[n e] (write ours text)] (if (or (= e sc/EAGAIN) (= e sc/EINTR)) 0 n)))
+(defn Sized "Says how many lines and columns the terminal has: its program is told when they are others than before." [ours lines columns] (request ours sc/TIOCSWINSZ (little 2 lines columns 0 0)) nil)
 
-(go/func StartAs "StartAs does the same in the directory at, or here, as the user of the group, and of no other group; as this one's user where user is below 0.\n"
-  ^int [^int its ^string args ^string environment ^string at ^int user ^int group]
-  (let [argv (strings/Split args "\u0000")
-        fd (conv uintptr its)
-        sys (addr (lit syscall/SysProcAttr :Setsid true :Setctty true))]
-    (when (>= user 0) (set! (.-Credential sys) (addr (lit syscall/Credential :Uid (conv uint32 user) :Gid (conv uint32 group)))))
-    (let [(values pid e) (syscall/ForkExec (aget argv 0) argv (addr (lit syscall/ProcAttr :Dir at :Env (strings/Split environment "\u0000") :Files (lit (slice uintptr) fd fd fd) :Sys sys)))]
-    (when (!= e nil) (return -1))
-    (return pid))))
-
-(go/func Start "Start starts the program of the words in args at the terminal its, in a session of its own; words and the environment's lines have a zero byte between them. Its number, or -1.\n"
-  ^int [^int its ^string args ^string environment] (return (StartAs its args environment "" -1 -1)))
-
-(go/func Hear "Hear is what came since: its bytes, each a rune; nothing yet is \"\", and the end \"\\u0100\", which no byte is.\n"
-  ^string [^int ours]
-  (let [b (make (slice byte) 65536)
-        (values n e) (syscall/Read ours b)]
-    (cond (== e syscall/EAGAIN) (return "")
-          (== e syscall/EINTR) (return "")
-          (or (!= e nil) (<= n 0)) (return "\u0100"))
-    (let [r (make (slice rune) n)]
-      (range [i c (subslice b 0 n)] (aset r i (conv rune c)))
-      (return (conv string r)))))
-
-(go/func ready "ready has the kernel wait until what p asks of its descriptor is so, or for so long at the most: how many descriptors it answers for, and its error. By ppoll, for arm64 has no poll.\n"
-  [^{:tag (* (array 1 uint64))} p ^time/Duration long] :results [uintptr syscall/Errno]
-  (let [t (syscall/NsecToTimespec (max 0 (.Nanoseconds long)))
-        (values n _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr (conv unsafe/Pointer (addr t))) 0 0 0)]
-    (return n e)))
-
-(go/func Wait "Wait waits until there is something to hear, or the end, ms milliseconds at most: whether there is.\n"
-  ^bool [^int ours ^int ms]
-  (let [p (addr (lit (array 1 uint64) (bit-or (conv uint64 (conv uint32 ours)) (<< 1 32)))) ; struct pollfd: the number, POLLIN, and what the kernel answers
-        end (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
-    (while true
-      (let [(values n e) (ready p (time/Until end))]
-        (when (!= e syscall/EINTR) (return (== n 1))))))) ; (a signal, of which Go sends itself some, is no answer)
-
-(go/func Raw "Raw has the terminal at fd hand over each byte as it is, both ways, and echo none: whether it does.\n"
-  ^bool [^int fd]
-  (let [t (addr (lit syscall/Termios))]
-    (when (not (control fd syscall/TCGETS (conv unsafe/Pointer t))) (return false))
-    (set! (.-Iflag t) 0)
-    (set! (.-Oflag t) (bit-and-not (.-Oflag t) syscall/OPOST))
-    (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ICANON syscall/ECHO syscall/ISIG syscall/IEXTEN)))
-    (set! (aget (.-Cc t) syscall/VMIN) 1)
-    (set! (aget (.-Cc t) syscall/VTIME) 0)
-    (return (control fd syscall/TCSETS (conv unsafe/Pointer t)))))
-
-(go/func Say "Say types text, whose runes are bytes.\n"
-  ^bool [^int ours ^string text]
-  (let [b (make (slice byte) 0 (len text))]
-    (range [_ r text] (set! b (append b (conv byte r))))
-    (let [(values n e) (syscall/Write ours b)] (return (and (== e nil) (== n (len b)))))))
-
-(go/func Put "Put types what the terminal takes now of the text, whose runes are bytes, after waiting ms milliseconds at most until it takes any: how many, or -1 when it is gone.\n"
-  ^int [^int ours ^string text ^int ms]
-  (let [p (addr (lit (array 1 uint64) (bit-or (conv uint64 (conv uint32 ours)) (<< 4 32)))) ; struct pollfd, POLLOUT
-        b (make (slice byte) 0 (len text))]
-    (ready p (* (conv time/Duration ms) time/Millisecond))
-    (range [_ r text] (set! b (append b (conv byte r))))
-    (let [(values n e) (syscall/Write ours b)]
-      (cond (or (== e syscall/EAGAIN) (== e syscall/EINTR)) (return 0)
-            (!= e nil) (return -1))
-      (return n))))
-
-(go/func Sized "Sized says how many lines and columns the terminal has: its program is told when they are others than before.\n"
-  [^int ours ^int lines ^int columns]
-  (control ours syscall/TIOCSWINSZ (conv unsafe/Pointer (addr (lit (array 4 uint16) (conv uint16 lines) (conv uint16 columns) 0 0)))))
-
-(go/func Next "Next waits until the process ends or is stopped: its status, or 128 and the signal's number; -1 when it is stopped, -2 when there is none.\n"
-  ^int [^int pid]
-  (let [ws (addr (lit (array 1 syscall/WaitStatus)))]
-    (while true
-      (let [(values _ e) (syscall/Wait4 pid (addr (aget ws 0)) syscall/WUNTRACED nil)]
-        (when (== e syscall/EINTR) (continue))
-        (when (!= e nil) (return -2))
-        (when (.Stopped (aget ws 0)) (return -1))
-        (when (.Exited (aget ws 0)) (return (.ExitStatus (aget ws 0))))
-        (return (+ 128 (conv int (.Signal (aget ws 0)))))))))
-
-(go/func Continue "Continue has a stopped process go on.\n" ^bool [^int pid] (return (== (syscall/Kill pid syscall/SIGCONT) nil)))
-
-(go/func Close "Close closes an end; ours closed is the terminal gone.\n" [^int fd] (syscall/Close fd))
-(go/func Kill "Kill ends a process at once.\n" ^bool [^int pid] (return (== (syscall/Kill pid syscall/SIGKILL) nil)))
-(go/func Ended "Ended is the status of a process started here, or 128 and the signal's number; -1 while it runs.\n"
-  ^int [^int pid]
-  (let [ws (addr (lit (array 1 syscall/WaitStatus)))
-        (values p e) (syscall/Wait4 pid (addr (aget ws 0)) syscall/WNOHANG nil)]
-    (when (or (!= e nil) (!= p pid)) (return -1))
-    (when (.Exited (aget ws 0)) (return (.ExitStatus (aget ws 0))))
-    (return (+ 128 (conv int (.Signal (aget ws 0)))))))
+(defn- ended "The status in what wait4 has of a process that ended: its own, or 128 and the signal's number." [^bytes b] (let [w (whole b), by (bit-and w 127)] (if (zero? by) (bit-and 255 (bit-shift-right w 8)) (+ 128 by))))
+(defn Next "Waits until the process ends or is stopped: its status, or 128 and the signal's number; -1 when it is stopped, -2 when there is none." [pid]
+  (let [b (byte-array 4)] (loop [] (let [[_ e] (call sc/SYS_WAIT4 pid b sc/WUNTRACED nil)] (cond (= e sc/EINTR) (recur) (not (zero? e)) -2 (= 127 (bit-and 255 (aget b 0))) -1 :else (ended b))))))
+(defn Continue "Has a stopped process go on." [pid] (nil? (sc/Kill pid sc/SIGCONT)))
+(defn Kill "Ends a process at once." [pid] (nil? (sc/Kill pid sc/SIGKILL)))
+(defn Ended "The status of a process started here, or 128 and the signal's number; -1 while it runs." [pid]
+  (let [b (byte-array 4), [p _] (call sc/SYS_WAIT4 pid b sc/WNOHANG nil)] (if (= p pid) (ended b) -1)))

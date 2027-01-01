@@ -1,0 +1,2 @@
+;; Two programs on two terminals, the same keys, their screens compared after each: for test/commands-screen.
+{:module "lispm"}

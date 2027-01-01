@@ -107,6 +107,9 @@ l"]]
  ["cp" "--archive" "d" "n"] ["cp" "--recursive" "d" "n"] ["cp" "--rec" "d" "n"] ["cp" "--re" "d" "n"] ["cp" "--update" "old" "new"] ["cp" "--no-clobber" "a" "b"] ["cp" "--target-directory=e" "a"] ["cp" "--target-directory" "e" "a"] ["cp" "--no-target-directory" "a" "e"] ["cp" "--symbolic-link" "a" "n"] ["cp" "--link" "a" "n"] ["cp" "--dereference" "l" "n"] ["cp" "--no-dereference" "l" "n"] ["cp" "--force" "a" "ro"] ["cp" "--interactive" "a" "b"] ["cp" "--verbose" "a" "n"]
  ["cp" "-z" "a" "n"] ["cp" "--help"] ["cp" "a" "n" "-v"] ["cp" "--no-such" "a" "n"] ["cp" "--force=x" "a" "n"]
  [{:limit 1} "cp" "sparse" "n"] [{:limit 1} "cp" "-a" "sparse" "n"] [{:limit 1} "cp" "sparse" "a"] [{:limit 1} "cp" "sparse" "x" "e"] [{:limit 1} "cp" "-v" "sparse" "n"] [{:limit 0} "cp" "a" "n"] [{:limit 1} "cp" "-r" "." "e/n"]]
+;; ---- cp, with something below that can't be read: the rest comes, and the status says so
+[[[:dir "a"] [:file "a/f" "f"] [:file "a/no" "no" {:mode 0}] [:dir "a/dark" "" {:mode 0}] [:file "a/dark/x" "x"] [:dir "a/d"] [:file "a/d/g" "g"] [:dir "e"]]
+ ["cp" "-r" "a" "n"] ["cp" "-a" "a" "n"] ["cp" "-r" "a" "e"] ["cp" "-rv" "a/no" "a/d" "e"]]
 ;; ---- mv
 [[[:file "a" "one"] [:file "b" "two" {:mode 0600}] [:file "ro" "ro" {:mode 0444}] [:hard "h" "a"] [:link "l" "a"] [:link "ld" "d"] [:link "dang" "none"] [:link "loop" "loop"] [:pipe "p"] [:dir "d"] [:file "d/a" "in d"] [:dir "d/s"] [:file "d/s/c" "deep"] [:dir "e"] [:file "e/a" "in e"] [:dir "e/d"] [:dir "e/f"] [:file "e/f/x" "x"] [:dir "f"] [:dir "g"] [:dir "shut" "" {:mode 0555}] [:file "shut/x" "x"] [:dir "shut/y"]
    [:dir "dark" "" {:mode 0}] [:file "dark/x" "x"] [:file "-x" "dash"] [:file "é" "e"] [:file "n\nl" "newline"] [:file "\\xff\\xfe" "bytes"]]

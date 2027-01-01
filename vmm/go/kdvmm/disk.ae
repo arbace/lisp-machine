@@ -226,7 +226,10 @@ at its end, last, it stays, for nobody else has it. A file that is there and is 
   (fn ^error []
     (when [err (leave file (.-data d) false)] (!= err nil)
       (return err))
-    (let [c (exec/Command "bash" "-c" command)]
+    (let [(values shell err) (exec/LookPath "bash") ; sh where there is none: the download's command is for either (pack/go/start/run.ae)
+        c (exec/Command shell "-c" command)]
+      (when (!= err nil)
+        (set! c (exec/Command "sh" "-c" command)))
       (set! (values (.-Stdout c) (.-Stderr c)) (values os/Stderr os/Stderr))
       (.Run c))))
 

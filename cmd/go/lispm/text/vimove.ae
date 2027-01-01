@@ -1,0 +1,225 @@
+(in-ns 'go.lispm.text)
+(go/file "vimove.go" :imports [[bytes "bytes"] [strings "strings"]])
+
+;; vi: where a key brings the cursor, unbroken or behind d c y < >. What such a move takes with it: the bytes before its aim, that byte too, or whole lines.
+
+(go/const [^int wrongKey iota] [failed] [before] [with] [linewise] [along]) ; what `aim` gives beside the place: no such move; it can't be made; the bytes before the place, the byte there too, whole lines; the bytes before it, which may be none
+
+(go/const [^int ofBlank iota] [ofWord] [ofSigns] [unbroken]) ; the kinds of bytes that make words: those of the first three go together
+(go/func sort3 "sort3 is of which kind the byte B is.\n" ^int [^byte b]
+  (cond (blank b) (return ofBlank)
+        (or (and (>= b \a) (<= b \z)) (and (>= b \A) (<= b \Z)) (and (>= b \0) (<= b \9)) (== b \_)) (return ofWord)
+        (or (< b 32) (> b 126)) (return unbroken))
+  ofSigns)
+(go/method sort3At "sort3At is that of the byte at P; where only blanks part words, WIDE, all others are of one kind.\n" ^int [^{:tag (* sheet)} e ^int p ^bool wide]
+  (let [k (sort3 (aget (.-text e) p))]
+    (when (and wide (!= k ofBlank)) (return ofWord))
+    k))
+(go/method bare "bare says whether P is the newline of an empty line.\n" ^bool [^{:tag (* sheet)} e ^int p] (and (== (aget (.-text e) p) 10) (or (== p 0) (== (aget (.-text e) (- p 1)) 10))))
+(go/method overBlanks "overBlanks is the first place from P on, by STEP, that isn't blank, or the newline at which the line ends that is the MOST+1st on the way: so an empty line stops a word's move, and so does one of blanks.\n" ^int [^{:tag (* sheet)} e ^int p ^int step ^int most]
+  (while (and (or (> p 0) (> step 0)) (< p (len (.-text e))) (== (sort3 (aget (.-text e) p)) 0))
+    (when (== (aget (.-text e) p) 10) (when (== most 0) (return p)) (dec! most))
+    (set! p + step))
+  p)
+(go/method run "run is the last place by STEP of the bytes like that at P.\n" ^int [^{:tag (* sheet)} e ^int p ^bool wide ^int step]
+  (let [k (.sort3At e p wide)]
+    (while (and (!= k unbroken) (>= (+ p step) 0) (< (+ p step) (len (.-text e))) (== (.sort3At e (+ p step) wide) k)) (set! p + step)))
+  p)
+(go/method nextWord "nextWord is where the word behind P begins; the text's length when there is none.\n" ^int [^{:tag (* sheet)} e ^int p ^bool wide]
+  (let [k (.sort3At e p wide)]
+    (if (== k ofBlank) (when (not wide) (inc! p)) (set! p (+ (.run e p wide 1) 1)))
+    (.overBlanks e p 1 1)))
+(go/method wordBefore ^int [^{:tag (* sheet)} e ^int p ^bool wide]
+  (when (== p 0) (return 0))
+  (when wide
+    (when (!= (.sort3At e p true) ofBlank) (dec! p))
+    (set! p (.overBlanks e p -1 1))
+    (while (and (> p 0) (== (.sort3At e (- p 1) true) ofWord)) (dec! p))
+    (return p))
+  (set! p (.overBlanks e (- p 1) -1 0))
+  (when (== (.sort3At e p false) ofBlank) (return p))
+  (.run e p false -1))
+(go/method wordEnd ^int [^{:tag (* sheet)} e ^int p ^bool wide]
+  (let [size (len (.-text e))
+        lines 0]
+    (when (or (not wide) (!= (.sort3At e p true) ofBlank)) (inc! p))
+    (if (not wide) (set! p (.overBlanks e p 1 1))
+      (while (and (< p size) (== (.sort3At e p true) ofBlank)) ; E passes two lines' ends, and stops at the second when no word is behind it
+        (when (== (aget (.-text e) p) 10)
+          (inc! lines)
+          (when (and (== lines 2) (< (+ p 1) size) (== (.sort3At e (+ p 1) true) ofBlank)) (return p)))
+        (inc! p)))
+    (when (>= p size) (if (.bare e (- size 1)) (return (- size 1)) (return (- size 2))))
+    (when (== (.sort3At e p wide) ofBlank) (return p)))
+  (.run e p wide 1))
+
+(go/method within "within is the place of the key K in the line at P, forwards or back, N times; -1 without one.\n" ^int [^{:tag (* sheet)} e ^int p ^int k ^bool on ^int n]
+  (while (> n 0)
+    (if on
+      (do (inc! p) ; from an empty line on it is the next
+          (when (>= p (len (.-text e))) (return -1))
+          (while (!= (conv int (aget (.-text e) p)) k) (when (== (aget (.-text e) p) 10) (return -1)) (inc! p)))
+      (do (dec! p)
+          (while (and (>= p 0) (!= (conv int (aget (.-text e) p)) k)) (when (== (aget (.-text e) p) 10) (return -1)) (dec! p))
+          (when (< p 0) (return -1))))
+    (dec! n))
+  p)
+(go/method seek "seek is f F t T, and the same again: its place, and how it takes the bytes.\n" [^{:tag (* sheet)} e ^int how ^int k ^int n] :results [int int]
+  (let [on (or (== how \f) (== how \t))
+        p (.within e (.-dot e) k on n)]
+    (when (< p 0) (return (.-dot e) failed))
+    (when (== how \t) (dec! p))
+    (when (== how \T) (inc! p))
+    (when on (return p with))
+    (return p before)))
+
+(go/method partner "partner is where the bracket stands that belongs to the one at P; -1 without one.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (let [all "()[]{}"
+        i (bytes/IndexByte (conv (slice byte) all) (aget (.-text e) p))]
+    (when (< i 0) (return -1))
+    (let [mine (aget all i)
+          other (aget all (bit-xor i 1))
+          deep 0
+          step 1]
+      (when (== (bit-and i 1) 1) (set! step -1))
+      (while (and (>= p 0) (< p (len (.-text e))))
+        (let [b (aget (.-text e) p)]
+          (cond (== b mine) (inc! deep)
+                (== b other) (do (dec! deep) (when (== deep 0) (return p)))))
+        (set! p + step))))
+  -1)
+
+(go/method matches "matches is where WHAT stands next, from FROM on or before it; -1 without one.\n" ^int [^{:tag (* sheet)} e ^int from ^string what ^bool on]
+  (let [text (.-text e)
+        size (- (len text) (len what))]
+    (when (and (not (.-folds e)) on) (when (> from (len text)) (return -1)) (let [i (bytes/Index (subslice text from) (conv (slice byte) what))] (when (>= i 0) (return (+ from i))) (return -1)))
+    (when (and (not (.-folds e)) (not on)) (return (bytes/LastIndex (subslice text _ (min (len text) (max 0 (+ from (- (len what) 1))))) (conv (slice byte) what))))
+    (if on
+      (for [p from] (<= p size) (inc! p) (when (bytes/EqualFold (subslice text p (+ p (len what))) (conv (slice byte) what)) (return p)))
+      (for [p (min (- from 1) size)] (>= p 0) (dec! p) (when (bytes/EqualFold (subslice text p (+ p (len what))) (conv (slice byte) what)) (return p)))))
+  -1)
+(go/method look "look is where what is searched stands next, N times on; round the text's ends, which it says.\n" [^{:tag (* sheet)} e ^bool on ^int n] :results [int int]
+  (let [p (.-dot e)]
+    (when (== (.-search e) "") (.cry e "No previous search") (return p failed))
+    (while (> n 0)
+      (let [q (.matches e (+ p 1) (.-search e) on)]
+        (when (not on) (set! q (.matches e p (.-search e) false)))
+        (when (< q 0)
+          (if on (set! q (.matches e 0 (.-search e) true)) (set! q (.matches e (len (.-text e)) (.-search e) false)))
+          (when (< q 0) (.cry e "Pattern not found") (return (.-dot e) failed))
+          (if on (.cry e "search hit BOTTOM, continuing at TOP") (.cry e "search hit TOP, continuing at BOTTOM")))
+        (set! p q))
+      (dec! n))
+    (return p before)))
+
+(go/method aim "aim is where the key K brings the cursor, N times (0: no number was typed), and what it takes with it behind d c y < >, TAKING.\n" [^{:tag (* sheet)} e ^int k ^int n ^bool taking] :results [int int]
+  (let [text (.-text e)
+        p (.-dot e)
+        many (max n 1)
+        left 0]
+    (when (and taking (or (> k 255) (strings/ContainsRune "M;," (conv rune k)))) (return p failed))
+    (switch k
+      (case [\h keyLeft 8 127] (return (max (.begin e p) (- p many)) before))
+      (case [\l \space keyRight]
+        (when (or taking (!= (.-mode e) \-)) (return (min (.end e p) (+ p many)) along))
+        (return (max p (min (- (.end e p) 1) (+ p many))) before))
+      (case [\0 keyHome] (return (.begin e p) before))
+      (case [\^]
+        (set! p (.first e p))
+        (when (and (== (aget text p) 10) (not (.bare e p))) (dec! p))
+        (return p before))
+      (case [\|]
+        (set! p (.under e p (- many 1)))
+        (when (and (== (aget text p) 10) (not (.bare e p))) (dec! p))
+        (return p before))
+      (case [\$ keyEnd]
+        (set! (values p left) (.down e p (- many 1)))
+        (when (!= (.-mode e) \-) (return (.end e p) before))
+        (return (max p (- (.end e p) 1)) with))
+      (case [\j 10 keyDown] (set! (values p left) (.down e p many)) (when (> left 0) (return p failed)) (return (.keep e p) linewise))
+      (case [\k keyUp] (set! (values p left) (.up e p many)) (when (> left 0) (return p failed)) (return (.keep e p) linewise))
+      (case [\+ 13] (set! (values p left) (.down e p many)) (when (> left 0) (return p failed)) (return (.first e p) linewise))
+      (case [\-] (set! (values p left) (.up e p many)) (when (> left 0) (return p failed)) (return (.first e p) linewise))
+      (case [\G] (if (== n 0) (set! p (.last e)) (set! (values p _) (.down e 0 (- n 1)))) (return (.first e p) linewise))
+      (case [\g]
+        (let [d (.key e)]
+          (when (!= d \g) (when (!= d 27) (.cry e (+ "'" (keyName \g) (keyName d) "' is not implemented"))) (return p failed))
+          (set! (values p _) (.down e 0 (- many 1)))
+          (return (.first e p) linewise)))
+      (case [\H \L \M]
+        (let [(values low short) (.down e (.-top e) (- (.-rows (.-t e)) 2))]
+          (cond (== k \H) (do (set! (values p _) (.down e (.-top e) (- many 1))) (set! p (min p low)))
+                (== k \L) (let [(values least _) (.up e (.-top e) short)] ; not above the window, and above it by as many lines as the text is too short for it
+                                 (set! (values p _) (.up e low (- many 1)))
+                                 (set! p (max p least)))
+                :else (set! (values p left) (.down e (.-top e) (/ (- (.-rows (.-t e)) 1) 2))))
+          (when (== k \M) (when (> left 0) (return (- (len text) 1) with)))
+          (return (.first e p) linewise)))
+      (case [\w \W]
+        (for [i many] (> i 0) (dec! i)
+          (when (< p (len text)) (set! p (.nextWord e p (== k \W)))))
+        (when (not taking) (return (min p (- (len text) 1)) before))
+        (let [b (min p (len text))] ; the last of the words ends with its line
+          (while (and (> b (.-dot e)) (or (== (aget text (- b 1)) \space) (== (aget text (- b 1)) \tab))) (dec! b))
+          (when (and (> b (.-dot e)) (== (aget text (- b 1)) 10))
+            (while (and (> b (+ (.-dot e) 1)) (== (aget text (- b 1)) 10)) (dec! b))
+            (set! p b)))
+        (return p before))
+      (case [\b \B] (for [i many] (> i 0) (dec! i) (set! p (.wordBefore e p (== k \B))))
+        (when (and taking (== (aget text p) 10) (not (.bare e p))) (dec! p))
+        (return p before))
+      (case [\e \E]
+        (when (and taking (.bare e p)) (if (== p (- (len text) 1)) (return p failed) (return p along)))
+        (for [i many] (> i 0) (dec! i) (set! p (.wordEnd e p (== k \E))))
+        (when (and taking (== (aget text p) 10) (not (.bare e p))) (dec! p))
+        (return p with))
+      (case [\f \F \t \T]
+        (let [d (.key e)]
+          (when (or (== d 27) (== d 3) (> d 255)) (return p failed))
+          (set! (.-sought e) k)
+          (set! (.-soughtKey e) d)
+          (when (and taking (.bare e p))
+            (let [(values _ how) (.seek e k d many)] (when (!= how failed) (return p along))))
+          (set! (values p left) (.seek e k d many))
+          (return p left)))
+      (case [\; \,]
+        (when (== (.-sought e) 0) (return p before))
+        (let [how (.-sought e)]
+          (when (== k \,) (set! how bit-xor 32))
+          (set! (values p left) (.seek e how (.-soughtKey e) many))
+          (return p left)))
+      (case [\%]
+        (while (== (bytes/IndexByte (conv (slice byte) "()[]{}") (aget text p)) -1) (when (== (aget text p) 10) (return p failed)) (inc! p))
+        (set! p (.partner e p))
+        (when (< p 0) (return p failed))
+        (return p with))
+      (case [\}]
+        (for [i many] (> i 0) (dec! i)
+          (while (and (< p (len text)) (.bare e p)) (inc! p))
+          (while (and (< p (len text)) (not (.bare e p))) (inc! p)))
+        (when (>= p (len text)) (if (and taking (== (.-dot e) (- (len text) 2)) (!= (aget text (.-dot e)) 10)) (return p failed) (return (- (len text) 1) with)))
+        (return p before))
+      (case [\{]
+        (for [i many] (> i 0) (dec! i)
+          (while (and (> p 0) (.bare e p)) (dec! p))
+          (while (and (> p 0) (not (.bare e p))) (dec! p)))
+        (return p before))
+      (case [\']
+        (let [d (.key e)]
+          (when (== d \') (return (.first e (min (.-from e) (- (len text) 1))) linewise))
+          (when (or (< d 65) (> d \z)) (return p failed))
+          (let [(values q there) (aget (.-marks e) (conv byte (bit-or d 32)))]
+            (when (not there) (return p failed))
+            (return (.first e (min q (- (len text) 1))) linewise))))
+      (case [\n \N] (set! (values p left) (.look e (!= (.-back e) (== k \n)) many)) (return p left))
+      (case [\/ \?]
+        (let [(values what ok) (.read e (conv string (conv rune k)))]
+          (when (not ok) (return p before))
+          (when (!= what "") (set! (.-search e) what))
+          (set! (.-back e) (== k \?))
+          (set! (values p left) (.look e (== k \/) many))
+          (return p left))))
+    (return p wrongKey)))
+(go/method keep "keep is the place in the line at P below or above where the cursor was.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (when (.-ends e) (return (max p (- (.end e p) 1))))
+  (.under e p (.-column e)))

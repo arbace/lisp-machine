@@ -1,0 +1,307 @@
+;; test/machine-left-test's program: each trial in a folder of its own, what it holds init/machine.ae to said by its words.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-machine.ae"))
+(in-ns 'machine)
+(def record "test/kept-own.txt: {TRIAL [LINE...]}." (into {} (for [p (rest (str/split (host/text (t/here "test/kept-own.txt")) #"(?m)^== "))] (let [[n & ls] (str/split-lines p)] [n (vec ls)]))))
+(defn- as-recorded "The trial said what the record has." [trial said]
+  (let [[got want] (first (remove #(apply = %) (map vector (concat (str/split-lines said) (repeat 99 nil)) (concat (record trial) (repeat 99 nil)))))]
+    (t/is (str "not what test/kept-own.txt has: " got "\n  there: " want) (= got want))))
+(def first-machine "20270101T000001Z-aaaaaaaa")
+
+;; ---- what a machine left. Where a text stands for a disk, its first word says what is wrong with it
+(defn- spoken-why [f] (case (re-find #"^(?:cut|bad|worse|open|$)" (slurp f)) ("cut" "") "it is cut short", ("bad" "worse" "open") "it has faults", nil))
+(defn- spoken-state [f] (let [s (slurp f)] (case (re-find #"^(?:cut|bad|worse|open)" s) "cut" [false [(str "cut short, " (count s) " bytes")]], "bad" [true ["one"]], "worse" [true ["one" "two"]], "open" [false ["one"]], [true []])))
+(defmacro with-texts "BODY where a text stands for a disk." [& body] `(with-kept (with-redefs [kept-why spoken-why, kept-state spoken-state] ~@body)))
+(defn put-aside-in-turn []
+  (let [leaves (fn [what] (spit after what) (println "-" what) (println (if (kept-adopt) "taken" "not taken")) (doseq [n (cons "" (map #(str ".left-" %) (left)))] (println (str kept n ": " (slurp (str kept n))))))
+        starts (fn [n] (begun! n) (println "a machine is started:" n))]
+    (spit kept "the kept one")
+    (as-recorded "aside"
+      (heard #(with-texts
+        (starts first-machine) (run! leaves ["bad one" "bad one" ""]) (spit kept "bad, and the kept one")
+        (run! leaves ["bad, and the kept one" "open, empty" "bad two" "worse" "cut off" "cut again" "open, with more" "bad three, and worse"])
+        (starts "20270101T000002Z-aaaaaaaa") (leaves "bad three") (when (exists? (str kept ".left-" first-machine)) (move! (str kept ".left-" first-machine) (str kept ".left-" first-machine "-KEEP THIS")))
+        (starts "20270101T000002Z-aaaaaaaa.2") (leaves "bad four") (spit (str kept ".boot") "another") (t/date! (str kept ".boot") 978307200)
+        (run! leaves ["whole, before a restart" "open at last"])
+        (starts "20270101T000003Z-aaaaaaaa") (leaves "whole"))))))
+(defn- no-room [_] (throw (java.io.IOException. "no room")))
+(defn stays "What a machine left is whole, and can't take the kept disk's place: it stays, no machine is started over it, and the next start takes it." []
+  (spit kept "before") (spit after "after") (begun! first-machine)
+  (with-kept
+    (with-redefs [kept-why (constantly nil), kept-lock (constantly 0), kept-renew (constantly nil)]
+      (let [said (with-redefs [kept-place no-room] (heard #(t/is "it is said to be taken" (not (kept-adopt)))))]
+        (t/is "what a machine left is gone" (and (t/holds? kept "before") (t/holds? after "after")))
+        (t/is "nobody is told that it stays" (t/says? said "the next start tries again")))
+      (let [refused (with-redefs [kept-place no-room] (try (heard #(kept-ready false)) "" (catch Exception e (ex-message e))))]
+        (t/is "a machine is started over it" (and (t/says? refused "no machine is started") (t/holds? after "after"))))
+      (heard #(t/is "the next start doesn't take it" (and (kept-adopt) (t/holds? kept "after")))))))
+(defn part-written "The monitor had no room for all of it at the end, or was killed as it wrote: that is put aside under a name that says so; an .after from before, whole, is not touched by it, and comes first." []
+  (spit kept "kept_") (begun! first-machine)
+  (with-texts
+    (let [adopt #(let [took (volatile! nil)] (heard (fn [] (vreset! took (kept-adopt)))) @took), cut (str first-machine "-cut")]
+      (spit part "cut off")
+      (t/is "one cut short takes the place" (and (not (adopt)) (t/holds? kept "kept_")))
+      (t/is "the name doesn't say that it is cut" (and (= [cut] (left)) (not (t/there? part))))
+      (spit part "cut, too") (spit after "whole")
+      (t/is "one cut short is called kept" (not (adopt)))
+      (t/is "an earlier whole one is lost" (and (t/holds? kept "whole") (= "cut, too" (aside (str cut "-2"))) (not (t/there? part))))
+      (spit part "later") (spit after "earlier")
+      (with-redefs [kept-place no-room] (adopt))
+      (t/is "the later one is written over the earlier" (and (t/holds? after "earlier") (t/holds? part "later")))
+      (spit part "bad later") (spit after "bad earlier") (adopt)
+      (t/is "the earlier one takes the place of the later" (and (= "bad later" (aside first-machine)) (= 3 (count (left)))))
+      (spit part "whole later") (spit after "whole earlier")
+      (t/is "the last whole one isn't kept" (and (adopt) (t/holds? kept "whole later"))))))
+(defn places-of-its-own "The next start has a place of its own, and so has what an earlier checkout's machine left; one that is taken is passed over; the three newest of a size are looked at." []
+  (with-kept
+    (with-redefs [kept-why (fn [f] (when (not= (str f) kept) "the check finds faults in it")), kept-lock (constantly 0), kept-renew (constantly nil)]
+      (let [start! #(do (heard (fn [] (kept-ready false))) (t/is "the next start has no place of its own" (t/there? (str kept ".start"))) (str/trim (slurp (str kept ".start")))), leave! #(do (spit after %) (heard kept-adopt))]
+        (spit kept "kept_")
+        (let [a (start!), _ (spit after "first"), b (start!)]
+          (leave! "other")
+          (t/is "the next start has the place of the one before" (and (not= a b) (= "first" (aside a)) (= "other" (aside b))))
+          (t/date! (str kept ".boot") (+ 3600 (quot (System/currentTimeMillis) 1000))) (leave! "third")
+          (t/is "a place under another machine's record" (and (= "first" (aside a)) (= "other" (aside b)) (= 3 (count (left))))))
+        (t/gone! (t/at)) (t/folder! (t/at)) (spit kept "kept_")
+        (with-redefs [dated (constantly "20270101T000000Z")]
+          (let [b (str "20270101T000000Z-" (subs (boot-id) 0 8))]
+            (spit (str kept ".left-" b "-MINE") "mine") (spit (str kept ".left-" b ".2") "mine")
+            (let [n (kept-named true)]
+              (t/is "the same name twice" (= n (str b ".3")))
+              (t/folder! (str kept ".left-" n)) (leave! "after")
+              (t/is "a folder is taken for the place" (and (t/holds? (str kept ".left-" n "-2") "after") (empty? (t/names (str kept ".left-" n))))))))
+        (t/gone! (t/at)) (t/folder! (t/at)) (spit kept "kept_")
+        (doseq [i (range 1 6)] (spit (str kept ".left-" i) (str "left" i)) (t/date! (str kept ".left-" i) (- 1000000000 i)))
+        (spit (str kept ".left-6") "another size") (spit after "after")
+        (let [asked (atom [])]
+          (with-redefs [same-disk? (fn [_ b] (swap! asked conj (subs b (count kept))) false)] (heard kept-adopt))
+          (t/is "one of another size is compared" (not (some #{".left-6"} @asked)))
+          (t/is (str "compared are " @asked) (= ["" ".left-1" ".left-2" ".left-3"] @asked)))))))
+
+;; ---- by its files what a machine left is told from what is kept: real disks, the person's as a machine left it, its plug pulled, and then one thing more on it
+(def wait-said "boot-user: what the machine left is compared with your disk, file by file; that takes some seconds\n")
+(defn same-files []
+  (disks!) (begun! first-machine)
+  (let [block (fn [f path] (diskfs/with-disk [d f] (* 4096 (long (aget ^ints (:data (diskfs/blocks-of d (diskfs/lookup d path))) 0)))))
+        leave! (fn [change] (copy! kept after) (unclosed! after) (bytes! after 1072 1 2 3 4) (patch! after "/words.ae" [8 4 77]) (change after) (heard kept-adopt))]
+    (with-kept
+      (let [said (leave! identity)]
+        (t/is "the same is put aside" (and (= [] (left)) (not (t/there? after))))
+        (t/is (str "told is not the wait alone: " said) (= wait-said said)))
+      (doseq [[what change] [["one byte of one file" #(bytes! % (block % "/words.ae") 1)]
+                             ["one mode" #(patch! % "/words.ae" [0 2 0100600])]
+                             ["one owner" #(patch! % "/words.ae" [2 2 7])]
+                             ["one file more" #(on % d (diskfs/put! d "/mine" (byte-array 0) 0644))]
+                             ["bytes that no name leads to" #(bytes! % (- (.length (File. ^String %)) 4096) 1)]
+                             ["a count that is wrong" #(bytes! % 1036 1 0 0 0)]
+                             ["a journal" #(bytes! % (+ 1024 92) 4 0 0 0)]
+                             ["cut short" #(cut! % 9000000)]]]
+        (leave! change)
+        (t/is (str what " is taken for the same") (= 1 (count (left))))
+        (when (= what "one mode")
+          (copy! (first (put-aside)) after) (bytes! after 1072 9 9 9 9)
+          (t/is "the same is put aside twice" (and (t/says? (heard kept-adopt) "the same, but for times, is put aside already") (= 1 (count (left))))))
+        (run! t/gone! (put-aside)))
+      ;; and a kept disk that is itself faulty can't be compared with
+      (patch! kept "/words.ae" [26 2 3]) (copy! kept after) (patch! after "/words.ae" [26 2 2]) (heard kept-adopt)
+      (t/is "two that can't be told are taken for the same" (= 1 (count (left)))))))
+(defn saves "A machine whose saves are all refused: it has one place, what an earlier machine left stays, and no save waits for a comparison." []
+  (spit kept "kept_") (spit (str kept ".left-20261201T000000Z") "early") (begun! first-machine)
+  (let [compared (atom false)]
+    (with-kept
+      (with-redefs [kept-why (constantly "the check finds faults in it"), kept-state (constantly [true ["one"]]), taking (atom true), diskfs/same? (fn [_ _] (reset! compared true) false)]
+        (doseq [i (range 1 5)] (spit after (str "save" i)) (heard kept-adopt))))
+    (t/is "each save has a place of its own" (and (= ["20261201T000000Z" first-machine] (left)) (= "early" (aside "20261201T000000Z")) (= "save4" (aside first-machine))))
+    (t/is "a save waits for the comparison" (not @compared))))
+
+;; ---- what gives way to what, on real disks
+(defn gives-way []
+  (let [made (fn [f & changes] (disk! f) (doseq [change changes] (change (t/at f))) (t/at f)), links (fn [path] #(patch! % path [26 2 3])), sectors (fn [n] #(patch! % "/words.ae" [28 4 n]))
+        bit #(on % d (#'diskfs/mark! d (:block-bitmap (first (:groups d))) 4000 true)), more #(on % d (diskfs/put! d "/mine" (byte-array 9000) 0644)), yields (fn [a b] (yields? (kept-state a) (kept-state b)))
+        whole (made "whole"), fault (made "fault" (links "/words.ae") bit)] ; the lasting fault: an inode's count of links, and a bit of the block bitmap too many, whose numbers are others in each file
+    (t/date! (made "earlier" (links "/words.ae")) 1000000000)
+    (t/is "another date is another fault" (yields (t/at "earlier") (made "later" (links "/words.ae"))))
+    (t/is "the same faults with more written stay apart" (yields fault (made "more" (links "/words.ae") bit more)))
+    (t/is "one that isn't closed takes the place of one that is" (not (or (yields fault (made "plug" (links "/words.ae") bit unclosed!)) (yields whole (made "open" unclosed!)))))
+    (t/is "a fault more is taken for the same" (not (yields fault (made "two" (links "/words.ae") bit (links "/init.ae")))))
+    (t/is "one without a fault doesn't get the place" (yields fault whole))
+    (t/is "one cut short gets the place" (not (yields fault (made "cut" (links "/words.ae") bit #(cut! % 9000000)))))
+    (t/is "another number is another fault" (yields (made "grown-1" (sectors 7)) (made "grown-2" (sectors 9))))
+    (t/is "another inode is the same fault" (not (yields (made "one" (links "/words.ae")) (made "other" (links "/init.ae")))))
+    (with-kept
+      (let [why (kept-why (made "label" #(apply bytes! % 1144 (concat [97 27 93 48 59 98] (repeat 6 0)))))] (t/is (str "the label is said as it is: " why) (str/ends-with? why "its label is 'a?]0;b', not 'demo-kept-1'")))
+      (let [sums (made "sums" #(bytes! % 1036 1 0 0 0) #(bytes! % 1040 1 0 0 0))]
+        (t/is "the sums of what is free are a fault" (nil? (kept-why sums)))
+        (doseq [[f faulty?] {"sums" false, "fault" true, "grown-1" true}] ; and e2fsck says so where it is
+          (let [{:keys [exit]} (try (host/run {} "e2fsck" "-fn" (t/at f)) (catch java.io.IOException _ nil))] (t/is (str "e2fsck says otherwise of " f) (or (nil? exit) (= faulty? (not (zero? exit))))))))
+      (begun! first-machine) (copy! whole kept) (copy! fault after) (copy! (t/at "more") part) (heard kept-adopt)
+      (t/is "the later one comes before the earlier" (same-bytes? (str kept ".left-" first-machine) (t/at "more"))))))
+(defn how-it-ended []
+  (doseq [[line said] [["kdvmm: system halted; x" "The machine halted, but its disk can't take the place of yours (above)."]
+                       ["kdvmm: the machine ended (system halted), and its disk could not be written: x" "The machine ended, and its disk could not be written whole (above)."]
+                       ["kdvmm: pulled; x" "The machine did not halt."]]]
+    (t/is (str "the end is said otherwise: " line) (= said (end-said line)))))
+
+;; ---- what e2fsck -fn says of a disk, ends with 0, the check says too: no /lost+found; two names that differ in a byte that is no UTF-8. And by their bytes names, targets and which names are one file are told apart
+(defn bytes-of-names []
+  (let [raw (fn [c] (str "caf" (char (+ 0xdc00 c)))), hard (fn [d a b] (let [[dir nm] (#'diskfs/place-of d b), i (diskfs/lookup d a)] (#'diskfs/add-entry! d dir nm (:ino i) :file) (#'diskfs/patch-inode! d (:ino i) [26 2 2])))
+        file! (fn [d path text] (diskfs/put! d path (.getBytes ^String text) 0644)), made (fn [f fill] (on (disk! f) d (fill d)))]
+    (made "two-names" #(do (file! % (str "/" (raw 0xe9)) "one") (file! % (str "/" (raw 0xe8)) "two")))
+    (made "name-1" #(file! % (str "/" (raw 0xe9)) "one"))
+    (made "name-2" #(file! % (str "/" (raw 0xe8)) "one"))
+    (doseq [[f x y] [["hard-1" "/b" "/d"] ["hard-2" "/d" "/b"]]] (made f #(do (file! % "/a" "one") (file! % "/c" "one") (hard % "/a" x) (hard % "/c" y))))
+    (doseq [[f c] [["link-1" 0xe9] ["link-2" 0xe8]]]
+      (made f #(do (diskfs/put! % "/l" (byte-array 0) 0777)
+                   (let [b (disk/utf8 (raw c)), i (#'diskfs/remove-entry! % 2 "l")] (#'diskfs/add-entry! % 2 "l" i :link) (#'diskfs/patch-inode! % i [0 2 0120777] [4 4 4] [40 4 (.getInt (disk/le b) 0)])))))
+    (made "no-lost" no-lost-and-found!)
+    (doseq [f ["two-names" "no-lost" "hard-1"]] (t/is (str f ": " (first (diskfs/check (t/at f)))) (empty? (diskfs/check (t/at f)))))
+    (doseq [f ["two-names" "no-lost" "hard-1" "link-1"]] (let [{:keys [exit out]} (try (host/run {} "e2fsck" "-fn" (t/at f)) (catch java.io.IOException _ nil))] (t/is (str "e2fsck finds a fault in " f ": " out) (contains? #{nil 0} exit))))
+    (doseq [f ["name" "hard" "link"] :let [[a b] (map #(t/at f "-" %) [1 2])]] (t/is (str "another " f " is taken for the same") (not (diskfs/same? a b))) (t/is (str f ": it isn't the same as itself") (diskfs/same? a a)))))
+
+;; ---- the machine's newer files on the person's disk: what is theirs stays beside them, each text once
+(defn- words! "words.ae on the kept disk as a machine changes it, with a date." [text] (on kept d (diskfs/put! d "/words.ae" (.getBytes ^String text "UTF-8") 0644)) (patch! kept "/words.ae" [16 4 5]))
+(defn- beside "The names words.ae.* on the kept disk, and what each holds." [] (diskfs/with-disk [d kept] (vec (sort (for [[p n] (diskfs/walk d) :when (str/starts-with? p "/words.ae.")] [(subs p 1) (String. (diskfs/file-bytes d p) "UTF-8") (bit-and 07777 (:mode n))])))))
+(defn renewed []
+  (disks!)
+  (with-kept
+    (as-recorded "yours"
+      (heard #(doseq [text ["my first" "my second" "my first" "my third"]]
+                (words! text) (println "-" text) (kept-renew true prompt) (doseq [[n text] (beside)] (println (str n ": " text))))))
+    (t/is "NAME.yours has other rights" (= [0644 0644 0644] (map last (beside))))
+    (t/is (str "the disk is not whole: " (kept-why kept)) (nil? (kept-why kept)))))
+(defn laid-whole "Each file put on the disk is read again." []
+  (disks!) (words! "my first")
+  (with-kept
+    (let [was (sha256 (Files/readAllBytes (path kept))), put diskfs/put!
+          said (with-redefs [diskfs/put! (fn [d p b m] (put d p (if (str/ends-with? p "words.ae") (java.util.Arrays/copyOf ^bytes b 7) b) m))] (try (heard #(kept-renew true prompt)) "" (catch Exception e (ex-message e))))]
+      (t/is "a file is laid by half" (and (t/says? said "can't be put on your disk; it stays as it was") (= was (sha256 (Files/readAllBytes (path kept)))))))))
+(defn first-disk "The first kept disk, and no room for it." []
+  (disks!) (t/gone! kept)
+  (with-kept
+    (with-redefs [kept-lock (constantly 0)]
+      (let [said (with-redefs [copy! (full "kept.img.new")] (try (heard #(kept-ready false)) "" (catch Exception e (ex-message e))))]
+        (t/is "the half of it is kept" (not (t/there? kept)))
+        (t/is "what was begun of it stays" (not (t/there? (str kept ".new"))))
+        (t/is (str "not said that there is no room: " said) (t/says? said "can't be made: is there room")))
+      (heard #(kept-ready false)) (t/is "with room there is none" (nil? (kept-why kept))))))
+
+(defn no-record "The record of a start can't be written, for which a folder in the place of one of its two files stands here." []
+  (doseq [f [".boot" ".start"]]
+    (t/gone! (t/at)) (t/folder! (t/at)) (disks!) (t/folder! (str kept f))
+    (with-kept
+      (with-redefs [kept-lock (constantly 0)]
+        (let [said (try (heard #(kept-ready false)) "nothing" (catch Exception e (ex-message e)))] (t/is (str "it goes on without its " f ": " said) (t/says? said ".start can't be written: is there room? No machine is started")))))))
+
+;; ---- their own alone, and one at a time
+(defn rights []
+  (let [away (t/at "away"), umask (fn [m] ((term 'Umask) m))]
+    (t/folder! (t/at "own"))
+    (let [kept (t/at "own/kept.img"), before (umask 022)]
+      (try
+        (spit kept "x") (spit away "x") (t/link! away (str kept ".new"))
+        (with-redefs [places (atom {:kept kept})]
+          (let [fd (volatile! nil), said (heard #(vreset! fd (kept-lock)))]
+            (spit (str kept ".after") "x") (kept-end @fd) (spit (t/at "own/other") "x")
+            (t/is "the kept disk can be read by others" (= ["600" "600" "600"] (t/modes kept (str kept ".after") (str kept ".lock"))))
+            (t/is (str "not said which could be read: " said) (= said (str "boot-user: others on this computer could read these files of yours, now only you can: " kept " (was 644)\n")))
+            (t/is "the starter's umask isn't given back" (= ["644"] (t/modes (t/at "own/other"))))
+            (t/is "a file is changed through a link" (= ["644"] (t/modes away)))))
+        (finally (umask before))))))
+(defn lockless []
+  (let [load term]
+    (with-kept
+      (with-redefs [term (fn [n] (if (= n 'Lock) (constantly -3) (load n)))]
+        (let [said (try (kept-lock) "it goes on" (catch Exception e (ex-message e)) (finally ((load 'Umask) @mask) (reset! mask nil)))]
+          (t/is (str "a place without locks: " said) (t/says? said "can't be locked where it lies, and two machines" "KEPT=0")))))))
+(def shells "bin/lib/kept.bash")
+(defn- shell-start "A start of bin/boot-user's that takes the lock: {:has? whether it got it, :end F to end it, :said}." []
+  (let [has (promise), go-on (promise), {:keys [end]} (t/begin-call {:from [["bin/lib/private.bash" "private"] [shells "kept_lock" "kept_end"]] :vars {"kept" kept} :played {"sleep" (fn [& _]), "has" (fn [] (deliver has true) @go-on nil)}} "kept_lock" ";" "has" ";" "kept_end")]
+    (future @end (deliver has false))
+    (let [has? @has] (when-not has? @end) {:has? has? :said (delay (t/all-said @end)) :end #(do (deliver go-on true) @end)})))
+(defn- gets-it? "Does init/machine.ae get the lock? It is given back at once." []
+  (try (let [fd (volatile! nil)] (heard #(vreset! fd (kept-lock))) (kept-end @fd) true)
+       (catch Exception e ((term 'Umask) @mask) (reset! mask nil) (when-not (t/says? (ex-message e) "another machine runs") (throw e)) false)))
+(defn one-lock "The lock is one for both programs, and a killed one doesn't hold it." []
+  (disks!)
+  (with-kept
+    (let [first (shell-start)]
+      (t/is "bin/boot-user doesn't get the lock" (:has? first))
+      (t/is "bin/boot-user's lock doesn't hold init/machine.ae off" (not (gets-it?)))
+      ((:end first)) (t/is "a lock that was given back holds" (gets-it?)))
+    (spit (t/at "hold.ae") (str (pr-str '(let [[machine kept says] *command-line-args*] (binding [*command-line-args* nil] (load-file machine)) (with-redefs-fn {(resolve 'machine/places) (atom {:kept kept})} (fn [] ((resolve 'machine/kept-lock)) (spit says "x") (read-line)))))))
+    (let [holder (.start (doto (ProcessBuilder. ^java.util.List [(self-exe) (t/at "hold.ae") (t/here "init/machine.ae") kept (t/at "holds")]) (.redirectErrorStream true) (.redirectOutput (File. ^String (t/at "holder")))))]
+      (try (loop [i 0] (when (and (< i 600) (not (t/there? (t/at "holds"))) (.isAlive holder)) (Thread/sleep 100) (recur (inc i))))
+           (t/is (str "init/machine.ae doesn't get the lock: " (slurp (t/at "holder"))) (t/there? (t/at "holds")))
+           (let [second (shell-start)] (t/is "init/machine.ae's lock doesn't hold bin/boot-user off" (and (not (:has? second)) (t/says? @(:said second) "another machine runs"))))
+           (finally (.destroyForcibly holder) (.waitFor holder))))
+    (let [last (shell-start)] (t/is "the lock of a killed one holds" (:has? last)) ((:end last)))))
+
+;; ---- by the program itself, each save a process of its own, as the monitor starts it
+(defn- program! "A checkout that is this one by links but for init/, whose machine.ae is the trial's." []
+  (t/folder! (t/at "repo"))
+  (doseq [n (.list (File. (t/here ""))) :when (not (#{"init" ".tmp" ".git"} n))] (t/link! (t/here n) (t/at "repo/" n)))
+  (t/must {} "cp" "-r" (t/here "init") (t/at "repo/init"))
+  (t/put! (t/at "repo/init/machine.ae") (t/source "init/machine.ae")))
+(defn- take! "What the program answers to a save." []
+  (.waitFor (.start (doto (ProcessBuilder. ^java.util.List ["env" (str "DIR=" (t/at)) (self-exe) (t/at "repo/init/machine.ae") "kept-take"]) (.redirectErrorStream true) (.redirectOutput (File. ^String (t/at "program")))))))
+(defn by-itself "A disk without /lost+found is kept; two that have a fault are put aside at one place, and what an earlier machine left stays; where it can't be looked at the answer is another." []
+  (program!) (disks!) (spit (str kept ".left-20261201T000000Z") "early") (begun! first-machine)
+  (let [no-lost (disk! "no-lost"), faulty (disk! "faulty"), later (disk! "later")]
+    (on no-lost d (no-lost-and-found! d)) (patch! faulty "/words.ae" [26 2 2]) (patch! later "/words.ae" [26 2 2]) (on later d (diskfs/put! d "/mine" (byte-array 9000) 0644))
+    (copy! no-lost after)
+    (let [st (take!)] (t/is (str "a disk without /lost+found isn't kept: " st " " (slurp (t/at "program"))) (and (zero? st) (same-bytes? kept no-lost))))
+    (doseq [f [faulty later]] (copy! f after) (let [st (take!)] (t/is (str "the machine isn't told that it is put aside: " st) (= 3 st))))
+    (t/is (str "each save has a place of its own: " (left)) (= ["20261201T000000Z" first-machine] (left)))
+    (t/is "another disk is kept" (and (same-bytes? kept no-lost) (same-bytes? (str kept ".left-" first-machine) later)))
+    (t/folder! after)
+    (let [st (take!)] (t/is (str "what lies there still is said to be put aside: " st) (= 1 st)))))
+
+(def faults '[
+  [put-aside-in-turn "what a machine left is deleted" "init/machine.ae" "(do (kept-aside why) false)" "(do (delete! after) false)" "not what test/kept-own.txt has: not taken"]
+  [put-aside-in-turn "the worse takes the place of the better" "init/machine.ae" "(and (real-file? %) (yields? (kept-state %) state))" "(real-file? %)" "not what test/kept-own.txt has: boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place"]
+  [put-aside-in-turn "one that isn't closed takes the place of one that is, among texts" "init/machine.ae" "(or closed-later (not closed))" "true" "not what test/kept-own.txt has: boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place"]
+  [put-aside-in-turn "other faults are taken for the same" "init/machine.ae" "(or (empty? faults-later) (= faults faults-later))" "true" "not what test/kept-own.txt has: boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place"]
+  [put-aside-in-turn "nobody is told how many there are" "init/machine.ae" "(<= 3 (count all))" "(<= 99 (count all))" "there: boot-user: 3 such disks lie beside yours now"]
+  [stays "what could not take the place is deleted" "init/machine.ae" "(kept-say \"the disk that the machine left is whole" "(delete! after) (kept-say \"the disk that the machine left is whole" "what a machine left is gone"]
+  [stays "a machine is started over it" "init/machine.ae" "(when (or (exists? (str kept \".after\")) (exists? (str kept \".after.part\")))" "(when false" "a machine is started over it"]
+  [part-written "the name doesn't say that it is cut" "init/machine.ae" "(when (#{\"it is cut short\" \"it is no whole ext2 disk\"} why) \"-cut\")" "nil" "the name doesn't say that it is cut"]
+  [part-written "an earlier whole one is written over" "init/machine.ae" "(loop [took false]" "(when (exists? part) (move! part after)) (loop [took false]" "an earlier whole one is lost"]
+  [part-written "the later one comes before the earlier, among texts" "init/machine.ae" "(loop [took false]" "(when (and (exists? part) (exists? after)) (move! after (str after \".x\")) (move! part after) (move! (str after \".x\") part)) (loop [took false]" "one cut short is called kept"]
+  [places-of-its-own "the next start has the place of the one before" "init/machine.ae" "(kept-named true)" "nil" "the next start has no place of its own"]
+  [places-of-its-own "a place under another machine's record" "init/machine.ae" "(not (and (exists? boot) (pos? (compare (date boot) (date start)))))" "true" "a place under another machine's record"]
+  [places-of-its-own "the same name twice" "init/machine.ae" "(str/starts-with? % (str (.getName (File. kept)) \".left-\" n))" "(= % (str (.getName (File. kept)) \".left-\" n))" "the same name twice"]
+  [places-of-its-own "a folder is taken for the place" "init/machine.ae" "(and (real-file? %) (yields? (kept-state %) state))" "(or (not (real-file? %)) (yields? (kept-state %) state))" "a folder is taken for the place"]
+  [places-of-its-own "one of another size is compared" "init/machine.ae" "(filter #(= (size %) (size a)) (put-aside))" "(put-aside)" "one of another size is compared"]
+  [places-of-its-own "all of them are compared" "init/machine.ae" "(take 3 (reverse" "(take 99 (reverse" "compared are "]
+  [same-files "nobody is told of the wait" "init/machine.ae" "(kept-say \"what the machine left is compared with your disk, file by file; that takes some seconds\")" "nil" "told is not the wait alone"]
+  [same-files "any answer is taken for the same" "init/machine.ae" "(first (filter #(same-disk? a %) others))))" "(first others)))" "one byte of one file is taken for the same"]
+  [same-files "a comparison without the modes" "init/diskfs.ae" "[p (:type n) (:mode n) (:uid n)" "[p (:type n) 0 (:uid n)" "one mode is taken for the same"]
+  [same-files "a comparison without the bytes" "init/diskfs.ae" "[(:size n) (digest-of #(read-content d n %))]" "[(:size n)]" "one byte of one file is taken for the same"]
+  [same-files "a comparison that passes a file over" "init/diskfs.ae" "all (vec (walk d))" "all (vec (remove #(= \"/mine\" (first %)) (walk d)))" "one file more is taken for the same"]
+  [same-files "a comparison that failed is taken for the same" "init/diskfs.ae" "(and (some? x) (= x (holds b)))" "(= x (holds b))" "two that can't be told are taken for the same"]
+  [saves "each refused save has a place of its own" "init/machine.ae" "(kept-named false)" "(kept-named true)" "each save has a place of its own"]
+  [saves "a save waits for the comparison" "init/machine.ae" "(not @taking)" "true" "a save waits for the comparison"]
+  [gives-way "one that isn't closed takes the place of one that is" "init/machine.ae" "(or closed-later (not closed))" "true" "one that isn't closed takes the place of one that is"]
+  [gives-way "another number is another fault" "init/machine.ae" "|directories|sectors|links)" "|directories)" "another number is another fault"]
+  [gives-way "another date is another fault" "init/machine.ae" "(kind f)))])))" "(str (kind f) (.lastModified (File. (str file))))))])))" "another date is another fault"]
+  [gives-way "another inode is the same fault" "init/machine.ae" "(-> fault (str/replace" "(-> fault (str/replace #\"inode \\d+\" \"an inode\") (str/replace" "another inode is the same fault"]
+  [gives-way "the later one comes before the earlier" "init/machine.ae" "(loop [took false]" "(when (and (exists? part) (exists? after)) (move! after (str after \".x\")) (move! part after) (move! (str after \".x\") part)) (loop [took false]" "the later one comes before the earlier"]
+  [gives-way "the label goes to the terminal raw" "init/machine.ae" "(str/replace (:label sb) #\"[^ -~]\" \"?\")" "(:label sb)" "the label is said as it is"]
+  [how-it-ended "a refused halt is called none" "init/machine.ae" "\"The machine halted, but its disk can't take the place of yours (above).\"" "\"The machine did not halt.\"" "the end is said otherwise: kdvmm: system halted"]
+  [bytes-of-names "names as texts" "init/diskfs.ae" "(if (java.util.Arrays/equals (.getBytes s \"UTF-8\") (java.util.Arrays/copyOfRange b (int at) (int (+ (long at) (long n))))) s" "(if true s" "stands twice"]
+  [renewed "the earlier NAME.yours is removed" "init/machine.ae" "y (first (filter #(or (nil?" "_ (diskfs/put! d (str \"/\" f \".yours\") old 0644), y (first (filter #(or (nil?" "yours are beside them: words.ae.yours\n  there: boot-user: yours are beside them: words.ae.yours-2"]
+  [renewed "NAME.yours has the mode of a file here" "init/machine.ae" "(diskfs/put! d (str \"/\" y) old 0644)" "(diskfs/put! d (str \"/\" y) old 0600)" "NAME.yours has other rights"]
+  [renewed "the same text is put there again" "init/machine.ae" "(or (nil? (diskfs/lookup d (str \"/\" %))) (same? %))" "(nil? (diskfs/lookup d (str \"/\" %)))" "not what test/kept-own.txt has"]
+  [laid-whole "a file laid by half passes" "init/machine.ae" "(when-not (java.util.Arrays/equals ^bytes (diskfs/with-disk [d copy] (diskfs/file-bytes d (str \"/\" f))) ^bytes want) (cant))" "nil" "a file is laid by half"]
+  [first-disk "the half of it is kept" "init/machine.ae" "(kept-new! prompt #(relabel!" "(copy! prompt kept) (kept-new! prompt #(relabel!" "the half of it is kept"]
+  [first-disk "what was begun of it stays" "init/machine.ae" "(try (delete! new) (catch Exception _))" "nil" "what was begun of it stays"]
+  [no-record "a machine is started without the computer's start" "init/machine.ae" "(die \"boot-user: \" kept \".start can't be written: is there room? No machine is started\")" "nil" "it goes on without its .boot"]
+  [no-record "a machine is started without a name of its own" "init/machine.ae" "(when new? (die \"boot-user: \" start \" can't be written: is there room? No machine is started\"))" "nil" "it goes on without its .start"]
+  [rights "the kept disk can be read by others" "init/machine.ae" "((term 'Umask) 077)" "((term 'Umask) 022)" "the kept disk can be read by others"]
+  [by-itself "a save that makes itself a new place each time" "init/machine.ae" "(kept-named false)" "(kept-named true)" "each save has a place of its own"]
+  [by-itself "the machine isn't told that it is put aside" "init/machine.ae" "(do (flush) (.halt (Runtime/getRuntime) 3))" "(die \"\")" "the machine isn't told that it is put aside"]])
+
+(t/judge "machine-left-test"
+  '{put-aside-in-turn "what machines left, one after the other", stays "a whole one that can't take the place", part-written "what was not written whole", places-of-its-own "places", same-files "what holds the same", saves "saves that are refused",
+    gives-way "what gives way", how-it-ended "how it ended", bytes-of-names "names as bytes", renewed "a second kept-renew", laid-whole "what is laid is read again", first-disk "the first kept disk", no-record "a start that can't be written down", rights "the files are for their person alone",
+    lockless "a place without locks", one-lock "one lock for both programs", by-itself "the program by itself"}
+  faults "what a machine left stays or is put aside, and no NAME.yours is removed; one lock for both programs, which a killed one doesn't hold; the files are for their person alone; by its files what a machine left is told from what is kept")

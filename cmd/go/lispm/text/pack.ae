@@ -1,0 +1,188 @@
+(in-ns 'go.lispm.text)
+(go/file "pack.go" :doc "Files packed small and unpacked: gzip gunzip zcat bzip2 bunzip2 bzcat unxz xzcat unlzma lzcat lzma. gzip's frame is as RFC 1952 has it, what is in it (RFC 1951) is Go's library's work, and so is reading bzip2's.\n"
+  :imports [[bzip2 "compress/bzip2"] [flate "compress/flate"] [binary "encoding/binary"] [errors "errors"] [crc32 "hash/crc32"] [io "io"] [look "lispm/look"] [strings "strings"] [syscall "syscall"]])
+
+(go/type pourer "What Go's packages write to.\n" (struct ^{:tag (* Out)} to))
+(go/method Write [^pourer p ^{:tag (slice byte)} b] :results [int error]
+  (.Write (.-to p) b)
+  (when (!= (.-Err (.-to p)) nil) (return 0 (.-Err (.-to p))))
+  (return (len b) nil))
+
+;; ---- gzip
+(go/type gunzipper "A file of gzip's while it is read: one packed piece or several, one behind the other. What follows them and is none is passed over.\n"
+  (struct ^{:tag (* In)} in ^io/ReadCloser of ^uint32 sum ^uint32 size ^error err ^bool begun))
+(go/method Read [^{:tag (* gunzipper)} g ^{:tag (slice byte)} b] :results [int error]
+  (while (== (.-err g) nil)
+    (when (== (.-of g) nil) (set! (.-err g) (.head g)) (continue))
+    (let [(values n err) (.Read (.-of g) b)]
+      (when (> n 0)
+        (set! (.-sum g) (crc32/Update (.-sum g) crc32/IEEETable (subslice b _ n)))
+        (set! (.-size g) + (conv uint32 n))
+        (return n nil))
+      (cond (== err nil) (continue)
+            (!= err io/EOF) (do (set! (.-err g) (told err)) (continue)))
+      (set! (.-of g) nil)
+      (let [end (.Peek (.-in g) 8)]
+        (cond (< (len end) 8) (set! (.-err g) cutShort)
+              (!= (.Uint32 binary/LittleEndian end) (.-sum g)) (set! (.-err g) (errors/New "crc error"))
+              (!= (.Uint32 binary/LittleEndian (subslice end 4)) (.-size g)) (set! (.-err g) (errors/New "incorrect length"))
+              :else (.Skip (.-in g) 8)))))
+  (return 0 (.-err g)))
+(go/func told "told is what went wrong in the words used here.\n" ^error [^error err]
+  (let [(values _ flat) (assert flate/CorruptInputError err)
+        (values _ bz) (assert bzip2/StructuralError err)]
+    (cond (== err io/ErrUnexpectedEOF) (return cutShort)
+          (and bz (strings/Contains (.Error err) "continuation")) (return io/EOF) ; what follows the packed pieces and is none is passed over
+          (or flat bz) (return spoiled)))
+  err)
+(go/method head "head reads what stands before a packed piece.\n" ^error [^{:tag (* gunzipper)} g]
+  (let [in (.-in g)
+        h (.Peek in 10)]
+    (when (!= (.-Err in) nil) (return (.-Err in)))
+    (when (or (< (len h) 2) (!= (aget h 0) 0x1f) (!= (aget h 1) 0x8b))
+      (when (.-begun g) (return io/EOF))
+      (return (errors/New "invalid magic")))
+    (when (< (len h) 10) (return cutShort))
+    (when (or (!= (aget h 2) 8) (!= (bit-and (aget h 3) 0xe0) 0)) (return spoiled))
+    (let [flags (aget h 3)]
+      (.Skip in 10)
+      (when (!= (bit-and flags 4) 0)
+        (let [b (.Peek in 2)]
+          (when (< (len b) 2) (return cutShort))
+          (let [n (+ 2 (conv int (.Uint16 binary/LittleEndian b)))]
+            (when (< (len (.Peek in n)) n) (return cutShort))
+            (.Skip in n))))
+      (range [_ bit (lit (slice byte) 8 16)] ; a name, and a remark
+        (when (!= (bit-and flags bit) 0)
+          (while true
+            (let [(values b err) (.Byte in)]
+              (when (!= err nil) (return cutShort))
+              (when (== b 0) (break))))))
+      (when (!= (bit-and flags 2) 0)
+        (when (< (len (.Peek in 2)) 2) (return cutShort))
+        (.Skip in 2)))
+    (set! (values (.-begun g) (.-sum g) (.-size g) (.-of g)) (values true 0 0 (flate/NewReader (giving in))))
+    nil))
+(go/type gzipper "What packs what is written to it as gzip does, without a name and a time.\n" (struct ^{:tag (* Out)} to ^{:tag (* flate/Writer)} by ^uint32 sum ^uint32 size))
+(go/func gzipTo ^{:tag (* gzipper)} [^{:tag (* Out)} to ^int level]
+  (let [(values by _) (flate/NewWriter (lit pourer to) level)
+        mark (conv byte 0)]
+    (when (== level 9) (set! mark 2))
+    (.Write to (lit (slice byte) 0x1f 0x8b 8 0 0 0 0 0 mark 3))
+    (addr (lit gzipper :to to :by by))))
+(go/method Write [^{:tag (* gzipper)} g ^{:tag (slice byte)} b] :results [int error]
+  (set! (.-sum g) (crc32/Update (.-sum g) crc32/IEEETable b))
+  (set! (.-size g) + (conv uint32 (len b)))
+  (return (.Write (.-by g) b)))
+(go/method Close ^error [^{:tag (* gzipper)} g]
+  (let [err (.Close (.-by g))
+        ^{:tag (array 8 byte)} end (zero (array 8 byte))]
+    (.PutUint32 binary/LittleEndian (subslice end) (.-sum g))
+    (.PutUint32 binary/LittleEndian (subslice end 4) (.-size g))
+    (.Write (.-to g) (subslice end))
+    (if (!= err nil) (return err) (return (.-Err (.-to g))))))
+
+;; ---- any of them
+(go/type giver "A stream as Go's own packages read one. Only it has the names they call, for at the prompt there is room for sixteen types with such a name, and each part has a stream of its own.\n" (struct ^{:tag (* In)} in))
+(go/func giving ^{:tag (* giver)} [^{:tag (* In)} in] (addr (lit giver in)))
+(go/method Read [^{:tag (* giver)} g ^{:tag (slice byte)} b] :results [int error]
+  (let [(values n err) (.Take (.-in g) b)] (return n err)))
+(go/method ReadByte [^{:tag (* giver)} g] :results [byte error] (.Byte (.-in g)))
+(go/type bunzipper (struct ^io/Reader of ^{:tag (* In)} in))
+(go/method Read [^{:tag (* bunzipper)} z ^{:tag (slice byte)} b] :results [int error]
+  (let [(values n err) (.Read (.-of z) b)]
+    (when (and (!= err nil) (!= err io/EOF)) (set! err (told err)))
+    (return n err)))
+(go/func looksLike "looksLike says by the first bytes how a file is packed; nothing when it isn't, or not in a way known here.\n" ^string [^{:tag (slice byte)} b]
+  (let [s (conv string b)]
+    (cond (and (> (len b) 1) (== (aget b 0) 0x1f) (== (aget b 1) 0x8b)) (return "gzip")
+          (strings/HasPrefix s "BZh") (return "bzip2")
+          (and (> (len b) 5) (== (aget b 0) 0xfd) (== (subslice s 1 6) "7zXZ\u0000")) (return "xz")))
+  "")
+(go/func unpacker "unpacker reads IN, packed as KIND says.\n" [^{:tag (* In)} in ^string kind] :results [io/Reader error]
+  (switch kind
+    (case ["gzip"] (return (addr (lit gunzipper :in in)) nil))
+    (case ["bzip2"]
+      (when (!= (looksLike (.Peek in 4)) kind) (when (!= (.-Err in) nil) (return nil (.-Err in))) (return nil (errors/New "invalid magic")))
+      (return (addr (lit bunzipper (bzip2/NewReader (giving in)) in)) nil))
+    (case ["xz"] (return (xzOf in) nil)))
+  (return (lzmaOf in)))
+(go/func packer "packer packs what is written to it, and ends the packed file when it is closed.\n" ^io/WriteCloser [^{:tag (* Out)} to ^string kind ^int level]
+  (when (== kind "bzip2") (return (bzipTo to level)))
+  (gzipTo to level))
+
+(go/type packing "One of the commands: how it packs, whether it unpacks, whether to the output; the endings of packed files' names, and what each becomes.\n"
+  (struct ^string kind ^bool open ^bool out ^{:tag (slice string)} endings))
+(go/func packingOf ^packing [^string name]
+  (switch name
+    (case ["gzip"] (return (lit packing "gzip" false false (lit (slice string) ".gz" "" ".tgz" ".tar" ".z" "" ".Z" ""))))
+    (case ["gunzip" "zcat"] (return (lit packing "gzip" true (== name "zcat") (lit (slice string) ".gz" "" ".tgz" ".tar" ".z" "" ".Z" ""))))
+    (case ["bzip2"] (return (lit packing "bzip2" false false (lit (slice string) ".bz2" "" ".tbz" ".tar" ".tbz2" ".tar"))))
+    (case ["bunzip2" "bzcat"] (return (lit packing "bzip2" true (== name "bzcat") (lit (slice string) ".bz2" "" ".tbz" ".tar" ".tbz2" ".tar"))))
+    (case ["unxz" "xzcat"] (return (lit packing "xz" true (== name "xzcat") (lit (slice string) ".xz" "")))))
+  (lit packing "lzma" true (== name "lzcat") (lit (slice string) ".lzma" "")))
+
+(go/func pack "pack does all of them.\n" ^int [^{:tag (* Call)} c]
+  (let [p (packingOf (.-Name c))
+        level 6
+        names (.-Args c)]
+    (when (== (.-kind p) "bzip2") (set! level 9))
+    (range [_ o (.-given c)] (when (and (>= (.-letter o) \1) (<= (.-letter o) \9)) (set! level (conv int (- (.-letter o) \0)))))
+    (when (or (.Has c \d) (.Has c \t)) (set! (.-open p) true))
+    (when (and (== (.-Name c) "lzma") (not (.Has c \d)) (not (.Has c \t))) (return (.wrong c "")))
+    (when (.Has c \c) (set! (.-out p) true))
+    (when (== (len names) 0) (set! names (lit (slice string) "-")))
+    (range [_ name names] (.pack c p name level))
+    0))
+(go/method pack "pack does one file. A new file takes the name only when it is whole, and only then goes the old one.\n" [^{:tag (* Call)} c ^packing p ^string name ^int level]
+  (let [(values in err) (.open c name)
+        to (.-Out c)
+        place ""
+        made ""]
+    (when (!= err nil)
+      (if (== err syscall/ENOENT) (.complain c (+ name ": " (reason err))) (.cant c (+ "open '" name "'") err))
+      (return))
+    (defer (shut in))
+    (when (and (!= name "-") (not (.-out p)) (not (.Has c \t)))
+      (if (not (.-open p)) (set! place (+ name (aget (.-endings p) 0)))
+        (do (for [i 0] (< i (len (.-endings p))) (set! i + 2)
+              (let [(values stem is) (strings/CutSuffix name (aget (.-endings p) i))]
+                (when (and is (!= (base stem) "") (not (strings/HasSuffix stem "/"))) (set! place (+ stem (aget (.-endings p) (+ i 1)))))))
+            (when (== place "") (.complain c (+ name ": unknown suffix - ignored")) (return))))
+      (let [(values f err) (look/File name true)
+            mode (conv uint32 0666)]
+        (when (== err nil)
+          (when (== (look/Kind (aget f look/Mode)) \d) (.complain c (+ name ": Is a directory")) (return))
+          (set! mode (conv uint32 (bit-and (aget f look/Mode) 0777))))
+        (when (not (.Has c \f))
+          (let [(values _ err) (look/File place false)] (when (== err nil) (.complain c (+ "can't open '" place "': File exists")) (return))))
+        (let [(values fd temporary err) (beside place mode)]
+          (when (!= err nil) (.complain c (+ "can't open '" place "': " (reason err))) (return))
+          (set! made temporary)
+          (set! to (To fd))
+          (when (== err nil) (syscall/Fchown fd (conv int (aget f look/User)) (conv int (aget f look/Group))) (syscall/Fchmod fd mode)))))
+    (when (.Has c \t) (set! to (addr (lit Out :into io/Discard))))
+    (set! err nil)
+    (if (.-open p)
+      (let [kind (.-kind p)
+            first (.Peek in 6)]
+        (when (== (.-Name c) "zcat") (set! kind (looksLike first)))
+        (cond (!= (.-Err in) nil) (set! err (errors/New (+ "read error: " (reason (.-Err in)))))
+              (and (== (.-Name c) "zcat") (< (len first) 2)) (set! err (errors/New "short read"))
+              (== kind "") (set! err (errors/New "no gzip/bzip2/xz magic"))
+              :else (let [(values of why) (unpacker in kind)]
+                      (set! err why)
+                      (when (== err nil) (set! err (pour (Through of) to))))))
+      (let [by (packer to (.-kind p) level)]
+        (set! err (pour in (addr (lit Out :into by))))
+        (if (== err nil) (set! err (.Close by)) (.Close by))))
+    (flush to)
+    (when (and (== err nil) (!= (.-Err to) nil)) (set! err (.-Err to)))
+    (when (and (!= err nil) (!= to (.-Out c)) (== err (.-Err to))) (set! err (errors/New (+ "write error: " (reason err)))))
+    (when (!= place "")
+      (let [why (syscall/Close (.-fd to))] (when (and (== err nil) (!= why nil)) (set! err (errors/New (+ "write error: " (reason why))))))
+      (when (and (== err nil) (!= made place)) (let [why (syscall/Rename made place)] (when (!= why nil) (set! err (errors/New (+ "can't open '" place "': " (reason why)))))))
+      (if (!= err nil) (syscall/Unlink made)
+        (when (not (.Has c \k))
+          (let [why (syscall/Unlink name)] (when (!= why nil) (.complain c (+ "can't remove file '" name "': " (reason why))))))))
+    (when (and (!= err nil) (or (!= to (.-Out c)) (!= err (.-Err to)))) (.complain c (reason err)))))

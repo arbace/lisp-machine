@@ -1,0 +1,135 @@
+#!/bin/bash
+# test/shell-start [--control | --usual | --hurt]: what our shell (cmd/go/lispm/shell/start.ae) starts and waits for, beside the busybox installed here: a started program has the same signals blocked and ignored, open files, limits, folder and environment, in a
+# pipeline, a subshell, $( ) and behind & too; a thousand starts leave no process and no descriptor behind, also while the collector works all the time; Ctrl-C, Ctrl-\, SIGTERM and SIGHUP, to the shell, to its program or to both, with a trap and without,
+# end what they end there, with the same status and the same words. Our own commands, done in the shell's process, leave no descriptor either. --usual: our program with Go's own runtime. --control: with a shell that leaves SIGQUIT ignored in what it starts and leaves open what its own commands have read; both must be told.
+# --hurt: two faults are planted in the forms of the commands that our shell does in its own process, a pointer to nowhere and an index too large: such a command ends as a program does by SIGSEGV, and the script goes on with nothing left open; and a shell that can't do that is told.
+set -euo pipefail
+for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -le 2 ] || [ "$f" = 255 ] || eval "exec $f>&-"; done # what whoever started this has open would be counted below among the shell's own
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+[ -x /bin/busybox ] || { echo "shell-start: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/shell-start.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+if [ "${1:-}" = --hurt ]; then # a command of ours that our shell does in its own process has a pointer to nowhere, or an index too large, where Alpine's is a program killed by SIGSEGV
+  cat > "$w/hurt" <<'E'
+n() { set -- /proc/$$/fd/*; echo "$#"; }; n > c; was=$(cat c)
+echo x > nowhere; cp nowhere toofar; echo y > f
+DIE cat nowhere END; echo $?; DIE cat toofar END; echo $?; x=$(DIE cat toofar END); echo "<$x> $?"; (DIE cat nowhere END; echo "in $?"); echo a | DIE cat nowhere - END; echo $?; DIE grep x nowhere END 2> e | wc -l; echo $?
+DIE cat toofar END || echo or; if DIE wc nowhere END; then echo yes; else echo no; fi; DIE sed 's/y/fall here/' f END; echo $?; DIE sed -i 's/y/fall here/' f END; echo $?; cat f; DIE sort toofar END; echo $?; DIE uniq nowhere k END; echo $?
+DIE cat nowhere END 2> e; echo $?; cat e; set -o pipefail; DIE cat nowhere END | cat; echo $?; { DIE cat toofar END; cat f; } > g; cat g; while read -r x; do DIE cat toofar END; echo "$x $?"; done < f
+i=0; while [ $i -lt 100 ]; do i=$((i+1)); DIE sed 's/y/fall here/' f END; DIE sort f toofar END; DIE sed -i 's/y/fall here/' f END; done 2> e; wc -l < e; n > c; [ "$(cat c)" = "$was" ] && echo "nothing open"
+/bin/busybox grep '^Sig[IC]' /proc/self/status; trap 'echo end' EXIT; (set -e; DIE cat nowhere END; echo not); echo $?; umask; cat f; echo "a" | DIE cat nowhere END 2> e; echo $?; cat e; (cat f | { DIE cat toofar END; echo $?; }) 2> e; cat e; trap - EXIT; kill -SEGV $$; echo not
+E
+  a=$(sed "s/DIE [^;|>]* END/\/bin\/busybox sh -c 'kill -SEGV \$\$'/g" "$w/hurt"); b=$(sed 's/DIE //g; s/ END//g' "$w/hurt")
+  t=$w/faulty; mkdir -p "$t/bin/lib" "$t/pin" "$w/own"; cp -r "$repo/cmd" "$t/"; cp "$repo/bin/commands" "$t/bin/"; cp "$repo/bin/lib/store.bash" "$t/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$t/pin/"
+  plant() { cp "$t/cmd/go/lispm/$1" "$w/was"; sed -i "$2" "$t/cmd/go/lispm/$1"; ! cmp -s "$w/was" "$t/cmd/go/lispm/$1" || { echo "FAIL: nothing in $1 to plant it in" >&2; exit 1; }; }
+  plant text/call.ae 's/^    (when (!= err nil) (return nil err))$/&\n    (when (== name "nowhere") (let [^{:tag (* In)} none nil] (set! (.-at none) 1)))\n    (when (== name "toofar") (let [^{:tag (slice (* In))} none nil] (return (aget none (len name)) nil)))/'
+  plant text/stream.ae 's/^(go\/method put ^error .*$/&\n  (when (bytes\/Contains b (conv (slice byte) "fall here")) (let [^{:tag (* Out)} none nil] (set! (.-Err none) nil)))/'
+  for c in sh cat cp grep wc sed sort uniq; do ln -s commands "$w/own/$c"; done
+  as=(); [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
+  both() { # into said: where the two differ
+    cp "$(ARBACE=$ARBACE LISPM_STORE=$w/store "$t/bin/commands" --build)" "$w/own/commands"; chmod 755 "$w" "$w/own" "$w/own/commands"; rm -rf "$w"/{x,y}; mkdir "$w"/{x,y}; [ "$(id -u)" != 0 ] || chown 65534:65534 "$w"/{x,y}
+    (cd "$w/x"; { env -i PATH=/bin:/usr/bin:/usr/sbin "${as[@]}" /bin/busybox sh -c "$a" < /dev/null; echo "status $?"; env -i PATH=/bin:/usr/bin:/usr/sbin "${as[@]}" /bin/busybox sh -c "/bin/busybox sh -c 'kill -SEGV \$\$'" < /dev/null; echo "the only command: $?"; } > "$w/theirs" 2>&1) 2> /dev/null || true
+    (cd "$w/y"; { env -i PATH=../own:/bin:/usr/bin:/usr/sbin "${as[@]}" ../own/sh -c "$b" < /dev/null; echo "status $?"; env -i PATH=../own:/bin:/usr/bin:/usr/sbin "${as[@]}" ../own/sh -c "cat nowhere" < /dev/null; echo "the only command: $?"; } > "$w/ours" 2>&1) 2> /dev/null || true
+    sed -i '/ line [0-9]*: *[0-9]* Segmentation/d' "$w/theirs" "$w/ours"; said=$(diff "$w/theirs" "$w/ours" || true) # (without bash's own word about the shell's end)
+  }
+  both; if [ -z "$said" ] && grep -q "nothing open" "$w/ours"; then echo "ok: a fault in the forms of a command ends that command alone, with 139 and the kernel's word, $(grep -c Seg "$w/ours") times"; else echo "FAIL: a fault in the forms of a command: $(head -n 12 <<< "$said")"; exit 1; fi
+  plant shell/signal.ae 's/^          (takeFaults)$//'
+  both; if [ -n "$said" ]; then echo "ok: planted: a shell that leaves such a fault to the kernel: told"; else echo "FAIL: planted: a shell that leaves such a fault to the kernel: not told"; exit 1; fi
+  exit 0
+fi
+case ${1:-} in
+  --control) mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+    f=$w/faulty/cmd/go/lispm/shell/start.ae; sed -i 's/(when (and yes (not (and alone (== n 3))))/(when (and yes false)/' "$f"; ! cmp -s "$f" "$repo/cmd/go/lispm/shell/start.ae" || { echo "FAIL: control: nothing to plant it in" >&2; exit 1; }
+    f=$w/faulty/cmd/go/lispm/text/hand.ae; sed -i 's/(range \[_ one reads\] (shut one))//' "$f"; ! cmp -s "$f" "$repo/cmd/go/lispm/text/hand.ae" || { echo "FAIL: control: nothing to plant the second in" >&2; exit 1; }
+    ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build) ;;
+  --usual) ours=$("$repo/bin/commands" --usual --build) ;;
+  *) ours=${SHELL_EXE:-$("$repo/bin/commands" --build)} ;;
+esac
+mkdir "$w/d"; cp "$ours" "$w/ours"; chmod 755 "$w"; cd "$w/d"
+as=(); [ "$(id -u)" != 0 ] || { chown -R 65534:65534 "$w/d"; as=(chroot --userspec=65534:65534 --groups= --skip-chdir /); } # an ordinary user may not go by the whole name of a place below /root
+theirs=/bin/busybox ours=../ours bad=0 n=0
+same() { # WHAT SCRIPT: both write and end alike
+  local what=$1 a b; n=$((n + 1))
+  a=$(timeout 60 env -i PATH=/bin:/usr/bin ONE=two "${as[@]}" "$theirs" sh -c "$2" sh x 2>&1 < /dev/null; echo "status $?") || true; b=$(timeout 60 env -i PATH=/bin:/usr/bin ONE=two ${gogc:+GOGC=$gogc} "${as[@]}" "$ours" sh -c "$2" sh x 2>&1 < /dev/null; echo "status $?") || true
+  b=$(grep -v '^GOGC=' <<< "$b")
+  if [ "$a" = "$b" ]; then echo "ok: $what"; else bad=1; echo "DIFFERENT: $what"; diff <(echo "$a") <(echo "$b") | head -n 8 || true; fi
+}
+ulimit -Sn 512
+S="grep '^Sig[BIC]' /proc/self/status"
+F="/bin/busybox sh -c 'for f in /proc/\$\$/fd/*; do echo \${f##*/}; done'"
+same "the signals a started program has blocked, ignored and caught" "$S; :"
+same "the same in a subshell, in \$( ), in a pipeline and behind &" "($S); echo \"\$($S)\"; $S | cat; true | $S; $S & wait; ($S) & wait; { $S; } | cat; :"
+same "the same with traps" "trap : TERM USR1; trap '' HUP USR2; $S; ($S); $S & wait; trap - HUP TERM; $S; trap '' QUIT INT; $S; trap - QUIT INT; $S; :"
+same "the same when the program takes the shell's place" "trap : TERM; trap '' HUP; exec $S"
+same "its open files" "$F; ($F); echo \"\$($F)\"; $F | cat; true | $F; $F & wait; exec 5>a 7<&5; $F; $F 5>&-; { $F; } 6>b; $F <<E
+text
+E
+:"
+same "its limits" "cat /proc/self/limits; ulimit -Sn 100; cat /proc/self/limits; (ulimit -n 50; cat /proc/self/limits); cat /proc/self/limits; :"
+same "its environment and folder" "x=1; y=2; export y; z=3 env | sort; pwd; (cd /; pwd; env | sort); cd /etc; busybox pwd; :"
+same "statuses of 300 programs" 'i=0; while [ $i -lt 300 ]; do i=$((i+1)); sh -c "case \$1 in *7) exit 3 ;; *8) kill -KILL \$\$ ;; esac" x $i; echo $?; done'
+same "every one is waited for before the next begins, and no zombie stays" 'i=0; while [ $i -lt 30 ]; do i=$((i+1)); sh -c "exit 1"; x=$(sh -c "echo 1"); sh -c : | cat; for p in /proc/[0-9]*/stat; do l=; read -r l < $p; set -- ${l##*) }; [ "$2" != "$$" ] || echo "$1"; done 2> /dev/null; done'
+gogc=1 same "500 starts while the collector works all the time" 'i=0; while [ $i -lt 500 ]; do i=$((i+1)); /bin/true; x=$(sh -c "echo $i"); echo $x; done'
+same "a program that fills a pipe many times over" 'seq 200000; seq 100000 | cat | tail -n 1; x=$(seq 100000); echo ${#x}'
+same "a program that leaves another one behind: the next begins at once" "sh -c '(sleep 1; :) > /dev/null 2>&1 & echo a'; echo b"
+same "after 1,000 starts no descriptor and no process is left" 'i=0; while [ $i -lt 1000 ]; do i=$((i+1)); /bin/true; done; [ "$(ls /proc/$$/fd | wc -l)" -le 5 ] && echo few; /bin/true & wait; [ $(cat /proc/$$/task/*/children | wc -w) -le 1 ] && echo none'
+
+n=$((n + 1)); ln -s ours "$w/lispsh"; a=$(env -i PATH=/bin:/usr/bin:/usr/sbin "${as[@]}" "${ours%ours}lispsh" -c 'echo a | while read x; do echo "$x"; done | cat; { echo b; (echo c; echo $0); } & wait; nosuch; echo $?' 2>&1 < /dev/null || true) # the name it has beside Alpine's
+if [ "$a" = $'a\nb\nc\nlispsh\nlispsh: line 0: nosuch: not found\n127' ]; then echo "ok: called lispsh"; else bad=1; echo "DIFFERENT: called lispsh: $a"; fi
+
+# our own commands done in the shell's process (within.ae): each three times, its output to a file, to who reads one byte of it, and into $( ); nothing stays open
+n=$((n + 1)); mkdir "$w/own"; ln -s ../ours "$w/own/sh"; for c in $("$ours" | grep -vx 'find\|xargs'); do ln -sf ../ours "$w/own/$c"; done; cat > "$w/left" <<'E'
+echo a b > f; echo 1 > g; set -- /proc/$$/fd/*; last=$#
+for c in 'cat f' 'cat f nofile' 'sed p f' 'sed -n "w h" f' 'sed q f g' 'sed "y/a/" f' 'sed -i s/a/b/ f g' 'sed -f g f' 'grep a f g' 'grep -l a f g' 'grep -m1 a f g' 'grep -f g f' 'sort f g' 'sort -o k f' 'sort nofile' 'sort -u f' 'uniq f k' 'uniq f' 'uniq nofile' 'head -n1 f g' 'head -c1 f' 'tail -n1 f g' \
+  'tail -c +2 f' 'tail nofile' 'wc f g' 'cut -c1 f g' 'tr a b' 'tee k h j' 'tee /none/x' 'cp f m' 'cp nofile m' 'cp f /none/x' 'mv m n' 'ln -s f o' 'readlink o' 'realpath o' 'stat f' 'ls -l' 'ls nofile' 'mkdir p' 'rmdir p' 'touch q' 'touch /none/q' 'chmod 600 q' 'chmod 600 nofile' 'rm q o' 'rm nofile' 'date' 'id' 'mktemp -u' \
+  'md5sum f g' 'sha1sum nofile' 'sha256sum f' 'cksum f' 'tac f g' 'expr 1 + 1' 'seq 5' 'cat' 'sort' 'seq 300000' 'cp -r p r' 'cp -a f s' 'md5sum -c f'; do
+  eval "$c" > /dev/null 2>&1 < f; eval "$c" 2> /dev/null < f | head -c1 > /dev/null; eval "x=\$($c 2>&1 < f)"; set -- /proc/$$/fd/*; [ $# = "$last" ] || echo "$c: $#, not $last"; last=$#
+done; echo done
+E
+leak=$(timeout 60 env -i PATH=../own:/bin:/usr/bin:/usr/sbin "${as[@]}" ../own/sh -c "$(cat "$w/left")" 2>&1 < /dev/null) || true
+if [ "$leak" = done ]; then echo "ok: our own commands in the shell's process leave nothing open"; else echo "DIFFERENT: our own commands in the shell's process leave something open: $(head -n 3 <<< "$leak" | tr '\n' ' ')"; [ "${1:-}" = --control ] || bad=1; fi
+
+set -m # each is a job of its own, as a person's command is
+ended() { # WHO SIGNAL WHOM SCRIPT: into how: how WHO ends when SIGNAL comes to the shell, to its sleep or to both, what is written, and whether that sleeps on
+  local st=0 p s= who=$1; "${as[@]}" "$who" sh -c "$4" > "$w/said" 2>&1 & p=$!
+  for i in $(seq 100); do s=$(cat /proc/[0-9]*/stat 2> /dev/null | awk -v g="$p" '$2 == "(sleep)" && $5 == g { print $1; exit }' || true); [ -z "$s" ] || break; sleep 0.05; done
+  if [ -z "$s" ]; then how="no program began"; kill -KILL -- "-$p" 2> /dev/null || true; wait "$p" 2> /dev/null || true; return; fi
+  case $3 in both) kill -"$2" -- "-$p" ;; shell) kill -"$2" "$p" ;; program) kill -"$2" "$s" ;; esac
+  wait "$p" 2> /dev/null || st=$?; sleep 0.1
+  if { tr '\0' ' ' < "/proc/$s/cmdline"; } 2> /dev/null | grep -q '^sleep '; then how="$st, the program goes on"; kill -KILL "$s"; else how="$st, the program too"; fi
+  how="$how; $(tr '\n' ' ' < "$w/said")"
+}
+while IFS=: read -r sig whom script; do
+  n=$((n + 1)); ended "$theirs" "$sig" "$whom" "$script"; a=$how; ended "$ours" "$sig" "$whom" "$script"; b=$how
+  if [ "$a" = "$b" ]; then echo "ok: SIG$sig to $whom, $script: $b"; else bad=1; echo "DIFFERENT: SIG$sig to $whom, $script: Alpine's $a; ours $b"; fi
+done <<'E'
+INT:both:sleep 2; echo after $?
+INT:program:sleep 2; echo after $?
+INT:shell:sleep 0.7; echo after $?
+TERM:both:sleep 2; echo after $?
+TERM:program:sleep 2; echo after $?
+TERM:shell:sleep 0.7; echo after $?
+QUIT:both:sleep 2; echo after $?
+HUP:both:sleep 2; echo after $?
+INT:both:trap 'echo got' INT; sleep 2; echo after $?
+INT:shell:trap 'echo got' INT; sleep 0.7; echo after $?
+INT:both:trap 'echo got; exit 5' INT; sleep 2; echo after $?
+INT:both:trap 'echo bye' EXIT; sleep 2; echo after $?
+TERM:both:trap 'echo got' TERM; sleep 2; echo after $?
+TERM:shell:trap 'echo got' TERM; sleep 0.7; echo after $?
+TERM:shell:trap 'echo got' TERM; sleep 0.7 & wait; echo after $?
+INT:both:trap '' INT; sleep 0.7; echo after $?
+INT:both:while :; do sleep 2; done
+INT:both:for i in 1 2; do sleep 2; done; echo after $?
+INT:both:trap 'echo got' INT; x=$(sleep 2; echo in); echo after $? $x
+INT:both:trap 'echo got' INT; echo a | sleep 2; echo after $?
+TERM:both:x=$(sleep 2); echo after $?
+INT:both:(trap 'echo in' INT; sleep 2; echo on); echo after $?
+E
+set +m
+n=$((n + 1)); got=(); for who in theirs ours; do { st=0; "${as[@]}" timeout 20 "${!who}" sh -c 'while :; do echo y; done; echo no' 2> /dev/null || st=$?; echo "$st" > "$w/st"; } | head -n 1 > "$w/line"; got+=("$(cat "$w/line" "$w/st" | tr '\n' ' ' | cut -c 1-40)"); done
+if [ "${got[0]}" = "${got[1]}" ]; then echo "ok: its own reader has gone"; else bad=1; echo "DIFFERENT: its own reader has gone: ${got[*]}"; fi
+if [ "${1:-}" = --control ]; then if [ $bad = 1 ] && [ "$leak" != done ]; then echo "ok: control: a program that ignores SIGQUIT is told, and a file that stays open behind a command of our own"; exit 0; else echo "FAIL: control: not told"; exit 1; fi; fi
+[ $bad = 0 ] && echo "ok: $n of $n as Alpine's: programs are started and waited for in the shell" || echo "FAIL: starting and waiting differ from Alpine's"
+exit $bad

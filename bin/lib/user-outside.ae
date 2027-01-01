@@ -1,0 +1,101 @@
+;; bin/boot-user's machines with servers, a network card, a disk that lasts. `doing` has the steps. Loaded by boot-user.ae. No step of this file but `internet` connects to anything outside this host.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [session "user-session"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns outside-steps (:require [arbace.string :as str] [host] [toolchain] [kernels] [disks] [user-steps] [session]))
+
+(def fail session/fail)
+(defn- bin [name] (str host/repo "/bin/" name))
+(defn- last-line [path] (str (last (host/lines (host/text path)))))
+(defn- alps! "STEP needs a module of alp's." [k step why] (when-not (kernels/alpine? k) (host/warn (str "boot-user " step ": " why)) (host/end 2)))
+(defn- modules "Alpine's modules NAMES, below the directory WHERE of alp's builds; COMMAND makes them." [step where command & names]
+  (doall (for [n names :let [f (str kernels/work "/alp/" where "/modules/" n ".ko")]] (if (.isFile (host/file f)) f (fail "boot-user " step ": no " f " (" command ")")))))
+(defn- with-archive "M, its first root an archive with MODULES too." [m name modules] (assoc m :archive (apply disks/initramfs! m name modules)))
+(defn- card-needed [step] (str "it needs a kernel with a network card's driver: alp"))
+(def card ["failover" "net_failover" "virtio_net"])
+
+;; ---- services, orphans, the network inside the guest, the second prompt
+(defn- serve "The same disk started again, its service running before anything is typed; and the control, lo left down." [record?]
+  (fn [k]
+    (let [m (session/machine-of k "serve" record?), kept (session/at m "serve-disk"), _ (.delete (host/file kept))
+          said (fn [name] (when record? (session/recorded! m name (session/record m name))) (session/judged? m name (session/record m name) (session/at m name ".session")))
+          _ (.renameTo (host/file (session/typed! m "serve")) (host/file kept)), first? (said "serve")
+          _ (session/dropped! (session/typed! (assoc m :talk "serve-again" :disk-file kept) "serve-again")), again? (said "serve-again"), _ (.delete (host/file kept))
+          _ (session/dropped! (session/typed! (assoc m :talk "serve-nonet" :words "nonet") "serve-nonet"))]
+      (session/all-of! first? again? (said "serve-nonet")))))
+
+;; ---- a card, and behind it a network that is the monitor's own
+(defn- watched! "What bin/net-watch saw from the host while the machine STEP ran; whether it was as it must be." [m step]
+  (let [report (session/at m step ".watch"), l (last-line report)]
+    (host/say (str/replace l #"^(ok|FAIL): " (str "$1: " step ": "))) (or (str/starts-with? l "ok: ") (do (doseq [l (take 20 (host/lines (host/text report)))] (host/say l)) false))))
+(defn- recorded-or-judged! [m step record?]
+  (let [want (str host/repo "/results/user/" step ".txt")] (if record? (do (session/recorded! m step want) (host/say (str "recorded: results/user/" step ".txt"))) (session/judge! m step want))))
+(defn- tried "Whether F came to its end; what it says when it doesn't is said." [f] (try (f) true (catch arbace.lang.ExceptionInfo e (if (:step-failed (ex-data e)) (do (host/say (ex-message e)) false) (throw e)))))
+(defn- outside [record?]
+  (fn [k]
+    (alps! k "outside" (card-needed "outside"))
+    (let [m (with-archive (session/machine-of k "outside" record?) "outside" (apply modules "outside" "net" "bin/gcc-kernel alp net-modules" card)), log (session/at m "outside.log"), report (session/at m "outside.watch")
+          _ (doseq [f [log report]] (.delete (host/file f))), m (assoc m :net ["-net" "inside" "-net-log" log] :before [(bin "net-watch") report "inside"])
+          halted (tried #(session/dropped! (session/typed! m "outside")))]
+      (session/times! m "outside" #" ms") (session/all-of! halted (watched! m "outside")) (recorded-or-judged! m "outside" record?))))
+(defn- dhcp "busybox's udhcpc asks for an address and gets it; nothing is recorded." [k]
+  (alps! k "dhcp" (card-needed "dhcp"))
+  (let [m (user-steps/machine k "dhcp"), _ (disks/image! m "dhcp"), report (session/at m "dhcp.watch")
+        m (assoc (with-archive m "dhcp" (apply modules "dhcp" "net" "bin/gcc-kernel alp net-modules" (conj card "af_packet"))) :net ["-net" "inside"] :before [(bin "net-watch") report "inside"])
+        _ (session/dropped! (session/typed! m "dhcp")), said (host/text (session/at m "dhcp.session"))]
+    (doseq [l (host/lines said)] (host/say l))
+    (let [watch (last-line report), ok (and (str/includes? (host/text (session/at m "dhcp.err")) " leases 2;") (str/includes? said "\"This page comes from inside the monitor.\\n\"") (str/starts-with? watch "ok: "))]
+      (when-not ok (fail "FAIL: dhcp: no address, or a socket on the host"))
+      (host/say "ok: dhcp: an address asked for and given, and a page fetched with it") (.delete (host/file (session/at m "dhcp.img"))))))
+
+;; ---- the real outside: THE ONLY FORM THAT ASKS FOR IT (test/net-outgoing.ae holds this)
+(defn- whole! "Nothing goes out unless what watches is whole: each has to tell the faults planted for it. What they say is kept." [m]
+  (let [log (session/at m "internet.source"), pass? #(zero? (apply host/pass {:log log :more %1} %2)), net-calls (str host/repo "/bin/lib/net-calls.ae")]
+    (when-not (and (pass? false [(str host/repo "/test/net-outgoing-test")]) (pass? true [(bin "net-watch") "--controls"]) (pass? true [host/exe net-calls "--controls"]))
+      (doseq [l (host/lines (host/text log))] (host/say l)) (fail "boot-user internet: what watches is not whole: nothing was started"))))
+(defn- internet "Behind the card the five names of vmm/outside.names, by port 443, and nothing else; every call of the monitor's that has to do with a network is traced and judged." [record?]
+  (fn [k]
+    (when-not (and (= "alp" (:asked k)) (not (:other k)) (not (host/said-of "MONITOR"))) (host/warn "boot-user internet: on our own build of alp's kernel and by its own monitor alone, no KERNEL and no MONITOR") (host/end 2))
+    (when-not (zero? (:exit (host/run {} "sh" "-c" "command -v strace"))) (fail "boot-user internet: no strace here, and nothing goes out unwatched"))
+    (let [ko (apply modules "internet" "net" "bin/gcc-kernel alp net-modules" card), m (session/machine-of k "internet" record?), at #(session/at m "internet." %), names (str host/repo "/vmm/outside.names"), _ (whole! m)
+          {:keys [exit out]} (host/run {} (bin "kdvmm") "--outside"), _ (when-not (zero? exit) (fail "boot-user internet: no monitor with the outside")), [log report trace] (map at ["log" "watch" "trace"])
+          _ (doseq [f [log report trace]] (.delete (host/file f))), _ (host/write! log "")
+          m (assoc (with-archive m "internet" ko) :monitor [(first (host/words out))] :net ["-net" "outside" "-net-names" names "-net-log" log]
+                   :before [(bin "net-watch") report log "strace" "-f" "-x" "-s" "600" "-e" "trace=%network,write,writev,close,io_uring_setup" "-o" trace])
+          halted (tried #(session/dropped! (session/typed! m "internet"))), watched (watched! m "internet"), called (zero? (host/pass {} host/exe (str host/repo "/bin/lib/net-calls.ae") trace log names "/etc/resolv.conf"))]
+      (doseq [l (host/lines (host/text log))] (host/say (str "  log: " l)))
+      (when-not (and halted watched called) (fail "FAIL: internet: nothing is recorded; the log, the trace and the session are in " (:dir m) "/internet.*"))
+      (recorded-or-judged! m "internet" record?))))
+
+;; ---- a disk that lasts: an ext4 of our own files in layers (vmm/go/kdvmm/layers.ae)
+(defn- layers! [& words] (when-not (zero? (apply host/pass {} (bin "kdvmm") "layers" words)) (fail)))
+(defn- lasts "The machine of STEP with the modules that an ext4 needs, and its disk TOP, new, in one layer: an ext2 by init/disk.ae, for which the host's tune2fs lays the journal." [k step top]
+  (alps! k step "its disk is an ext4, whose modules are alp's")
+  (let [m (with-archive (user-steps/machine k step) "lasting" (apply modules step "disk" "bin/gcc-kernel alp disk-modules" ["crc16" "jbd2/jbd2" "ext4/ext4"])), image (session/at m "lasting.img"), log (session/at m "lasting.tune")]
+    (when-let [lost (seq (toolchain/missing "disktools.edn"))] (fail (str/join "\n" (map #(str "lisp-machine: " % " (pin/disktools.edn) is not installed") lost))))
+    (disks/image! m "lasting")
+    (when-not (zero? (host/pass {:log log} "tune2fs" "-O" "has_journal" image)) (fail (host/text log)))
+    (doseq [f [top (session/at m "lasting.before")]] (.delete (host/file f)))
+    (layers! "from" top image) (.delete (host/file image)) m))
+(defn- lasted! "One machine NAME on such a disk; then the disk's bytes, FILE, or taken out of the layers TOP, without a fault by e2fsck; its session recorded or judged." [m name record? {:keys [file top]}]
+  (let [status (session/start! m name)] (session/halted! m name nil) (when-not (zero? status) (fail "FAIL: " name ": the disk may not be whole on this host (kdvmm " status "): " (session/at m name ".err"))))
+  (let [raw (or file (session/at m "lasting.raw")), log (session/at m name ".fsck")]
+    (when-not file (.delete (host/file raw)) (layers! "raw" top raw))
+    (when-not (zero? (host/pass {:log log} "e2fsck" "-fn" raw)) (fail "FAIL: " name ": the disk has faults: " log))
+    (host/say (str "ok: " name ": the machine halted, and e2fsck finds the disk clean")) (recorded-or-judged! m name record?)))
+(defn- lasting "Written, a snapshot, written on, back to the snapshot, and the same disk in place in one file." [record?]
+  (fn [k]
+    (let [top (session/at k "lasting.top"), m (assoc (lasts k "lasting" top) :drives ["-disk-layers" top]), later #(merge m (select-keys (user-steps/machine k "lasting-on") [:talk :mem])), at #(session/at m %), one-file (at "lasting.file")]
+      (lasted! m "lasting" record? {:top top}) (layers! "snap" top "lasting.before")
+      (when-not (re-find #"; pieces above 4 GiB [1-9]" (host/text (at "lasting.err"))) (fail "FAIL: lasting: no request of the disk lay above 4 GiB"))
+      (lasted! (later) "lasting-on" record? {:top top}) (layers! "list" top)
+      (when-not (zero? (host/pass {} "cp" "--sparse=always" (at "lasting.raw") one-file)) (fail)) (layers! "back" top "lasting.before")
+      (lasted! (later) "lasting-back" record? {:top top})
+      (lasted! (assoc (later) :drives ["-disk-file" one-file]) "lasting-file" record? {:file one-file})
+      (doseq [f [top (at "lasting.before") (at "lasting.raw") one-file]] (.delete (host/file f))))))
+(defn- plug "The monitor killed N times while files are written: bin/lib/userplug.ae." [k [n]]
+  (let [top (session/at k "plug.top"), m (lasts k "plug" top), own (first (host/words (host/out-of {} (bin "kdvmm") "--build")))]
+    (when-not (zero? (host/pass {} (bin "lib/tool") "userplug" (str (or n 20)) (:dir m) top own (host/said-of "PLUGGED" own) "-mem" (str (:mem m)) "-disk-layers" top "-disk2" (disks/exe-disk) "-tty" "-timeout" "300s"
+                                "-cmdline" "console=ttyS0  -- /init.ae kept cols=160 nokaslr" "-initrd" (:archive m) "-acpi" "full" (:image m))) (fail))
+    (.delete (host/file top))))
+
+(def with-numbers "The step that takes a number behind it." {"plug" plug})
+(def doing {"serve" (serve false) "serve-record" (serve true) "outside" (outside false) "outside-record" (outside true) "internet" (internet false) "internet-record" (internet true) "dhcp" dhcp "lasting" (lasting false) "lasting-record" (lasting true)})

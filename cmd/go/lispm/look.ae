@@ -121,3 +121,11 @@
       (return (subslice text (+ from 1) to) (aget f 0) row))))
 (go/func Words "Words are the words the process at /proc/N was begun with, a zero byte behind each; none of the kernel's own.\n" ^string [^string at]
   (let [(values text _) (Text (+ at "/cmdline"))] text))
+(go/func Owner "Owner is the user the process at /proc/N runs as, -1 when it is gone.\n" ^int64 [^string at]
+  (let [(values f err) (File at true)] (if (!= err nil) (return -1) (return (aget f User)))))
+(go/func RealUser "RealUser is the user who began the process at /proc/N, -1 when it is gone.\n" ^int64 [^string at]
+  (let [(values text _) (Text (+ at "/status"))]
+    (range [_ line (parts text \newline)]
+      (when (and (> (len line) 5) (== (subslice line _ 5) "Uid:\t"))
+        (let [(values id ok) (number (aget (parts (subslice line 5) \tab) 0))] (when ok (return id)))))
+    -1))

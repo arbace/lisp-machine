@@ -19,6 +19,7 @@
 # A disk made by an earlier version gets the newer files at its start, once, and says so (init/claude/update). Of a disk that this version doesn't know nothing is changed.
 # GUEST_INIT=arbace, for the same three: Arbace is the first program in the place of Alpine's init. The prompt is root, what it starts is the ordinary user's (init/who.ae, plan/CLAUDE.md).
 # USER_MEM: 4096 MiB. CPUS: 1 processor, up to 4. TERM and the window go in as they are on this terminal. Alpine's configuration of the kernel by gcc (bin/gcc-kernel alp config build disk-modules).
+# GUEST_KERNEL=one, on x86-64: the one machine's kernel (plan/ONE.md), ours where it is built, in the place of Alpine's. What it is started with stands in init/one.edn. GUEST_KERNEL=FILE: a bzImage of that configuration from elsewhere.
 # On an arm64 host the machine is arm64's, by bin/vmm64 on its processor in software: VMM64_LINUX the kernel, VMM64_MODULES its build, VMM64_ARBACE the Arbace that goes on a disk of its own. USER_MEM: 2048
 # there, 64512 at most. It has no way out yet: online and person refuse. What the two machines have apart stands in one place below, `case $(uname -m)`.
 set -euo pipefail
@@ -26,218 +27,11 @@ export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
 . "$repo/bin/lib/private.bash"
-case ${1:-} in check) set -- check "$LISPM_STORE/tmp/claude-check.$$" ;; person | reset) [ $# -ge 2 ] || set -- "$1" "$LISPM_STORE/kept/claude.img" ;; esac
+case ${1:-} in check) set -- check - ;; person | reset) [ $# -ge 2 ] || set -- "$1" "$LISPM_STORE/kept/claude.img" ;; esac
 [ $# -ge 2 ] || { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 step=$1 disk=$(realpath -m "$2"); shift 2
-case $(uname -m) in
-  aarch64)
-    libc=ld-musl-aarch64.so.1 console=ttyAMA0 img=${VMM64_LINUX:-} mem=${USER_MEM:-2048} over='^vmm64: SYSTEM_OFF;' k=${VMM64_MODULES:-}
-    modules=("$k"/lib/crc/crc16.ko "$k"/fs/{mbcache,jbd2/jbd2,ext4/ext4}.ko "$k"/drivers/{virtio/virtio_mmio,block/virtio_blk}.ko) # (its ext4 serves ext2 too)
-    cards=("$k"/net/core/failover.ko "$k"/drivers/net/{net_failover,virtio_net}.ko)
-    limit="GOMEMLIMIT=$((mem * 6 / 10))MiB " # (for Arbace: what it has not collected yet stays under it, as in bin/boot-user64; its own file, 934 MB, wants the rest)
-    monitor=("$repo/bin/vmm64"); options=(-idregs "${VMM64_IDS:-$repo/vmm/arm64/idregs-apple-m2max.txt}" -clock "$(date +%s)")
-    exe=${VMM64_ARBACE:-$ARBACE/target/seed/arm64/arbace}; export ARBACE_EXE=${ARBACE_EXE:-$ARBACE/target/seed/arm64/arbace}
-    exe_img=$LISPM_STORE/vmm64/arbace-$(stat -Lc '%s-%Y' "$exe").img
-    case ${CPUS:-1}-$step in 1-online | 1-person) echo "boot-claude: $step: the machine for arm64 has no way out yet" >&2; exit 1 ;; 1-*) ;; *) echo "boot-claude: the machine for arm64 has one processor" >&2; exit 1 ;; esac ;;
-  *)
-    libc=ld-musl-x86_64.so.1 console=ttyS0 limit="" img=$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage mem=${USER_MEM:-4096} over='^kdvmm: (system halted|powered off);' m=$LISPM_WORK/alp/disk/modules a=$LISPM_WORK/alp/a/out
-    modules=("$m/crc16.ko" "$a/fs/mbcache.ko" "$m/jbd2/jbd2.ko" "$m/ext4/ext4.ko" "$a/fs/ext2/ext2.ko" "$a/drivers/block/virtio_blk.ko")
-    cards=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
-    monitor=("$repo/bin/kdvmm"); options=(-cpus "${CPUS:-1}" -acpi full)
-    exe_img=$LISPM_WORK/user/arbace-$(stat -Lc '%s-%Y' "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}").img ;;
-esac
-packages=(alpine-baselayout alpine-baselayout-data busybox busybox-binsh musl musl-utils bash ca-certificates-bundle curl git ncurses-terminfo-base)
-
-ours() { # ours TREE: this repository's files on such a disk, all but the person's own ~/.profile. A new disk is made with them, an older one gets them at its next start (init/claude/update)
-  mkdir -p "$1"/{etc,usr/bin,usr/lib/lispm}
-  sed "s/^ttyS0:/${console:-ttyS0}:/" "$repo/init/claude/inittab" > "$1/etc/inittab"; chmod 644 "$1/etc/inittab"; install -m 755 "$repo/init/claude/"{start,console} "$1/etc/"; install -m 755 "$repo/init/claude/arbace" "$1/usr/bin/arbace"
-  install -m 644 "$repo/init/"{look,words,editor,prompt,program,pty,who,serve,net}.ae "$1/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$1/usr/lib/lispm/init.ae"; install -m 755 "$repo/init/claude/reach" "$1/usr/lib/lispm/"; install -m 644 "$repo/init/claude/path" "$1/usr/lib/lispm/"
-}
-commands() { # commands TREE: Alpine's commands in Arbace's forms, in a folder of their own that a person's PATH has first (plan/COMMANDS.md); no file of Alpine's gives way to them. Not on arm64's disk yet (plan/CLAUDE.md)
-  [ "$console" = ttyAMA0 ] || "$repo/bin/commands" --install "$1/usr/lib/lispm/bin"
-}
-own() { # own TREE PACKAGES PROGRAM: all that is not the packages' on a new disk, put into TREE; PACKAGES is the tree that has the packages' files
-  local t=$1 p
-  mkdir -p "$t/etc"
-  "$2/lib/$libc" "$2/bin/busybox" --list-full | while read -r p; do [ -e "$2/$p" ] || [ -L "$2/$p" ] || { mkdir -p "$t/${p%/*}"; ln -s /bin/busybox "$t/$p"; }; done
-  # ours: two accounts, neither with a password; the root's is locked
-  printf 'root:x:0:0:root:/root:/bin/sh\nlisp:x:1000:1000:lisp:/home/lisp:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n' > "$t/etc/passwd"
-  printf 'root:*::0:::::\nlisp:*::0:::::\nnobody:*::0:::::\n' > "$t/etc/shadow"; chmod 640 "$t/etc/shadow"
-  printf 'root:x:0:\ntty:x:5:\nlisp:x:1000:\nnobody:x:65534:\n' > "$t/etc/group"
-  echo lispm > "$t/etc/hostname"; printf '127.0.0.1\tlocalhost lispm\n' > "$t/etc/hosts"; echo 'nameserver 10.0.2.3' > "$t/etc/resolv.conf"; rm -f "$t/etc/motd"; echo "$console" > "$t/etc/securetty"
-  printf '/dev/vda\t/\text4\trw\t0 0\n' > "$t/etc/fstab"; printf '/bin/sh\n/bin/bash\n' > "$t/etc/shells"
-  ours "$t"; commands "$t"
-  [ "$console" = ttyAMA0 ] || "$repo/bin/commands" --forms "$t/usr/lib/lispm/commands" # and as forms, for the prompt's word (commands). Not among ours: a disk of before has each of them as a program, and goes without the word
-  mkdir -p "$t/exe" "$t/home/lisp/.local/bin" "$t/home/lisp/.local/share"; ln -s /exe/arbace "$t/arbace"; install -m 644 "$repo/init/claude/profile" "$t/home/lisp/.profile"
-  if [ -n "${3:-}" ]; then
-    mkdir -p "$t/home/lisp/.local/share/claude/versions"; cp --reflink=auto "$3" "$t/home/lisp/.local/share/claude/versions/"
-    ln -s "/home/lisp/.local/share/claude/versions/${3##*/}" "$t/home/lisp/.local/bin/claude"
-  fi
-  chown -hR 1000:1000 "$t/home/lisp"; chmod 700 "$t/home/lisp"
-}
-lay() { # TREE IMAGE TIME: the ext4 of these files. No time on it is later than TIME, seconds since 1970, and its own numbers are the same each time: the same files and the same time make the same disk, to the byte
-  (umask 077; env SOURCE_DATE_EPOCH="$3" mke2fs -q -t ext4 -b 4096 -L claude -m 1 -U 6c697370-6d00-4000-8000-000000000001 -E hash_seed=6c697370-6d00-4000-8000-000000000002 -d "$1" "$2" "${DISK_MIB:-8192}M") && chmod 600 "$2"
-}
-here() { # what this host is called and where its things lie: no byte of ours on the disk may say it
-  { [ "$(hostname)" = localhost ] || hostname; awk -F: '$3 >= 1000 && $3 < 65534 { print $1; print $6 }' /etc/passwd; echo "$HOME/"; echo "$repo/"; echo "$ARBACE/"; echo "$LISPM_STORE/"
-    git -C "$repo" config user.name || true; git -C "$repo" config user.email || true
-    awk '$1 == "|--" { a = $2 } /host LOCAL/ && a !~ /^127\./ { print a }' /proc/net/fib_trie; cat /sys/class/net/*/address | grep -v '^00:00:00:00:00:00$' || true; cat /etc/machine-id 2> /dev/null || true; } | awk 'length > 3' | sort -u
-}
-trees() { # trees PROGRAM: what a disk is made of, $tree, and what it is judged by, $tree.*, this host's names among it: in a folder of the store's that goes at the end, whatever that is, and never beside the disk
-  umask 022 # the tree's modes become the disk's: by the umask of who starts this, /etc/passwd could be anybody's to write in the machine, or nobody's to read
-  mkdir -p "$LISPM_STORE/tmp"; tree=$(mktemp -d "$LISPM_STORE/tmp/claude-disk.XXXXXX")/root; trap 'rm -rf "${tree%/root}"' EXIT
-  "$repo/bin/lib/tool" alpine-root "$tree" "${packages[@]}"
-  own "$tree.own" "$tree" "${1:-}"; here > "$tree.words"; own "$tree" "$tree" "${1:-}"
-}
-held() { "$repo/bin/lib/tool" claude-disk "$1" "$tree" "$tree.own" "$tree.words"; } # IMAGE
-again() { # again IMAGE: whether these files make this very disk, at the time that it gives as its own
-  local st=0 at; at=$(od -An -tu4 -j$((1024 + 264)) -N4 "$1" | tr -d ' ')
-  DISK_MIB=$(($(stat -Lc %s "$1") / 1048576)) lay "$tree" "$tree.again" "$at" && cmp -s "$1" "$tree.again" || st=1
-  rm -f "$tree.again"; [ $st = 0 ] || echo "boot-claude: made again from the same files, the disk is another"; return $st
-}
-looked() { # looked PACKAGES: whether they are the ones that somebody has looked at
-  local list; list=$repo/init/claude/packages-$(uname -m)
-  [ -f "$list" ] || { echo "boot-claude: there is no $list: nobody has looked at the packages for this processor yet"; return 1; }
-  diff <(grep -v '^#' "$list") <(awk -F'\t' '{ print $1 "\t" $2 "\t" $4 }' "$1") || { echo "boot-claude: (<: $list, >: this disk) look at the new ones, then write them there"; return 1; }
-}
-disk() { # disk PROGRAM: the tree, then the ext4 of it, then that read back
-  local at; at=$(date +%s)
-  lispm_disktools
-  [ ! -e "$disk" ] && [ ! -L "$disk" ] || { echo "boot-claude: $disk is there already" >&2; return 1; }
-  [ "${DISK_TIME:-0}" -le "$at" ] || { echo "boot-claude: DISK_TIME=$DISK_TIME is yet to come" >&2; return 1; }
-  trees "${1:-}"
-  lay "$tree" "$disk" "${DISK_TIME:-$at}" || { rm -f "$disk"; echo "boot-claude: the disk could not be made" >&2; return 1; }
-  held "$disk" || { rm -f "$disk"; echo "boot-claude: the disk is not what it should be, and is deleted" >&2; return 1; }
-  looked "$tree.packages" || echo "boot-claude: so this disk can't be packed for others"
-  mv "$tree.packages" "$disk.packages"; ls -ls "$disk"
-}
-pack() { # pack OUT
-  exec 8< "$disk"; flock -n 8 || { echo "boot-claude: a machine is running on $disk: end it first" >&2; return 1; }
-  lispm_disktools; trees
-  held "$disk" && again "$disk" && looked "$tree.packages" || { echo "boot-claude: $disk isn't packed: only a new disk, as it was made, is for others" >&2; return 1; }
-  rm -f "$1.gz" "$1.list"; (umask 077; "$repo/bin/lib/tool" disk-pieces "$disk" "$1"); ls -l "$1.gz" "$1.list"
-}
-check() { # the judge: a disk as it should be, then one thing planted at a time. Each must be told by its words, or `-`, by the disk made again alone, which must tell them all
-  local n=0 what want f t m was DISK_MIB=${DISK_MIB:-256} at; at=$(date +%s)
-  lispm_disktools; mkdir -p "$LISPM_STORE/tmp"
-  # the program first, which has addresses of its makers' in it: a stand-in with such a one is held to the file that it was copied from, and is no word of ours
-  f=$LISPM_STORE/tmp/claude-stand-in.$$; printf '#!/bin/sh\n# somebody@mail.example.org ssh-rsa\necho 0.0.0\n' > "$f"; trees "$f" > /dev/null; rm "$f"
-  lay "$tree" "$tree.img" "$at"; held "$tree.img" || { echo "boot-claude: FAIL: a disk with the program is refused"; return 1; }
-  rm "$tree.img"; echo x >> "$tree/home/lisp/.local/share/claude/versions/${f##*/}"; lay "$tree" "$tree.img" "$at"
-  ! held "$tree.img" > "$tree.said" && grep -q "/${f##*/}: not what our scripts write" "$tree.said" || { cat "$tree.said"; echo "boot-claude: FAIL: not told: the program changed"; return 1; }
-  echo "boot-claude: ok: a disk with the program passes, and with the program changed doesn't"; rm -rf "${tree%/root}"
-  trees > /dev/null; t=$tree
-  u32() { od -An -tu4 -j"$1" -N4 "$img" | tr -d ' '; }                        # u32 AT: a number of the image img
-  inode() { echo $(($(u32 $((4096 + 8))) * 4096 + ($1 - 1) * 256)); }         # inode N: where it is; one of the first group
-  put() { dd of="$img" bs=1 seek="$1" conv=notrunc status=none; }             # put AT
-  lay "$t" "$t.img" "$at"; held "$t.img" && again "$t.img" || return 1
-  while IFS='|' read -r what want f; do
-    rm -rf "$t.with" "$t.img"; cp -a "$t" "$t.with"
-    case $f in '!'*) lay "$t.with" "$t.img" "$at"; (img=$t.img; eval "${f#!}") ;; *) (cd "$t.with" && eval "$f"); lay "$t.with" "$t.img" "$at" ;; esac # (with ! it is put into the image itself)
-    ! again "$t.img" > "$t.said" || { echo "boot-claude: FAIL: the disk made again is no other: $what"; return 1; }
-    [ "$want" = - ] || { want="claude-disk: $want"; ! held "$t.img" > "$t.said"; } && grep -qE "^${want#-}" "$t.said" || { cat "$t.said"; echo "boot-claude: FAIL: not told: $what"; return 1; }
-    n=$((n + 1)); echo "told: $what: $(grep -m1 -E "^${want#-}" "$t.said" | sed 's/^[a-z-]*: //' | cut -c1-140)"
-  done <<'END'
-a foreign file|/etc/ssh/ssh_host_key: a foreign file|mkdir etc/ssh; echo x > etc/ssh/ssh_host_key
-a foreign directory|/etc/ssh: a directory|mkdir etc/ssh
-a package's file changed, its length kept|/usr/bin/curl: not the content|printf x | dd of=usr/bin/curl bs=1 seek=5000 conv=notrunc status=none
-one of ours changed|/etc/hosts: not what our scripts write|echo "10.1.2.3 other" >> etc/hosts
-a file that may raise rights|/bin/busybox: mode 4755|chmod 4755 bin/busybox
-a file of another owner|/etc/profile: of 1000:0|chown 1000 etc/profile
-a package's file that is missing|/usr/bin/git: missing|rm usr/bin/git
-a link that leads elsewhere|/bin/ls: not what our scripts write|ln -sfn /home/lisp/ls bin/ls
-a device|/dev/mem: neither a file|mknod dev/mem c 1 1
-a mail address in a file's name|the bytes from block .*somebody@mail.example.org|touch home/lisp/somebody@mail.example.org
-this host's directory in one of ours|the bytes from block .*a word of this host's|echo "# $repo/" >> etc/hosts
-the same in a block that no file has|the bytes from block .*a word of this host's|!printf "$repo/" | dd of="$img" bs=4096 seek=65000 conv=notrunc status=none
-a key there|the bytes from block .*PRIVATE KEY|!echo "-----BEGIN OPENSSH PRIVATE KEY-----" | dd of="$img" bs=4096 seek=65000 conv=notrunc status=none
-a sentence there|the block 65000 is nobody's|!printf 'a sentence' | put $((65000 * 4096))
-a key there in binary, as random as any|the block 65000 is nobody's|!head -c 1190 /dev/urandom | put $((65000 * 4096))
-a sentence in the journal|the journal isn't empty|!printf 'a sentence' | put $((($(u32 $(($(inode 8) + 60))) + 9) * 4096))
-an inode that no name leads to|the inode 2000 isn't empty|!printf 'a sentence' | put $(($(inode 2000) + 40))
-the file system's label|the file system's label|!printf other | put 1144
-its number|the file system's numbers|!printf 'alice-was-here!!' | put 1128
-where it was mounted|the file system names a place|!printf /home/x | put 1160
-that it was mounted at all|the file system was mounted|!printf '\001' | put 1076
-a word in a copy of the file system's description|a copy of the file system's description|!printf 'a sentence' | put $((32768 * 4096 + 136))
-a time|-|!printf alic | put $(($(inode 2) + 16))
-something at an inode's end|-|!printf 'a sentence' | put $(($(inode 2) + 200))
-something behind a directory's last name|-|!printf 'a sentence' | put $(($(u32 $(($(inode 2) + 60))) * 4096 + 3000))
-something behind a short link|-|!printf 'a sentence' | put $(($(grep -a -b -o -m1 -F /bin/busybox "$img" | head -1 | cut -d: -f1) + 30))
-something behind a file's end|/etc/profile: something stands behind its end|!at=$(grep -a -b -o -m1 -F "$(sed -n 1p "$t/etc/profile")" "$img" | head -1 | cut -d: -f1); printf secret | dd of="$img" bs=1 seek=$((at + $(stat -c %s "$t/etc/profile"))) conv=notrunc status=none
-END
-  # a mode that is wrong in the tree and in the one it is compared with alike, as by the umask of who made both
-  while read -r m f want; do
-    rm -rf "$t.with" "$t.img"; cp -a "$t" "$t.with"; was=$(stat -c %a "$t.own/$f"); chmod "$m" "$t.with/$f" "$t.own/$f"; lay "$t.with" "$t.img" "$at"
-    ! held "$t.img" > "$t.said" && grep -q "^claude-disk: /$f: mode $m: $want" "$t.said" || { cat "$t.said"; echo "boot-claude: FAIL: not told: /$f of the mode $m"; return 1; }
-    chmod "$was" "$t.own/$f"; n=$((n + 1)); echo "told: $(grep -m1 "^claude-disk: /$f: mode $m: " "$t.said" | cut -c14-)"
-  done <<'END'
-666 etc/passwd others may write
-777 usr/lib/lispm others may write
-600 etc/group the user can't read
-700 exe the user can't read
-644 etc/shadow others may read
-755 home/lisp others may read
-END
-  echo "boot-claude: ok: the disk's judge: $n of $n planted things told"
-  sed 's/^curl\t[^\t]*/curl\t0.0.1/' "$t.packages" > "$t.other"; printf 'another\t1.0\tMIT\tQ1x=\t-\n' | cat "$t.packages" - > "$t.more"
-  ! looked "$t.other" > "$t.said" && ! looked "$t.more" >> "$t.said" || { echo "boot-claude: FAIL: not told: another version, or one package more"; return 1; }
-  echo "boot-claude: ok: another version of a package, and one more, told. This host's own: $(! looked "$t.packages" || echo "as they were looked at")"
-}
-initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/initrd, and what an older disk gets
-  local t=$1.d n=10 f
-  rm -rf "$t"; mkdir -p "$t"/{bin,lib,m,new,proc,sys,dev,update}
-  for f in "${modules[@]}" "${@:2}"; do
-    [ -f "$f" ] || { echo "boot-claude: no $f (bin/gcc-kernel alp disk-modules, net-modules; on arm64 VMM64_MODULES)" >&2; return 1; }
-    strip -g -o "$t/m/$n-${f##*/}" "$f"; n=$((n + 1))
-  done
-  "$repo/bin/lib/tool" alpine-root "$t.packages" busybox musl > /dev/null
-  cp "$t.packages/bin/busybox" "$t/bin/"; cp "$t.packages/lib/$libc" "$t/lib/"; ln -s /bin/busybox "$t/bin/sh"; install -m 755 "$repo/init/claude/initrd" "$t/init"
-  ours "$t/update/new"; commands "$t/update/new"; install -m 755 "$repo/init/claude/update" "$t/update/update"; install -m 644 "$repo/init/claude/older" "$t/update/older"
-  sed -n '/^#/d; s/.* commands=\([0-9a-f]\{16\}\)\( .*\)\{0,1\}$/\1/p' "$repo/init/claude/published" | sort -u > "$t/update/given" # the keys of the commands' programs that were given out
-  (cd "$t/update/new" && find . -type f -exec sha256sum {} +) > "$t/update/sums"
-  "$repo/bin/lib/tool" archive tree "$t" "$1"; rm -r "$t" "$t.packages" "$t.packages".*
-}
-exe_disk() { # arm64's: Arbace on an ext2 of its own, by our own forms (x86-64's is made by bin/boot-user)
-  [ "$console" = ttyAMA0 ] && [ ! -f "$exe_img" ] || return 0
-  local t=$exe_img.$$
-  mkdir -p "${exe_img%/*}"
-  printf '(load-file "%s/init/disk.ae")\n(disk/make "%s" (disk/dir {"arbace" (disk/host-file "%s" :mode 0755)}) {:size %s :block-size 4096 :inodes 64 :label "arbace" :time 0})\n' \
-    "$repo" "$t" "$exe" $((($(stat -Lc %s "$exe") / 1048576 + 16) * 1048576)) > "$t.ae"
-  env -u ARBACE_PATH "$ARBACE_EXE" "$t.ae" && chmod 444 "$t" && mv "$t" "$exe_img" && rm "$t.ae"
-}
-case $step in session | tty) exe_disk ;; esac
-second=(); [ ! -f "$exe_img" ] || second=(-disk2 "$exe_img")
-machine() { # machine WORDS OPTION...: the kernel's words of ours, the monitor's options
-  local words=$1; shift
-  "${monitor[@]}" -mem "$mem" "${options[@]}" -disk-file "$disk" "${second[@]}" -initrd "$ram" -cmdline "console=$console quiet $limit$words" "$@" "$img"
-}
-closed() { # whether the machine left its disk closed: a bit of the file system's header, set while its journal is still needed
-  local n; n=$(od -An -tu4 -j1120 -N4 "$disk") && [ -n "$n" ] && ! ((n & 4)) || { echo "boot-claude: the machine ended without closing its disk: what was written in its last seconds may be missing. The next start puts the file system in order"; return 1; }
-}
-lost() { # after a machine, whose status is st: 5 is the monitor's word that this host failed to write the disk to its end
-  [ "$st" != 5 ] || { echo "boot-claude: this host could not write all of $disk (above): what the machine wrote last may not be on it" >&2; exit 5; }
-}
-
-shell=${GUEST_SHELL:-} prompt='lisp:~$ '; case $shell in '') ;; arbace) shell=lispm.shell=arbace prompt='user=> ' ;; *) echo "boot-claude: GUEST_SHELL=$shell: arbace or nothing" >&2; exit 2 ;; esac
-case ${GUEST_INIT:-} in '') ;; arbace) shell=lispm.init=arbace prompt='user=> ' ;; *) echo "boot-claude: GUEST_INIT=$GUEST_INIT: arbace or nothing" >&2; exit 2 ;; esac
-online() { # online LOG: the monitor that has a real outside, once all that watches it has told its planted faults
-  local open log=$1 all=$1.source key
-  # (the first takes over half a minute: once for these very texts and this Arbace is enough)
-  key=$LISPM_STORE/vmm-bin/watch-whole-$( (cd "$repo" && find bin vmm test/net-outgoing* -type f -print0 | sort -z | xargs -0 sha256sum; stat -Lc '%s-%Y' "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}") | sha256sum | cut -c1-16)
-  if [ -s "$key" ]; then cp "$key" "$all"; else
-    echo "boot-claude: what watches is tried first, some 45 s, once for this version"
-    "$repo/test/net-outgoing-test" > "$all" && "$repo/bin/net-watch" --controls >> "$all" && "$repo/bin/lib/tool" net-calls --controls >> "$all" && cp "$all" "$key.new" && mv "$key.new" "$key" ||
-      { cat "$all"; echo "boot-claude: what watches is not whole: nothing was started" >&2; return 1; }
-  fi
-  open=$("$repo/bin/kdvmm" --outside) || return 1; outside=${open%% *}
-  rm -f "$log"; (umask 077; : > "$log")
-  net=(-net outside -net-names "$repo/vmm/outside.names" -net-log "$log")
-}
-seen() { # seen LOG: where it went, by name, and what was refused; no address
-  awk -F'\t' 'NF == 6 { if ($4 == "begins") b++; else if ($4 ~ /^(refused: |noted: |the policy forbade)/) { r[$2 " " $4]++; if ($4 ~ /^the/) b-- } else { b--; n[$2]++; o[$2] += $5; i[$2] += $6 } }
-    END { for (h in n) printf "  %s: %d connections, %d bytes out, %d in\n", h, n[h], o[h], i[h]; if (b > 0) printf "  %d connections without an end: the monitor was ended by force\n", b; for (h in r) printf "  %s (%d)\n", h, r[h] }' "$1" | sort
-}
+# Arbace's forms do the rest (bin/lib/boot-claude.ae); here the locks are asked for, which those who are started hold on to, and the terminal is given away and taken back
+forms() { "$repo/bin/lib/tool" --makes boot-claude "$@"; }
 
 # the kept disk is a person's, with their sign-in on it: no scripted step takes it
 case $step in online | session | tty | pack) [ "$disk" != "$(realpath -m "$LISPM_STORE/kept/claude.img")" ] && ! [ "$disk" -ef "$LISPM_STORE/kept/claude.img" ] || { echo "boot-claude: $disk is the user's own: person and reset alone take it" >&2; exit 1; } ;; esac
@@ -259,72 +53,49 @@ hold() {
 }
 free() { flock -n "$disk" true || { echo "boot-claude: a machine is running on $disk: end it first (exit in it). Nothing was started or changed" >&2; exit 1; }; } # (every monitor holds its disk so)
 
-case $step in
-  online)
-    hold; name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; initrd "$ram" "${cards[@]}"; st=0; log=$dir/$name.log trace=$dir/$name.trace
-    [ -n "$(command -v strace)" ] || { echo "boot-claude: no strace here, and nothing goes out unwatched" >&2; exit 1; }
-    online "$log" || exit 1; rm -f "$trace"
-    monitor=("$repo/bin/net-watch" "$dir/$name.watch" "$log" strace -f -x -s 600 -e trace=%network,write,writev,close,io_uring_setup -o "$trace" "$outside")
-    machine "lispm.term=${GUEST_TERM:-dumb}" "${net[@]}" -timeout "${TIMEOUT:-600s}" -session "$repo/init/claude/$name.session" -prompt 'lisp:~$ ' > "$dir/$name.txt" 2> "$dir/$name.err" || true
-    cat "$dir/$name.err"
-    grep -qE '^kdvmm: (system halted|powered off);' "$dir/$name.err" || { echo "FAIL: $name: the machine did not halt: $dir/$name.txt"; st=1; }
-    e2fsck -fn "$disk" > "$dir/$name.fsck" 2>&1 || { echo "FAIL: $name: the disk has faults: $dir/$name.fsck"; st=1; }
-    tail -1 "$dir/$name.watch"; tail -1 "$dir/$name.watch" | grep -q '^ok: ' || { st=1; head -20 "$dir/$name.watch"; }
-    "$repo/bin/lib/tool" net-calls "$trace" "$log" "$repo/vmm/outside.names" /etc/resolv.conf || st=1
-    seen "$log"; [ $st = 0 ] && echo "ok: $name" || { echo "FAIL: $name: $dir/$name.*"; exit 1; } ;;
+# What a machine at your terminal is started with follows from files: this checkout's, the kernel and its modules, this host's packages that are in the first root, Arbace. It is kept in the store with a digest of these, each by its
+# name, size, times and number, and made anew by the forms only where one is another; of the first root in memory, which the store keeps too, the bytes themselves are held to their digest at each start
+# follows FILE...: that digest; FILE: what the forms made or found
+follows() {
+  { local v; for v in ARBACE ARBACE_EXE LISPM_STORE LISPM_WORK LISPM_GO GUEST_KERNEL GUEST_SHELL GUEST_INIT USER_MEM CPUS TERM COLORTERM VMM64_LINUX VMM64_MODULES VMM64_ARBACE VMM64_IDS; do printf '%s=%q\n' $v "${!v-}"; done
+    find "$repo"/{bin,init,cmd,vmm,pin} "$repo"/test/net-outgoing* -type f -printf '%p %s %T@ %C@ %i\n' | sort
+    stat -Lc '%n %s %y %z %i' "$repo" /bin/busybox /lib/ld-musl-*.so.1 /lib/apk/db/installed "${LISPM_GO%/bin/go}/VERSION" "$@" 2>&1 || true; } | sha256sum | cut -c1-64
+}
+whole() { [ -n "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$(cat "${1%.cpio}.sum")" ]; } 2>/dev/null # (KEY.cpio, its digest in KEY.sum)
+# start_words: w is that digest, then what the forms wrote (bin/lib/boot-claude.ae, ready)
+start_words() {
+  local at=$LISPM_WORK/claude-start before new made; mkdir -p "$at"; at=$at/$(echo "$repo $step $disk" | sha256sum | cut -c1-16)
+  w=(); [ ! -f "$at" ] || mapfile -d '' -t w < "$at"
+  [ ${#w[@]} -le 5 ] || { mapfile -t made <<< "${w[2]}"; [ "${w[0]}" = "$(follows "${made[@]}")" ] && whole "${w[3]}" && return 0; }
+  rm -f "$at".??????; before=$(follows); new=$(mktemp "$at.XXXXXX"); forms ready "$step" "$disk" "$new" || { rm -f "$new"; exit 1; }
+  mapfile -d '' -t w < "$new"; mapfile -t made <<< "${w[1]}"; w=("$(follows "${made[@]}")" "${w[@]}")
+  # (a source that was changed in the meantime: they serve this start alone)
+  [ "$before" = "$(follows)" ] && printf '%s\0' "${w[@]}" > "$new" && mv -f "$new" "$at" || rm -f "$new" "$at"
+}
+# at_terminal ERR: the machine at this terminal, the monitor's own line in the file ERR
+at_terminal() {
+  local old rows cols st=0 w=() n
+  old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
+  start_words; for n in "${!w[@]}"; do w[n]=${w[n]/rows=@ lispm.cols=@/rows=$rows lispm.cols=$cols}; done
+  umask 077; cp "${w[3]}" "$run.cpio"; [ "$step" != person ] || { : > "$run.log"; cp "${w[4]}" "$run.log.source"; free; } # (what the monitor and its watch write is for its person alone)
+  printf %s "${w[1]}"
+  trap 'stty "'"$old"'"' EXIT; stty raw -echo
+  "${w[@]:5}" 2> "$1" || st=$?
+  stty "$old"; trap - EXIT; forms after "$step" "$disk" "$st"
+}
+
+{ case $step in # (read whole before it begins: this file may change while a machine runs)
+  online | session) [ $# = 2 ] || { echo "boot-claude $step: FILE NAME DIR" >&2; exit 2; }; hold; forms "$step" "$disk" "$@" ;;
   person)
     [ -t 0 ] || { echo "boot-claude: person needs a terminal" >&2; exit 1; }
     [ -f "$disk" ] || { echo "boot-claude: no disk at $disk: bin/boot-claude disk $disk, then the installer on it (plan/CLAUDE.md)" >&2; exit 1; }
-    old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
-    hold; free; private boot-claude "$disk" "$run".{cpio,log,log.source,watch,err,lock}
-    ram=$run.cpio log=$run.log
-    (umask 022; initrd "$ram" "${cards[@]}") # (by its modes an older disk's files are made; the file itself has nothing of anybody's)
-    online "$log" || exit 1; umask 077; chmod 600 "$ram" "$log.source"
-    case $shell in
-      '') echo "A machine starts, and you are its user lisp. Type claude: it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here. exit ends the machine."
-        echo "Type arbace for Arbace's prompt: (sh \"claude\") there, Ctrl-X for a second prompt, (halt) for bash again." ;;
-      *) echo "A machine starts, with Arbace's prompt. Type (sh \"claude\"): it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here."
-        echo "Ctrl-X is a second prompt, and back; (sh) is a shell; (halt) ends the machine."
-        [ "$shell" != lispm.init=arbace ] || echo "Arbace is the machine's first program: what you type at its prompt has all rights, what you start from it is the user lisp and can't get more." ;;
-    esac
-    cat <<END
-It reaches Claude Code's five hosts and nothing else. What you type to Claude, and what it reads of this machine's files, goes to Anthropic. Telemetry and updates are off: ~/.profile, yours to undo.
-The sign-in lies on this disk alone, in ~/.claude/.credentials.json. /logout in claude deletes it; bin/boot-user claude-reset deletes the disk, $disk.
-END
-    free; st=0; trap 'stty "$old"' EXIT; stty raw -echo
-    monitor=("$repo/bin/net-watch" "$run.watch" "$log" "$outside")
-    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" "${net[@]}" -timeout 24h -tty 2> "$run.err" || st=$?
-    stty "$old"; echo; cat "$run.err"; seen "$log"; tail -1 "$run.watch"; closed || true; lost ;;
+    hold; free; private boot-claude "$disk" "$run".{cpio,log,log.source,watch,err,lock}; at_terminal "$run.err" ;;
+  tty) hold; private boot-claude "$disk" "$run".{cpio,lock} "$disk.err"; at_terminal "$disk.err" ;;
   reset)
     [ -f "$disk" ] || { echo "boot-claude: there is no disk at $disk"; exit 0; }
     hold; free
     rm -f "$disk"{,.run}.{log,log.source,err,watch,cpio} "$disk"; echo "boot-claude: $disk is deleted. Whether a sign-in ends with it on the other side is not known here: /logout in claude before is the surer way" ;;
-  disk) disk "$@" ;;
-  pack) pack "${1:?}" ;;
-  parts) mkdir -p "$disk"; initrd "$disk/claude.cpio" "${cards[@]}"; exe_img=$disk/arbace.img; exe_disk; ls -l "$disk" ;;
-  check) check ;;
-  session)
-    hold; name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; st=0
-    case ${NET:-} in '') net=() cards=() ;; inside) net=(-net inside -net-log "$dir/$name.log") ;; *) echo "boot-claude: NET=$NET: inside or nothing" >&2; exit 2 ;; esac
-    (umask 022; initrd "$ram" "${cards[@]}")
-    # a line longer than the terminal is drawn anew with the prompt before it, which the typist would take for the next prompt: so Arbace as the first program is told of a wide one
-    [ "$shell" != lispm.init=arbace ] || shell="lispm.cols=${GUEST_COLS:-400} $shell"
-    machine "lispm.term=${GUEST_TERM:-dumb} $shell" "${net[@]}" -timeout "${TIMEOUT:-300s}" -session "$repo/init/claude/$name.session" -prompt "$prompt" > "$dir/$name.txt" 2> "$dir/$name.err" || st=$?
-    cat "$dir/$name.err"
-    grep -qE "$over" "$dir/$name.err" || { echo "FAIL: $name: the machine did not halt (status $st): $dir/$name.txt"; exit 1; }
-    e2fsck -fn "$disk" > "$dir/$name.fsck" 2>&1 || { echo "FAIL: $name: the disk has faults: $dir/$name.fsck"; exit 1; }
-    # a line `echo typed-N` of a session must stand behind bash's prompt in what the terminal was sent: whoever types there sees it
-    while read -r w; do grep -qaF "lisp:~\$ $w" "$dir/$name.txt" || { echo "FAIL: $name: typed and not seen: $w"; unseen=1; }; done < <(grep -x 'echo typed-[0-9]*' "$repo/init/claude/$name.session")
-    # and a session's own word that something isn't as it should be
-    ! grep -a '^FAULT: ' "$dir/$name.txt" || { echo "FAIL: $name"; exit 1; }
-    [ -z "${unseen:-}" ] || exit 1
-    closed && lost || { echo "FAIL: $name"; exit 1; }; echo "ok: $name: the machine halted, and e2fsck finds the disk clean" ;;
-  tty)
-    hold; private boot-claude "$disk" "$run".{cpio,lock} "$disk.err"
-    ram=$run.cpio; (umask 022; initrd "$ram"); umask 077; chmod 600 "$ram" # (as for person)
-    old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
-    st=0; trap 'stty "$old"' EXIT; stty raw -echo
-    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" -timeout 24h -tty 2> "$disk.err" || st=$?
-    stty "$old"; echo; cat "$disk.err"; closed || true; lost ;;
+  pack) out=$(realpath -m "${1:?}"); exec 8< "$disk"; flock -n 8 || { echo "boot-claude: a machine is running on $disk: end it first" >&2; exit 1; }; forms pack "$disk" "$out" ;;
+  disk | parts | check) forms "$step" "$disk" "$@" ;;
   *) echo "boot-claude: $step is no step" >&2; exit 2 ;;
-esac
+esac; exit; }

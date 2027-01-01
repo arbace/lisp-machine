@@ -1,0 +1,8 @@
+#!/bin/busybox sh
+# Run by test/commands-files-test inside its jail, as an ordinary user at a terminal: each command, and what it asks is answered by lines typed before.
+[ "$(/bin/busybox cat /this-is-the-jail)" = "$JAIL" ] && [ -n "$JAIL" ] && [ "$(/bin/busybox id -u)" = 65534 ] || { echo 'not in the jail' >&2; exit 3; }
+b=/bin/busybox; cd /t/terminal || exit 3
+for words in "rm ro" "rm ro" "rm -f ro" "rm -i a" "rm a ro" "rm -r d" "rm -r d" "rm -rf d" "rm -r shut" "rm l" "rm dang" "mv a ro" "mv a ro" "mv -f a ro" "mv -n a ro" "mv ro a" "mv a l" "mv a b ro e" "mv d ro" "cp a ro" "cp -i a ro" "cp -i a b" "ln a ro" "ln -f a ro"; do
+  $b rm -rf work; $b mkdir work; cd work; echo one > a; echo two > b; echo ro > ro; $b mkdir d e shut; echo x > d/x; echo y > d/ro; echo z > shut/z; $b ln -s ro l; $b ln -s none dang; $b chmod 444 ro d/ro; $b chmod 555 shut
+  echo "--- $words"; $WHOSE $words; echo "status $?"; $b find . | $b sort; $b head a b ro 2>&1; $b chmod 755 shut; cd ..
+done

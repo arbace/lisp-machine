@@ -1,0 +1,159 @@
+(in-ns 'go.lispm.text)
+(go/file "words.go" :doc "getopt, which puts a script's options in order, and ipcalc.\n"
+  :imports [[bits "math/bits"] [look "lispm/look"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+;; ---- getopt
+(go/type expected "One run of getopt: what the script knows, and what goes out.\n"
+  (struct (* Call) ^string short ^{:tag (slice string)} longs ^string name ^bool plain ^bool csh ^bool mute ^bool failed ^{:tag (slice string)} put))
+(go/func getopt ^int [^{:tag (* Call)} c]
+  (let [g (addr (lit expected :Call c :name (.-Name c)))
+        args (.-Args c)
+        named false
+        (values _ old) (syscall/Getenv "GETOPT_COMPATIBLE")]
+    (when (== (len args) 0) (.Say (.-Err c) "getopt: missing optstring argument\n") (return 1))
+    (if (or old (not (strings/HasPrefix (aget args 0) "-"))) (set! (.-plain g) true)
+      (when (not (.options c "+ao:l:n:qQs:Tu")) (return (.-Bad c))))
+    (when (.Has c \T) (return 4))
+    (set! args (.-Args c))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\o] (set! (.-short g) (.-value o)) (set! named true))
+        (case [\l] (set! (.-longs g) (append (.-longs g) (spread (strings/FieldsFunc (.-value o) (fn ^bool [^rune r] (strings/ContainsRune ", \t\n" r)))))))
+        (case [\n] (set! (.-name g) (.-value o)))
+        (case [\q] (set! (.-mute g) true))
+        (case [\u] (set! (.-plain g) true))
+        (case [\s]
+          (switch (.-value o)
+            (case ["sh" "bash"] (set! (.-csh g) false))
+            (case ["csh" "tcsh"] (set! (.-csh g) true))
+            (default (.Say (.-Err c) (+ "getopt: unknown shell '" (.-value o) "', assuming bash\n")) (set! (.-csh g) false))))))
+    (when (not named)
+      (when (== (len args) 0) (.Say (.-Err c) "getopt: missing optstring argument\n") (return 1))
+      (set! (values (.-short g) args) (values (aget args 0) (subslice args 1)))
+      (when (.-plain g) (set! (.-short g) (strings/TrimLeft (.-short g) "-+")))
+      (when (and (> (len args) 0) (== (aget args 0) "--") (not old)) (set! args (subslice args 1)))) ; the one before the words themselves
+    (.sorted g args)
+    (when (not (.Has c \Q)) (range [_ s (.-put g)] (.Say (.-Out c) (+ " " s))) (.Byte (.-Out c) \newline))
+    (when (.-failed g) (return 1))
+    0))
+(go/method bad [^{:tag (* expected)} g ^string what]
+  (set! (.-failed g) true)
+  (when (not (.-mute g)) (.Say (.-Err g) (+ (.-name g) ": " what "\n"))))
+(go/method quoted "quoted is a word as the shell reads it back.\n" ^string [^{:tag (* expected)} g ^string s]
+  (when (.-plain g) (return s))
+  (let [b (lit (slice byte) \')]
+    (range [_ x (conv (slice byte) s)]
+      (cond (== x \') (set! b (append b (spread "'\\''")))
+            (and (.-csh g) (== x \!)) (set! b (append b (spread "'\\!'")))
+            (and (.-csh g) (== x \newline)) (set! b (append b (spread "\\n")))
+            (and (.-csh g) (blank x)) (set! b (append b \' \\ x \'))
+            :else (set! b (append b x))))
+    (conv string (append b \'))))
+(go/method long "long finds the long option that NAME begins: its name, and how many colons follow it; 0 found none, 2 several.\n" [^{:tag (* expected)} g ^string name] :results [^string whole ^int colons ^int found]
+  (range [_ one (.-longs g)]
+    (let [bare (strings/TrimRight one ":")]
+      (when (not (strings/HasPrefix bare name)) (continue))
+      (when (== bare name) (return bare (- (len one) (len bare)) 1))
+      (if (or (== found 0) (!= whole bare)) (inc! found))
+      (set! (values whole colons) (values bare (- (len one) (len bare))))))
+  (return whole colons (min found 2)))
+(go/method sorted "sorted goes through the words as getopt_long does.\n" [^{:tag (* expected)} g ^{:tag (slice string)} args]
+  (let [^{:tag (slice string)} rest (zero (slice string))
+        short (.-short g)
+        longs (.Has g \l) ; without that a word --ab is the letters - a b
+        mode (conv byte 0)
+        put (fn [^string s] (set! (.-put g) (append (.-put g) s)))]
+    (when (or (strings/HasPrefix short "+") (strings/HasPrefix short "-")) (set! mode (aget short 0)) (set! short (subslice short 1)))
+    (when (strings/HasPrefix short ":") (set! (.-mute g) true))
+    (for [i 0] (< i (len args)) (inc! i)
+      (let [a (aget args i)
+            alone (and longs (.Has g \a) (> (len a) 1) (== (aget a 0) \-) (!= (aget a 1) \-) (or (> (len a) 2) (not (strings/Contains short (subslice a 1 2)))))]
+        (when (== a "--") (set! rest (append rest (spread (subslice args (+ i 1))))) (break))
+        (when (or (< (len a) 2) (!= (aget a 0) \-))
+          (cond (or (== mode \+) (and (== mode \-) (== a "-"))) (do (set! rest (append rest (spread (subslice args i)))) (break))
+                (== mode \-) (put (.quoted g a))
+                :else (set! rest (append rest a)))
+          (continue))
+        (when (or alone (and longs (strings/HasPrefix a "--")))
+          (let [(values name value has) (strings/Cut (strings/TrimPrefix (subslice a 1) "-") "=")
+                (values whole colons found) (.long g name)]
+            (when (or (> found 0) (not alone))
+              (cond (== found 0) (.bad g (+ "unrecognized option: " name))
+                    (== found 2) (.bad g (+ "option is ambiguous: " name))
+                    (and has (== colons 0)) (.bad g (+ "option does not take an argument: " whole))
+                    (== colons 0) (put (+ "--" whole))
+                    (== colons 1)
+                    (do (when (not has)
+                          (inc! i)
+                          (when (>= i (len args)) (.bad g (+ "option requires an argument: " whole)) (break))
+                          (set! value (aget args i)))
+                        (put (+ "--" whole)) (put (.quoted g value)))
+                    :else (do (put (+ "--" whole)) (put (.quoted g value))))
+              (continue))))
+        (for [k 1] (< k (len a)) (inc! k)
+          (let [at (strings/IndexByte short (aget a k))]
+            (when (or (< at 0) (== (aget a k) \:)) (.bad g (+ "unrecognized option: " (subslice a k (+ k 1)))) (continue))
+            (let [more (subslice short (+ at 1))]
+              (when (not (strings/HasPrefix more ":")) (put (+ "-" (subslice a k (+ k 1)))) (continue))
+              (let [value (subslice a (+ k 1))]
+                (when (and (== value "") (not (strings/HasPrefix more "::")))
+                  (inc! i)
+                  (when (>= i (len args)) (.bad g (+ "option requires an argument: " (subslice a k (+ k 1)))) (break))
+                  (set! value (aget args i)))
+                (put (+ "-" (subslice a k (+ k 1))))
+                (put (.quoted g value))
+                (break)))))))
+    (put "--")
+    (range [_ a rest] (put (.quoted g a)))))
+
+;; ---- ipcalc
+(go/func addressOf "addressOf reads an address as the C library does: one to four numbers, each in tens, eights or sixteens, the last of which fills what is left.\n" [^string s] :results [^uint32 v ^bool ok]
+  (let [parts (strings/Split s ".")
+        n (len parts)]
+    (when (> n 4) (return 0 false))
+    (range [i p parts]
+      (let [bits 8]
+        (when (or (== p "") (not (hexDigit (aget p 0))) (strings/Contains p "_") (strings/HasPrefix (strings/ToLower p) "0b") (strings/HasPrefix (strings/ToLower p) "0o")) (return 0 false))
+        (when (== i (- n 1)) (set! bits (* 8 (- 5 n))))
+        (let [(values one err) (strconv/ParseUint p 0 bits)]
+          (when (!= err nil) (return 0 false))
+          (if (== i (- n 1)) (set! v (bit-or v (conv uint32 one))) (set! v (bit-or v (<< (conv uint32 one) (conv uint (- 24 (* 8 i))))))))))
+    (return v true)))
+(go/func dotted ^string [^uint32 v]
+  (+ (decimal (conv int64 (>> v 24))) "." (decimal (conv int64 (bit-and (>> v 16) 255))) "." (decimal (conv int64 (bit-and (>> v 8) 255))) "." (decimal (conv int64 (bit-and v 255)))))
+(go/func ipcalc ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)
+        out (.-Out c)
+        mask (conv uint32 0)
+        no (fn ^int [^string why] (when (.Has c \s) (return 1)) (.fail c why))]
+    (when (or (== (.last c "bnmph") 0) (< (len args) 1) (> (len args) 2) (and (== (len args) 2) (== (.last c "bnp") 0))) (return (.wrong c "")))
+    (let [(values name prefix has) (strings/Cut (aget args 0) "/")
+          (values ip ok) (addressOf name)]
+      (when (not ok) (return (no (+ "bad IP address: " name))))
+      (cond (< (>> ip 24) 128) (set! mask 0xff000000)
+            (< (>> ip 24) 192) (set! mask 0xffff0000)
+            :else (set! mask 0xffffff00))
+      (when (and has (!= prefix ""))
+        (let [(values n err) (strconv/ParseUint prefix 10 31)]
+          (when (or (!= err nil) (!= (digits prefix) (len prefix))) (return (no (+ "invalid number '" prefix "'"))))
+          (when (> n 32) (return (no (+ "number " prefix " is not in 0..32 range"))))
+          (set! mask (conv uint32 (<< (conv uint64 0xffffffff) (- 32 n))))))
+      (when (== (len args) 2)
+        (when (and has (!= prefix "")) (return (no "use prefix or netmask, not both")))
+        (let [(values v ok) (addressOf (aget args 1))]
+          (when (not ok) (return (no (+ "bad netmask: " (aget args 1)))))
+          (set! mask v)))
+      (when (.Has c \m) (.Say out (+ "NETMASK=" (dotted mask) "\n")))
+      (when (.Has c \b) (.Say out (+ "BROADCAST=" (dotted (bit-or ip (bit-not mask))) "\n")))
+      (when (.Has c \n) (.Say out (+ "NETWORK=" (dotted (bit-and ip mask)) "\n")))
+      (when (.Has c \p) (.Say out (+ "PREFIX=" (decimal (conv int64 (bits/OnesCount32 mask))) "\n")))
+      (when (.Has c \h)
+        (let [(values text _) (look/Text "/etc/hosts")]
+          (range [line (strings/Lines text)]
+            (let [(values line _ _) (strings/Cut line "#")
+                  f (strings/Fields line)]
+              (when (> (len f) 1)
+                (let [(values v ok) (addressOf (aget f 0))]
+                  (when (and ok (== v ip)) (.Say out (+ "HOSTNAME=" (masked (aget f 1)) "\n")) (return 0))))))
+          (.Say out (+ "HOSTNAME=" (dotted ip) "\n")))) ; without a name it is the address: no other machine is asked
+      0)))

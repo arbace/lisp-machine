@@ -1,0 +1,7 @@
+;; The one file that opens the real outside (outside.ae). bin/kdvmm --outside and bin/vmm64 --outside alone compile it, and the tests of bin/vmm64 and test/net-mutants, which have no list: any other program lacks the code.
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
+
+(go/file "open.go"
+  :build ["//go:build outside"])
+
+(go/func init [] (set! opens (fn [^{:tag (* policy)} p] :results [outside error] (return (newOutside p)))))

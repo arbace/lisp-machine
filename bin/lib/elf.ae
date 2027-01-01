@@ -1,4 +1,4 @@
-;; An ELF file taken apart, of 32 or 64 bits, little-endian: its sections and its symbols. Used by usermods.ae and own-kernel.ae.
+;; An ELF file taken apart, of 32 or 64 bits, little-endian: its sections and its symbols; and the names of an archive's members. Used by usermods.ae, own-kernel.ae, userkernel.ae, usersaid.ae, units.ae.
 (ns elf (:import (java.nio ByteBuffer ByteOrder)))
 
 (def flag "What a section's flags say: written to, there when the program runs, run." {:write 1 :alloc 2 :exec 4})
@@ -31,8 +31,29 @@
 (defn has? "Whether the section S has the flag F." [s f] (not (zero? (bit-and (:flags s) (flag f)))))
 
 (defn symbols
-  "[{:name :section :value :size}] of an ELF file of 64 bits, B, whose sections are SECTIONS: those that have a name, in the table's order; :section is a number."
+  "[{:name :section :value :size :type :weak}] of an ELF file of 64 bits, B, whose sections are SECTIONS: those that have a name, in the table's order; :section and :type are numbers. None of a file
+  without such a table: an object of a source that defines nothing may have none."
   [^bytes b sections]
-  (let [buf (buffer b), table (first (filter #(= symbol-table (:type %)) sections)), strings (:at (nth sections (:link table)))]
-    (for [at (range (:at table) (+ (:at table) (:size table)) 24) :let [nm (u32 buf at)] :when (pos? nm)]
-      {:name (string b (+ strings nm)) :section (u16 buf (+ at 6)) :value (u64 buf (+ at 8)) :size (u64 buf (+ at 16))})))
+  (let [buf (buffer b), table (first (filter #(= symbol-table (:type %)) sections)), strings (when table (:at (nth sections (:link table))))]
+    (for [at (when table (range (:at table) (+ (:at table) (:size table)) 24)) :let [nm (u32 buf at)] :when (pos? nm)]
+      {:name (string b (+ strings nm)) :section (u16 buf (+ at 6)) :value (u64 buf (+ at 8)) :size (u64 buf (+ at 16)) :type (bit-and 15 (aget b (+ at 4))) :weak (= 2 (bit-and 15 (bit-shift-right (aget b (+ at 4)) 4)))})))
+
+(defn functions
+  "[NAME ADDRESS BYTES] of each piece of code of the ELF file B that has a name and a size, by name: what `nm -S` marks with t, T or W. An address in an object is one in its section."
+  [^bytes b]
+  (let [ss (sections b), code? (fn [n] (and (< 0 n (count ss)) (has? (nth ss n) :exec)))]
+    (sort-by first (for [{:keys [name section value size type weak]} (symbols b ss) :when (and (pos? size) (pos? section) (not (#{3 4 6} type)) (if weak (not= 1 type) (code? section)))] [name value size]))))
+
+(defn comments "What the compilers of an object say of themselves in it, each once." [^bytes b]
+  (distinct (for [s (sections b) :when (= ".comment" (:name s)), said (.split (String. b (int (:at s)) (int (:size s)) "ISO-8859-1") "\u0000") :when (seq said)] said)))
+
+(defn members "The names in the archive A, a thin one, which holds names of files and none of their bytes, in its order." [^bytes a]
+  (when-not (= "!<thin>\n" (String. a 0 8 "ISO-8859-1")) (throw (ex-info "not a thin archive" {})))
+  (loop [at 8, table 0, names []] ; a head of 60 bytes for each; `/` the index of symbols, `//` the long names, these two alone with something behind their head; /N or /N:PLACE is the long name at N
+    (if (>= at (alength a))
+      names
+      (let [field (fn [from n] (.trim (String. a (int (+ at from)) (int n) "ISO-8859-1"))), nm (field 0 16), size (parse-long (field 48 10)), behind (+ at 60)]
+        (cond (= nm "//") (recur (+ behind size (rem size 2)) behind names)
+              (contains? #{"/" "/SYM64/"} nm) (recur (+ behind size (rem size 2)) table names)
+              :else (let [from (when (= \/ (first nm)) (int (+ table (parse-long (re-find #"\d+" nm))))) long-name (fn [] (String. a (int from) (int (- (loop [i from] (if (= 10 (aget a i)) i (recur (inc i)))) from 1)) "ISO-8859-1"))]
+                      (recur behind table (conj names (if from (long-name) (subs nm 0 (dec (count nm))))))))))))

@@ -1,31 +1,8 @@
 #!/bin/bash
 # test/commands-runtime-test: the other declarations of Go's runtime (cmd/overlay) are built into the commands of cmd/go/lispm/text and into nothing else: no other file here names that overlay, or gives a build of Go an
 # overlay at all; and none of those commands starts or watches a program, which would need the thread and the signals that are gone,
-# but by the one function in cmd/go/lispm/text/start.ae, of which test/commands-start shows that it is right without them; only find uses it (-exec, -ok). env lets another program take its place (execve, in tell.ae), and starts
-# and watches none. Six planted cases must be told.
-set -euo pipefail
-export LC_ALL=C
-repo=$(cd "$(dirname "$0")/.." && pwd)
-. "$repo/bin/lib/store.bash"
-allowed='^(bin/commands|cmd/overlay\.ae|cmd/overlay/.*|test/commands-(runtime-test|start)|plan/.*|README\.md|results/.*)$'
-told() { # DIR: what is wrong in the tree there, a line each
-  (cd "$1" && find . -type f ! -path './.git/*' ! -path './.tmp/*' ! -path './.store/*' | sed 's|^\./||' | sort | grep -vE "$allowed" | tr '\n' '\0' | xargs -0 grep -nE 'cmd/overlay|overlay\.json|-overlay[ ="'\'']' /dev/null || true) | sed 's/^/names an overlay of the runtime: /'
-  (cd "$1" && grep -rnE '"os/exec"|"os/signal"|"net|ForkExec|StartProcess|SYS_(FORK|VFORK|CLONE)|syscall/(Exec|Kill|Wait4)|\(go ' cmd/go || true) | { grep -vE '^cmd/go/lispm/text/start\.ae:[0-9]+:.*syscall/(ForkExec at words |Wait4 pid )|^cmd/go/lispm/text/tell\.ae:[0-9]+:.*\(syscall/Exec \(?\+? ?(at )?name\)? words all\)' || true; } | sed 's/^/a command that starts, watches or waits for another: /'
-  (cd "$1" && grep -rnE '\(\.launch ' cmd/go || true) | { grep -v '^cmd/go/lispm/text/find\.ae:' || true; } | sed 's/^/a command that starts another, but test\/commands-start doesn'"'"'t know it: /'
-}
-bad=0 said=$(told "$repo")
-if [ -z "$said" ]; then echo "ok: Go's runtime is another one in the small commands alone"; else echo "$said"; echo "FAIL: more than the small commands is built with the other runtime"; bad=1; fi
-c=$(mktemp -d "$TMPDIR/commands-runtime.XXXXXX"); trap 'rm -rf "${c:?}"' EXIT
-n=0
-planted() { # NAME FILE LINE
-  rm -rf "${c:?}/t"; mkdir -p "$c/t"; cp -r "$repo/bin" "$repo/cmd" "$c/t/"; [ -f "$c/t/$2" ] || { echo "FAIL: planted: no $2"; bad=1; return; }
-  echo "$3" >> "$c/t/$2"; if told "$c/t" | grep -q "$2"; then echo "ok: planted: $1: told"; n=$((n + 1)); else echo "FAIL: planted: $1: not told"; bad=1; fi
-}
-planted "the monitor built with the overlay" bin/kdvmm '"$ARBACE/bin/build-go" --overlay "$t/overlay.json" vmm'
-planted "the overlay made for another program" bin/user-words '"$exe" "$repo/cmd/overlay.ae" "$goroot" "$t"'
-planted "a command that starts a program" cmd/go/lispm/text/ls.ae '(syscall/ForkExec "/bin/sh" nil nil)'
-planted "another start beside the one that is tried" cmd/go/lispm/text/start.ae '(syscall/ForkExec "/bin/sh" nil nil)'
-planted "another command that starts programs" cmd/go/lispm/text/sed.ae '(.launch (.-Call e) words)'
-planted "a command besides env that another program replaces" cmd/go/lispm/text/show.ae '(syscall/Exec name words all)'
-echo "$n of 6 planted cases told"
-exit $bad
+# but by the functions in cmd/go/lispm/text/start.ae, of which test/commands-start shows that they are right without them; only find (-exec, -ok), xargs, awk (system, and programs it reads from or writes to), vi (:!), steer.ae (timeout, watch, flock, setsid) and little.ae (time, run-parts) use them;
+# and by the shell's own, in cmd/go/lispm/shell/start.ae, which also waits for what it started in job.ae and hears signals in signal.ae: test/shell-start and test/shell-prompt show that.
+# Signals are sent by kill and its kind, by timeout, by killall5, by the shell, and by a command on a terminal to itself. env, linux32, su and login let another program take their place (execve, in tell.ae), and start
+# and watch none. Eleven planted cases must be told. Before them the commands are built once for the other kind of machine, arm64 on x86-64, and not run: a call of the kernel that one of the two lacks shows there.
+exec "${0%/*}/../bin/lib/tool" --makes test/commands-drive commands-runtime-test "$@"

@@ -1,6 +1,6 @@
 #!/bin/bash
 # bin/boot-user STEP...: Arbace as the first program, and the only one, on the machine's kernel, Alpine's Linux (plan/USER.md). STEPs:
-#   image       the disk: an ext2 that holds our own first program (init/first.c), init/user.ae as /init.ae and empty directories
+#   image       the disk: an ext2 that holds our own first program (init/first.c.ae), init/user.ae as /init.ae and empty directories
 #   exe-disk    the second disk, that every machine shares and only reads: Arbace's executable alone, which the first program puts at /arbace
 #   run         a boot under bin/kdvmm in which init/user.session is typed, a line at each prompt; judged against results/user/session.txt
 #               In every session the version of Arbace in the first line is held to the executable's own, not to the record's (bin/lib/userjudge.bash)
@@ -21,6 +21,7 @@
 #   outside     a network card, eth0, and behind it a network that is the monitor's own, with an outside that is invented in the monitor (`-net inside`, vmm/go/kdvmm/inside.ae): names, 64 MiB, a cut body, resets,
 #               refusals (init/outside.session). On alp's kernel, with the card's modules (bin/gcc-kernel alp net-modules). Judged against results/user/outside.txt; bin/net-watch looks from the
 #               host meanwhile: the machine must have no socket at all. outside-record. Nothing leaves this host
+#   one         the one machine (plan/ONE.md) WITH THE INTERNET, as claude and on the same disk: on a kernel for Arbace alone to compile, Arbace its first program
 #   claude      a machine for the Claude Code program WITH THE INTERNET, you at its console, on a disk that stays; claude-reset deletes the disk (bin/boot-claude, plan/CLAUDE.md)
 #   internet    THE ONLY OTHER STEP THAT CONNECTS TO THE INTERNET: the same card, and behind it the real outside for the five names of vmm/outside.names, port 443, and nothing else. init/internet.session fetches one
 #               small public file, the manifest of a release of Claude Code, and tries what must be refused. On our own build of alp's kernel by gcc, by a monitor that is built for that list alone
@@ -41,7 +42,7 @@
 #   made-host   the same units' objects made on the host from gcc -E's text by `bin/core-kernel native-obj` of AT, a checkout of the commit whose
 #               sources the disk has: results/user/made-host.tsv
 #   module      code written at the prompt runs in the running kernel (init/module.ae, init/module.session): alp's kernel, Alpine's configuration, with an initramfs
-#               of our own first program (init/first.c) and the three modules its disk needs; judged against results/user/module.txt, the kernel's own lines
+#               of our own first program (init/first.c.ae) and the three modules its disk needs; judged against results/user/module.txt, the kernel's own lines
 #               about the module in it
 #   tty-module  the same with you at the prompt: (load-file "/src/module.ae") (refer 'module)
 #   first       that first program made by the native back end and linker of AT, a checkout of Arbace that has both; first-cpio: the initramfs of it for alp
@@ -74,8 +75,8 @@
 #   FILE        a bzImage from elsewhere (a name with a /), of the machine's configuration, or with KO=DIR of Alpine's, DIR its mbcache.ko, ext2.ko and virtio_blk.ko: tty, run, words
 #               and control; with KO also module, kexec and next, which begin on it. Its SHA-256 is said; no record here rests on it. What it writes and its kept disk are apart,
 #               in the store's work/VERSION/b4/user-NAME or alp/user-NAME
-# MONITOR=forms | go: the monitor (vmm/) run by Arbace from its forms, vmm/go/, or Go's executable of the same forms (bin/kdvmm). Default: forms for tty, run, words and klink, go for the
-# other steps, until each has passed so; the prompt is there some 9 s later by the forms, and the monitor takes 1.1 GB more (plan/USER.md).
+# MONITOR=forms | go: the monitor (vmm/) run by Arbace from its forms, vmm/go/, or Go's executable of the same forms (bin/kdvmm). Default: forms for run, words and klink, go for the
+# other steps, until each has passed so; for tty Go's where it is there or can be built (bin/kdvmm --build): the prompt is there some 9 s later by the forms, and the monitor takes 1.1 GB more (plan/USER.md).
 # The disks are made by Arbace (init/disk.ae), and checked by it (init/diskfs.ae); where the host has e2fsck a disk that a machine left must pass that too. MAKER=mke2fs: made by the host's.
 # Environment: ARBACE_EXE (default: Arbace's stage 0), USER_MEM (MiB, default 1536), DIR (the store's work/VERSION/KERNEL/user).
 # Run a boot under Arbace's `HEAVY_MEM_GIB=3 bin/heavy-lock`, the module's steps under 4: the kernel's headers beside our back end need a guest of 3 GiB.
@@ -84,805 +85,110 @@ export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
 . "$repo/bin/lib/private.bash"
-case ${1:-} in claude) exec "$repo/bin/boot-claude" person ;; claude-reset) exec "$repo/bin/boot-claude" reset ;; esac
-[[ ${1:-} != serve* || -n ${KERNEL:-} ]] || KERNEL=b4c exec "$0" "$@"
-[[ ${1:-} != outside* && ${1:-} != internet* && ${1:-} != lasting* && ${1:-} != plug && ${1:-} != dhcp || -n ${KERNEL:-} ]] || KERNEL=alp exec "$0" "$@"
-exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} own_at=${OWN:-$LISPM_STORE/own/b4-own}
-asked=${KERNEL:-} kernel=${KERNEL:-b4} mem=${USER_MEM:-1536} given=${DIR:-} records=$repo/results/user first= ko= other= laid= name=
-# other: the kernel that runs isn't the one its records are of; laid: its objects, where they are there
-if [ -z "$asked" ] && [ "${1:-}" = tty ] && [ $# = 1 ] && [ -f "$own_at/arch/x86/boot/bzImage" ] && [ -f "$own_at/vmlinux" ]; then kernel=own; fi
-case $kernel in
-  own) kernel=b4 other=$(cd "$own_at" && pwd) && [ -f "$other/arch/x86/boot/bzImage" ] || { echo "boot-user: no kernel at $own_at (bin/own-kernel)" >&2; exit 1; }
-    img=$other/arch/x86/boot/bzImage vmlinux=$other/vmlinux name=own; [ ! -f "$other/.kernel-build.done" ] || laid=$other ;;
-  */*) [ -f "$kernel" ] || { echo "boot-user: KERNEL=$kernel: no such file" >&2; exit 1; }
-    other=$(cd "$(dirname "$kernel")" && pwd) img=$(cd "$(dirname "$kernel")" && pwd)/${kernel##*/} vmlinux= name=${other##*/} kernel=b4
-    [ -z "${KO:-}" ] || { ko=$(cd "$KO" && pwd) || exit 1; kernel=alp; for f in mbcache ext2 virtio_blk; do [ -f "$ko/$f.ko" ] || { echo "boot-user: KO=$KO: no $f.ko" >&2; exit 2; }; done; }
-    [ "${1:-}" = kept-take ] || echo "boot-user: the kernel is $img, SHA-256 $(sha256sum < "$img" | cut -c1-64)" ;;
-  b4 | b4c | alp) img=$LISPM_WORK/$kernel/a/out/arch/x86/boot/bzImage vmlinux=$LISPM_WORK/$kernel/a/out/vmlinux.unstripped ;;
-  *) echo "boot-user: KERNEL=$kernel: own, b4, b4c, alp, or a bzImage with a / in its name" >&2; exit 2 ;;
-esac
-dir=${DIR:-$LISPM_WORK/$kernel/user$([ -z "$name" ] || echo "-$name")}
-if [ "$kernel" = alp ]; then DIR=$dir first=$img records=$records/alp; elif [ -n "$name" ] && [ "$name" != own ]; then DIR=$dir; fi # (never the user's disk)
-[ -f "$img" ] || { echo "boot-user: no $img (bin/gcc-kernel $kernel config build)" >&2; exit 1; }
+case ${1:-} in one) GUEST_KERNEL=one GUEST_INIT=arbace exec "$repo/bin/boot-claude" person ;; claude) exec "$repo/bin/boot-claude" person ;; claude-reset) exec "$repo/bin/boot-claude" reset ;; esac
+tool=$repo/bin/lib/tool exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
 [ $# -gt 0 ] || { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-monitor=("$repo/bin/kdvmm")
-case ${MONITOR:-} in '' | forms | go) ;; *) echo "boot-user: MONITOR=$MONITOR: forms or go" >&2; exit 2 ;; esac
-# monitor_of STEP: by the forms where nothing else is said and the step has passed so
-monitor_of() { monitor=("$repo/bin/kdvmm"); case ${MONITOR:-$1} in forms | tty | run | words | klink) monitor+=(--forms) ;; esac; }
-mkdir -p "$dir"
+# the kernel, where none is named: one with sockets, one with a network card's driver, and for you Arbace's own build where there is one
+said=${KERNEL:-} own_at=${OWN:-$LISPM_STORE/own/b4-own}
+if [ -z "$said" ]; then case $1 in
+  serve*) export KERNEL=b4c ;; outside* | internet* | lasting* | plug | dhcp) export KERNEL=alp ;;
+  tty) [ $# = 1 ] && [ -f "$own_at/arch/x86/boot/bzImage" ] && [ -f "$own_at/vmlinux" ] && export KERNEL=own ;; esac; fi
 
-# kernel's Arbace: the commit whose c2r and native back end read the kernel's sources; its sources stand on the disk and the prompt loads them
-b4_rev=89746a755907600346eeca19aafdf7045aefcc18 c2r_rev=${C2R_ARBACE:-89746a755907600346eeca19aafdf7045aefcc18}
-[ "$kernel" != alp ] || c2r_rev=${C2R_ARBACE:-89746a755907600346eeca19aafdf7045aefcc18} # (alp's kernel; made-host holds the host's objects to the same commit)
+# ---- your own disk
+case ${DIR:-}:${KERNEL:-} in # (alp's machine and that of a bzImage named by its path never have yours)
+  :alp) kept=$LISPM_WORK/alp/user/kept.img ;;
+  :*/*) kept=$(cd "$(dirname "$KERNEL")" && pwd -P); kept=$LISPM_WORK/$([ -n "${KO:-}" ] && echo alp || echo b4)/user-${kept##*/}/kept.img ;;
+  :*) kept=$LISPM_STORE/kept/user.img ;; *) kept=$DIR/kept.img ;;
+esac
+. "$repo/bin/lib/kept.bash"
 
-# what links a kernel at the prompt (klink, next): it tells a source that was written since (arbace.asm.recorded/touched)
-link_rev=89746a755907600346eeca19aafdf7045aefcc18
-
-# the C compiler for programs (cc): the first commit whose native back end makes ordinary ones
-cc_rev=${CC_ARBACE:-0d878a84badff294237d2e23a3febfec005bdb30}
-# cc_tree DIR: what compiles C at the prompt, beside the prompt: the compiler's sources, the headers, musl's sources
-cc_tree() {
-  local m=${MUSL:-$ARBACE/.tmp/ci-musl} a=$1.arbace
-  [ -f "$m/musl-1.2.6/obj/include/bits/alltypes.h" ] && [ -f "$m/forms/index.edn" ] || { echo "boot-user: no C library's sources in $m (Arbace's bin/ci musl ensure; MUSL=DIR)" >&2; return 1; }
-  rm -rf "$a"; mkdir -p "$1" "$a"
-  git -C "$ARBACE" archive "$cc_rev" arbace/c arbace/kernel arbace/kernel.ae arbace/repr/c.ae arbace/repr/c arbace/asm arbace/repr/asm arbace/repr/asm.ae arbace/repr/kept.ae arbace/datafile.ae \
-    test/core/flat.edn test/c/gcc-macros.edn test/c/gcc-options.edn asm/amd64 | tar x -C "$1" || return 1
-  git -C "$ARBACE" archive "$cc_rev" c/include c/target bin/lib/core/static-amd64.lds | tar x -C "$a" || return 1
-  ARBACE_PATH=$1 "$exe" "$repo/bin/lib/usercc.ae" "$a" "$m/musl-1.2.6" "$m/forms/index.edn" "$1" 2>&1 | { grep -v 'recur arg\|^Reflection\|^Auto-boxing' || true; }
-  [ "${PIPESTATUS[0]}" = 0 ] && [ -s "$1/names.edn" ] && rm -r "$a"
-}
-
-forms_since() { [ -z "$(find "$repo/init/commands.ae" "$repo/cmd/go/lispm" -type f -newer "$1" -print -quit)" ]; } # DISK: no form of the commands is newer than it
-# the disk cc.img is there, of the machine's files as they are now and of that Arbace
-cc_present() {
-  local f; [ -f "$dir/cc.img" ] && [ "$(cat "$dir/cc.of" 2>/dev/null)" = "$cc_rev" ] || return 1
-  forms_since "$dir/cc.img" || return 1
-  for f in cc.ae user.ae "${own_files[@]:1}" first.c ../bin/lib/usercc.ae; do [ ! "$repo/init/$f" -nt "$dir/cc.img" ] || return 1; done
-}
-
-# the disk of the executable, by its size and date (its content is Arbace's to pin); a machine maps it, so it is never written in place
-shared=$LISPM_WORK/user; mkdir -p "$shared"
-exe_img=$shared/arbace-$(stat -Lc '%s-%Y' "$exe").img
-# our own first program, by what it is made of: checkouts with different ones share the store
-first_exe=$shared/first-$(cat "$repo/init/first.c" "$repo/init/first.lds" | sha256sum | cut -c1-12)
-# own STEP...: init/machine.ae, Arbace's program that makes, checks and reads ext2 (init/disk.ae, init/diskfs.ae), run by the executable the machine has too
-own() { ARBACE_EXE=$exe GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$exe" "$repo/init/machine.ae" "$@"; }
-# MAKER=mke2fs: the disks by the host's mke2fs, at its pin, as they were made until 2026-12-28; else no program of the host's makes one
-maker=${MAKER:-arbace}
-case $maker in arbace | mke2fs) ;; *) echo "boot-user: MAKER=$maker: arbace, or mke2fs" >&2; exit 2 ;; esac
-# disk_of TREE OUT MIB INODES LABEL N: the tree on an ext2, its UUID and hash seed our own numbers N and N + 1, every time of the disk itself 0
-disk_of() {
-  local u=6b64656d-6f00-4000-8000-00000000000
-  if [ "$maker" = arbace ]; then INODES=$4 LABEL=$5 UUID=$u$6 HASH_SEED=$u$(($6 + 1)) own mkfs "$2" "$1" "$3"
-  else lispm_disktools && SOURCE_DATE_EPOCH=0 mke2fs -q -t ext2 -b 4096 -I 256 -N "$4" -m 0 -L "$5" -U "$u$6" -E "hash_seed=$u$(($6 + 1)),root_owner=0:0,lazy_itable_init=0" -d "$1" "$2" "$3"M; fi
-}
-# whole FILE LOG: the disk a machine left has no fault: by our own check, and where the host has e2fsck by that too, the second opinion
-tools=1; for f in dumpe2fs e2fsck debugfs tune2fs; do [ -n "$(command -v $f)" ] || tools=; done # what a kept disk needs of the host's
-second=; [ -z "$(command -v e2fsck)" ] || second=" and e2fsck"
-whole() { own check "$1" > "$2" 2>&1 && { [ -z "$second" ] || e2fsck -fn "$1" >> "$2" 2>&1; }; }
-exe_disk() {
-  local t=$shared/tree.$$
-  (umask 022; mkdir "$t"); ln "$exe" "$t/arbace" 2>/dev/null || cp -p "$exe" "$t/arbace" || { rm -r "$t"; return 1; } # its own date stays: the link is the file itself. (Asked: half an Arbace would stay in the store for every machine)
-  touch -d @0 "$t"
-  disk_of "$t" "$exe_img.$$" $(($(stat -Lc %s "$exe") / 1048576 + 16)) 16 arbace 8 || { rm -r "$t"; return 1; }
-  rm "$t/arbace"; rmdir "$t"; chmod 444 "$exe_img.$$"; mv -f "$exe_img.$$" "$exe_img"
-  ls -l "$exe_img"
-}
-
-# the machine's own files in the disk's root beside our first program, and in /commands the forms of Alpine's commands, for the word (commands); init/machine.ae has the same list
-own_files=(init.ae look.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
-# image prompt|kernel|module|klink|kexec|next: DIR/NAME.img (the prompt's was user.img until 2026-12-28; that name is left to a checkout of before, for each puts the files of its own image on your disk).
-# What makes it failed: that is said and nothing goes on without the disk (exit, for a step in parentheses or behind || is not ended by set -e)
-declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M [cc]=128M)
-image() {
-  local t f mask; mask=$(umask)
-  umask 022 # the tree's modes become the disk's, not the umask's of who starts this; afterwards it is theirs again, for what is kept of their own
-  rm -rf "$dir/tree"; t=$dir/tree; mkdir "$t"
-  mkdir "$t"/{proc,sys,dev,tmp,exe}; : > "$t/arbace"
-  [ -s "$first_exe" ] || first; install -m 755 "$first_exe" "$t/first"
-  cp "$repo/init/user.ae" "$t/init.ae"; for f in "${own_files[@]:1}"; do cp "$repo/init/$f" "$t/"; done; "$repo/bin/commands" --forms "$t/commands"
-  if [ "$1" = dhcp ]; then
-    mkdir "$t"/{bin,lib,etc}; cp -L "${BUSYBOX:-/bin/busybox}" "$t/bin/busybox"; cp -L /lib/ld-musl-x86_64.so.1 "$t/lib/"
-    printf '%s\n' '#!/bin/busybox sh' '[ "$1" = bound ] || exit 0' '/bin/busybox ifconfig eth0 "$ip" netmask "$subnet" && /bin/busybox route add default gw "$router" && echo "nameserver $dns" > /etc/resolv.conf' > "$t/lease"
-    chmod 755 "$t/lease" "$t/bin/busybox" "$t/lib/ld-musl-x86_64.so.1"
-  elif [ "$1" = cc ]; then
-    cc_tree "$t/src" || { echo "boot-user: the disk cc.img is not made" >&2; exit 1; }
-    cp "$repo/init/cc.ae" "$t/"
-  elif [ "$1" != prompt ] && [ "$1" != lasting ]; then
-    mkdir "$t/src"
-    git -C "$ARBACE" archive "$c2r_rev" arbace/c arbace/kernel arbace/kernel.ae arbace/repr/c.ae arbace/repr/c arbace/repr/rust arbace/repr/rust.ae test/c/host \
-      arbace/asm arbace/repr/asm arbace/repr/asm.ae arbace/repr/kept.ae arbace/datafile.ae arbace/build/running.ae test/core/flat.edn \
-      test/c/gcc-macros.edn test/c/gcc-options.edn test/cpp/gxx-macros.edn asm/amd64 tools/rsdump/RUSTC_VERSION | tar x -C "$t/src" || exit 1
-    cp "$repo/init/kernel.ae" "$repo/init/own.c" "$t/src/"
-    if [ "$1" = klink ] || [ "$1" = next ]; then
-      cp "$repo/init/klink.ae" "$repo/init/relink.ae" "$repo/init/inside.ae" "$repo/init/kexec.ae" "$repo/init/kexload.ae" "$t/src/"
-      PROGRAMS=${PROGRAMS:-}; [ -x "$PROGRAMS/xz" ] && [ -x "$PROGRAMS/cirun" ] && [ -x "$PROGRAMS/x86m" ] || { echo "boot-user image-klink: PROGRAMS=${PROGRAMS:-}: a directory with xz (Arbace's bin/lib/kernel-xz), cirun (bin/ci), x86m (bin/repr-asm x86m light) and the build's programs as NAME.nodes (bin/lib/kernel-hostprog)" >&2; exit 1; }
-      install -m 755 "$PROGRAMS/xz" "$PROGRAMS/cirun" "$PROGRAMS/x86m" "$t/src/"; cpuid > "$t/src/cpuid.txt"; mkdir "$t/out" "$t/objects" "$t/src/programs"
-      for f in mkpiggy mkcpustr vdso2c mk_elfconfig modpost relocs $([ "$1" != next ] || echo kallsyms); do cp "$PROGRAMS/$f.nodes" "$t/src/programs/"; done
-      ARBACE_PATH=$t/src KERNEL_SRC=$t/src GOMEMLIMIT=1500MiB USERLINK="$linked $LISPM_TREE $t" "$exe" "$repo/bin/lib/userlink.ae" 2> "$dir/userlink.err" ||
-        { grep -v "recur arg\|^Reflection\|^Auto-boxing" "$dir/userlink.err" >&2 || true; echo "boot-user: the disk $1.img is not made: bin/lib/userlink.ae failed ($dir/userlink.err)" >&2; exit 1; }
-    elif [ "$1" = module ]; then
-      cp "$repo/init/module.ae" "$repo/init/load.ae" "$repo/init/frame.c" "$t/src/"
-      "$repo/bin/lib/tool" usermodule "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" || exit 1
-    else
-      "$repo/bin/lib/tool" userkernel "$LISPM_WORK/$kernel/a/out" "$LISPM_TREE" "$t/src" "$(sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$/\1/p' \
-        "$LISPM_WORK/$kernel/a/out/include/generated/compile.h")" "$vmlinux" ${laid:+"$laid"} || exit 1
-      cp "$t/src/index.edn" "$dir/$1.edn"
-      if [ "$1" = kexec ]; then cp "$repo/init/kexec.ae" "$repo/init/kexload.ae" "$t/src/"; mkdir "$t/boot"; cp "$next" "$t/boot/$kernel"; fi
-    fi
+# ---- the machine's words: the forms say them (bin/lib/user-tty.ae), in 2 s and more, and they are kept with a digest of all they follow from: the sources, the settings, the images. While that is the same they
+# are the same, and your disk alone is looked at: is it whole, and are the machine's files on it the image's, or as the forms last left them? Where one of these isn't so the forms do the whole of it
+# follows [FILE...]: that digest; FILE: what the forms made or found, too. A name that isn't absolute is another file elsewhere
+follows() {
+  { echo "$repo $exe ${KERNEL:-} ${KO:-} ${DIR:-} ${OWN:-} ${USER_MEM:-} ${MONITOR:-} ${MAKER:-} ${C2R_ARBACE:-} ${CC_ARBACE:-} ${MUSL:-} ${PROGRAMS:-} $ARBACE $LISPM_STORE"
+    [[ -z ${KO:-}${DIR:-}${OWN:-} && ${KERNEL:-} != */* ]] || pwd
+    [ "${KERNEL:-}" != own ] || stat -Lc '%n %s %y %i' "$own_at"/{vmlinux,.kernel-build.done} 2>&1
+    [ -z "${KO:-}" ] || stat -Lc '%n %s %y %i' "$KO"/*.ko 2>&1
+    stat -Lc '%n %s %y %i' "$exe" "$repo"/bin/{boot-user,kdvmm} "$repo"/bin/lib/* "$repo"/init/* "$repo"/cmd/go/lispm/{,*/}*.ae "$repo"/pin/* "$@" 2>&1; } | sha256sum | cut -c1-64; }
+# words_for STEP KEPT: w is that digest, the digest of the machine's files on your disk, what the forms said, the names of these files with the images behind them, the directory of the kernel's files, the monitor
+# and its words; KEPT, your disk, is ready then
+words_for() {
+  local step=$1 keeps=$2 at before new why files; at=$LISPM_WORK/user/tty; mkdir -p "$at"
+  at=$at/$(echo "$repo $step $keeps ${KERNEL:-} ${DIR:-}" | sha256sum | cut -c1-16)
+  w=(); [ ! -f "$at" ] || mapfile -d '' -t w < "$at"
+  if [ -n "$keeps" ]; then
+    ! kept_adopt || echo "boot-user: the disk of your last machine, which halted, is kept"
+    { [ ! -e "$kept.after" ] && [ ! -e "$kept.after.part" ]; } || { echo "boot-user: no machine is started: it would write over what your last one left" >&2; exit 1; }
+    kept_begin || { echo "boot-user: $kept.start can't be written: is there room? No machine is started" >&2; exit 1; }
+    [ -n "$tools" ] && [ -f "$kept" ] || w=()
   fi
-  find "$t" -exec touch -h -d @0 {} +
-  umask "$mask"
-  [ -z "${TREE_ONLY:-}" ] || return 0
-  disk_of "$t" "$dir/new.img" "${size[$1]%M}" 16384 user 6 || { echo "boot-user: the disk $1.img is not made" >&2; exit 1; }
-  mv -f "$dir/new.img" "$dir/$1.img"
-  rm -r "$t"
-  [ "$1" != cc ] || echo "$cc_rev" > "$dir/cc.of"
-  ls -l "$dir/$1.img"
-}
-
-# present: the prompt's disk is there and is of the files as they are now
-present() { local f; [ -f "$dir/prompt.img" ] && forms_since "$dir/prompt.img" || return 1; for f in user.ae "${own_files[@]:1}" first.c; do [ ! "$repo/init/$f" -nt "$dir/prompt.img" ] || return 1; done; }
-
-# the user's own disk (tty). All that says what it is stands in its superblock: the label, its form's number in it, changed when a disk of before can't be
-# used any more; and whether the machine halted, for ext2 is marked clean by a remount to read-only alone, or while it is held still (init/user.ae's Keep)
-kept=${DIR:+$DIR/kept.img}; kept=${kept:-$LISPM_STORE/kept/user.img}
-kept_label=demo-kept-1
-kept_why() { # kept_why FILE: why it can't be the user's disk; nothing when it can. The label is the guest's to write, and a terminal shows it: nothing but plain letters of it is said
-  local h label blocks size said
-  h=$(dumpe2fs -h "$1" 2>/dev/null) || { echo "it is no whole ext2 disk"; return; }
-  label=$(sed -n 's/^Filesystem volume name: *//p' <<< "$h")
-  [ "$label" = "$kept_label" ] || { echo "it is of another version of the machine: its label is '$(LC_ALL=C tr -c '\040-\176\n' '?' <<< "$label")', not '$kept_label'"; return; }
-  blocks=$(sed -n 's/^Block count: *//p' <<< "$h") size=$(sed -n 's/^Block size: *//p' <<< "$h")
-  [ "$(stat -c %s "$1")" = $((blocks * size)) ] || { echo "it is cut short"; return; }
-  grep -q '^Filesystem state: *clean$' <<< "$h" || { echo "it isn't marked closed: its machine did not halt, or could not close it"; return; }
-  said=$(e2fsck -fn "$1" 2>&1) || { printf '%s\n' "$said" > "$kept.fsck" || true; echo "e2fsck finds faults in it ($kept.fsck)"; } # (a host without room for that text finds no fault by it)
-}
-kept_place() { sync "$1" && mv -f "$1" "$kept" && sync "$(dirname "$kept")"; } # FILE, whole on the host's disk before it takes the name
-raw="" # set while the terminal shows a line feed as nothing more than that
-kept_say() { printf 'boot-user: %s%s\n' "$*" "${raw:+$'\r'}" >&2; }
-taking="" # set where a machine waits for the answer to a save (kept-take)
-# kept_same DISK: the disk here that holds what DISK holds: byte for byte, or by its files with all but their times, which Arbace compares as init/machine.ae does (init/diskfs.ae, holds). Asked are the kept disk and the three
-# newest of those put aside, where they have its size: a double costs room and no more, and who waits for a save waits for no comparison of files. What can't be compared is not the same
-kept_same() {
-  local f said size others=()
-  size=$(stat -c %s "$1") || return 1
-  mapfile -t others < <(for f in "$kept".left-*; do if [ -f "$f" ] && [ ! -L "$f" ]; then stat -c '%s %Y %n' "$f"; fi; done | awk -v s="$size" '$1 == s' | LC_ALL=C sort -k2,2nr -k3r | head -3 | cut -d' ' -f3-)
-  [ "$(stat -c %s "$kept" 2>&1)" != "$size" ] || others=("$kept" "${others[@]}")
-  for f in "${others[@]}"; do ! cmp -s "$1" "$f" || { echo "$f"; return 0; }; done
-  [ ${#others[@]} != 0 ] && [ -z "$taking" ] || return 1
-  kept_say "what the machine left is compared with your disk, file by file; that takes some seconds"
-  said=$(own same "$1" "${others[@]}" 2> /dev/null) || return 1
-  for f in "${others[@]}"; do [ "$said" != "$f" ] || { echo "$f"; return 0; }; done; return 1
-}
-# kept_ended ERR: whether the machine came to its own end, by the monitor's words; kept_end_said ERR: how it ended, for one whose disk didn't take the kept one's place
-kept_ended() { grep -qE '^kdvmm: (system halted|powered off|the machine ended)' "$1"; }
-kept_end_said() {
-  if grep -q '^kdvmm: the machine ended' "$1"; then echo "The machine ended, and its disk could not be written whole (above)."
-  elif kept_ended "$1"; then echo "The machine halted, but its disk can't take the place of yours (above)."; else echo "The machine did not halt."; fi
-}
-# kept_named [new]: kept_n, the name of the place where what this machine leaves is put aside: the date of its start and the first eight of this computer's own start, in .start beside the disk, where the next start and kept-take find it. No disk that is
-# there has it, or a name that begins with it. An earlier checkout writes .boot and no .start: a .start older than .boot is another machine's. 1 when it can't be written
-kept_named() {
-  local f base i=1
-  kept_n=; if [ -z "${1:-}" ] && [ -f "$kept.start" ] && [ ! "$kept.boot" -nt "$kept.start" ]; then read -r kept_n < "$kept.start" || true; fi
-  ! [[ $kept_n =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}(\.[0-9]+)?$ ]] || return 0
-  base=$(date -u +%Y%m%dT%H%M%SZ)-$(cut -c1-8 /proc/sys/kernel/random/boot_id) || return 1; kept_n=$base
-  while for f in "$kept.left-$kept_n"*; do [ -e "$f" ] || [ -L "$f" ] || f=; break; done; [ -n "$f" ]; do i=$((i + 1)) kept_n=$base.$i; done
-  echo "$kept_n" > "$kept.start"
-}
-# kept_state FILE: closed or open, as its superblock says, and then what e2fsck finds in it, a line each: its kind and its inode or name, without the numbers that change as the disk is written on (what is free, a file's blocks, size and date)
-kept_state() {
-  local h blocks size have said
-  have=$(stat -c %s "$1"); h=$(dumpe2fs -h "$1" 2>/dev/null) || { printf 'open\nno ext2, %s bytes\n' "$have"; return 0; }
-  if grep -q '^Filesystem state: *clean$' <<< "$h"; then echo closed; else echo open; fi
-  blocks=$(sed -n 's/^Block count: *//p' <<< "$h") size=$(sed -n 's/^Block size: *//p' <<< "$h")
-  [ "$have" = $((blocks * size)) ] || { echo "cut short, $have bytes"; return 0; }
-  said=$(e2fsck -fn "$1" 2>&1) || sed -E '/^e2fsck [0-9]|^Pass [0-9]|^$|^Fix\? no$|: [0-9]+\/[0-9]+ files |WARNING: Filesystem still/d; s/(count wrong.*) \([0-9]+, counted=[0-9]+\)/\1/; s/( bitmap differences:).*/\1/; s/ is [0-9]+, should be [0-9]+/ is, should be/; s/, mod time [^)]*\)/)/' <<< "$said"
-}
-# kept_yields EARLIER LATER: whether what a machine left gives way to what it left later, by their states: when the later one is closed if the earlier one is, and has the same faults or none
-kept_yields() {
-  local earlier=${1#closed} later=${2#closed}
-  [ "$later" != "$2" ] || [ "$earlier" = "$1" ] || return 1
-  earlier=${earlier#open} later=${later#open}; [ -z "$later" ] || [ "$later" = "$earlier" ]
-}
-# kept_aside WHY: what a machine left ($kept.after) and can't be gone on with is somebody's work all the same. It is put aside beside the kept disk, as .left- and the name of its machine's start, unless it is empty or holds what a disk
-# that is here holds. What a machine leaves later takes the place of what it left before only where nothing is worse in it (kept_yields); else it gets a second name, and what was cut short has -cut in it. No program deletes one. init/machine.ae's
-# kept-aside is the same
-kept_aside() {
-  local after=$kept.after f n=0 i=1 to base state bytes=0
-  [ -s "$after" ] || { rm -f "$after"; return 0; }
-  if f=$(kept_same "$after"); then
-    [ "$f" = "$kept" ] || kept_say "what the machine left can't be your disk ($1); the same, but for times, is put aside already: $f"
-    rm -f "$after"; return 0
+  # (the digest of a bzImage of somebody's is said at each start: it is taken anew)
+  if [ ${#w[@]} -gt 5 ] && mapfile -t made <<< "${w[3]#*$'\n'}" && [ "${w[0]}" = "$(follows "${made[@]}")" ] &&
+     { [[ ${KERNEL:-} != */* ]] || [[ ${w[2]} == *"SHA-256 $(sha256sum < "$KERNEL" | cut -c1-64)"* ]]; }; then
+    [ -n "$keeps" ] || { printf %s "${w[2]}"; return 0; }
+    if [ -z "$(kept_why "$kept")" ]; then files=$(kept_files "$kept" ${w[3]%%$'\n'*}); [ "$files" != "${w[1]}" ] || { printf %s "${w[2]}"; return 0; }; fi
   fi
-  kept_named || true; base=$kept.left-$kept_n; case $1 in 'it is cut short' | 'it is no whole ext2 disk') base=$base-cut ;; esac
-  state=$(kept_state "$after") to=$base
-  while [ -e "$to" ] || [ -L "$to" ]; do
-    [ ! -f "$to" ] || [ -L "$to" ] || ! kept_yields "$(kept_state "$to")" "$state" || break
-    i=$((i + 1)) to=$base-$i
-  done
-  f=; [ ! -e "$to" ] || f=", in the place of what the same machine left before"
-  mv -f "$after" "$to" || { kept_say "what the machine left can't be your disk ($1) and could not be put aside: it stays as $after"; return 1; }
-  kept_say "what the machine left can't be your disk ($1); it is put aside$f: $to"
-  [ -z "$f" ] || return 0
-  for f in "$kept".left-*; do if [ -f "$f" ] && [ ! -L "$f" ]; then n=$((n + 1)) bytes=$((bytes + $(stat -c %s "$f"))); fi; done
-  [ $n -lt 3 ] || kept_say "$n such disks lie beside yours now, $(((bytes + 1048575) / 1048576)) MiB; no program deletes them, that is yours to do: $kept.left-*"
+  before=$(follows); new=$(mktemp "$at.XXXXXX")
+  KEEP_BY="$(printf %q "$repo/bin/boot-user") kept-take" "$tool" --makes user-tty "$step" "$keeps" "$new" | tee "$new.said" || { why=$?; rm -f "$new" "$new.said" "$at"; exit $why; }
+  mapfile -d '' -t w < "$new"; mapfile -t made <<< "${w[0]#*$'\n'}"; files=; [ -z "$keeps" ] || [ -z "$tools" ] || files=$(kept_files "$kept" ${w[0]%%$'\n'*})
+  # (of what they said: which kernel it is, and which files are as you changed them; what they made is made)
+  w=("$(follows "${made[@]}")" "$files" "$(sed -n '/^boot-user: \(the kernel is\|these of the machine\)/p' "$new.said")" "${w[@]}"); [ -z "${w[2]}" ] || w[2]+=$'\n'; rm -f "$new.said"
+  # (a source that was changed in the meantime: they serve this start alone)
+  [ "$before" = "$(follows)" ] && printf '%s\0' "${w[@]}" > "$new" && mv -f "$new" "$at" || rm -f "$new" "$at"
 }
-# the disk that a machine left takes the user's place when it is whole and its machine halted; else that stays, and the other is put aside. One left by a script that was killed is taken at the
-# next start, but not after the host itself went down: then what looks whole may lack its blocks
-kept_adopt() {
-  local why took=1
-  while :; do
-    if [ ! -e "$kept.after" ]; then
-      # what the monitor was writing when it was killed, or when there was no more room, is .after.part: later than an .after that stays from before, so it comes after that one, and what becomes of it is the answer
-      [ -f "$kept.after.part" ] || return $took
-      mv -f "$kept.after.part" "$kept.after" || { kept_say "what the machine left stays as $kept.after.part"; return 1; }
-      [ $took = 1 ] || kept_say "what the machine left before is your disk now; what it wrote last comes next"
-    fi
-    took=1; [ -f "$kept.after" ] || return 1
-    why=$(kept_why "$kept.after")
-    [ -n "$why" ] || cmp -s "$kept.boot" /proc/sys/kernel/random/boot_id || why="this computer was started anew since, and it may lack what was written last"
-    if [ -n "$why" ]; then kept_aside "$why" || return 1
-    elif kept_place "$kept.after"; then took=0
-    elif [ -f "$kept.after" ]; then kept_say "the disk that the machine left is whole and could not take your disk's place: it stays as $kept.after, and the next start tries again"; fi
-    [ ! -e "$kept.after" ] || return 1
-  done
-}
-kept_lock() { # one machine at a time: two would each write its own. kdvmm inherits the lock, so it holds as long as the machine runs
-  kept_mask=$(umask); umask 077 # (what is made of this disk from here on, the monitor's file too, is for its person alone; kept_end)
-  mkdir -p "$(dirname "$kept")"; exec 7> "$kept.lock"
-  local i st said; for i in 1 2 3 4 5 6 7 8 9 10; do # (what a machine leaves behind may still be at its end)
-    st=0; said=$(flock -n 7 2>&1) || st=$?
-    # (1 without a word: somebody has it. Anything else: no locks here)
-    [ $st = 0 ] || { [ $st = 1 ] && [ -z "$said" ]; } || { echo "boot-user: $kept can't be locked where it lies ($said), and two machines on it would take each other's disks: nothing was started or changed
-boot-user: KEPT=0 bin/boot-user tty starts one with a fresh disk, which nothing keeps; a store on a file system with locks (LISPM_STORE) can keep one" >&2; exit 1; }
-    [ $st != 0 ] || { private boot-user "$kept" "$kept".{after,after.part,new,boot,start,lock,fsck} "$kept".left-*; return 0; }
-    sleep .5
-  done
-  echo "boot-user: another machine runs on your disk, $kept; KEPT=0 bin/boot-user tty starts one with a fresh disk beside it" >&2; exit 1
-}
-kept_end() { umask "$kept_mask"; exec 7>&-; }
-# dumped DISK FILE OUT: a file out of a disk, all of it: debugfs says nothing by its status, so its size on the disk is asked
-dumped() {
-  local size; rm -f "$3"; size=$(debugfs -R "stat /$2" "$1" 2>/dev/null | sed -n 's/.*[[:space:]]Size: \([0-9][0-9]*\).*/\1/p' | head -1)
-  debugfs -R "dump /$2 $3" "$1" 2>/dev/null; [ -n "$size" ] && [ -f "$3" ] && [ "$(stat -c %s "$3")" = "$size" ]
-}
-# kept_renew [all]: the machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their date is the image's, 0); with
-# all, those too, the user's as NAME.yours, or NAME.yours-2 and so on where that name is taken: what an earlier renewing put there stays
-kept_renew() {
-  local t=$dir/renew f new="" left="" beside="" date at forms n y
-  rm -rf "$t"; mkdir "$t" "$t/image" "$t/yours"
-  cp "$kept" "$t/disk" && cmp -s "$kept" "$t/disk" || { rm -rf "$t"; echo "boot-user: your disk can't be copied beside $kept to put the machine's newer files on it; it stays as it was: is there room?" >&2; return 1; }
-  # the folder of the commands' forms, all at once, for most often nothing in it is new
-  debugfs -R "rdump /commands $t/image" "$dir/prompt.img" > /dev/null 2>&1; debugfs -R "rdump /commands $t/yours" "$t/disk" > /dev/null 2>&1
-  [ -d "$t/image/commands/text" ] || { echo "boot-user: the commands' forms can't be read from $dir/prompt.img; your disk stays as it was: $kept" >&2; return 1; }
-  forms=$(cd "$t/image" && find commands -type f | LC_ALL=C sort)
-  if [[ $(debugfs -R "stat /commands" "$t/disk" 2>/dev/null) == *" Type: "* ]] && [ ! -d "$t/yours/commands" ]; then
-    echo "boot-user: your disk has a file of its own by the name /commands: the machine's folder of that name, and the word (commands), are left out"; forms=
+
+# ---- a machine at your terminal, STEP
+tty() {
+  local step=$1 pgrp fore keeps="" was="" made_by old rows cols w st=0 adopted=""
+  # a terminal, and this program in its foreground: behind a wrapper that isn't (timeout without --foreground), stty would stop here for ever
+  [ -t 0 ] && [ -t 1 ] || { echo "boot-user tty: no terminal to type at" >&2; exit 1; }
+  read -r pgrp fore < <(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f3,6)
+  [ "$pgrp" = "$fore" ] || { echo "boot-user tty: this isn't the terminal's foreground program (a wrapper as timeout needs --foreground): the terminal can't be set" >&2; exit 1; }
+  case ${KEPT:-1} in 0 | 1) ;; *) echo "boot-user tty: KEPT=$KEPT: 0, a fresh disk, or 1, your own" >&2; exit 1 ;; esac
+  old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-user tty: the terminal's settings can't be read" >&2; exit 1; }
+  [ "$step${KEPT:-1}" != tty1 ] || { keeps=$kept; kept_lock; }
+  words_for "$step" "$keeps"; dir=${w[4]}
+  local n; for n in "${!w[@]}"; do w[n]=${w[n]/cols=@ rows=@/cols=$((cols > 0 ? cols : 80)) rows=$((rows > 0 ? rows : 24))}; done
+  if [ -n "$keeps" ]; then was=$(stat -c '%i %y' "$kept")
+    echo "boot-user: what you write is kept at (halt), at (keep) and when the editor saves, in $kept; for a fresh disk, that one untouched: KEPT=0 bin/boot-user tty"
+  else echo "boot-user: a fresh disk: what you write is gone at the end"; fi
+  made_by="gcc's build of the pinned sources"
+  case ${KERNEL:-} in own) made_by="built by Arbace's own tools" ;; */*) made_by=$KERNEL ;; '') made_by+=" (none by Arbace's own tools at $own_at: bin/own-kernel)" ;; esac
+  vm=
+  # (a machine that has just halted when the terminal goes is kept all the same)
+  trap 'trap "" HUP TERM; [ -z "$vm" ] || { kill "$vm" 2>/dev/null; wait "$vm" || true; }; [ -z "'"$keeps"'" ] || kept_adopt || true; stty "'"$old"'"' EXIT
+  trap 'exit 129' HUP; trap 'exit 143' TERM
+  echo "boot-user: the kernel, $made_by, then Arbace's prompt in some seconds; (halt) ends it, Ctrl-] pulls the plug"
+  stty raw -echo || { echo "boot-user tty: the terminal can't be set" >&2; exit 1; }
+  raw=1
+  "${w[@]:5}" <&0 2> "$dir/tty.err" & vm=$!
+  wait "$vm" || st=$?
+  # the disk first, whatever becomes of the terminal; only then a word on it
+  trap '' HUP TERM; vm=; [ -z "$keeps" ] || ! kept_adopt || adopted=1
+  trap - EXIT; stty "$old" || true; raw=""; trap - HUP TERM
+  echo; cat "$dir/tty.err"
+  if [ -n "$keeps" ]; then
+    if [ -n "$adopted" ]; then echo "boot-user: your disk is kept: $kept"
+    elif [ -e "$kept.after" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") What it left is $kept.after (above)"; st=1
+    elif [ "$(stat -c '%i %y' "$kept")" != "$was" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as the last (keep) or save in the editor left it, at $(date -u -r "$kept" +%T) UTC"
+    else echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as it was before this start"; fi
+    ! kept_ended "$dir/tty.err" || [ -n "$adopted" ] || st=1
+    ! grep -q '^kdvmm: panic' "$dir/tty.err" || echo "boot-user: if a change of yours to the machine's own files stops it from starting: bin/boot-user kept-renew"
+    kept_end
   fi
-  for f in $([ -z "$forms" ] || (cd "$t/image" && find commands -type d | LC_ALL=C sort)); do
-    [ -d "$t/yours/$f" ] || printf 'mkdir /%s\nset_inode_field /%s mtime 0\n' "$f" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
-  done
-  for f in first "${own_files[@]}" $forms; do
-    ! cmp -s "$t/image/$f" "$t/yours/$f" || continue
-    at=/; [[ $f != */* ]] || at=/${f%/*} # debugfs writes into the directory that it is in
-    dumped "$dir/prompt.img" "$f" "$t/new" || { echo "boot-user: $f can't be read from $dir/prompt.img; your disk stays as it was: $kept" >&2; return 1; }
-    if [[ $(debugfs -R "stat /$f" "$t/disk" 2>/dev/null) == *" Type: "* ]]; then
-      dumped "$t/disk" "$f" "$t/old" || { echo "boot-user: your $f can't be read from your disk, which stays as it was: $kept" >&2; return 1; }
-      ! cmp -s "$t/old" "$t/new" || continue
-      date=$(debugfs -R "stat /$f" "$t/disk" 2>/dev/null | sed -n 's/^ *mtime: 0x\([0-9a-f]*\).*/\1/p')
-      if [ "$date" != 00000000 ]; then
-        [ "${1:-}" = all ] || { left="$left $f"; continue; }
-        n=1 y=$f.yours
-        while [[ $(debugfs -R "stat /$y" "$t/disk" 2>/dev/null) == *" Type: "* ]]; do
-          ! { dumped "$t/disk" "$y" "$t/was" && cmp -s "$t/was" "$t/old"; } || { n=0; break; } # the same text is there already
-          n=$((n + 1)) y=$f.yours-$n
-        done
-        if [ $n != 0 ]; then
-          chmod 644 "$t/old" # (its mode goes along)
-          printf 'cd %s\nwrite %s %s\n' "$at" "$t/old" "${y##*/}" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
-          dumped "$t/disk" "$y" "$t/was" && cmp "$t/was" "$t/old" || { echo "boot-user: your $f can't be put beside the machine's; your disk stays as it was: $kept" >&2; return 1; }
-        fi
-        beside="$beside $y"
-      fi
-    fi
-    chmod 644 "$t/new"; [ "$f" != first ] || chmod 755 "$t/new"
-    printf 'cd %s\nrm /%s\nwrite %s %s\nset_inode_field /%s mtime 0\n' "$at" "$f" "$t/new" "${f##*/}" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
-    rm -f "$t/was"; debugfs -R "dump /$f $t/was" "$t/disk" 2>/dev/null; cmp "$t/was" "$t/new" || { echo "boot-user: $f can't be put on your disk; it stays as it was: $kept" >&2; return 1; }
-    case $f in commands/*) [[ $new == *" /commands" ]] || new="$new /commands" ;; *) new="$new $f" ;; esac
-  done
-  if [ -n "$new" ]; then
-    f=$(kept_why "$t/disk"); [ -z "$f" ] || { echo "boot-user: your disk with the machine's new files: $f; it stays as it was: $kept" >&2; return 1; }
-    # (each step asked: behind `|| exit` a function goes on after a failure, and a copy cut short by a full disk would take the place of the only whole one)
-    cp "$t/disk" "$kept.new" && cmp -s "$t/disk" "$kept.new" && kept_place "$kept.new" || { rm -f "$kept.new"; echo "boot-user: your disk with the machine's new files can't be written beside $kept, which stays as it was: is there room?" >&2; return 1; }
-    echo "boot-user: the machine's own files on your disk are the new ones:$new"
-    [ -z "$beside" ] || echo "boot-user: yours are beside them:$beside"
-  fi
-  [ -z "$left" ] || echo "boot-user: these of the machine's files are as you changed them, not the machine's:$left (bin/boot-user kept-renew puts the machine's in, yours beside them)"
-  rm -r "$t"
-}
-kept_ready() { # the lock, the disk of a script that was killed, a first disk, a refusal by name, the machine's own files
-  kept_lock
-  ! kept_adopt || echo "boot-user: the disk of your last machine, which halted, is kept"
-  { [ ! -e "$kept.after" ] && [ ! -e "$kept.after.part" ]; } || { echo "boot-user: no machine is started: it would write over what your last one left" >&2; exit 1; }
-  cat /proc/sys/kernel/random/boot_id > "$kept.boot"
-  kept_named new || { echo "boot-user: $kept.start can't be written: is there room? No machine is started" >&2; exit 1; }
-  if [ ! -e "$kept" ]; then
-    cp "$dir/prompt.img" "$kept.new" && tune2fs -L "$kept_label" "$kept.new" > "$kept.fsck" && [ -z "$(kept_why "$kept.new")" ] && kept_place "$kept.new" ||
-      { rm -f "$kept.new"; echo "boot-user: your first disk, $kept, can't be made: is there room?" >&2; exit 1; }
-  fi
-  local why; why=$(kept_why "$kept")
-  [ -z "$why" ] || { echo "boot-user: your disk can't be used, $why: $kept
-boot-user: it is left as it is; KEPT=0 bin/boot-user tty starts with a fresh disk, bin/boot-user kept-reset forgets this one" >&2; exit 1; }
-  kept_renew "$@" || exit 1
+  return $st
 }
 
-initrd=() STILL= net=() lasts=()
-# boot NAME WORDS KDVMM-ARGS...: WORDS for the init
-boot() {
-  local name=$1 words=$2; shift 2
-  [ -f "$exe_img" ] || exe_disk >&2
-  local at=("${lasts[@]}"); [ ${#at[@]} -gt 0 ] || at=(-disk "${own:-$dir/$disk.img}")
-  ${RUN:-} "${monitor[@]}" -mem "$mem" "${at[@]}" -disk2 "$exe_img" -cmdline "console=ttyS0 ${ROOT-root=/dev/vda rootfstype=ext2 rw init=/first} ${ENVIRON:-} -- /init.ae $words${STILL:+ $STILL}" "${initrd[@]}" "${net[@]}" "$@" "$img"
+main() { # (read whole before it begins: this file may change while a machine runs)
+  local bad=0 forms
+  while [ $# -gt 0 ]; do
+    case $1 in
+      kept-take) kept_take ;;
+      tty | tty-kernel | tty-module | tty-klink | tty-cc | tty-kexec | tty-next) tty "$1" || bad=1; shift ;;
+      *) forms=("$1"); shift; while [ $# -gt 0 ] && [[ $1 != tty* && $1 != kept-take ]]; do forms+=("$1"); shift; done
+         "$tool" --makes boot-user "${forms[@]}" || { st=$?; [ $st != 2 ] || exit 2; bad=1; } ;;
+    esac
+  done; exit $bad
 }
-
-# session FILE: what was typed and answered, the kernel's own lines and the times left out, and the number the reader gave to a line typed (it counts the init's forms too)
-session() { sed 's/\r//g; s|\(at user/eval\)[0-9]*|\1|' "$1" | sed -n '/^init: process 1/,/^init: the end/p' | grep -vE '^\[ *[0-9]+\.[0-9]+\] |^;; .* ms(;|,|$)' || true; }
-
-# the lines to type. In kernel.session stands an address, B4's hex_to_bin and one: with alp, that of its C kernel, whichever kernel runs
-typing() {
-  local f=$repo/init/$talk.session a
-  if [ -n "$first" ] && [ "$talk" = kernel ]; then
-    a=$(nm "$LISPM_WORK/alp/a/out/vmlinux.unstripped" | sed -n 's/ T hex_to_bin$//p')
-    sed "s/\(:functions [0-9]* 1\] \)\"[0-9a-f]*\"/\1\"$(printf %x $((0x$a + 1)))\"/" "$f" > "$dir/typing.session"; f=$dir/typing.session
-  fi
-  echo "$f"
-}
-
-# typed NAME WORDS: the scripted boot, its session in NAME.session; fails when the machine did not halt or the disk is not clean
-typed() {
-  local st=0
-  rm -f "$dir/$1.after"
-  boot "$1" "$2 cols=160" -timeout "${TIMEOUT:-300s}" -session "$(typing)" -prompt 'user=> ' -disk-out "$dir/$1.after" > "$dir/$1.txt" 2> "$dir/$1.err" || st=$?
-  session "$dir/$1.txt" > "$dir/$1.session"
-  cat "$dir/$1.err"
-  # B4 has no ACPI and halts; a kernel with it, on a machine that has it too, powers off
-  grep -qE '^kdvmm: (system halted|powered off);' "$dir/$1.err" || { echo "FAIL: $1: the machine did not halt (kdvmm $st): $dir/$1.txt"; return 1; }
-  whole "$dir/$1.after" "$dir/$1.fsck" || { echo "FAIL: $1: the disk has faults: $dir/$1.fsck"; return 1; }
-  if [ "$talk" = user ] && [ "$(own cat "$dir/$1.after" /note 2>> "$dir/$1.err")" != "a line of my own" ]; then
-    echo "FAIL: $1: the file written at the prompt is not on the disk the guest left"; return 1; fi
-  if [ "$talk" = words ] && [ "$(own cat "$dir/$1.after" /twice.ae 2>> "$dir/$1.err")" != $'(defn twice [n]\n  (* 2 n))\n\n(twice 21)' ]; then
-    echo "FAIL: $1: the file written in the editor is not on the disk the guest left"; return 1; fi
-  [ -n "${KEEP:-}" ] || rm -f "$dir/$1.after"
-  echo "ok: $1: the machine halted, and our check$second find$([ -n "$second" ] || echo s) the disk clean$([ "$talk" != user ] || echo ", the file written at the prompt on it")"
-}
-
-# lasting_disk TOP: an ext4 of our own files, in one layer. (ext2 by init/disk.ae, and the host's tune2fs lays the journal.)
-lasting_disk() {
-  lispm_disktools || return 1
-  image lasting > /dev/null && tune2fs -O has_journal "$dir/lasting.img" > "$dir/lasting.tune" 2>&1 || { cat "$dir/lasting.tune"; return 1; }
-  rm -f "$1" "$dir/lasting.before"; "$repo/bin/kdvmm" layers from "$1" "$dir/lasting.img" && rm "$dir/lasting.img"
-}
-lasting_modules() {
-  local m=$LISPM_WORK/alp/disk/modules f
-  [ -n "$first" ] || { echo "boot-user $step: its disk is an ext4, whose modules are alp's" >&2; return 1; }
-  for f in crc16 jbd2/jbd2 ext4/ext4; do [ -f "$m/$f.ko" ] || { echo "boot-user $step: no $m/$f.ko (bin/gcc-kernel alp disk-modules)" >&2; return 1; }; done
-  first_cpio lasting "$m"/{crc16,jbd2/jbd2,ext4/ext4}.ko > /dev/null; initrd=(-initrd "$dir/lasting.cpio" -acpi full)
-}
-# lasted NAME SESSION RAW: one machine on a disk that lasts, its session in NAME.session; then its bytes, taken from RAW or the layers, without a fault by e2fsck
-lasted() {
-  local raw=$3 st=0
-  boot "$1" "kept cols=160" -timeout "${TIMEOUT:-300s}" -session "$repo/init/$2.session" -prompt 'user=> ' > "$dir/$1.txt" 2> "$dir/$1.err" || st=$?
-  session "$dir/$1.txt" > "$dir/$1.session"; cat "$dir/$1.err"
-  grep -qE '^kdvmm: (system halted|powered off);' "$dir/$1.err" || { echo "FAIL: $1: the machine did not halt: $dir/$1.txt"; return 1; }
-  [ "$st" = 0 ] || { echo "FAIL: $1: the disk may not be whole on this host (kdvmm $st): $dir/$1.err"; return 1; }
-  if [ -z "$raw" ]; then raw=$dir/lasting.raw; rm -f "$raw"; "$repo/bin/kdvmm" layers raw "$dir/lasting.top" "$raw" || return 1; fi
-  e2fsck -fn "$raw" > "$dir/$1.fsck" 2>&1 || { echo "FAIL: $1: the disk has faults: $dir/$1.fsck"; return 1; }
-  echo "ok: $1: the machine halted, and e2fsck finds the disk clean"
-  if [ "$rec" = lasting ]; then judged "$1" "$repo/results/user/$1.txt" "$dir/$1.session" "$dir/$1.diff"; else cp "$dir/$1.session" "$repo/results/user/$1.txt"; echo "recorded: results/user/$1.txt"; fi
-}
-
-want=$records/session.txt disk=prompt talk=user
-# the disk that holds the kernel's sources too, and what c2r needs of memory and environment
-own_kernel() { disk=kernel mem=${USER_MEM:-2048} ENVIRON="GOMEMLIMIT=1500MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"; }
-own_cc() { disk=cc mem=${USER_MEM:-3328}; ENVIRON="TMPDIR=/tmp GOMEMLIMIT=$((mem - 800))MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn ARBACE_C_HOST=/src/target ARBACE_C_SYSROOT=/src/sysroot"; }
-# same_arbace AT STEP: the checkout AT compiles as the disk's Arbace does
-same_arbace() {
-  git -C "$1" diff --quiet "$c2r_rev" -- arbace asm bin test/core test/c || { echo "boot-user $2: AT=$1 isn't $c2r_rev" >&2; return 1; }
-}
-# alp's kernel, whose disk is a module: its initramfs, its disk of the prompt with what a module needs
-k0=$LISPM_WORK/k0/a/out
-# (3,328 MiB is the most in one piece: from there to 4 GiB are the addresses of the devices, plan/LASTING.md)
-linked=$k0
-# (the heap's limit follows the machine's memory: what is left is the kernel's, the disks' pages and the program's own)
-own_klink() { disk=klink mem=${USER_MEM:-3200}; ENVIRON="GOMEMLIMIT=$((mem - 800))MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"; c2r_rev=${C2R_ARBACE:-$link_rev}; }
-# alp's kernel, and on the disk the one to come and its index
-own_kexec() {
-  STILL= next=$img img=${first:-$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage} disk=kexec ROOT=
-  if [ -n "$first" ]; then kernel=b4 vmlinux=$LISPM_WORK/b4/a/out/vmlinux.unstripped laid= next=$LISPM_WORK/b4/a/out/arch/x86/boot/bzImage records=$repo/results/user c2r_rev=${C2R_ARBACE:-$b4_rev}; fi
-  KEXECS="kexec_load_disabled=0 nox2apic"   # (Alpine's kernel has kexec shut unless its command line opens it; and B4, without ACPI, can't go on with an APIC left in x2apic mode)
-  initrd=(-initrd "$dir/first.cpio" -acpi full)
-  [ -f "$img" ] || { echo "boot-user: no $img (bin/gcc-kernel alp config build)" >&2; exit 1; }
-  [ -f "$dir/first.cpio" ] || first_cpio
-}
-# the same, and on the disk what links B4 anew (its record in the place of K0's)
-own_next() { own_klink; own_kexec; c2r_rev=${C2R_ARBACE:-$link_rev} disk=next linked=$LISPM_WORK/$kernel/a/out mem=${USER_MEM:-3328}; ENVIRON="GOMEMLIMIT=$((mem - 768))MiB ${ENVIRON#* } $KEXECS"; } # (3,328 MiB: the most in one piece)
-# klink_boot NAME: a kernel the machine made, started by the reference's own (128 MiB, no disk), with the records bin/judge-boot reads: the numbers that may differ
-# from the reference's are the classes of test/classes-k0.edn alone, each held to this image's symbols
-klink_boot() {
-  local n=$1 j=$dir/judged b=$dir/klink.$1 s
-  mkdir -p "$j/pin"; cp "$repo/pin/linux.edn" "$j/pin/"
-  "${monitor[@]}" -mem 128 -timeout 60s -cmdline console=ttyS0 "$b" > "$j/$n.txt" 2> "$j/$n.err" && grep -q '^kdvmm: panic end marker;' "$j/$n.err" || { echo "FAIL: klink: $n: $(tail -1 "$j/$n.err")"; return 1; }
-  s=$(nm "$b.vmlinux" | awk 'BEGIN { split("_text _stext _etext _sinittext _einittext __start_rodata __end_rodata __end_rodata_hpage_align _sdata _edata __init_begin __init_end __bss_start __bss_stop _brk_end kvm_guest_apic_eoi_write", w); for (i in w) k[w[i]] = 1 }
-    k[$3] { printf "\"%s\" \"%s\" ", $3, $1 }')
-  echo "{:tree \"$n\" :config {:fragment \"plan/k0.config\"} :banner \"$(strings -a "$b.vmlinux" | grep '^Linux version ' | sed -n 1p | sed 's/"/\\"/g')\" :symbols {$s}}" > "$j/build-$n.edn"
-  printf '{:build "build-%s.edn" :bzImage-sha256 "%s"\n :cmdline "console=ttyS0" :mem-mib 128 :stop "panic end marker" :elapsed-ns %s\n :host {:cpu "%s" :kernel "%s"}}\n' "$n" "$(sha256sum < "$b" | cut -c1-64)" \
-    "$(sed -n 's/.*; elapsed_ns \([0-9]*\);.*/\1/p' "$j/$n.err")" "$(grep -m1 '^model name' /proc/cpuinfo | sed 's/.*: //')" "$(uname -r)" > "$j/$n.edn"
-}
-klink_judged() { # klink_judged NAME: 0 problems
-  klink_boot "$1" && "$repo/bin/judge-boot" "$repo/ref/boot-k0.txt" "$dir/judged/$1.txt" > "$dir/judged/$1.out" 2>&1 && echo "ok: klink: $1: $(tail -1 "$dir/judged/$1.out")" ||
-    { echo "FAIL: klink: $1"; tail -5 "$dir/judged/$1.out"; return 1; }
-}
-cpuid() { git -C "$ARBACE" show "$c2r_rev:test/asm/x86m/cpuid-epyc-7763.txt"; } # the processor that x86m says it is
-klink_dump() { for f in "$@"; do rm -f "$dir/klink.${f##*/}"; own cat "$dir/$step.after" "/$f" > "$dir/klink.${f##*/}" || rm -f "$dir/klink.${f##*/}"; done; }
-# klink_changed: the kernel with init/calibrate's constant doubled: the judge must refuse it, and for one line alone, the number halved, what it is made of the same
-klink_changed() {
-  klink_boot changed || return 1
-  "$repo/bin/judge-boot" "$repo/ref/boot-k0.txt" "$dir/judged/changed.txt" > "$dir/judged/changed.out" 2>&1 || true
-  "$repo/bin/lib/tool" klink-changed "$dir/judged/changed.out" "$(sed -n 's/^CONFIG_HZ=//p' "$k0/.config")" || { cat "$dir/judged/changed.out"; return 1; }
-}
-own_module() {
-  STILL= kernel=alp dir=${DIR:-$LISPM_WORK/alp/user} img=${first:-$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage} disk=module mem=${USER_MEM:-3072} ROOT= c2r_rev=${C2R_ARBACE:-89746a755907600346eeca19aafdf7045aefcc18}
-  ENVIRON="GOMEMLIMIT=2400MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"
-  initrd=(-initrd "$dir/first.cpio" -acpi full); mkdir -p "$dir"
-  [ -f "$img" ] || { echo "boot-user: no $img (bin/gcc-kernel alp config build)" >&2; exit 1; }
-}
-first() {
-  # any Arbace whose native back end reads it will do; the boot judges the program
-  local at=${AT:-$ARBACE} o=$first_exe.d$$
-  grep -q 'native-obj)' "$at/bin/core-kernel" || { echo "boot-user first: AT=$at has no native-obj (bin/core-kernel)" >&2; return 1; }
-  rm -rf "$o"; mkdir "$o"; printf 'first\t%s\t-std=gnu11 -ffreestanding\n' "$repo/init/first.c" > "$o/first.tsv"
-  "$at/bin/core-kernel" native-obj "$o/first.tsv" "$o" --skip-rax-setup || return 1
-  (cd "$at" && bin/repr-asm gld -T "$repo/init/first.lds" -o "$o/first" "$o/first.o") 2>&1 | { grep -v "^Reflection warning\|: no digest" || true; } || return 1
-  [ -s "$o/first" ] || return 1
-  mv "$o/first" "$first_exe"; rm -r "$o"; ls -l "$first_exe"
-}
-# the initramfs of a kernel whose disk is a module; first_cpio NAME MODULE...: with these modules too
-first_cpio() {
-  local t=$dir/ftree a=$LISPM_WORK/alp/a/out k=$ko name=${1:-first} n=3 m
-  [ -s "$first_exe" ] || first || return 1
-  rm -rf "$t"; mkdir -p "$t"/{m,new,dev}
-  strip -g -o "$t/m/1.ko" "${k:-$a/fs}/mbcache.ko"; strip -g -o "$t/m/2.ko" "${k:-$a/fs/ext2}/ext2.ko"
-  strip -g -o "$t/m/3.ko" "${k:-$a/drivers/block}/virtio_blk.ko"
-  for m in "${@:2}"; do n=$((n + 1)); strip -g -o "$t/m/$n.ko" "$m"; done
-  install -m 755 "$first_exe" "$t/init"
-  "$repo/bin/lib/tool" archive tree "$t" "$dir/$name.cpio"; rm -r "$t"; ls -l "$dir/$name.cpio"
-}
-. "$repo/bin/lib/userjudge.bash"
-judge() { judged "$1" "$want" "$dir/$1.session" "$dir/$1.diff"; }
-
-bad=0
-# alp's kernel under every step of the prompt; it stands where its image says, not somewhere else each time, for kernel, look and made.
-# (The word stands behind init's: before them the kernel, which doesn't know it any more once it runs, would hand it to the first program as its file)
-if [ -n "$first" ]; then
-  size[kernel]=256M ROOT= STILL=nokaslr initrd=(-initrd "$dir/first.cpio" -acpi full)
-  [ -f "$dir/first.cpio" ] || first_cpio
-fi
-# as_c NAME: what the kernel that ran answered of itself, held to its own image and then put as the C kernel's record has it, for the judges below
-as_c() {
-  mv "$dir/$1.session" "$dir/$1.said"
-  MADE=$LISPM_WORK/$kernel/user/made "$repo/bin/lib/tool" usersaid "$dir/$disk.edn" "$dir/$1.said" "$dir/$1.session" "$records/kernel.txt" "$records/made.txt" || { cp "$dir/$1.said" "$dir/$1.session"; return 1; }
-}
-
-# strict TEXT: these commands in a shell of their own that stops at the first failure, and bad=1 then. Behind `||`, `&&`, `!` or `if` bash goes on after a failure, whatever set -e says; so it is called by itself, and never so
-strict() { set +e; (set -e; eval "$1"); [ $? = 0 ] || bad=1; set -e; }
-
-while [ $# -gt 0 ]; do
-  step=$1; shift
-  # your own disk is read, renewed and kept here by the host's e2fsprogs; without all four of them by our own program, which does the same steps
-  if [ -z "$tools" ] && [[ $step = tty && ${KEPT:-1} = 1 || $step = kept-re* ]]; then
-    [ -z "$first" ] && [ "${MONITOR:-go}" = go ] || { echo "boot-user $step: not all of dumpe2fs, e2fsck, debugfs and tune2fs here, and $repo/init/machine.ae has this step for the machine's configuration and Go's monitor alone; KEPT=0 has a fresh disk" >&2; exit 2; }
-    DIR=$given KERNEL=$kernel KERNEL_IMAGE=$img USER_MEM=$mem own "$step" || bad=1; continue
-  fi
-  if [ -n "$other" ]; then
-    # the records are of gcc's; the steps of the other kernels have nothing to do with this one
-    no() { echo "boot-user: KERNEL=$asked: no step $step: $1" >&2; exit 2; }
-    case $step in tty | run | words | control | kept-take | cc | cc-control | tty-cc | image-cc) ;;
-      *record | made-host | first | exe-disk) no "it is of the reference's" ;;
-      module | tty-module | image-module | first-cpio | *next) [ -n "$first" ] || no "it begins on Alpine's configuration (KO=DIR)" ;;
-      serve*) no "it needs a kernel with sockets (b4c, alp)" ;;
-      kexec | image-kexec | tty-kexec) [ -n "$first" ] || [ -n "$laid" ] || no "it holds the image to the objects it was linked of, and only the build's own directory has them (OWN)" ;;
-      kernel | look | made | image-kernel | tty-kernel) [ -n "$laid" ] || no "it holds the image to the objects it was linked of, and only the build's own directory has them (OWN)" ;;
-      *) [ "$name" = own ] || no "it tells nothing of this kernel" ;; esac
-  fi
-  monitor_of "$step"
-  [[ $step = first* || $step = exe-disk || $step = module* || $step = klink* || $step = apart* || $step = inside* || $step = kexec* || $step = cc* || $step = next* || $step = image* || $step = tty* || $step = kept* ]] || present || image prompt
-  case $step in
-    image) image prompt ;;
-    image-kernel) image kernel ;;
-    image-klink) strict 'own_klink; image klink' ;;
-    image-next) strict 'own_next; image next' ;;
-    image-kexec) strict 'own_kexec; ENVIRON=$KEXECS; image kexec' ;;
-    image-cc) image cc ;;
-    image-module) strict 'own_module; image module' ;;
-    first) strict first ;;
-    first-cpio) strict 'own_module; first_cpio' ;;
-    exe-disk) strict exe_disk ;;
-    outside | outside-record)
-      ([ -n "$first" ] || { echo "boot-user $step: it needs a kernel with a network card's driver: alp" >&2; exit 2; }
-        mods=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
-        for f in "${mods[@]}"; do [ -f "$f" ] || { echo "boot-user $step: no $f (bin/gcc-kernel alp net-modules)" >&2; exit 1; }; done
-        first_cpio outside "${mods[@]}" > /dev/null; initrd=(-initrd "$dir/outside.cpio" -acpi full)
-        rm -f "$dir/outside.log" "$dir/outside.watch"; net=(-net inside -net-log "$dir/outside.log") RUN="$repo/bin/net-watch $dir/outside.watch inside" talk=outside rec=$step step=outside st=0
-        typed outside outside || st=1
-        grep '^;; ' <(sed 's/\r//g' "$dir/outside.txt") | grep ' ms' || true
-        tail -1 "$dir/outside.watch" | sed 's/^\(ok\|FAIL\): /\1: outside: /'; tail -1 "$dir/outside.watch" | grep -q '^ok: ' || { st=1; head -20 "$dir/outside.watch"; }
-        [ $st = 0 ] || exit 1
-        want=$repo/results/user/outside.txt
-        if [ "$rec" = outside ]; then judge outside; else cp "$dir/outside.session" "$want"; echo "recorded: ${want#"$repo/"}"; fi) || bad=1 ;;
-    internet | internet-record)
-      ([ "$asked" = alp ] && [ -z "$other" ] && [ -z "${MONITOR:-}" ] || { echo "boot-user $step: on our own build of alp's kernel and by its own monitor alone, no KERNEL and no MONITOR" >&2; exit 2; }
-        [ -n "$(command -v strace)" ] || { echo "boot-user $step: no strace here, and nothing goes out unwatched" >&2; exit 1; }
-        mods=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
-        for f in "${mods[@]}"; do [ -f "$f" ] || { echo "boot-user $step: no $f (bin/gcc-kernel alp net-modules)" >&2; exit 1; }; done
-        "$repo/test/net-outgoing-test" > "$dir/internet.source" && "$repo/bin/net-watch" --controls >> "$dir/internet.source" && "$exe" "$repo/bin/lib/net-calls.ae" --controls >> "$dir/internet.source" || { cat "$dir/internet.source"; echo "boot-user $step: what watches is not whole: nothing was started" >&2; exit 1; }
-        open=$("$repo/bin/kdvmm" --outside) || exit 1; monitor=("${open%% *}"); trace=$dir/internet.trace
-        first_cpio internet "${mods[@]}" > /dev/null; initrd=(-initrd "$dir/internet.cpio" -acpi full)
-        rm -f "$dir"/internet.{log,watch,trace}; touch "$dir/internet.log"
-        net=(-net outside -net-names "$repo/vmm/outside.names" -net-log "$dir/internet.log")
-        RUN="$repo/bin/net-watch $dir/internet.watch $dir/internet.log strace -f -x -s 600 -e trace=%network,write,writev,close,io_uring_setup -o $trace" talk=internet rec=$step step=internet st=0
-        typed internet outside || st=1
-        tail -1 "$dir/internet.watch" | sed 's/^\(ok\|FAIL\): /\1: internet: /'; tail -1 "$dir/internet.watch" | grep -q '^ok: ' || { st=1; head -20 "$dir/internet.watch"; }
-        "$exe" "$repo/bin/lib/net-calls.ae" "$trace" "$dir/internet.log" "$repo/vmm/outside.names" /etc/resolv.conf || st=1
-        sed 's/^/  log: /' "$dir/internet.log"
-        [ $st = 0 ] || { echo "FAIL: internet: nothing is recorded; the log, the trace and the session are in $dir/internet.*"; exit 1; }
-        want=$repo/results/user/internet.txt
-        if [ "$rec" = internet ]; then judge internet; else cp "$dir/internet.session" "$want"; echo "recorded: ${want#"$repo/"}"; fi) || bad=1 ;;
-    klink-units | klink-units-record)
-      (own_klink; talk=klink-units; rec=$step; step=klink-units; TIMEOUT=${TIMEOUT:-7200s}
-        [ -f "$dir/klink.img" ] || image klink
-        KEEP=1 typed klink-units "" || exit 1
-        grep '^;; ' <(sed 's/\r//g' "$dir/klink-units.txt") | grep ' ms$' || true
-        [ "$rec" = klink-units ] || cp "$dir/klink-units.session" "$repo/results/user/klink-units.txt"
-        klink_dump $(sed -n 's/^(keep-as "\(.*\)")$/kept\/\1 kept\/\1.vmlinux/p' "$repo/init/klink-units.session"); rm -f "$dir/$step.after"
-        want=$repo/results/user/klink-units.txt; st=0; judge klink-units || st=1
-        for n in $(sed -n 's/^(keep-as "\(.*\)")$/\1/p' "$repo/init/klink-units.session"); do klink_judged "$n" || st=1; done
-        exit $st) || bad=1 ;;
-    klink | klink-record)
-      (own_klink; talk=klink; rec=$step; step=klink; TIMEOUT=${TIMEOUT:-4500s}
-        [ -f "$dir/klink.img" ] || image klink
-        KEEP=1 typed klink "" || exit 1
-        grep '^;; ' <(sed 's/\r//g' "$dir/klink.txt") | grep ' ms$' || true
-        [ "$rec" = klink ] || cp "$dir/klink.session" "$repo/results/user/klink.txt"
-        klink_dump out/arch/x86/boot/bzImage kept/changed{,.vmlinux}; rm -f "$dir/$step.after"
-        want=$repo/results/user/klink.txt; st=0; judge klink || st=1
-        cmp "$dir/klink.bzImage" "$k0/arch/x86/boot/bzImage" && echo "ok: klink: the bzImage made in the machine, the change undone, is the host's, byte for byte" || { echo "FAIL: klink: the bzImage isn't the host's"; st=1; }
-        klink_changed || st=1
-        exit $st) || bad=1 ;;
-    apart | apart-record)
-      # (no limit that would have the collector save the process: it is to be taken; but with 1,024 MiB it is taken before it says its first line, which the session waits for)
-      (mem=${USER_MEM:-1280}; USER_MEM=$mem; own_klink; ENVIRON="GOMEMLIMIT=6000MiB ${ENVIRON#* }"; talk=apart; rec=$step; step=apart; TIMEOUT=${TIMEOUT:-1800s}
-        [ -f "$dir/klink.img" ] || image klink
-        typed apart "" || exit 1
-        [ "$rec" = apart ] || cp "$dir/apart.session" "$repo/results/user/apart.txt"
-        want=$repo/results/user/apart.txt; judge apart) || bad=1 ;;
-    inside | inside-record)
-      (own_klink; talk=inside; rec=$step; step=inside; TIMEOUT=${TIMEOUT:-4500s}
-        [ -f "$dir/klink.img" ] || image klink
-        KEEP=1 typed inside "" || exit 1
-        [ "$rec" = inside ] || cp "$dir/inside.session" "$repo/results/user/inside.txt"
-        klink_dump kept/boot-{1,2,3}.txt; rm -f "$dir/$step.after"
-        want=$repo/results/user/inside.txt; st=0; judge inside || st=1
-        # what the machine's own machine said of the kernel made there: the host's says it of the record's vmlinux, and that passes K0's judge
-        own cat "$dir/klink.img" /src/x86m > "$dir/inside.x86m"; chmod 755 "$dir/inside.x86m"
-        cpuid > "$dir/inside.cpuid"
-        "$dir/inside.x86m" run --cpuid "$dir/inside.cpuid" --mem 128 --until "---[ end Kernel panic" "$k0/vmlinux" 2> "$dir/inside.host.err" | tr -d '\r' > "$dir/inside.host.txt"
-        for n in 1 3; do cmp "$dir/klink.boot-$n.txt" "$dir/inside.host.txt" && echo "ok: inside: boot $n, of the kernel made there, is the host's of the record's own kernel, byte for byte" || { echo "FAIL: inside: boot $n"; st=1; }; done
-        ! cmp -s "$dir/klink.boot-2.txt" "$dir/inside.host.txt" && echo "ok: inside: boot 2, of the changed kernel, is not" || { echo "FAIL: inside: boot 2 says nothing of the change"; st=1; }
-        exit $st) || bad=1 ;;
-    next | next-record)
-      (own_next; talk=next; rec=$step; step=next; TIMEOUT=${TIMEOUT:-4500s}
-        [ -f "$dir/next.img" ] || image next
-        typed next "" || exit 1
-        grep '^;; ' <(sed 's/\r//g' "$dir/next.txt") | grep ' ms$' || true
-        # the first kernel made there is the host's, byte for byte
-        # (the vmlinux: the image around it holds the payload our own gzip made, some KB smaller than the host's and the same file unpacked)
-        grep -qx "\"$(sha256sum < "$linked/vmlinux" | cut -c1-64)\"" "$dir/next.session" && echo "ok: next: the vmlinux made in the machine, before the change, is the host's, gcc's and ld's, byte for byte" || { echo "FAIL: next: the vmlinux isn't the host's"; exit 1; }
-        [ "$rec" = next ] || cp "$dir/next.session" "$repo/results/user/next.txt"
-        want=$repo/results/user/next.txt; judge next) || bad=1 ;;
-    kexec | kexec-record)
-      (own_kexec; ENVIRON=$KEXECS; talk=kexec; rec=$step; step=kexec; TIMEOUT=${TIMEOUT:-600s}
-        image kexec
-        typed kexec "" || exit 1
-        st=0; [ "$rec" = kexec-record ] || as_c kexec || st=1
-        [ "$rec" = kexec ] || cp "$dir/kexec.session" "$repo/results/user/kexec.txt"
-        want=$repo/results/user/kexec.txt; judge kexec || st=1
-        exit $st) || bad=1 ;;
-    cc | cc-record)
-      (own_cc; talk=cc; rec=$step; step=cc; TIMEOUT=${TIMEOUT:-3000s}; cc_present || image cc > /dev/null
-        KEEP=1 typed cc "" || exit 1
-        grep '^;; ' <(sed 's/\r//g' "$dir/cc.txt") | grep ' ms\(;\|$\)' || true
-        st=0; while IFS=$'\t' read -r p sum; do
-          [ "$(own cat "$dir/cc.after" "/work/$p" | sha256sum | cut -c1-64)" = "$sum" ] && echo "ok: cc: the program $p made in the machine is the host's, byte for byte" || { echo "FAIL: cc: the program $p isn't the host's (cc-host)"; st=1; }
-        done < <(grep -v '^;;' "$repo/results/user/cc-host.tsv")
-        [ "$rec" = cc ] || cp "$dir/cc.session" "$repo/results/user/cc.txt"
-        want=$repo/results/user/cc.txt; judge cc || st=1
-        [ $st = 0 ] && mv "$dir/cc.after" "$dir/cc-made.img"; exit $st) || bad=1 ;;
-    cc-control)
-      (own_cc; talk=cc; disk=cc-made; TIMEOUT=${TIMEOUT:-1500s}; [ -f "$dir/cc-made.img" ] || { echo "boot-user cc-control: it begins on the disk that cc leaves" >&2; exit 1; }
-        # the question in mean(), whether there was a word at all, the wrong way round in what the compiler writes
-        typed cc-control "fault=words.c=branch:mean:2" || exit 1
-        want=$repo/results/user/cc.txt; if judge cc-control > "$dir/cc-control.judge"; then echo "FAIL: cc-control: with a fault in the compiler the session passes"; exit 1; fi
-        # beside the library, there already, only what ./words prints may differ, and it must
-        grep '^[<>]' "$dir/cc-control.diff" | grep -vE '^[<>] (true|false|-?(nan|[0-9.]+) letters on average)$' && { echo "FAIL: cc-control: something else differs"; exit 1; }
-        grep -qE '^[<>] -?(nan|[0-9.]+) letters on average$' "$dir/cc-control.diff" && echo "ok: cc-control: the planted fault is told, by the lines of ./words alone:" || { echo "FAIL: cc-control: ./words prints what it should"; exit 1; }
-        cat "$dir/cc-control.diff") || bad=1 ;;
-    cc-host)
-      (h=$dir/cc-host; rm -rf "$h"; mkdir -p "$h/work" "$h/tmp"; cc_tree "$h/src" > /dev/null || exit 1
-        cd "$h/work" && ARBACE_PATH=$h/src REPR_ASM_TABLE=$h/src/asm/amd64/table.edn ARBACE_C_HOST=$h/src/target ARBACE_C_SYSROOT=$h/src/sysroot CC_SRC=$h/src CC_WORK=$h/tmp CC_LIBC=${CC_LIBC:-$h/libc} \
-          GOMEMLIMIT=${GOMEMLIMIT:-1700MiB} "$exe" "$repo/bin/lib/cc-host.ae" "$repo/init/cc.session" > "$h/said" 2> "$h/err" || { tail -5 "$h/err" >&2; exit 1; }
-        grep '^;;' "$h/said"; { echo ";; Arbace's commit $cc_rev"; grep -v '^;;' "$h/said"; } > "$repo/results/user/cc-host.tsv"; cat "$repo/results/user/cc-host.tsv") || bad=1 ;;
-    module | module-record)
-      own_module; talk=module TIMEOUT=${TIMEOUT:-1200s}
-      [ -f "$dir/first.cpio" ] || first_cpio; [ -f "$dir/module.img" ] || image module
-      typed module "" || { bad=1; continue; }
-      grep '^;; ' <(sed 's/\r//g' "$dir/module.txt") | grep ' ms' || true
-      # nothing is recorded of a session in which a line that should work did not
-      ! grep -q 'Execution error' "$dir/module.session" || { echo "FAIL: module: an error in the session: $dir/module.session"; bad=1; continue; }
-      if [ -n "$ko" ]; then # modules of its own: other sizes, each held to its file
-        rm -rf "$dir/ko"; mkdir "$dir/ko"; for f in mbcache ext2 virtio_blk; do strip -g -o "$dir/ko/$f.ko" "$ko/$f.ko"; done
-        mv "$dir/module.session" "$dir/module.said"
-        "$repo/bin/lib/tool" usermods "$dir/module.said" "$dir/module.session" "$repo/results/user/module.txt" "$dir"/ko/*.ko || bad=1
-      fi
-      if [ "$step" = module-record ]; then cp "$dir/module.session" "$repo/results/user/module.txt"; fi
-      want=$repo/results/user/module.txt; judge module || bad=1 ;;
-    run) { typed run "" && judge run; } || bad=1 ;;
-    words | words-record)
-      talk=words
-      if typed words ""; then
-        [ "$step" = words ] || cp "$dir/words.session" "$records/words.txt"
-        want=$records/words.txt; judge words || bad=1
-      else bad=1; fi
-      talk=user want=$records/session.txt ;;
-    record) typed run ""; cp "$dir/run.session" "$want"; cat "$want" ;;
-    control)
-      if typed control noreap && ! judge control > "$dir/control.judge"; then
-        # the orphan stands there, and none was taken
-        if [ "$(grep -c '^[<>]' "$dir/control.diff")" = 4 ] && grep -q '^> .*:state "Z".*:status 7' "$dir/control.diff" && grep -qx '> \[\]' "$dir/control.diff"
-        then echo "ok: control: without the reaping the orphan stays, and only that differs:"; cat "$dir/control.diff"
-        else echo "FAIL: control: it differs otherwise than by the orphan:"; cat "$dir/control.diff"; bad=1; fi
-      else echo "FAIL: control: without the reaping the session passes"; bad=1; fi ;;
-    tty | tty-kernel | tty-module | tty-klink | tty-kexec | tty-next | tty-cc)
-      # a terminal, and this program in its foreground: behind a wrapper that isn't (timeout without --foreground), stty would stop here for ever
-      [ -t 0 ] && [ -t 1 ] || { echo "boot-user tty: no terminal to type at" >&2; exit 1; }
-      read -r pgrp fore < <(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f3,6)
-      [ "$pgrp" = "$fore" ] || { echo "boot-user tty: this isn't the terminal's foreground program (a wrapper as timeout needs --foreground): the terminal can't be set" >&2; exit 1; }
-      case $step in tty-kernel) own_kernel ;; tty-klink) own_klink ;; tty-kexec) own_kexec; ENVIRON=$KEXECS ;; tty-next) own_next ;; tty-cc) own_cc; [ -f "$dir/cc-made.img" ] || cc_present || image cc > /dev/null; [ ! -f "$dir/cc-made.img" ] || disk=cc-made ;; tty-module) own_module; [ -f "$dir/first.cpio" ] || first_cpio ;; esac
-      [ -f "$dir/$disk.img" ] || image "$disk"
-      out=() own="" keeps=""
-      case ${KEPT:-1} in 0 | 1) ;; *) echo "boot-user tty: KEPT=$KEPT: 0, a fresh disk, or 1, your own" >&2; exit 1 ;; esac
-      case $step${KEPT:-1} in
-        tty1) keeps=1; kept_ready; own=$kept out=(-disk-out "$kept.after" -disk-keep "$(printf %q "$repo/bin/boot-user") kept-take"); was=$(stat -c '%i %y' "$kept")
-              echo "boot-user: what you write is kept at (halt), at (keep) and when the editor saves, in $kept; for a fresh disk, that one untouched: KEPT=0 bin/boot-user tty" ;;
-        *) echo "boot-user: a fresh disk: what you write is gone at the end" ;;
-      esac
-      made_by="gcc's build of the pinned sources"
-      case $name in own) made_by="built by Arbace's own tools"; [ "$step" != tty ] || STILL="$STILL own" ;; '') [ -n "$asked" ] || made_by+=" (none by Arbace's own tools at $own_at: bin/own-kernel)" ;; *) made_by=$img ;; esac
-      old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-user tty: the terminal's settings can't be read" >&2; exit 1; }
-      vm=
-      # (a machine that has just halted when the terminal goes is kept all the same)
-      trap 'trap "" HUP TERM; [ -z "$vm" ] || { kill "$vm" 2>/dev/null; wait "$vm" || true; }; [ -z "$keeps" ] || kept_adopt || true; stty "$old"' EXIT
-      trap 'exit 129' HUP; trap 'exit 143' TERM
-      echo "boot-user: the kernel, $made_by, then Arbace's prompt in some seconds; (halt) ends it, Ctrl-] pulls the plug"
-      stty raw -echo || { echo "boot-user tty: the terminal can't be set" >&2; exit 1; }
-      raw=1
-      RUN=exec boot tty "cols=$([ "$cols" -gt 0 ] && echo "$cols" || echo 80) rows=$([ "$rows" -gt 0 ] && echo "$rows" || echo 24)${keeps:+ kept}" -timeout 24h -tty "${out[@]}" <&0 2> "$dir/tty.err" & vm=$!
-      st=0; wait "$vm" || st=$?
-      # the disk first, whatever becomes of the terminal; only then a word on it
-      trap '' HUP TERM; vm= adopted=; [ -z "$keeps" ] || ! kept_adopt || adopted=1
-      trap - EXIT; stty "$old" || true; raw=""; trap - HUP TERM
-      echo; cat "$dir/tty.err"; [ "$st" = 0 ] || bad=1
-      if [ -n "$keeps" ]; then
-        if [ -n "$adopted" ]; then echo "boot-user: your disk is kept: $kept"
-        elif [ -e "$kept.after" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") What it left is $kept.after (above)"; bad=1
-        elif [ "$(stat -c '%i %y' "$kept")" != "$was" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as the last (keep) or save in the editor left it, at $(date -u -r "$kept" +%T) UTC"
-        else echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as it was before this start"; fi
-        ! kept_ended "$dir/tty.err" || [ -n "$adopted" ] || bad=1
-        ! grep -q '^kdvmm: panic' "$dir/tty.err" || echo "boot-user: if a change of yours to the machine's own files stops it from starting: bin/boot-user kept-renew"
-        umask "$kept_mask"
-      fi
-      own="" ;;
-    serve | serve-record)
-      (mem=${USER_MEM:-2048} rec=$step; own_said() { [ "$rec" = serve ] || cp "$dir/$1.session" "$records/$1.txt"; want=$records/$1.txt; judge "$1"; }
-        rm -f "$dir/serve-disk"; st=0
-        TIMEOUT=${TIMEOUT:-900s}; talk=serve; KEEP=1 typed serve "" || exit 1
-        mv "$dir/serve.after" "$dir/serve-disk"; own_said serve || st=1
-        talk=serve-again own=$dir/serve-disk; typed serve-again "" && own_said serve-again || st=1
-        rm -f "$dir/serve-disk"; talk=serve-nonet own=; typed serve-nonet nonet && own_said serve-nonet || st=1
-        exit $st) || bad=1 ;;
-    kept | kept-record)
-      present || image prompt
-      KERNEL=${asked:-b4} MONITOR=${MONITOR:-go} "$repo/bin/lib/tool" userkept "$repo" "$dir/kept-trial" "$dir/prompt.img" > "$dir/kept.session" || { cat "$dir/kept.session"; bad=1; continue; }
-      [ "$step" = kept ] || cp "$dir/kept.session" "$repo/results/user/kept.txt"
-      want=$repo/results/user/kept.txt; judge kept || bad=1
-      want=$records/session.txt ;;
-    kept-take) trap '' HUP TERM # kdvmm's, which holds the lock: the machine asked for its disk to be kept now ((keep), or the editor's save)
-      umask 077; raw=1 taking=1
-      kept_adopt || { [ -e "$kept.after" ] || exit 3; exit 1; } ;; # (3: it can't be the disk, and is put aside; the monitor tells the machine so)
-    kept-renew) present || image prompt; kept_ready all; kept_end ;;
-    kept-reset) kept_lock; for f in "$kept".after{,.part}; do [ ! -e "$f" ] || echo "boot-user: what a machine left and had not taken your disk's place yet is deleted with it: $f"; done
-      rm -f "$kept" "$kept".after{,.part}; echo "boot-user: the next start makes your disk anew"
-      for f in "$kept".left-*; do [ ! -f "$f" ] || echo "boot-user: put aside earlier, and still there: $f"; done; kept_end ;;
-    made-host)
-      at=${AT:-$ARBACE}; same_arbace "$at" made-host || exit 1
-      rm -rf "$dir/made"; mkdir "$dir/made"; ref=$LISPM_WORK/$kernel/a/out
-      opts=$(env -u ARBACE_PATH "$exe" -e "(doseq [f [\"host\" \"kbuild\"]] (load-file (str \"$repo/bin/lib/\" f \".ae\"))) (apply println kbuild/read-opts)")
-      for u in $(sed -n 's/^(made "\([^"]*\)")$/\1/p' "$repo/init/made.session"); do
-        n=${u//\//__}
-        cmd=$(sed -n '1s/^savedcmd_[^ ]* := //p' "$ref/$(dirname "$u")/.$(basename "$u").o.cmd" | sed 's/ ; .*//; s/-Wp,-MMD,[^ ]* //')
-        (cd "$ref" && sh -c "${cmd/ -c -o $u.o / -E -o "$dir/made/$n.i" }")
-        printf '%s\t%s\t%s\n' "$n" "$dir/made/$n.i" "$opts" >> "$dir/made/units.tsv"
-      done
-      "$at/bin/core-kernel" native-obj "$dir/made/units.tsv" "$dir/made" --skip-rax-setup
-      { echo ";; Arbace's commit $c2r_rev"; (cd "$dir/made" && sha256sum ./*.o | sed 's|  ./|\t|'); } > "$records/made-host.tsv"
-      cat "$records/made-host.tsv" ;;
-    kernel | look | made | kernel-record | look-record | made-record)
-      [ -n "${KEEP:-}" ] && [ -f "$dir/kernel.img" ] && [ -f "$dir/kernel.edn" ] || image kernel
-      # c2r and the native back end need 2 GiB, the index alone no more than the prompt
-      own_kernel; talk=${step%-record}; [ "$talk" != kernel ] || [ -n "$first" ] || mem=${USER_MEM:-1024}; TIMEOUT=${TIMEOUT:-900s}
-      typed "$talk" "" || { bad=1; continue; }
-      [ "$talk" != "$step" ] || as_c "$talk" || bad=1
-      want=$records/$talk.txt
-      [ "$talk" != look ] || { want=$records/look-own.txt; sed -n '/^user=> (look "own"/,/^user=> (where/p' "$dir/look.session" | sed '$d' > "$dir/look-own.session"; }
-      case $step in
-        kernel) judge kernel || bad=1 ;;
-        made | made-record)
-          grep '^;; .* ms; the most' <(sed 's/\r//g' "$dir/made.txt") || true
-          [ "$step" = made ] || cp "$dir/made.session" "$want"
-          judge made || bad=1
-          # the host's objects, byte for byte; the one with the fault is none of them
-          host=$(grep -v '^;;' "$records/made-host.tsv" | cut -f1 | sort -u)
-          here=$(grep -v ':mutant' "$dir/made.session" | grep -o ':sha256 "[0-9a-f]*"' | cut -d'"' -f2 | sort -u) || true
-          grep -qx ";; Arbace's commit $c2r_rev" "$records/made-host.tsv" && [ -n "$host" ] && [ "$host" = "$here" ] &&
-            echo "ok: made: the $(wc -l <<< "$host") objects made in the machine are the host's, byte for byte" || { echo "FAIL: made: the objects aren't the host's:"; diff <(echo "$host") <(echo "$here"); bad=1; }
-          planted=$(grep ':mutant' "$dir/made.session" | grep -o ':sha256 "[0-9a-f]*"' | cut -d'"' -f2) || true
-          [ -n "$planted" ] && ! grep -q "$planted" <<< "$host" && echo "ok: made: the object with the planted fault is none of them" || { echo "FAIL: made: the planted fault isn't seen"; bad=1; } ;;
-        kernel-record) cp "$dir/kernel.session" "$want" ;;
-        look) judge look-own || bad=1; (cd "$dir" && sha256sum -c "$records/look.sha256") || bad=1 ;;
-        look-record) cp "$dir/look-own.session" "$want"; (cd "$dir" && sha256sum look.session) > "$records/look.sha256" ;;
-      esac ;;
-    dhcp)
-      ([ -n "$first" ] || { echo "boot-user $step: it needs a kernel with a network card's driver: alp" >&2; exit 2; }
-        image dhcp > /dev/null; first_cpio dhcp "$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net,af_packet}.ko > /dev/null
-        initrd=(-initrd "$dir/dhcp.cpio" -acpi full) net=(-net inside) RUN="$repo/bin/net-watch $dir/dhcp.watch inside" talk=dhcp disk=dhcp
-        typed dhcp "" || exit 1
-        cat "$dir/dhcp.session"; grep -q ' leases 2;' "$dir/dhcp.err" && grep -qF '"This page comes from inside the monitor.\n"' "$dir/dhcp.session" && tail -1 "$dir/dhcp.watch" | grep '^ok: ' ||
-          { echo "FAIL: dhcp: no address, or a socket on the host"; exit 1; }
-        echo "ok: dhcp: an address asked for and given, and a page fetched with it"; rm "$dir/dhcp.img") || bad=1 ;;
-    lasting | lasting-record)
-      (rec=$step mem=${USER_MEM:-6144} t=$dir/lasting.top l="$repo/bin/kdvmm layers"
-        lasting_modules && lasting_disk "$t" || exit 1
-        lasts=(-disk-layers "$t")
-        lasted lasting lasting "" && $l snap "$t" lasting.before || exit 1
-        grep -q '; pieces above 4 GiB [1-9]' "$dir/lasting.err" || { echo "FAIL: lasting: no request of the disk lay above 4 GiB"; exit 1; }
-        mem=${USER_MEM:-1536}
-        lasted lasting-on lasting-on "" && $l list "$t" && cp --sparse=always "$dir/lasting.raw" "$dir/lasting.file" && $l back "$t" lasting.before && lasted lasting-back lasting-on "" || exit 1
-        lasts=(-disk-file "$dir/lasting.file"); lasted lasting-file lasting-on "$dir/lasting.file" || exit 1
-        rm -f "$t" "$dir"/lasting.{before,raw,file}) || bad=1 ;;
-    plug)
-      n=20; case ${1:-} in [1-9]*) n=$1; shift ;; esac
-      (t=$dir/plug.top; lasting_modules && lasting_disk "$t" && read -r exe_m _ < <("$repo/bin/kdvmm" --build) || exit 1
-        [ -f "$exe_img" ] || exe_disk >&2
-        "$repo/bin/lib/tool" userplug "$n" "$dir" "$t" "$exe_m" "${PLUGGED:-$exe_m}" -mem "$mem" -disk-layers "$t" -disk2 "$exe_img" -tty -timeout 300s \
-          -cmdline "console=ttyS0 ${ENVIRON:-} -- /init.ae kept cols=160 nokaslr" "${initrd[@]}" "$img" && rm -f "$t") || bad=1 ;;
-    mem | mem-prompt)
-      [ $step = mem ] || talk=prompt
-      while [ $# -gt 0 ] && [[ $1 =~ ^[0-9]+$ ]]; do
-        mem=$1; shift
-        if typed "$step$mem" "" > "$dir/$step$mem.out" && { [ $step = mem-prompt ] || judge "$step$mem" >> "$dir/$step$mem.out"; }
-        then echo "ok: $step $mem MiB: the prompt at $(grep -o 'typed_ms .[0-9]*' "$dir/$step$mem.err" | grep -o "[0-9]*$") ms"; else echo "no: $step $mem MiB: $(tail -1 "$dir/$step$mem.out" | cut -c1-160)"; fi
-      done ;;
-    *) echo "boot-user: $step is no step" >&2; exit 2 ;;
-  esac
-done; exit $bad   # on one line: the shell reads no more of this file, which may have changed since
+main "$@"

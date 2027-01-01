@@ -1,0 +1,108 @@
+# What the kernel's program conf asks a shell while it reads the Kconfig files, and what the shell answers where gcc is gcc (Alpine 15.2.0) 15.2.0 and ld is GNU ld (GNU Binutils) 2.45.1.
+# Written by bin/own-config ask. KEY TAB ANSWER TAB PROGRAM TAB WHAT: KEY is the question's FNV-1a (bin/lib/conf-answers.c); y and n: it takes that, or not.
+04a83d47714f6d99	n	command	whether it is there, and which
+5ccc41f29f0c4594	n	command	whether it is there, and which
+35003fe90527fad8	GCC 150200	a script	cc-version.sh
+5798961ba29d28ba	n	the shell	a part of an answer above
+7b98e856d6f4b1b4	GCC	the shell	a part of an answer above
+7b98eb56d6f4b6cd	150200	the shell	a part of an answer above
+30a112498c118b7a	GNU 24501	a script	as-version.sh
+f56c09d5a7daa54b	n	the shell	a part of an answer above
+6c9026d61200234f	GNU	the shell	a part of an answer above
+6c9027d612002502	24501	the shell	a part of an answer above
+eda9b4ad4f5dccff	BFD 24501	a script	ld-version.sh
+e2f6118675bf270b	n	the shell	a part of an answer above
+f18bfcdfb6c84887	BFD	the shell	a part of an answer above
+f18bfddfb6c84a3a	24501	the shell	a part of an answer above
+0756ec46f82fef60	-m32	gcc	-m32
+20d1733a0c260214	-m64	gcc	-m64
+191b3f9a105b1677	0	a script	rustc-version.sh
+62b0831e4b176581	0	a script	rustc-llvm-version.sh
+4fd45a3bdb60246b	y	the shell	a part of an answer above
+3058f424fa55a86d	n	the shell	a part of an answer above
+b25045e1b480f001	y	the shell	a part of an answer above
+88fe3c5c4f555734	n	the shell	a part of an answer above
+a31c2a763fef09f9	y	the shell	a part of an answer above
+ac1fdb6741cef055	n	the shell	a part of an answer above
+bc78890ec67398a8	n	a script	rust_is_available.sh
+39fc6e2620f0b434	0	the shell	a part of an answer above
+bebd7971a9dea2f0	15	the shell	a part of an answer above
+a4105327ed4cc122	y	a script	cc-can-link.sh
+a9b7296ff96860af	n	a script	cc-can-link.sh
+7ca68b87a0f24ed2	y	gcc	a line of C
+f0c4b0bd9a603bfe	y	gcc	a line of C
+323ddc5ce1b6460c	y	a script	tools-support-relr.sh
+d4bd9e0c9e719bf4	y	gcc	a line of C
+9202ae4dd05c0e9e	y	gcc	a line of C
+988f12d890b59e70	n	gcc	-falloc-token-max=123
+547e3d5f8e0c058d	y	gcc	a line of C
+39f5d2a26110eb22	y	gcc	-finline-stringops=memset
+ecdad55e86bf2e8b	n	gcc	-mllvm -max-store-memset=4294967294
+2f18c5fb2eb091ed	n	gcc	-m64 -D__SIZEOF_INT128__=0
+358e9362320f35d6	y	gcc	-Wimplicit-fallthrough=5
+8272653549a905c7	n	gcc	-Wunreachable-code-fallthrough
+ca862f50eb946f6c	n	gcc	-fms-anonymous-structs
+74aa3b965b0496d6	y	gcc	-ffunction-sections -fdata-sections
+8ca4905ba0ee3a74	y	ld	--gc-sections
+6901ed3534fb248c	y	ld	--orphan-handling=warn
+6354d4e341e2244a	y	ld	--orphan-handling=error
+5f944741b4b2cf4e		bindgen	whether it is there, and which
+58a3da7144a4df5a	y	gcc	-march=native
+fe6ad0a273af7530	y	gcc	-fcf-protection=branch -mindirect-branch-register
+9a54ff570501edce	y	gcc	an instruction or line of assembler
+54d98786856f1a71	y	gcc	a line of C
+a580da6663138a17	y	gcc	-mharden-sls=all
+a65f410ae4f383df	y	gcc	-mfunction-return=thunk-extern
+6d02c7ba89f7c3ff	y	gcc	-fpatchable-function-entry=16
+6c96be11fdf6acba	n	gcc	-fsanitize=kcfi -fsanitize-kcfi-arity
+6e122cef7758e74d	y	objcopy	whether it is there, and which
+62e564f0497c2122	y	gcc	an instruction or line of assembler
+7293c5b85d86c588	y	gcc	-fstack-protector
+a91938a2488422b2	y	gcc	-fstack-protector-strong
+cfea5f7385ed59a2	n	nm	whether it is there, and which
+9067a41f4d6cf7f0	n	ar	whether it is there, and which
+64b109acfbe943aa	n	gcc	-fbasic-block-sections=list=/dev/null
+e3340d1203c6250a	n	gcc	-fsanitize=kcfi
+1c9c4dbfed2989e6	n	gcc	-fsanitize=kcfi -fsanitize-cfi-icall-experimental-normalize-integers
+653fd4b7dcfac0ef	`gcc -print-file-name=plugin`	gcc	its plugins
+6931f55e2754638e	y	gcc	its plugins
+a80ab297b23631af	y	gcc	-fmin-function-alignment=8
+f7f2b2824f7cf4ed	n	python3	whether it is there, and which
+9bbc54234908c0e8	y	gcc	-ftrivial-auto-var-init=pattern
+fe7909848f4db282	y	gcc	-ftrivial-auto-var-init=zero
+a4f50dd8757194f1	y	gcc	-ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang
+1b1eb3f1397be01f	n	gcc	-fsanitize-coverage-stack-depth-callback-min=1
+4272e2ba01ae970e	y	gcc	-fzero-call-used-regs=used-gpr
+bfa3d6c867532811	n	gcc	-frandomize-layout-seed-file=/dev/null
+8e1f67c16d25523d	y	openssl	whether it is there, and which
+76ead30cf8807659	y	gcc	an instruction or line of assembler
+f9aa961e8a7e907c	y	gcc	-gz=zlib
+6ff54b2100a4ad12	y	ld	--compress-debug-sections=zlib
+72aa9ee91680aa06	y	gcc	-gz=zstd
+5749185191a9e38c	y	ld	--compress-debug-sections=zstd
+2aaeb9db3fe0065f	y	gcc	-gsplit-dwarf
+ee1c793a0c3c0338	y	gcc	-fsanitize=bounds-strict
+7ca7cb8d451fcd80	n	gcc	-fsanitize=array-bounds
+8e8ef7b612a81811	y	gcc	-fsanitize=shift
+90e7e56c6278d0aa	y	gcc	-fsanitize=integer-divide-by-zero
+c58d33dc360cb3b3	y	gcc	-fsanitize=unreachable
+8beaa59347aa59fe	n	gcc	-fsanitize-undefined-ignore-overflow-pattern=all
+7d3d600bb3782831	y	gcc	-fsanitize=signed-integer-overflow
+08b55657171f9c6c	n	gcc	-fsanitize=unsigned-integer-overflow
+b300e0d3ade8967e	n	gcc	-fsanitize=implicit-signed-integer-truncation
+264b1de01121a523	n	gcc	-fsanitize=implicit-unsigned-integer-truncation
+67aa8252d2a13382	n	gcc	-fsanitize-ignorelist=/dev/null
+9612a17982985b6d	y	gcc	-fsanitize=bool
+b7c505bdf9b246bc	y	gcc	-fsanitize=enum
+ba743b7f7d55ba34	y	gcc	-fsanitize=alignment
+75a6b8b3d1105b62	n	gcc	-fsanitize=thread -mllvm -tsan-distinguish-volatile=1
+c8315e1576ce33ed	y	gcc	-fsanitize=thread --param tsan-distinguish-volatile=1
+961060eb700cd5c4	n	gcc	-fsanitize=thread -mllvm -tsan-compound-read-before-write=1
+3bf6f9b1573790ef	n	gcc	-fsanitize=thread --param tsan-compound-read-before-write=1
+d97d3eb7f922e64b	y	gcc	-fsanitize=kernel-address
+4529226fc374e914	y	gcc	-fsanitize=kernel-hwaddress
+4caa3c56fb33d687	n	gcc	-fsanitize=kernel-address -mllvm -asan-kernel-mem-intrinsic-prefix=1
+319abe1b98f56fa6	y	gcc	-fsanitize=kernel-address --param asan-kernel-mem-intrinsic-prefix=1
+8ad3f2253f629d1a	n	gcc	-fsanitize=kernel-memory
+28334ef794e778e2	y	gcc	-mrecord-mcount
+ab40641313b6e84a	y	gcc	-fsanitize-coverage=trace-cmp

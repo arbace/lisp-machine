@@ -237,46 +237,6 @@
               (default (set! mode (bit-or (bit-and-not mode who) rights))))))))
     (return mode true)))
 
-(go/func glob "glob is the test whether a name fits a shell's pattern: * ? [a-z] [!a-z] and \\ before a character that is meant itself. It is made an expression: a pattern that can be none, as [[:none:]], fits nothing.\n"
-  ^{:tag (func [string] [bool])} [^string s ^bool fold]
-  (let [^strings/Builder b (zero strings/Builder)
-        i 0]
-    (while (< i (len s))
-      (let [c (aget s i)]
-        (inc! i)
-        (when (and (== c \\) (< i (len s)))
-          (set! c (aget s i))
-          (inc! i)
-          (when (strings/Contains ".[*^$\\" (conv string (lit (slice byte) c))) (.WriteByte (addr b) \\))
-          (.WriteByte (addr b) c)
-          (continue))
-        (switch c
-          (case [\*] (.WriteString (addr b) ".*"))
-          (case [\?] (.WriteByte (addr b) \.))
-          (case [\[]
-            (let [end (bracket s i)]
-              (when (< end 0) (.WriteString (addr b) "\\[") (continue))
-              (.WriteByte (addr b) \[)
-              (when (or (== (aget s i) \!) (== (aget s i) \^)) (.WriteByte (addr b) \^) (inc! i))
-              (.WriteString (addr b) (subslice s i end))
-              (set! i end)))
-          (case [\. \^ \$ \\] (.WriteByte (addr b) \\) (.WriteByte (addr b) c))
-          (default (.WriteByte (addr b) c)))))
-    (let [(values p wrong) (regex/Compile (.String (addr b)) (lit regex/How :Line true :Fold fold :Bytes (byBytes)))]
-      (when (!= wrong "") (return (fn ^bool [^string name] false)))
-      (return (fn ^bool [^string name] (.Has p name false))))))
-(go/func bracket "bracket is where the [ before I ends, behind its ]; -1 when it doesn't, and is a [ like any other. The rule is that of musl's fnmatch (src/regex/fnmatch.c, the MIT license: LICENSE.md), in words of our own.\n" ^int [^string s ^int i]
-  (when (and (< i (len s)) (or (== (aget s i) \!) (== (aget s i) \^))) (inc! i))
-  (when (and (< i (len s)) (== (aget s i) \])) (inc! i))
-  (while (< i (len s))
-    (when (== (aget s i) \]) (return (+ i 1)))
-    (when (and (== (aget s i) \[) (< (+ i 1) (len s)) (>= (strings/IndexByte ":.=" (aget s (+ i 1))) 0))
-      (let [n (strings/Index (subslice s (+ i 2)) (+ (subslice s (+ i 1) (+ i 2)) "]"))]
-        (when (< n 0) (return -1))
-        (set! i + (+ n 3))))
-    (inc! i))
-  -1)
-
 ;; ---- what is done
 (go/method remove "remove is -delete; the directory it began with, when that is called . , stays.\n" ^ask [^{:tag (* hunter)} h]
   (fn ^bool [^{:tag (* file)} f]
@@ -312,10 +272,10 @@
       (let [run (make (slice string) (len words))]
         (range [i one words] (set! (aget run i) (strings/ReplaceAll one "{}" (.-path f))))
         (when (== w "-ok")
-          (.Flush (.-Out h))
+          (flush (.-Out h))
           (range [_ one run] (.Say (.-Err h) (+ one " ")))
           (.Say (.-Err h) "?")
-          (.Flush (.-Err h))
+          (flush (.-Err h))
           (let [(values line _ _) (.Line (.-In h) \newline)
                 said (strings/TrimLeft (conv string line) " \t")]
             (when (or (== said "") (!= (bit-or (aget said 0) 0x20) \y)) (return false))))

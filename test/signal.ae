@@ -1,0 +1,52 @@
+;; test/signal-test's program: a small maker, started from a copy of host.ae, steps.ae and ended.ae, is sent a signal in the middle of its work.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+;; whoever starts this in the background has INT, or HUP, ignored in it and in all that it starts, and a maker leaves an ignored one alone: here each is taken, so that those who are started have it as it is
+(ns go.taken (:require [arbace.go :as go]))
+(go/file "taken.go" :imports [[os "os"] [signal "os/signal"] [syscall "syscall"]])
+(go/func All "All takes the two signals, for what is started from here on.\n" [] (signal/Notify (make (chan os/Signal) 1) syscall/SIGHUP syscall/SIGINT))
+(ns signals (:require [arbace.string :as str] [host] [trials :refer :all]))
+((resolve 'go.taken/All))
+
+(def parts ["host" "steps" "ended"])
+(def makers "{WHO [ITS-FOLDER HOW-IT-STARTS-A-PROGRAM]}: the ways in which the tools of bin/ work, as forms with the program's words SH and a file LOG."
+  '{"steps" [(steps/scratch! "maker") (steps/step {} "sh" "-c" sh)] "pass" [(host/scratch "maker" (System/getenv "TMPDIR")) (host/pass {} "sh" "-c" sh)] "run" [(host/scratch "maker" (System/getenv "TMPDIR")) (host/run {:to log} "sh" "-c" sh)]})
+(defn- maker! "Such a maker as a file: one thread of its own writes file after file into its folder, as long as it can, while the program runs whose number it leaves in `child`." [who]
+  (doseq [n parts] (put! (at "bin/lib/" n ".ae") (source (str "bin/lib/" n ".ae"))))
+  (let [[folder start] (makers who)]
+    (put! (at "maker.ae") (str (pr-str (list 'load-file (at "bin/lib/" (if (= who "steps") "steps" "host") ".ae"))) "\n"
+                              (pr-str (list 'let ['dir folder 'sh (str "echo $$ > " (at "child.new") "; mv " (at "child.new") " " (at "child") "; exec sleep 60") 'log (at "log")]
+                                            '(future (dotimes [i 1000000000] (spit (str dir "/" i) "half"))) start (list 'spit (at "went-on") "x") '(Thread/sleep 20000))) "\n"))))
+(defn- alive? [pid] (let [state (try (slurp (str "/proc/" pid "/stat")) (catch java.io.IOException _ nil))] (and state (not (re-find #"\) Z " state)))))
+(defn- until "Whether F holds within N tenths of a second." [n f] (loop [i 0] (cond (f) true (= i n) false :else (do (Thread/sleep 100) (recur (inc i))))))
+(defn- struck "A maker at work is sent SIGNAL, with :all every program of its group too, as Ctrl-C does, with :late what it started a while before it. Then it has ended with STATUS, and nothing of it is left." [who signal status & [all]]
+  (gone! (at)) (folder! (at "tmp")) (maker! who)
+  (let [b (ProcessBuilder. ^java.util.List ["setsid" host/exe (at "maker.ae")]), said (str who ", " signal ({:all " to all" :late " late"} all) ": ")]
+    (.put (.environment b) "TMPDIR" (at "tmp")) (doto b (.redirectErrorStream true) (.redirectOutput (host/file (at "said"))))
+    (let [m (.start b), pid (.pid m)]
+      (try
+        (is (str said "the maker doesn't come to its work: " (slurp (at "said"))) (and (until 600 #(or (there? (at "child")) (not (.isAlive m)))) (.isAlive m)))
+        (is (str said "it has written nothing yet: " (slurp (at "said"))) (until 50 #(seq (mapcat (fn [d] (names (at "tmp/" d))) (names (at "tmp"))))))
+        (let [child (str/trim (slurp (at "child")))]
+          (when (= all :late) (must {} "kill" (str "-" signal) child) (Thread/sleep 300))
+          (must {} "kill" (str "-" signal) (if (= all :all) (str "-" pid) pid))
+          (is (str said "it doesn't end") (until 100 #(not (.isAlive m))))
+          (is (str said "its folder stays") (= [] (names (at "tmp"))))
+          (is (str said "what it started goes on") (not (alive? child)))
+          (is (str said "it goes on with its next step") (not (there? (at "went-on"))))
+          (is (str said "its status is " (.waitFor m)) (= status (.waitFor m))))
+        (finally (host/run {} "kill" "-9" (str "-" pid)) (.waitFor m))))))
+(defn by-steps [] (struck "steps" "TERM" 143) (struck "steps" "INT" 130) (struck "steps" "HUP" 129) (struck "steps" "INT" 130 :late) (struck "steps" "INT" 130 :all))
+(defn by-pass [] (struck "pass" "TERM" 143) (struck "pass" "INT" 130) (struck "pass" "HUP" 129))
+(defn by-run [] (struck "run" "TERM" 143) (struck "run" "INT" 130 :late))
+
+(def faults '[
+  [by-steps "no folder is put away" "bin/lib/steps.ae" "(run! vanish! (into folders @host/scratches))" "nil" "steps, TERM: its folder stays"]
+  [by-steps "the program that was started isn't ended" "bin/lib/steps.ae" "(run! #(.destroy ^Process %) programs)" "nil" "steps, TERM: it doesn't end"]
+  [by-steps "nor waited for" "bin/lib/steps.ae" "(run! #(.destroy ^Process %) programs) (run! #(.waitFor ^Process %) programs)" "nil" "steps, TERM: what it started goes on"]
+  [by-steps "its status is another" "bin/lib/steps.ae" "(int (+ 128 n))" "1" "steps, TERM: its status is 1"]
+  [by-steps "Ctrl-C is no end" "bin/lib/ended.ae" "syscall/SIGHUP syscall/SIGINT syscall/SIGTERM" "syscall/SIGHUP syscall/SIGTERM" "steps, INT: its folder stays"]
+  [by-steps "the next step begins where the program had the signal first" "bin/lib/steps.ae" "(#{129 130 143} s)" "false" "steps, INT late: it goes on with its next step"]
+  [by-pass "host/scratch's folder is forgotten" "bin/lib/steps.ae" "(into folders @host/scratches)" "folders" "pass, TERM: its folder stays"]
+  [by-run "what host/run started is forgotten" "bin/lib/host.ae" "(held 'at-work! p)" "nil" "run, TERM: what it started goes on"]])
+(judge "signal-test" '{by-steps "a maker by steps.ae", by-pass "one by host/pass", by-run "one by host/run into a file"} faults
+  "a maker that is sent TERM, INT or HUP in the middle of its work ends what it started and then itself, with the signal's status, and its folder is gone")

@@ -1,0 +1,420 @@
+(in-ns 'go.lispm.text)
+(go/file "tar.go" :doc "tar, from POSIX's pax utility (the ustar format and pax's headers) and from what GNU's manual tells of its own long names and large numbers. What is written is what Alpine's tar writes, byte for byte.\n"
+  :imports [[binary "encoding/binary"] [errors "errors"] [io "io"] [look "lispm/look"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+(go/const tarBlock 512)
+(go/const longest (<< 1 20)) ; a name of a mebibyte is no name
+(go/type tarrer "One run of tar.\n"
+  (struct (* placer) ^{:tag (* In)} in ^{:tag (* Out)} to ^{:tag (slice byte)} last ; last: the header read last
+          ^{:tag (slice string)} leaves ^chooser drops ^int strip ^bool begun
+          ^{:tag (slice (* identity))} mine ^{:tag (map identity string)} done ^{:tag (* people)} users ^{:tag (* people)} groups))
+
+(go/func tar ^int [^{:tag (* Call)} c]
+  (when (and (> (len (.-Args c)) 0) (not (strings/HasPrefix (aget (.-Args c) 0) "-")))
+    (let [letters (aget (.-Args c) 0) ; the old way: f, C, T and X take the words behind this one, in their order
+          ^{:tag (slice string)} given (zero (slice string))
+          rest (subslice (.-Args c) 1)]
+      (range [_ l (conv (slice byte) letters)]
+        (set! given (append given (+ "-" (conv string (lit (slice byte) l)))))
+        (when (and (strings/Contains "fCTX" (conv string (lit (slice byte) l))) (> (len rest) 0))
+          (set! given (append given (aget rest 0)))
+          (set! rest (subslice rest 1))))
+      (set! (.-Args c) (append given (spread rest)))))
+  (when (not (.options c "cxtvf:C:T:X:zjJZamokOhps")) (return 1))
+  (let [does (.last c "cxt")
+        modes 0
+        file (.Last c \f "-")
+        kind ""
+        t (addr (lit tarrer :users (addr (lit people :file "/etc/passwd")) :groups (addr (lit people :file "/etc/group"))))]
+    (range [_ m (conv (slice byte) "cxt")] (when (.Has c m) (inc! modes)))
+    (when (!= modes 1) (return (.wrong c "")))
+    (let [(values n err) (strconv/Atoi (.Last c \S "0"))]
+      (when (or (!= err nil) (< n 0)) (return (.fail c (+ "invalid number '" (.Last c \S "") "'"))))
+      (set! (.-strip t) n))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\E] (.leave t (.-value o)))
+        (case [\X] (let [(values lines ok) (.lines c (.-value o))]
+                     (when (not ok) (return 1))
+                     (range [_ l lines] (.leave t l))))
+        (case [\T] (let [(values lines ok) (.lines c (.-value o))]
+                     (when (not ok) (return 1))
+                     (set! (.-Args c) (append lines (spread (.-Args c))))))))
+    (cond (.Has c \z) (set! kind "gzip") (.Has c \j) (set! kind "bzip2") (.Has c \J) (set! kind "xz") (.Has c \M) (set! kind "lzma") (.Has c \Z) (set! kind "compress")
+          (.Has c \a) (set! kind (packedAs file)))
+    (when (or (== kind "compress") (and (== does \c) (or (== kind "xz") (== kind "lzma")))) (return (.fail c (+ "no " kind " is made here, nor is compress read"))))
+    (if (== does \c) (.create t c file kind) (.take t c file kind (== does \x))))
+  0)
+(go/func packedAs "packedAs is how a file of that name is packed.\n" ^string [^string name]
+  (range [_ e (lit (slice (array 2 string)) (lit _ ".gz" "gzip") (lit _ ".tgz" "gzip") (lit _ ".bz2" "bzip2") (lit _ ".tbz" "bzip2") (lit _ ".tbz2" "bzip2") (lit _ ".xz" "xz") (lit _ ".txz" "xz") (lit _ ".lzma" "lzma") (lit _ ".tlz" "lzma") (lit _ ".Z" "compress"))]
+    (when (strings/HasSuffix name (aget e 0)) (return (aget e 1))))
+  "")
+(go/method lines "lines are the lines of a file, but for those that are empty.\n" [^{:tag (* Call)} c ^string name] :results [^{:tag (slice string)} all ^bool ok]
+  (let [(values in err) (.open c name)]
+    (when (!= err nil) (.complain c (+ name ": " (reason err))) (return nil false))
+    (while true
+      (let [(values line _ ok) (.Line in \newline)]
+        (when (not ok) (break))
+        (when (> (len line) 0) (set! all (append all (conv string line))))))
+    (shut in)
+    (return all (== (.-Err in) nil))))
+(go/method leave "leave has what fits PATTERN left out.\n" [^{:tag (* tarrer)} t ^string pattern]
+  (set! (.-leaves t) (append (.-leaves t) pattern)))
+
+;; ---- reading
+(go/method take "take reads an archive: tells what is in it, or makes it.\n" [^{:tag (* tarrer)} t ^{:tag (* Call)} c ^string file ^string kind ^bool makes]
+  (let [(values in err) (.open c file)]
+    (when (!= err nil) (.cant c (+ "open '" file "'") err) (return))
+    (set! (.-in t) in)
+    (let [(values p err) (placing c (.Last c \C "."))]
+      (when (!= err nil) (.cant c (+ "change directory to '" (.Last c \C ".") "'") err) (return))
+      (set! (.-placer t) p))
+    (set! (values (.-keep t) (.-over t) (.-untimed t) (.-unowned t) (.-numeric t) (.-unmoded t) (.-moded t) (.-dates t) (.-zone t))
+          (values (.Has c \k) (.Has c \W) (.Has c \m) (.Has c \o) (.Has c \U) (.Has c \P) (.Has c \p) true (zoneNow)))
+    (when (== kind "") (set! kind (looksLike (.Peek in 6))))
+    (when (!= kind "")
+      (let [(values of err) (unpacker in kind)]
+        (when (!= err nil) (.complain c (reason err)) (return))
+        (set! (.-in t) (Through of))))
+    (let [wanted (choose (bare (.-Args c)) false)
+          excluded (choose (.-leaves t) false)
+          whole true]
+      (while true
+        (let [(values e err) (.next t)]
+          (when (!= err nil) (.complain c (reason err)) (set! whole false) (break))
+          (when (== e nil) (break))
+          (let [name (.-name e)]
+            (when (or (.fits excluded name) (and (> (len (.-Args c)) 0) (not (.fits wanted name)))) (when (not (.passed t e)) (set! whole false) (break)) (continue))
+            (let [say (.-Out c)]
+              (cond (and (.Has c \v) (not makes)) (.shown t say e)
+                    (or (.Has c \v) (not makes)) (.Say say (+ (masked name) "\n"))))
+            (when (not makes) (when (not (.passed t e)) (set! whole false) (break)) (continue))
+            (when (.Has c \O)
+              (if (== (.-kind e) \-)
+                (let [why (given (.-in t) (.-size e) (.-Out c))]
+                  (when (!= why nil) (.complain c (reason why)))
+                  (when (or (!= why nil) (!= (.-Err (.-Out c)) nil)) (set! whole false) (break))
+                  (.pad t e))
+                (when (not (.passed t e)) (set! whole false) (break)))
+              (continue))
+            (when (> (.-strip t) 0)
+              (set! (.-name e) (stripped (.-name e) (.-strip t)))
+              (when (== (.-kind e) \h) (set! (.-link e) (stripped (.-link e) (.-strip t))))
+              (when (== (.-name e) "") (when (not (.passed t e)) (set! whole false) (break)) (continue)))
+            (when (.-told t) (flush (.-Out c)))
+            (when (not (.make t e (.-in t))) (set! whole false) (break))
+            (when (== (.-kind e) \-) (.pad t e))
+            (when (and (!= (.-kind e) \-) (> (.-size e) 0)) (.passed t e)))))
+      (when (and whole (!= kind "")) ; the sum at the end of what was packed
+        (while (.more (.-in t)) (.Piece (.-in t)))
+        (when (!= (.-Err (.-in t)) nil) (.complain c (reason (.-Err (.-in t))))))
+      (when makes (.end t whole))
+      (when whole
+        (range [i name (.-Args c)] (when (not (aget (.-met wanted) i)) (.complain c (+ (masked name) ": not found in archive"))))))))
+(go/func bare "bare are the names without the slashes at their ends.\n" ^{:tag (slice string)} [^{:tag (slice string)} names]
+  (let [all (make (slice string) (len names))]
+    (range [i n names] (set! (aget all i) (trimmed n)))
+    all))
+(go/func stripped "stripped is a path without its first N names.\n" ^string [^string path ^int n]
+  (for [] (> n 0) (dec! n)
+    (let [(values _ rest is) (strings/Cut path "/")]
+      (when (not is) (return ""))
+      (set! path (strings/TrimLeft rest "/"))))
+  path)
+(go/method pad "pad passes over what fills the last block of an entry.\n" [^{:tag (* tarrer)} t ^{:tag (* member)} e]
+  (given (.-in t) (bit-and (- (.-size e)) (- tarBlock 1)) nil)) ; an archive may end without it
+(go/method passed "passed passes an entry over.\n" ^bool [^{:tag (* tarrer)} t ^{:tag (* member)} e]
+  (let [ok (.pass t (.-in t) (.-size e))] (.pad t e) ok))
+
+(go/func fieldOf "fieldOf is the text a field holds.\n" ^string [^{:tag (slice byte)} b]
+  (let [(values s _ _) (strings/Cut (conv string b) "\u0000")] s))
+(go/var wrongNumber (errors/New "corrupted octal value in tar header"))
+(go/func numberIn "numberIn is the number a field holds: in octal digits between blanks, or, when its first bit is set, the other bits themselves (GNU's).\n" [^{:tag (slice byte)} b] :results [int64 error]
+  (when (>= (aget b 0) 0x80)
+    (let [v (conv uint64 (bit-and (aget b 0) 0x3f))]
+      (when (!= (bit-and (aget b 0) 0x40) 0) (set! v (bit-or (bit-not (conv uint64 0x3f)) v)))
+      (range [_ x (subslice b 1)]
+        (when (!= (>> (conv int64 v) 55) (>> (conv int64 v) 63)) (return 0 wrongNumber)) ; it would be larger than any
+        (set! v (bit-or (<< v 8) (conv uint64 x))))
+      (return (conv int64 v) nil)))
+  (let [s (strings/Trim (conv string b) " \u0000")
+        (values v err) (strconv/ParseUint s 8 63)]
+    (when (== s "") (return 0 nil))
+    (when (or (!= err nil) (strings/ContainsAny s "+_")) (return 0 wrongNumber))
+    (return (conv int64 v) nil)))
+(go/func summed "summed is the sum of a header's bytes, its own field as blanks; and the same with signed bytes, as some once took it.\n" [^{:tag (slice byte)} h] :results [^int64 sum ^int64 signed]
+  (range [i c (subslice h _ tarBlock)]
+    (when (and (>= i 148) (< i 156)) (set! c \space))
+    (set! sum + (conv int64 c))
+    (set! signed + (conv int64 (conv int8 c))))
+  (return))
+(go/method header "header is the next header; nil at the end, be it one of two empty blocks or only of the file.\n" [^{:tag (* tarrer)} t] :results [(slice byte) error]
+  (let [in (.-in t)
+        empty 0]
+    (while true
+      (let [h (.Peek in tarBlock)]
+        (when (!= (.-Err in) nil) (return nil (.-Err in)))
+        (when (and (== (len h) 0) (.-begun t)) (return nil nil))
+        (when (< (len h) tarBlock) (.Skip in (len h)) (if (.-begun t) (return nil (errors/New "invalid tar magic")) (return nil shortRead)))
+        (set! h (subslice h _ tarBlock))
+        (set! (.-begun t) true)
+        (let [(values sum signed) (summed h)
+              (values said err) (numberIn (subslice h 148 156))]
+          (when (and (== sum 256) (== (aget h 0) 0) (== (aget h 148) 0)) ; 8 blanks and nothing else
+            (.Skip in tarBlock)
+            (inc! empty)
+            (when (== empty 2) (return nil nil))
+            (continue))
+          (when (and (!= (conv string (subslice h 257 262)) "ustar") (!= (aget h 257) 0)) (return nil (errors/New "invalid tar magic")))
+          (when (or (!= err nil) (== (aget h 0) 0) (and (!= said sum) (!= said signed))) (return nil (errors/New "invalid tar header checksum")))
+          (return h nil))))))
+(go/method next "next reads the next entry; nil at the end.\n" [^{:tag (* tarrer)} t] :results [(* member) error]
+  (let [(values name link) (values "" "")
+        ^{:tag (map string string)} says (zero (map string string))]
+    (while true
+      (let [(values h err) (.header t)
+            e (addr (lit member :kind \-))]
+        (when (or (!= err nil) (== h nil)) (return nil err))
+        (range [_ f (lit (slice place2) (lit _ 100 108 (addr (.-mode e))) (lit _ 108 116 (addr (.-user e))) (lit _ 116 124 (addr (.-group e))) (lit _ 124 136 (addr (.-size e))) (lit _ 136 148 (addr (.-time e))))]
+          (let [(values v err) (numberIn (subslice h (.-from f) (.-to f)))]
+            (when (!= err nil) (return nil err))
+            (set! (deref (.-is f)) v)))
+        (when (or (< (.-size e) 0) (> (.-size e) (<< 1 60))) (return nil (errors/New "bad archive")))
+        (let [flag (aget h 156)
+              ustar (== (conv string (subslice h 257 262)) "ustar")]
+          (set! (.-name e) (fieldOf (subslice h 0 100)))
+          (set! (.-link e) (fieldOf (subslice h 157 257)))
+          (when ustar
+            (set! (.-owner e) (fieldOf (subslice h 265 297)))
+            (set! (.-owners e) (fieldOf (subslice h 297 329)))
+            (let [front (fieldOf (subslice h 345 500))] (when (and (!= front "") (== (aget h 344) 0)) (set! (.-name e) (+ front "/" (.-name e))))))
+          (when (or (== flag \3) (== flag \4))
+            (let [(values major err) (numberIn (subslice h 329 337))
+                  (values minor err2) (numberIn (subslice h 337 345))]
+              (when (or (!= err nil) (!= err2 nil)) (return nil wrongNumber))
+              (set! (.-device e) (conv int64 (device (conv uint64 major) (conv uint64 minor))))))
+          (.Skip (.-in t) tarBlock)
+          (switch flag
+            (case [\V] (.say t "warning: skipping header 'V'") (.passed t e) (continue))
+            (case [\L \K \x \g]
+              (when (> (.-size e) longest) (return nil (errors/New "bad archive")))
+              (let [b (.Peek (.-in t) (conv int (.-size e)))]
+                (when (< (conv int64 (len b)) (.-size e)) (return nil shortRead))
+                (let [text (conv string (subslice b _ (.-size e)))]
+                  (.Skip (.-in t) (conv int (.-size e)))
+                  (.pad t e)
+                  (switch flag
+                    (case [\L] (set! name (fieldOf (conv (slice byte) text))))
+                    (case [\K] (set! link (fieldOf (conv (slice byte) text))))
+                    (case [\x] (set! says (.records t text))))))
+              (continue))
+            (case [0 \0 \7] (when (strings/HasSuffix (.-name e) "/") (set! (.-kind e) \d)))
+            (case [\1] (set! (.-kind e) \h))
+            (case [\2] (set! (.-kind e) \l))
+            (case [\3] (set! (.-kind e) \c))
+            (case [\4] (set! (.-kind e) \b))
+            (case [\5] (set! (.-kind e) \d))
+            (case [\6] (set! (.-kind e) \p))
+            (default (return nil (errors/New (+ "unknown typeflag: 0x" (strconv/FormatInt (conv int64 flag) 16)))))))
+        (when (!= name "") (set! (.-name e) name))
+        (when (!= link "") (set! (.-link e) link))
+        (range [key v says]
+          (switch key
+            (case ["path"] (set! (.-name e) v))
+            (case ["linkpath"] (set! (.-link e) v))
+            (case ["uname"] (set! (.-owner e) v))
+            (case ["gname"] (set! (.-owners e) v))
+            (case ["size" "uid" "gid" "mtime"]
+              (let [(values whole part _) (strings/Cut v ".")
+                    (values n err) (strconv/ParseInt whole 10 62)]
+                (when (or (!= err nil) (and (!= key "mtime") (or (< n 0) (!= part "")))) (return nil (errors/New "bad archive")))
+                (switch key
+                  (case ["size"] (set! (.-size e) n))
+                  (case ["uid"] (set! (.-user e) n))
+                  (case ["gid"] (set! (.-group e) n))
+                  (default (set! (.-time e) n)))))))
+        (set! (.-name e) (.inner t (.-name e)))
+        (when (== (.-kind e) \h) (set! (.-link e) (.inner t (.-link e))) (set! (.-size e) 0))
+        (when (and (!= (.-kind e) \-) (!= (.-kind e) \h)) (set! (.-size e) 0))
+        (return e nil)))))
+(go/type place2 "Where in a header a number stands.\n" (struct ^int from ^int to ^{:tag (* int64)} is))
+(go/func device "device is the number of a device as the kernel has it.\n" ^uint64 [^uint64 major ^uint64 minor]
+  (bit-or (bit-and minor 0xff) (<< (bit-and major 0xfff) 8) (<< (bit-and minor 0xfff00) 12) (<< (bit-and-not major 0xfff) 32)))
+(go/method records "records reads what a header of pax says: LENGTH KEY=VALUE, each in a line that is so long.\n" ^{:tag (map string string)} [^{:tag (* tarrer)} t ^string s]
+  (let [all (make (map string string))]
+    (while (!= s "")
+      (let [(values size _ _) (strings/Cut s " ")
+            (values n err) (strconv/Atoi size)]
+        (when (or (!= err nil) (<= n (+ (len size) 1)) (> n (len s))) (.say t "malformed extended header, skipped") (break))
+        (let [(values key v is) (strings/Cut (strings/TrimSuffix (subslice s (+ (len size) 1) n) "\n") "=")]
+          (when (and is (not (strings/Contains v "\u0000"))) (set! (aget all key) v)))
+        (set! s (subslice s n))))
+    all))
+
+;; ---- writing
+(go/method create "create writes an archive of the files named. An old archive stays until the new one is whole.\n" [^{:tag (* tarrer)} t ^{:tag (* Call)} c ^string file ^string kind]
+  (when (== (len (.-Args c)) 0) (.complain c "empty archive") (return))
+  (set! (.-drops t) (choose (.-leaves t) false))
+  (let [to (.-Out c)
+        made ""
+        ^error err nil
+        ^io/WriteCloser by nil]
+    (set! (.-placer t) (addr (lit placer :Call c :zone (zoneNow))))
+    (set! (.-done t) (make (map identity string)))
+    (when (!= file "-")
+      (let [(values f none) (look/File file true)
+            fd -1]
+        (when (and (== none nil) (== (look/Kind (aget f look/Mode)) \-) (== (syscall/Access file 2) nil))
+          (set! (values fd made err) (beside file (conv uint32 (bit-and (aget f look/Mode) 0777))))
+          (if (== err nil)
+            (do (syscall/Fchown fd (conv int (aget f look/User)) (conv int (aget f look/Group)))
+                (syscall/Fchmod fd (conv uint32 (bit-and (aget f look/Mode) 0777)))
+                (.own t f))
+            (set! made "")))
+        (when (== made "") (set! (values fd err) (syscall/Open file (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)))
+        (when (!= err nil) (.cant c (+ "open '" file "'") err) (return))
+        (when (and (== made "") (!= none nil)) (set! made file))
+        (let [s (lit syscall/Stat_t)]
+          (syscall/Fstat fd (addr s))
+          (set! (.-mine t) (append (.-mine t) (addr (lit identity (conv int64 (.-Dev s)) (conv int64 (.-Ino s)))))))
+        (set! to (To fd))))
+    (set! (.-to t) to)
+    (let [place (.Last c \C "")
+          home -1]
+      (when (!= place "")
+        (let [(values fd _) (syscall/Open "." (bit-or syscall/O_RDONLY syscall/O_DIRECTORY syscall/O_CLOEXEC) 0)] (set! home fd)) ; the archive's own name is read from here
+        (set! err (syscall/Chdir place))
+        (when (!= err nil) (.cant c (+ "change directory to '" place "'") err)))
+      (when (== err nil)
+        (when (!= kind "")
+          (set! by (packer to kind (packLevel kind)))
+          (set! (.-to t) (addr (lit Out :into by))))
+        (range [_ name (.-Args c)] (.add t name))
+        (.Write (.-to t) (make (slice byte) (* 2 tarBlock)))
+        (when (> (.-status c) 0) (.complain c "error exit delayed from previous errors"))
+        (flush (.-to t))
+        (set! err (.-Err (.-to t)))
+        (when (!= by nil) (let [why (.Close by)] (when (== err nil) (set! err why))))
+        (when (!= to (.-Out c)) (flush to) (when (== err nil) (set! err (.-Err to))))
+        (when (and (!= err nil) (!= to (.-Out c))) (.complain c (+ "write error: " (reason err)))))
+      (when (>= home 0) (syscall/Fchdir home) (syscall/Close home)))
+    (when (!= to (.-Out c))
+      (let [why (syscall/Close (.-fd to))] (when (and (== err nil) (!= why nil)) (set! err why) (.complain c (+ "write error: " (reason why)))))
+      (cond (!= made "")
+            (if (!= err nil) (syscall/Unlink made)
+              (when (!= made file)
+                (let [why (syscall/Rename made file)] (when (!= why nil) (syscall/Unlink made) (.cant c (+ "open '" file "'") why)))))))))
+(go/func packLevel ^int [^string kind] (when (== kind "bzip2") (return 9)) 6)
+(go/method own "own tells that the file is the archive itself.\n" [^{:tag (* tarrer)} t ^{:tag (slice int64)} f]
+  (let [id (fileOf f)] (set! (.-mine t) (append (.-mine t) (addr id)))))
+(go/method dropped "dropped says whether a file is to be left out: a pattern fits its path, or what of it stands behind a slash.\n" ^bool [^{:tag (* tarrer)} t ^string path]
+  (when (== (len (.-leaves t)) 0) (return false))
+  (set! path (trimmed path))
+  (for [i 0] (<= i (len path)) (inc! i)
+    (when (or (== i 0) (== (aget path (- i 1)) \/))
+      (when (.fits (.-drops t) (subslice path i)) (return true))))
+  false)
+(go/method add "add writes a file into the archive, and what is in it.\n" [^{:tag (* tarrer)} t ^string path]
+  (when (.dropped t path) (return))
+  (let [(values f err) (look/File path (.Has t \h))
+        e (addr (lit member))]
+    (when (!= err nil) (.complain t (+ path ": " (reason err))) (return))
+    (let [id (fileOf f)
+          kind (look/Kind (aget f look/Mode))
+          name (.inner t path)]
+      (range [_ m (.-mine t)] (when (== (deref m) id) (.say t (+ path ": file is the archive; skipping")) (return)))
+      (set! (deref e) (lit member :name name :kind kind :mode (aget f look/Mode) :user (aget f look/User) :group (aget f look/Group) :time (aget f look/Written) :device (aget f look/Device)))
+      (when (and (!= kind \d) (> (aget f look/Links) 1))
+        (let [(values first again) (aget (.-done t) id)]
+          (if again (set! (values (.-kind e) (.-link e)) (values \h first)) (set! (aget (.-done t) id) name))))
+      (let [^{:tag (* In)} in nil]
+        (switch (.-kind e)
+          (case [\-]
+            (set! (.-size e) (aget f look/Size))
+            (let [(values from err) (.open (.-Call (.-placer t)) path)]
+              (when (!= err nil) (delete (.-done t) id) (.complain t (+ "can't open '" path "': " (reason err))) (return))
+              (set! (values (.-before from) (.-buf from)) (values nil (.-lent t))) ; one buffer for all files
+              (set! in from)))
+          (case [\l]
+            (let [(values to err) (look/Target path)]
+              (when (!= err nil) (.complain t (+ path ": " (reason err))) (return))
+              (set! (.-link e) to)))
+          (case [\d] (when (not (strings/HasSuffix (.-name e) "/")) (set! (.-name e) + "/")))
+          (case [\s] (.complain t (+ path ": unknown file type")) (return)))
+        (when (or (!= (trimmed name) "") (!= kind \d)) (.write t e))
+        (when (!= in nil)
+          (let [left (.-size e)]
+            (while (> left 0)
+              (let [b (.Peek in 1)]
+                (when (== (len b) 0) (break))
+                (when (> (conv int64 (len b)) left) (set! b (subslice b _ left)))
+                (.Write (.-to t) b)
+                (.Skip in (len b))
+                (set! left - (conv int64 (len b)))))
+            (when (> left 0)
+              (if (!= (.-Err in) nil) (.complain t (+ path ": " (reason (.-Err in)))) (.complain t (+ path ": short read")))
+              (while (> left 0) (let [n (min left full)] (.Write (.-to t) (make (slice byte) n)) (set! left - n))))
+            (.Write (.-to t) (make (slice byte) (bit-and (- (.-size e)) (- tarBlock 1))))
+            (set! (.-lent t) (.-buf in))
+            (shut in)))
+        (when (and (== kind \d) (not (.Has t \N)))
+          (let [(values names err) (look/Names path)
+                front path]
+            (when (!= err nil) (.complain t (+ path ": " (reason err))) (return))
+            (when (not (strings/HasSuffix front "/")) (set! front + "/"))
+            (range [_ n names] (when (== (.-Err (.-to t)) nil) (.add t (+ front n))))))))))
+(go/method say "say tells something that is no failure.\n" [^{:tag (* tarrer)} t ^string what]
+  (let [status (.-status t)] (.complain t what) (set! (.-status t) status)))
+(go/method write "write writes an entry's header, and before it its names when they are too long for it.\n" [^{:tag (* tarrer)} t ^{:tag (* member)} e]
+  (when (>= (len (.-link e)) 100) (.long t \K (.-link e)))
+  (when (>= (len (.-name e)) 100) (.long t \L (.-name e)))
+  (let [^{:tag (array 512 byte)} b (zero (array 512 byte))
+        h (subslice b)
+        flag (conv byte 0)]
+    (copy (subslice h 0 100) (.-name e))
+    (putNumber (subslice h 100 108) (bit-and (.-mode e) 07777))
+    (putNumber (subslice h 108 116) (.-user e))
+    (putNumber (subslice h 116 124) (.-group e))
+    (putNumber (subslice h 124 136) (.-size e))
+    (putNumber (subslice h 136 148) (.-time e))
+    (switch (.-kind e) (case [\-] (set! flag \0)) (case [\h] (set! flag \1)) (case [\l] (set! flag \2)) (case [\c] (set! flag \3)) (case [\b] (set! flag \4)) (case [\d] (set! flag \5)) (case [\p] (set! flag \6)))
+    (set! (aget h 156) flag)
+    (copy (subslice h 157 257) (.-link e))
+    (copy (subslice h 265 296) (.of (.-users t) (.-user e) ""))
+    (copy (subslice h 297 328) (.of (.-groups t) (.-group e) ""))
+    (when (or (== flag \3) (== flag \4))
+      (let [d (conv uint64 (.-device e))]
+        (putNumber (subslice h 329 337) (conv int64 (bit-or (bit-and (>> d 8) 0xfff) (bit-and-not (>> d 32) 0xfff))))
+        (putNumber (subslice h 337 345) (conv int64 (bit-or (bit-and d 0xff) (bit-and (>> d 12) 0xfff00))))))
+    (.sealed t h))
+  (when (.Has t \v)
+    (let [to (.-Out (.-Call (.-placer t)))]
+      (when (== (.Last t \f "-") "-") (set! to (.-Err (.-Call (.-placer t)))))
+      (.Say to (+ (.-name e) "\n")))))
+(go/method sealed "sealed puts the format's mark and the sum into a header and writes it.\n" [^{:tag (* tarrer)} t ^{:tag (slice byte)} h]
+  (copy (subslice h 257) "ustar  ")
+  (let [(values sum _) (summed h)
+        digits (strconv/FormatInt sum 8)]
+    (copy (subslice h 148) (+ (strings/Repeat "0" (- 6 (len digits))) digits "\u0000 "))
+    (set! (aget h 155) \space))
+  (.Write (.-to t) h))
+(go/method long "long writes a name as an entry of its own, which GNU's tar began.\n" [^{:tag (* tarrer)} t ^byte flag ^string name]
+  (let [^{:tag (array 512 byte)} b (zero (array 512 byte))
+        h (subslice b)]
+    (copy h "././@LongLink")
+    (range [_ at (lit (slice int) 100 108 116)] (putNumber (subslice h at (+ at 8)) 0))
+    (putNumber (subslice h 124 136) (conv int64 (+ (len name) 1)))
+    (putNumber (subslice h 136 148) 0)
+    (set! (aget h 156) flag)
+    (.sealed t h))
+  (.Say (.-to t) name)
+  (.Write (.-to t) (make (slice byte) (+ 1 (bit-and (- (+ (len name) 1)) (- tarBlock 1))))))
+(go/func putNumber "putNumber writes V into a field: in octal digits and a zero byte, or, when they don't suffice, as it is.\n" [^{:tag (slice byte)} b ^int64 v]
+  (let [digits (strconv/FormatInt v 8)
+        n (- (len b) 1)]
+    (when (or (< v 0) (> (len digits) n))
+      (range [i b] (if (< v 0) (set! (aget b i) 0xff) (set! (aget b i) 0)))
+      (.PutUint64 binary/BigEndian (subslice b (- (len b) 8)) (conv uint64 v))
+      (if (< v 0) (set! (aget b 0) 0xff) (set! (aget b 0) 0x80))
+      (return))
+    (copy b (+ (strings/Repeat "0" (- n (len digits))) digits))))

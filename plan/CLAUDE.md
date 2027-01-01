@@ -75,7 +75,7 @@ at the head of a session Linux ignores Ctrl-Z. What it writes goes to the line a
 When the program ends, a child that it leaves behind doesn't hold the prompt: its terminal is closed after a fifth of a second.
 
 Tried on 2026-12-31, without a network, on a disk of its own: `init/claude/arbace.session`; and the program's screen at 34 lines of 110, by a script that reads the screen as a terminal would show it: umlauts, arrows, Ctrl-X to the other prompt and back to the same screen, Ctrl-X
-twice, Ctrl-Z, `(jobs)`, `(fg)`, Ctrl-C twice, `(halt)`. On a host: `bin/user-prompt`, with thirteen planted faults (`--controls`).
+twice, Ctrl-Z, `(jobs)`, `(fg)`, Ctrl-C twice, `(halt)`. On a host: `bin/user-prompt`, with eighteen planted faults (`--controls`).
 
 The words that change files, `(mkdir "w")` or `(rm "x")`, refuse here, for they act only where Arbace is process 1; `(sh "mkdir w")` does it. `(sh "claude" :in "w")` begins in that directory.
 
@@ -125,7 +125,7 @@ each change, and the program is told as on any terminal (SIGWINCH). A guest that
 
 ## A disk made by an earlier version
 
-The disk stays, the scripts change. So the first root in memory brings this repository's own files with it, sixteen that a machine needs beside Alpine's (`bin/boot-claude`, `ours`), and `init/claude/update` compares them by their digests with the disk's, once at each start, before anything of the disk runs:
+The disk stays, the scripts change. So the first root in memory brings this repository's own files with it, sixteen that a machine needs beside Alpine's (`bin/lib/claude-files.ae`, `ours`), and `init/claude/update` compares them by their digests with the disk's, once at each start, before anything of the disk runs:
 
 - All as they should be: nothing is said, nothing is written.
 - Missing, or a version that `init/claude/older` lists: the new ones are written beside their places, read back, and only when all are there each is renamed into its place. One line says so. The one that was replaced stays as `NAME.before-` and the first eight digits of its own digest (the version of 31 December wrote `NAME.before-0101`).
@@ -152,7 +152,7 @@ undo there.
 
 ## On arm64, by a Mac's hardware
 
-The package for a Mac is `vmm/arm64/mac4/`: `fourth.sh` makes no connection, `claude.sh` opens the way out and is started by the person alone. `bin/vmm64-mac4 DIR` makes it, `--rehearse DIR` plays both scripts here with macOS's part imitated and the outside invented, `--faults DIR` plants what can go wrong. **Nothing of it has run on a Mac.** Three rules for who changes it: no result file is called ready to send before `lookover` has read it; each look of `lsof` must find the script's own socket, or it is none; the program is always started with `-with-parent`, so that it ends with its script, however that went. Built as recommended, not ruled by the user:
+The package for a Mac is `vmm/arm64/mac4/`: `fourth.sh` makes no connection, `claude.sh` opens the way out and is started by the person alone. `bin/vmm64-mac4 DIR` makes it, `--rehearse DIR` plays both scripts here with macOS's part imitated and the outside invented, `--faults DIR` plants what can go wrong. **Nothing of it has run on a Mac.** Three rules for who changes it: no result file is called ready to send before `lookover` has read it; each look of `lsof` must find the script's own socket, or it is none; the program is always started with `-with-parent`, so that it ends with its script, however that went. How it is built:
 
 - **Closed in every build but one.** `bin/vmm64 --outside`, or `--outside --mac OUT`, compiles the file that opens it (`open.ae`) and links the digest of `vmm/outside.names` in. Any other program lacks the code, and `bin/vmm64` looks each through for it: the one for macOS binds no call of a socket. The tests alone have it, in programs that end with them; one that is given a list closes this host's cage behind itself. What a rehearsal starts (`bin/vmm64 --sham`) lacks it. The host's own settings of Go are not read (`GOENV=off`), for they could open a closed build. `-outside-list` says which list
   a program is for. `-net outside -net-names LIST -net-log LOG` is refused in `kdvmm`'s words (`way.ae`), and a run says on stderr that the outside is open, and for which list.
@@ -162,12 +162,12 @@ The package for a Mac is `vmm/arm64/mac4/`: `fourth.sh` makes no connection, `cl
 
 What `fourth.sh` does, the package's first command. **It makes no connection to another machine.**
 
-1. Compare everything with `SHA256SUMS` first, as `third.sh` does. The program is the one of `--outside --mac`; hold `-outside-list` to the digest of the `outside.names` that lies beside it, and that file to its five lines.
+1. Compare everything with `SHA256SUMS` first. The program is the one of `--outside --mac`; hold `-outside-list` to the digest of the `outside.names` that lies beside it, and that file to its five lines.
 2. Ask `-on hvf -ask wall-first`, then `-on hvf -ask wall`, each a process of its own, and keep every word. To pass: "the wall holds: three of three not permitted"; behind it ports 443 and 53 of this Mac "connection refused" or connected, never "not permitted"; before it nothing "not permitted"
    (else the proofs prove nothing); and within it a guest to its end, more memory, the call back, both `destroy` without an error.
    - `wall` fails and `wall-first` passes: the wall must go on before the machine is made, a small change in `main.ae`. Both fail: a second process that alone has the sockets, a larger step. Nothing else of the package is offered then.
 3. Run `-net outside` without a list, with another list, and the closed ways: the refusals word for word, status 2, not a word of the guest.
-4. Run the third package's network session in this program with `-net inside`, so within the wall: a whole Linux, Arbace, the disk that lasts, `lsof -nP -a -i -p PID` meanwhile: no socket.
+4. Run the sessions `console` and `first` in this program with `-net inside`, so within the wall: a whole Linux with bash, git and curl, then Arbace as its first program, on the practice disk, `lsof -nP -a -i -p PID` meanwhile: no socket.
 5. Lay the kept disk out sparse, and say how much it really takes; try it here before the person's own is made.
 6. Only when all have passed write the file that `claude.sh` looks for, with the digests of the program, the list and the Mac's version of macOS in it.
 

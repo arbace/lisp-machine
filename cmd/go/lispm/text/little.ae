@@ -1,0 +1,310 @@
+(in-ns 'go.lispm.text)
+(go/file "little.go" :doc "Small commands of a machine's keeping: run-parts and time, which start programs and wait for them; linux32 and linux64, which let one take their place; hostid, dnsdomainname, logger, nologin, pipe_progress, add-shell, remove-shell.\n"
+  :imports [[look "lispm/look"] [os "os"] [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+(go/func hostid "hostid is the machine's number, which Alpine's C library has as 0 wherever it runs.\n" ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (.Say (.-Out c) "00000000\n")
+  0)
+(go/func dnsdomainname "dnsdomainname is hostname -d, whatever else it is given.\n" ^int [^{:tag (* Call)} c]
+  (set! (.-Args c) nil)
+  (set! (.-given c) (lit (slice option) (lit _ \d "")))
+  (hostname c))
+
+(go/func linuxOf "linuxOf is linux32, under which a program is told that the machine has 32 bits, and linux64, which takes that back.\n" ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        ^uintptr kind 0]
+    (when (== (.-Name c) "linux32") (set! kind 8)) ; PER_LINUX32
+    (when (== (len words) 0) (set! words (lit (slice string) "/bin/sh")))
+    (when (< (.-fd (.-Out c)) 0) (.fail c "a program would take the place of this one: ask the shell for it") (return 126))
+    (let [(values _ _ e) (syscall/Syscall syscall/SYS_PERSONALITY kind 0 0)]
+      (when (!= e 0) (return (.fail c (+ "personality(0x" (strconv/Itoa (conv int kind)) "): " (reason e))))))
+    (let [err (become words (syscall/Environ))]
+      (.fail c (+ "can't execute '" (aget words 0) "': " (reason err)))
+      (if (== err syscall/ENOENT) (return 127) (return 126)))))
+
+;; ---- run-parts
+(go/func runParts "runParts starts the programs in a directory one after another, in the order of their names; a name with any but letters, digits, _, -, and . is passed over.\n" ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [at (strings/TrimRight (aget (.-Args c) 0) "/")
+        words (lit (slice string) "")
+        failed false]
+    (when (== at "") (set! at "/"))
+    (range [_ o (.-given c)] (when (== (.-letter o) \a) (set! words (append words (.-value o)))))
+    (when (.Has c \u)
+      (let [(values mask err) (strconv/ParseUint (.Last c \u "") 8 12)]
+        (when (!= err nil) (return (.fail c (+ "invalid number '" (.Last c \u "") "'"))))
+        (defer (syscall/Umask (syscall/Umask (conv int mask))))))
+    (let [(values names err) (look/Names at)]
+      (when (and (!= err nil) (!= err syscall/ENOTDIR)) (.closed c (aget (.-Args c) 0) err) (set! (.-status c) 0) (return 0))
+      (slices/Sort names)
+      (when (.Has c \R) (slices/Reverse names))
+      (let [chosen (subslice names _ 0)] ; all are looked at before the first begins
+      (range [_ name names]
+        (when (strings/ContainsFunc name (fn ^bool [^rune r] (not (or (and (>= r \a) (<= r \z)) (and (>= r \A) (<= r \Z)) (and (>= r \0) (<= r \9)) (strings/ContainsRune "_-." r))))) (continue))
+        (when (== (aget name 0) \.) (continue))
+        (let [path (+ at "/" name)
+              (values f err) (look/File path true)]
+          (when (== at "/") (set! path (+ at name)))
+          (when (!= err nil) (.closed c path err) (set! (.-status c) 0) (continue))
+          (when (or (== (look/Kind (aget f look/Mode)) \d) (and (not (.Has c \L)) (!= (syscall/Access path 1) nil))) (continue))
+          (set! chosen (append chosen path))))
+      (range [_ path chosen]
+        (do
+          (when (or (.Has c \L) (.Has c \T)) (.Say (.-Out c) (+ path "\n")) (continue))
+          (set! (aget words 0) path)
+          (let [(values status err) (.runAt c path words)]
+            (cond (!= err nil) (.complain c (+ "can't execute '" path "': " (reason err)))
+                  (!= status 0) (.complain c (+ path ": exit status " (strconv/Itoa status)))
+                  :else (continue))
+            (set! failed true)
+            (when (.Has c \E) (break)))))))
+    (when failed (return 1))
+    0))
+
+;; ---- time
+(go/func timing "timing is time: it starts a program, waits for it, and tells how long that took and what it used.\n" ^int [^{:tag (* Call)} c]
+  (let [form "real\t%E\nuser\t%u\nsys\t%T"
+        words (.-Args c)
+        to (.-Err c)
+        status 127
+        signal 0
+        from (time/Now)
+        ^syscall/Rusage used (zero syscall/Rusage)
+        ^syscall/Rusage before (zero syscall/Rusage)]
+    (when (== (len words) 0) (return (.wrong c "")))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\v] (set! form wordy))
+        (case [\f] (set! form (.-value o)))))
+    (when (.Has c \p) (set! form "real %e\nuser %U\nsys %S"))
+    (when (.Has c \o)
+      (let [name (.Last c \o "")
+            how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_CLOEXEC)]
+        (if (.Has c \a) (set! how bit-or syscall/O_APPEND) (set! how bit-or syscall/O_TRUNC))
+        (let [(values fd err) (syscall/Open name how 0666)]
+          (when (!= err nil) (.closed c name err) (return 1))
+          (defer (syscall/Close fd))
+          (set! to (To fd)))))
+    (syscall/Getrusage syscall/RUSAGE_CHILDREN (addr before))
+    (let [(values at err) (placed (aget words 0))]
+      (cond (!= err nil) (do)
+            (< (.-fd (.-Out c)) 0) (set! (values status err) (.launch c words))
+            :else (let [(values pid e) (.startedHere c at words)]
+                    (set! err e)
+                    (when (== e nil)
+                      (let [(values how _) (await pid)]
+                        (if (.Signaled how) (set! signal (conv int (.Signal how))) (set! status (.ExitStatus how)))))))
+      (when (!= err nil)
+        (when (!= err syscall/ENOENT) (set! status 126))
+        (.complain c (+ "can't execute '" (aget words 0) "': " (reason err)))))
+    (let [took (.Nanoseconds (time/Since from))]
+      (syscall/Getrusage syscall/RUSAGE_CHILDREN (addr used))
+      (cond (!= signal 0) (do (.Say to (+ "Command terminated by signal " (strconv/Itoa signal) "\n")) (set! status 0))
+            (!= status 0) (.Say to (+ "Command exited with non-zero status " (strconv/Itoa status) "\n")))
+      (.Say to (+ (usedUp form words status took (addr before) (addr used)) "\n"))
+      (flush to))
+    (set! (.-status c) 0)
+    (+ status signal)))
+(go/method startedHere "startedHere starts the program on our own streams.\n" [^{:tag (* Call)} c ^string at ^{:tag (slice string)} words] :results [int error]
+  (flush (.-Out c))
+  (flush (.-Err c))
+  (let [(values pid err) (spawn at words (lit (slice uintptr) 0 1 2))] (return pid err)))
+(go/const wordy "\tCommand being timed: \"%C\"
+\tUser time (seconds): %U
+\tSystem time (seconds): %S
+\tPercent of CPU this job got: %P
+\tElapsed (wall clock) time (h:mm:ss or m:ss): %E
+\tAverage shared text size (kbytes): %X
+\tAverage unshared data size (kbytes): %D
+\tAverage stack size (kbytes): %p
+\tAverage total size (kbytes): %K
+\tMaximum resident set size (kbytes): %M
+\tAverage resident set size (kbytes): %t
+\tMajor (requiring I/O) page faults: %F
+\tMinor (reclaiming a frame) page faults: %R
+\tVoluntary context switches: %w
+\tInvoluntary context switches: %c
+\tSwaps: %W
+\tFile system inputs: %I
+\tFile system outputs: %O
+\tSocket messages sent: %s
+\tSocket messages received: %r
+\tSignals delivered: %k
+\tPage size (bytes): %Z
+\tExit status: %x")
+(go/func hundredths "hundredths is a time as 1.50; or with the minutes, and from an hour on those too, 0m 1.50s.\n" ^string [^int64 nano ^bool parted]
+  (let [n (/ nano 10000000)
+        two (fn ^string [^int64 v] (subslice (strconv/FormatInt (+ 100 (% v 100)) 10) 1))]
+    (when (not parted) (return (+ (decimal (/ n 100)) "." (two n))))
+    (when (>= n 360000) (return (+ (decimal (/ n 360000)) "h " (decimal (% (/ n 6000) 60)) "m " (two (% (/ n 100) 60)) "s")))
+    (+ (decimal (/ n 6000)) "m " (decimal (% (/ n 100) 60)) "." (two n) "s")))
+(go/func usedUp "usedUp is FORM with what the program used in the place of %U and the like, as GNU's time names them.\n"
+  ^string [^string form ^{:tag (slice string)} words ^int status ^int64 took ^{:tag (* syscall/Rusage)} before ^{:tag (* syscall/Rusage)} used]
+  (let [^{:tag (slice byte)} out (zero (slice byte))
+        user (- (.Nano (.-Utime used)) (.Nano (.-Utime before)))
+        system (- (.Nano (.-Stime used)) (.Nano (.-Stime before)))]
+    (for [i 0] (< i (len form)) (inc! i)
+      (let [b (aget form i)
+            said ""
+            next (conv byte 0)]
+        (when (< (+ i 1) (len form)) (set! next (aget form (+ i 1))))
+        (cond (== b \\)
+              (switch next
+                (case [\t] (set! said "\t"))
+                (case [\n] (set! said "\n"))
+                (case [\\] (set! said "\\"))
+                (case [0] (set! said "?\\"))
+                (default (set! said (+ "?\\" (conv string next)))))
+              (!= b \%) (do (set! out (append out b)) (continue))
+              :else
+              (switch next
+                (case [0] (set! said "?"))
+                (case [\%] (set! said "%"))
+                (case [\C] (set! said (strings/Join words " ")))
+                (case [\E] (set! said (hundredths took true)))
+                (case [\e] (set! said (hundredths took false)))
+                (case [\T] (set! said (hundredths system true)))
+                (case [\u] (set! said (hundredths user true)))
+                (case [\S] (set! said (hundredths system false)))
+                (case [\U] (set! said (hundredths user false)))
+                (case [\P] (if (< took 1000000) (set! said "?%") (set! said (+ (decimal (/ (* (+ user system) 100) took)) "%"))))
+                (case [\D \K \X \p \t] (set! said "0")) ; no kernel of today's counts them
+                (case [\F] (set! said (decimal (- (.-Majflt used) (.-Majflt before)))))
+                (case [\R] (set! said (decimal (- (.-Minflt used) (.-Minflt before)))))
+                (case [\I] (set! said (decimal (- (.-Inblock used) (.-Inblock before)))))
+                (case [\O] (set! said (decimal (- (.-Oublock used) (.-Oublock before)))))
+                (case [\M] (set! said (decimal (.-Maxrss used))))
+                (case [\W] (set! said (decimal (- (.-Nswap used) (.-Nswap before)))))
+                (case [\Z] (set! said (strconv/Itoa (os/Getpagesize))))
+                (case [\c] (set! said (decimal (- (.-Nivcsw used) (.-Nivcsw before)))))
+                (case [\w] (set! said (decimal (- (.-Nvcsw used) (.-Nvcsw before)))))
+                (case [\k] (set! said (decimal (- (.-Nsignals used) (.-Nsignals before)))))
+                (case [\r] (set! said (decimal (- (.-Msgrcv used) (.-Msgrcv before)))))
+                (case [\s] (set! said (decimal (- (.-Msgsnd used) (.-Msgsnd before)))))
+                (case [\x] (set! said (strconv/Itoa status)))
+                (default (set! said (+ "?" (conv string next))))))
+        (set! out (append out (spread said)))
+        (inc! i)))
+    (conv string out)))
+
+;; ---- logger: a line to who keeps the machine's log, by its socket (RFC 3164)
+(go/var ^{:tag (slice string)} facilities (lit (slice string) "kern" "user" "mail" "daemon" "auth" "syslog" "lpr" "news" "uucp" "cron" "authpriv" "ftp"))
+(go/var ^{:tag (slice string)} logLevels (lit (slice string) "emerg" "alert" "crit" "err" "warning" "notice" "info" "debug"))
+(go/func levelOf "levelOf reads a level's name, or its number.\n" ^int [^string s]
+  (switch s (case ["panic"] (return 0)) (case ["error"] (return 3)) (case ["warn"] (return 4)))
+  (slices/Index logLevels s))
+(go/func facilityOf ^int [^string s]
+  (when (== s "security") (return 4))
+  (let [(values rest local) (strings/CutPrefix s "local")]
+    (when (and local (== (len rest) 1) (>= (aget rest 0) \0) (<= (aget rest 0) \7)) (return (+ 16 (conv int (- (aget rest 0) \0))))))
+  (slices/Index facilities s))
+(go/func tell "tell sends a line to the machine's log; it says whether somebody keeps one.\n" ^bool [^int what ^string tag ^string line]
+  (let [(values fd err) (syscall/Socket syscall/AF_UNIX (bit-or syscall/SOCK_DGRAM syscall/SOCK_CLOEXEC) 0)]
+    (when (!= err nil) (return false))
+    (defer (syscall/Close fd))
+    (== nil (syscall/Sendto fd (conv (slice byte) (+ "<" (strconv/Itoa what) ">" (.Format (.In (time/Now) (zone)) time/Stamp) " " tag ": " line)) 0 (addr (lit syscall/SockaddrUnix :Name "/dev/log"))))))
+(go/func logger ^int [^{:tag (* Call)} c]
+  (let [what 13
+        said (.Last c \p "user.notice")
+        names (addr (lit people :file "/etc/passwd"))
+        tag (.Last c \t "")]
+    (when (not (.Has c \t)) (set! tag (.of names (conv int64 (syscall/Getuid)) (strconv/Itoa (syscall/Getuid)))))
+    (if (and (!= said "") (== (digits said) (len said)))
+      (let [(values n ok) (.whole c said 0 191)] (when (not ok) (return 1)) (set! what n))
+      (let [(values of level both) (strings/Cut said ".")]
+        (when (not both) (set! (values of level) (values "user" said)))
+        (when (< (facilityOf of) 0) (return (.fail c (+ "unknown facility name: " of))))
+        (when (< (levelOf level) 0) (return (.fail c (+ "unknown priority name: " said))))
+        (set! what (+ (* (facilityOf of) 8) (levelOf level)))))
+    (let [one (fn [^string line]
+                (when (.Has c \s) (.Say (.-Err c) (+ tag ": " line "\n")))
+                (tell what tag line))]
+      (when (> (len (.-Args c)) 0) (one (strings/Join (.-Args c) " ")) (return 0))
+      (while true
+        (let [(values line _ ok) (.Line (.-In c) \newline)]
+          (when (not ok) (break))
+          (when (> (len line) 0) (one (conv string line))))))
+    0))
+
+(go/func nologin "nologin stands in the place of a shell where nobody may come in.\n" ^int [^{:tag (* Call)} c]
+  (let [(values text err) (look/Text "/etc/nologin.txt")]
+    (when (!= err nil) (set! text "This account is not available\n"))
+    (.Say (.-Out c) text)
+    (flush (.-Out c))
+    (time/Sleep (* 5 time/Second)) ; nobody shall ask again and again
+    1))
+
+(go/func pipeProgress "pipeProgress gives on what comes, and a dot at the error output for each second in which something came.\n" ^int [^{:tag (* Call)} c]
+  (let [last (time/Now)]
+    (while true
+      (let [b (.Piece (.-In c))]
+        (when (== (len b) 0) (break))
+        (.Write (.-Out c) b)
+        (flush (.-Out c))
+        (when (!= (.-Err (.-Out c)) nil) (break))
+        (when (>= (time/Since last) time/Second)
+          (set! last (time/Now))
+          (.Byte (.-Err c) \.)
+          (flush (.-Err c)))))
+    (.Byte (.-Err c) \newline)
+    0))
+
+;; ---- add-shell, remove-shell
+(go/func shells "shells is add-shell, which writes the shells named into /etc/shells, where they aren't yet, and remove-shell, which takes them out. The file is replaced when the new one is whole.\n" ^int [^{:tag (* Call)} c]
+  (let [(values text _) (look/Text shellsAt)
+        ^{:tag (slice string)} out (zero (slice string))
+        adds (== (.-Name c) "add-shell")]
+    (range [line (strings/Lines text)]
+      (let [line (strings/TrimSuffix line "\n")]
+        (when (or adds (not (slices/Contains (.-Args c) line))) (set! out (append out line)))))
+    (when adds
+      (let [before out]
+      (range [_ name (.-Args c)] (when (not (slices/Contains before name)) (set! out (append out name))))))
+    (when (> (len out) 0) (set! out (append out ""))) ; the last line's end
+    (let [err (rewrite shellsAt (strings/Join out "\n") 0644)]
+      (when (!= err nil) (return (.fail c (+ "can't change '" shellsAt "': " (reason err))))))
+    0))
+(go/const shellsAt "/etc/shells")
+(go/func rewrite "rewrite gives a file a new text, all at once: it is written beside it, with the old one's owner and mode, or MODE where there was none, and takes its name when the disk has it.\n" ^error [^string place ^string text ^uint32 mode]
+  (let [(values f none) (look/File place true)
+        (values fd name err) (beside (+ place "+") 0600)
+        to (To fd)]
+    (when (!= err nil) (return err))
+    (.Say to text)
+    (flush to)
+    (set! err (.-Err to))
+    (when (and (== err nil) (== none nil))
+      (set! mode (conv uint32 (bit-and (aget f look/Mode) 07777)))
+      (set! err (syscall/Fchown fd (conv int (aget f look/User)) (conv int (aget f look/Group)))))
+    (when (== err nil) (set! err (syscall/Fchmod fd mode)))
+    (when (== err nil) (set! err (syscall/Fsync fd)))
+    (syscall/Close fd)
+    (when (== err nil) (set! err (syscall/Rename name place)))
+    (when (!= err nil) (syscall/Unlink name))
+    err))
+;; ---- killall5
+(go/func killall5 "killall5 sends a signal to all processes but the kernel's own, the first, and those of our session: what a machine does before it goes down. All stand still meanwhile, so that none begins another.\n" ^int [^{:tag (* Call)} c]
+  (let [s syscall/SIGTERM
+        ^{:tag (slice int)} spared (zero (slice int))
+        sessionOf (fn ^uintptr [^int pid] (let [(values sid _ _) (syscall/Syscall syscall/SYS_GETSID (conv uintptr pid) 0 0)] sid))
+        own (sessionOf 0)
+        sent false]
+    (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "-l")) (return (.listSignals c nil)))
+    (when (and (> (len (.-Args c)) 0) (!= (aget (.-Args c) 0) "-o") (strings/HasPrefix (aget (.-Args c) 0) "-"))
+      (let [(values named ok) (.signalFirst c)] (when (not ok) (return 1)) (set! s named)))
+    (for [i 0] (< i (len (.-Args c))) (set! i + 2)
+      (when (!= (aget (.-Args c) i) "-o") (return (.fail c (+ "bad option '" (aget (.-Args c) i) "'"))))
+      (when (== (+ i 1) (len (.-Args c))) (return (.fail c "invalid number ''")))
+      (let [(values n ok) (.whole c (aget (.-Args c) (+ i 1)) 0 0x7fffffff)]
+        (when (not ok) (return 1))
+        (set! spared (append spared n))))
+    (syscall/Kill -1 syscall/SIGSTOP)
+    (range [_ p (look/Processes "/proc")]
+      (let [pid (conv int p)
+            sid (sessionOf pid)]
+        (when (or (== pid 1) (== pid (syscall/Getpid)) (== sid 0) (== sid own) (slices/Contains spared pid)) (continue))
+        (when (== (syscall/Kill pid s) nil) (set! sent true))))
+    (syscall/Kill -1 syscall/SIGCONT)
+    (when sent (return 0))
+    2))

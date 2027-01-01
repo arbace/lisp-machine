@@ -220,7 +220,7 @@
         (when (!= name "")
           (let [(values fd err) (create name)]
             (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
-            (set! (.-fd to) fd)))
+            (.turn to fd)))
         (range [i rows]
           (when (and (> i 0) (.Has c \u) (== (.byKeys o (addr (aget rows (- i 1))) (addr (aget rows i))) 0)) (continue))
           (.Say to (.-text (aget rows i)))

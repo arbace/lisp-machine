@@ -1,0 +1,144 @@
+;; The sessions of test/shell-prompt: a title, a map of what is special, and the steps. A text is typed: ^C is Ctrl-C, ^[ Escape, ^? the key that takes a character away, \n Enter; a number: so many milliseconds are waited; [lines columns]: the window's size
+;; from then on. :args: the shell's words; :prompt: PS1; :held: a shell around it says what it left and reads a line itself, which only who has the terminal can. :ours: what ours must show at the end, where busybox's isn't looked at, for that is meant to differ.
+;; :stty: its own commands change the settings of the terminal. :survives: only for the build with faults of the forms themselves (test/shell-prompt-faults.ae).
+["keys of a line, and the lines before"
+  "echo hi" "\n" "echo ab^AX" "^EZ" "^B^BY" "^K" "\n" "^[[A" "^[[A" "^[[B" "^C" "^D"]
+["taking away; names completed"
+  "echo foo bar baz" "^W" "^U" "echo é^?^?" "^?^?^?^?^?^?" "ls al\t" "pi\t\n" "cat sp\t" "^C" "ls many/\t\t" "^C" "echo $HO\t" "\n" "exit\n"]
+["a command of several lines"
+  "if true\n" "then echo a\n" "fi\n" "echo 'a\n" "b'\n" "^[[A" "\n" "cat <<E\n" "hello\n" "E\n" "abc^L" "^C" "exit 3\n"]
+["words, and the other names of the keys"
+  "echo one two three" "^A^F^F^D" "^[b" "^[f" "^[d" "^[^?" "^T" "^Y" "^[[1~" "^[[4~" "^[[H" "^[[F" "^[OH" "^[OF" "^[[D^[[D^[[D" "^[[3~" "^[[C" "^[[1;5D" "^[[1;5C" "^[[1;3D" "^[[7~" "^[[8~" "^H" "^O" "^V" "^[u" "^[."]
+["the lines before, and looking for one"
+  "echo one\n" "echo two\n" "ls dir\n" "^P" "^P" "^N" "^N" "^R" "o" "n" "^R" "^?" "t" "^[[C" "^C" "^Rone\n" "^Rzzz" "^R" "^G" "^C" "^Rtw^[" "x" "^C" "echo zz^[[A^[[B" "Q^[[A^[[A^[[A^[[A^[[A" "^[[6~" "^[[5~"]
+["a line wider than the window"
+  "echo 1234567890 1234567890 1234567890 1234567890 1234567890 1234567890 1234567890" "^[[D^[[D" "^A" "X" "^E" "^U"]
+["at the window's edge, and a narrower window"
+  "echo 1234567890 1234567890 1234567890 1234567890 12345678" "9" "0" "1" "^?^?" "^?" "^A^[[3~" "^E\n" "echo 123 123 123 123 123 123 123 123 123 123 123 123 123 123 123 123^A" [24 40] "^E" "^C"
+  "echo 123 123 123 123 123 123 123 123"]
+["names completed"
+  "ls  d\t" "\t" "s\t" "^Ue\t" "\t" "^Uprin\t" "^U./pr\t" "^Uls ~/al\t" "^Uls ~\t" "^Uls .h\t" "^Uls nosuch\t" "^Ucd \t" "\t" "^Ucat <al\t" "^Ucat >al\t\t" "^Uls many/f1\t\t" "^Uecho a;pri\t"
+  "^Uecho a | pri\t" "^Uecho $(pri\t" "^Uls dir/é\t" "^Uls dir/é1\t" "^Als al\t" "^UX=al\t" "^U\t"]
+["what is kept of the lines"
+  "echo a  b\n" "  echo c\n" "echo c\n" "echo c\n" "\n" "history\n" "history 2\n" "echo '#'  # x\n" "fc\n" "!!\n"]
+["stopped, in the back, in front again"
+  "sleep 30\n" "^Z" "jobs\n" "jobs -l | sed 's/[0-9][0-9][0-9]*/N/'\n" "bg\n" "jobs\n" "fg\n" "^Z" "fg %1\n" "^C" "echo $?\n" "sleep 0.5 &\n" 700 "\n" "sleep 0.2 & sleep 0.3 | cat &\n" 500 "echo x\n" "jobs\n"]
+["several jobs"
+  "sleep 50 | cat\n" "^Z" "sleep 60\n" "^Z" "sleep 70 &\n" "jobs\n" "fg\n" "^Z" "kill %1; sleep 0.1\n" "jobs\n" "jobs\n" "kill %%; sleep 0.1\n" "kill -CONT %2; sleep 0.1\n" "\n" "jobs -p | wc -l\n" "fg %5\n" "bg %3\n" "%2\n" "fg %sl\n" "fg %?60\n" "exit\n"
+  "exit\n"]
+["leaving with a stopped job"
+  "sleep 30\n" "^Z" "exit\n" "jobs\n" "exit\n"]
+["leaving with Ctrl-D and a stopped job"
+  "sleep 30\n" "^Z" "^D" "^D"]
+["what is stopped in the midst of a command"
+  "sleep 30; echo after $?\n" "^Z" "jobs\n" "fg\n" "^C" "sleep 30 && echo yes\n" "^Z" "fg; echo $?\n" "^C" "for i in 1 2; do sleep 30; echo $i; done\n" "^Z" "^C" "(sleep 3; echo in)\n" "^Z" "fg\n" "^Z" "^C" "fg\n" 3500
+  "x=$(sleep 3; echo a)\n" "^Z" "^C" "{ sleep 3; echo b; }\n" "^Z" "^C" "echo end $?\n"]
+["Ctrl-C and Ctrl-\\ while something runs"
+  "while :; do :; done\n" "^C" "echo $?\n" "for i in 1 2 3; do sleep 30; done; echo no\n" "^C" "echo $?; (exit 7)\n" "sleep 30; echo a\n" "^\\" "echo $?\n" "sh -c 'trap \"echo T\" INT; sleep 1; echo prog'\n" "^C" 1000 "echo $?\n"
+  "read x\n" "ab^?c\n" "echo \"<$x>\"\n" "read x; echo no\n" "^C" "echo $?\n" "trap 'echo TR' INT\n" "^C" "sleep 5; echo then\n" "^C" "^Z"]
+["mistakes, and the end by -e"
+  "nosuch\n" "echo $((1/0)); echo no\n" "echo ${x?gone}; echo no\n" "if\n" "then; fi\n" ")\n" "echo `\n" "echo \\\n" "b\n" "export x=1 2y=3\n" ". nofile\n" "set -e\n" "false\n"]
+["the end by exec, and what goes wrong before"
+  "set -u; echo $nope; echo no\n" "set +u; exec nosuch\n" "exec 3</nosuch\n" "cd /nosuch\n" "echo $?\n" "return 3\n" "echo $?\n" "break\n" "readonly R=1; R=2; echo no\n" "echo $?\n" "exec sleep 0.1\n"]
+["-o, and ignoreeof"
+  "set -o\n" "echo $-\n" "set -o ignoreeof\n" "^D" "^D" "echo $0 $PS1 $PS2\n" "set +o ignoreeof\n" "^D"]
+["typed before the prompt is there"
+  "sleep 1\necho typed\necho ahead\n" 1200 "cat\n" "abc\n" "^D" "echo a; sleep 0.5; echo b\necho \"q" 700 "\"\n"]
+["jobs that end, and jobs that are killed"
+  "x=$(sleep 1; echo a)\n" "^Z" 1200 "echo \"<$x>\"\n" "(echo $-; trap; jobs) | cat\n" "sleep 39 &\n" "sleep 38 &\n" "sleep 37 &\n" "jobs -l | sed 's/[0-9][0-9][0-9]*/N/'\n" "bg %2\n" "jobs\n" "fg %1\n" "^Z" "jobs\n" "kill %2 %3 %1; kill -CONT %1; sleep 0.1\n" "\n"
+  "sleep 0.1 & sleep 0.1 & sleep 0.1 &\n" 400 "\n" "sleep 0.1 & sleep 39 &\n" 300 "jobs\n" "jobs\n" "set -b\n" "sleep 0.3 &\n" 600 "(sleep 0.1; false) &\n" 200 "sh die &\n" 200 "\n" "sh die\n"
+  "sh halt\n" "fg\n"]
+["signals with a trap at the prompt"
+  "trap 'echo U' USR1\n" "f() { sleep 0.3; kill -USR1 $$; sleep 0.3; }; f &\n" "echo typ" 600 "ed\n" "trap 'echo CH' CHLD\n" "/bin/true\n" "trap 'echo bye' EXIT\n" "trap 'echo st' TSTP\n" "kill -TSTP $$\n" "kill $$\n" "kill -INT $$; echo next\n"
+  "kill -HUP $$\n"]
+["traps, and functions stopped"
+  "trap 'echo bye' EXIT\n" "echo abc^Z^\\d\n" "kill -QUIT $$\n" "f() { sleep 30; echo in f; }\n" "f; echo out\n" "^Z" "f | cat\n" "^Z" "fg\n" "^C" "fg\n" "^C" "if sleep 30; then echo y; fi; echo $?\n" "^Z"
+  "while sleep 1; do echo l; done\n" 1100 "^Z" 500 "sleep 1 | while read x; do :; done\n" "^Z" "^C" "exit\n" "exit\n"]
+["nobody types"
+  "TMOUT=1\n" "echo" 1500]
+["the text of a prompt"
+  "PS1='\\w \\$ '\n" "cd dir\n" "PS1='$(echo a) $x`echo b`> '\n" "x=5\n" "PS1='\\h \\u \\W \\s \\v \\# \\!> '\n" "PS1='\\[\\e[1m\\]b\\[\\e[0m\\]> '\n" "PS1='a\\nb> '\n" "cd /\n" "^[[D" "ab^AX\n" "PS1='\\x41\\101\\\\\\a\\z> '\n"
+  "PS1='\\d|\\t|\\T|\\@|\\A'\n" "PS1=\n" "echo\n" "PS1='é> '\n" "echo éa^[[D^[[DX"]
+["a program reads what was typed ahead"
+  "echo a\nsleep 0.3\nread x\nline\necho \"[$x]\"\n" 600 "sleep 0.3 ^Cecho b\n"]
+["vi's orders"
+  "set -o vi\n" "echo foo bar^[" "bbx" "iZ^[" "0i1^[" "$a2^[" "dw" "D" "u" "k" "j" "k" "k" "cwls\n" "echo a b c^[" "hhr-" "~" "db" "." "dd"]
+["SIGTERM passes by"
+  "kill -TERM $$\n" "^D"]
+["Ctrl-C at the prompt"
+  "^C" "a^C" "^Rb^C" "echo one two^A" "x^E" "^W" "^L"]
+["pipelines in the back, and wait"
+  "sleep 31 | sleep 32 | sleep 33 &\n" "jobs -l | sed 's/[0-9][0-9][0-9]*/N/'\n" "jobs -p | wc -l\n" "jobs %1\n" "jobs -lp | wc -l\n" "jobs %3\n" "kill %1; sleep 0.1\n" "jobs -l | sed 's/[0-9][0-9][0-9]*/N/'\n" "wait\n" "sleep 0.2 &\n" "wait\n" "(sleep 2; false) &\n" "wait $!; echo $?\n" 2000 "sleep 35 &\n" "wait\n" "^Z" "^C" "echo $?\n"
+  "jobs\n" "fg\n" "^Z" "wait %1; echo $?\n" "^C" "bg; bg\n" "fg %1 %1\n" "^C" "fg\n" "bg\n" "jobs %1\n" "cat & sleep 0.5\n" 700 "jobs\n" "\n" "fg\n" "^D" "jobs\n"]
+["the terminal's settings, and read"
+  "false\n" "\n" "echo $?\n" "stty -echo\n" "echo hid\n" "stty echo\n" "stty | grep -c .\n" "stty -icanon; stty | grep icanon\n" "stty | grep icanon\n" "read -s -p 'p: ' v\n" "abc\n" "echo $v\n" "read -n 2 v\n" "xyz" "\n"
+  "read -t 1 v; echo $?\n" 1200 "read -p 'x\\n' v\n" "b\n"]
+["the end of the input within a command"
+  "v=1 ls\n" "if true; then\n" "^D" "echo on\n" "cat <<E\n" "abc\n" "^D" "echo on2\n" "echo \"a\n" "^D" "exit 4; echo no\n"]
+["-m on and off"
+  "set -m; echo $-\n" "set +m; sleep 30\n" "^Z" "^C" "echo $?; jobs; sleep 34 &\n" "\n" "fg\n" "set -m; sleep 30\n" "^Z" "set +m\n" "fg\n" "^C" "set -n\n" "echo a\n" "set +i\n" "set +s; echo $-\n"]
+["commands of several lines, aliases, -v and -x"
+  "echo a\\\n" "b\n" "echo a; b() {\n" "echo B\n" "}\n" "b\n" "alias q='echo Q'\n" "q 1\n" "set -v\n" "echo v\n" "set -x\n" "echo v$x\n" "set +x; set +v\n" "echo !\n" "# c\n" "   \n" "echo a\tb\n" "echo $LINENO\n" "echo ${x:?}\n"
+  "eval 'echo ('\n" ". ./alpha.txt\n" "shift 9; echo $?\n" "trap - 99\n" "set -o nope; echo no\n"]
+["leaving with a job in the back"
+  "sleep 0.5 & exit\n"]
+["a shell in the shell" {:stty true}
+  "sh\n" "echo $$ | wc -l\n" "sleep 30\n" "^Z" "^D" "^D" "echo back $?\n" "sh\n" "kill -STOP $$\n" "jobs\n" "fg\n" "exit 5\n" "echo $?\n" "sh -c 'sleep 30; echo in'\n" "^C" "sh -c 'stty raw -echo; kill -9 $$'\n" "echo ok\n" "^D"]
+["more of vi's orders"
+  "set -o vi\n" "echo foo bar.baz qux^[" "0" "w" "w" "W" "e" "b" "B" "$" "h" "l" "^" "~" "~" "a1^[" "I2^[" "A3^[" "x" "X" "p" "P" "fo" ";" "," "tb" "2w" "3x" "d$" "0" "D" "ione two three^[" "bcwX^[" "cc" "new^[" "yy" "p" "db"
+  "u" "G" "/ne\n" "n" "?" "v" "#" "\n" "^[" "k" "k" "-" "+" "j" "C" "ab^[" "S" "z^[" "s" "y^[" "dd" "iecho a b c^[" "0dw" "dW" "yw" "P" "c$" "q^[" "." "^C" "echo ^Wx^By\n"]
+["wide characters"
+  "echo 漢字x^[[D^[[DY" "^A^?^U" "echo A^?" "\n" "printf ab\n" "\n" "^U" "^[[2~q"]
+["the file of the earlier lines"
+  "HISTSIZE=3\n" "echo 1\n" "echo 2\n" "echo 3\n" "history\n" "^[[A^[[A^[[A^[[A^[[A" "^UHISTFILE=hist2\n" "echo 4\n" "cat hist2 .ash_history\n" "unset HISTFILE\n" "echo 5\n" "history -c\n"
+  "(nosuch); nosuch | cat; f() { nosuch; }; f; x=$(nosuch)\n" ". nofile; echo no\n" "sh -c nosuch; eval nosuch\n" "^[[Aaa^[[A^[[B\n" "sh 2>err\n" "echo $-\n" "nosuch\n" "^D" "cat err\n" "sh >out\n" "echo x\n" "^D" "cat -v out\n"
+  "echo 'nosuch; echo b' | sh -i\n" "echo 'echo $-' | sh -m; echo 'echo $-' | sh\n"]
+["names completed, and where"
+  "ls dir/;ca\t" "^Uls many/f2* al\t" "^Uls *.t\t" "^Uls \"dir/\t" "^Uls dir\\/s\t" "^U$(ec\t" "^U\"ec\t" "^Ue\\c\t" "^UFOO=1 al\t" "^Ucd ma\t" "^Ucd al\t\t" "^Uif ec\t" "^Uecho al^[[D^[[D\t" "^Uecho alX^[[D\t" "^Uecho ~no\t"
+  "^U~no\t" "^Ualias zork=1; f_long() { :; }\n" "zor\t" "^Uf_lo\t" "^Ucat a b c al\t\tph\t" "^Ucat ./\t\t" "^Ucat /bin/bu\t" "^U/bin/bus\t" "^Udir/s\t" "^Uman\t" "^Upro\t" "^Uls 2>al\t" "^U[\t" "^Ucat \".h\t" "^Ucat .\t\t"
+  "^Ucat sp\\ \t"]
+["jobs of several kinds"
+  "set -m; (sleep 1; echo in) &\n" 1100 "(sleep 0.1; exit 3) &\n" 200 "\n" "{ sleep 39; } & while :; do sleep 39; break; done & f() { sleep 39; }; f a b & sleep 39 && true &\n" "jobs\n" "jobs\n"
+  "kill %1 %2 %3 %4; sleep 0.1\n" 200 "\n" "sleep 0.2\n^[[A"]
+["which job is the next"
+  "sleep 20 & sleep 21\n" "^Z" "kill -STOP %1; sleep 0.1\n" 100 "\n" "jobs\n" "bg\n" "kill -CONT %1; jobs\n" "\n" "jobs\n" "fg %2; echo st $?\n" "^Z" "bg %3 %1; jobs\n" "sleep 0.3 | sleep 0.1 &\n" 500 "\n" "kill -9 %1 %2; sleep 0.1\n" 100 "\n"
+  "sh -c 'kill -9 $$' | cat; echo $?\n" "sh -c 'kill -9 $$' | sh -c 'kill -15 $$'; echo $?\n" "sh -c 'kill -2 $$' | cat; echo $?\n" "cat | sh -c 'kill -2 $$'; echo $?\n"]
+["CHLD, INT, and words with signs in them"
+  "trap 'echo CH' CHLD\n" "sleep 0.2 &\n" "ec" 300 "ho a\n" "trap - CHLD\n" "trap '' INT\n" "sleep 1\n" "^C" 1000 "ab^C" "\n" "trap - INT\n" "sleep 30; echo a\n" "^C" "echo foo_bar.baz-qux+a^[^?" "^[^?" "^[b" "^[d" "^[b" "^[f"
+  "^[f" "^C" "echo foo_bar.baz-qux/a  ^W" "^W" "^U"]
+["the earlier lines of another shell"
+  "seq 400 | sed 's/^/echo /' > .ash_history\n" "sh\n" "history | head -n 2; history | tail -n 2; history | wc -l\n" "^D" "wc -l .ash_history; head -n 1 .ash_history\n" "HISTSIZE=5 HISTFILE=zz sh\n" "echo 1\n" "echo 2\n" "echo 3\n"
+  "echo 4\n" "echo 5\n" "history\n" "^D" "cat zz\n" "HISTFILE= sh\n" "echo q\n" "^[[A" "^C" "^D"]
+["files read at the start" {:stty true}
+  "echo 'echo env $-' > e1; ENV=e1 sh\n" "echo a\n" "^D" "ENV=e1 sh -c 'echo c'\n" "ENV='$PWD/e1' sh\n" "^D" "echo 'echo prof' > .profile; sh -l\n" "^D" "unset PS1; sh\n" "^D" "sh -c 'stty raw -echo; kill -9 $$'\n" "echo ok\n"
+  "stty | grep -c raw\n" "echo ok" "\r" "stty sane\n"]
+["interactive without a terminal's say"
+  "sh -i -c 'echo $-; nosuch; echo ${x?}; echo on'\n" "sh -s a b\n" "echo $* $-\n" "exit 6\n" "echo $?\n" "abc^A" "^C" "PS1='$? > '\n" "false\n" "\n" "PS2='more '\n" "if\n" "^C" "echo $?\n" "echo \"a\n"
+  "^C" "PS1=''; while\n" "^D" "sh -n\n" "echo a\n" "if; \n" "^D" "sleep 1\n" "abc\n" 1000 [20 30] "echo $COLUMNS $LINES; stty size\n"]
+["vi's words"
+  "set -o vi\n" "echo foo bar.baz qux^[" "0" "cwX" "^[" "w" "cwY" "^[" "W" "cWZ Z" "^[" "0" "yw" "P" "p" "$" "b" "db" "0" "dW" "de" "d0" "x" "w" "rQ" "yy" "p" "i^[[D^[[Dv" "^[" "a!" "^[" "cb" "k" "^[" "j" "ye" "$" "p" "dh" "dl"
+  "d " "A a^?^?" "^W" "^[" "I#" "\n"]
+["a list in the back is killed" {:stty true}
+  "{ sleep 30; echo x; } &\n" "kill %1; sleep 0.1\n" 1000 "\n" "while sleep 0.3; do echo l; done &\n" "kill %1; sleep 0.1\n" 700 "kill -9 %1\n" "\n" "(sleep 30; echo x) &\n" "kill %%; sleep 0.1\n" 1000 "\n" "sh -c 'stty raw -echo'\n" "echo ok\n" "stty sane\n"
+  "exit\n"]
+
+["the end: exit" {:held true} "echo a\n" "exit 3\n" "typed\n"]
+["the end: Ctrl-D" {:held true} "false\n" "^D" "typed\n"]
+["the end: nobody types" {:held true} "TMOUT=1\n" "ec" 1300 "typed\n"]
+["the end: -e" {:held true} "set -e\n" "false\n" "typed\n"]
+["the end: another program in its place" {:held true} "exec sleep 0.1\n" "typed\n"]
+["the end: no such program in its place" {:held true} "exec nosuch\n" "typed\n"]
+["the end: it sends itself SIGHUP" {:held true :ours ["left 129" "has typed"]} "kill -HUP $$\n" "typed\n"]
+["the end: it sends itself SIGUSR1" {:held true :ours ["left 138" "has typed"]} "kill -USR1 $$\n" "typed\n"]
+["the end: SIGUSR2 with a trap for the end" {:held true :ours ["bye" "left 140" "has typed"]} "trap 'echo bye' EXIT\n" "kill -USR2 $$\n" "typed\n"]
+["the end: a stopped job is left" {:held true} "sleep 30\n" "^Z" "exit\n" "exit\n" "typed\n"]
+["the end: a shell in the shell" {:held true} "sh\n" "sleep 35\n" "^Z" "^D" "^D" "sleep 36\n" "^Z" "jobs\n" "fg\n" "^C" "exit 4\n" "typed\n"]
+["the end: job control ends first" {:held true} "set +m\n" "exit 5\n" "typed\n"]
+["the end: SIGHUP from elsewhere while a line is typed" {:held true :ours ["left 129" "has typed"]} "(sleep 0.3; kill -HUP $$) &\n" "ab" 400 "typed\n"]
+["the end: SIGALRM from elsewhere while a line is typed" {:held true :ours ["left 142" "has typed"]} "(sleep 0.3; kill -ALRM $$) &\n" "ab" 400 "typed\n"]
+["a fault of the forms, and on" {:held true :survives true :size [40 100] :ours ["sh: a fault of the shell itself: runtime error: invalid memory address or nil pointer dereference\n$ echo \"a $?\"\na 2\n" "index out of range" "b" "left 3" "has typed"]}
+  "history\n" "echo \"a $?\"\n" "alias\n" "echo b\n" "exit 3\n" "typed\n"]
+["a fault in the midst of a line, and jobs after it" {:held true :survives true :ours ["nil pointer" "[1]+  Stopped                    sleep 35" "left 4" "has typed"]}
+  "echo one^O" "echo two\n" "sleep 35\n" "^Z" "history\n" "fg\n" "^C" "exit 4\n" "typed\n"]
+["a fault in a part of a pipeline, and in a subshell" {:held true :survives true :ours ["nil pointer" "on 0" "left 5" "has typed"]}
+  "history | cat\n" "(history)\n" "x=$(history)\n" "true\n" "echo on $?\n" "exit 5\n" "typed\n"]

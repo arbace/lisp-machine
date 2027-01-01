@@ -1,0 +1,20 @@
+;; Where the commands that take root differ from busybox on purpose, each as what ours do: {:name WHY :when (fn [LINE THEIRS OURS])}, for test/commands-root.ae.
+(let [lines (fn [s] (set (str/split-lines s)))
+      others (fn [theirs ours] (let [a (lines theirs) b (lines ours)] (concat (remove b a) (remove a b)))) ; the lines that only one has
+      all-are (fn [re theirs ours] (let [l (others theirs ours)] (and (seq l) (every? #(re-find re %) l))))]
+  [{:name "a user's column with a : or the end of a line in it is refused: /etc/passwd would have it as two"
+    :when (fn [_ _ ours] (re-find #"a : (or the end of a line )?can't be in" ours))}
+   {:name "the kinds of a password are des, md5, sha256 and sha512; another word is refused and nothing is changed"
+    :when (fn [_ _ ours] (re-find #"unknown way '" ours))}
+   {:name "/etc/group- and its like hold what stood before the command, and only when it changed something"
+    :when (fn [_ theirs ours] (all-are #"^  -r\S+ \S+ 0,0 \d+ /etc/(passwd|group|shadow)-$|^    \|" theirs ours))}
+   {:name "the last line of /etc/passwd counts without its end too, and gets one"
+    :when (fn [line _ _] (str/includes? line "printf root:x:0:0::/:/bin/sh >"))}
+   {:name "login's place is the shell's, whose status is its own"
+    :when (fn [_ theirs ours] (all-are #"^(    \|)?st \d" theirs ours))}
+   {:name "logger doesn't know mark and none, which are words for what a log's keeper is told"
+    :when (fn [line _ ours] (and (str/includes? line "logger") (re-find #"unknown facility name: mark" ours)))}
+   {:name "the moments of the semaphores stand under a heading that says so"
+    :when (fn [_ theirs ours] (all-are #"^-+ (Shared Memory|Semaphore) Operation/Change Times -+$|^(shm|sem)id    owner      last-op" theirs ours))}
+   {:name "dnsdomainname says where it looked for the machine's name"
+    :when (fn [_ theirs ours] (all-are #"^! dnsdomainname: box: " theirs ours))}])

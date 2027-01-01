@@ -1,0 +1,65 @@
+;; test/older-disk-test's program. A disk's files are {PATH DIGEST}, a version's line of init/claude/published the first 16 digits of each.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(load-file (trials/here "bin/lib/claude-files.ae"))
+(ns older-disk (:require [arbace.string :as str] [host] [claude-files :as files] [trials :refer :all :exclude [me]]))
+(def me "older-disk-test")
+(defn- lines "Those of TEXT that say something." [text] (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines text)))
+(def older (host/text (here "init/claude/older")))
+(def published (host/text (here "init/claude/published")))
+(defn- versions "[[NAME {PATH DIGITS}]...] of such a file's text, the key of its commands' program among them as \"commands\"." [text]
+  (for [l (lines text) :let [[name & files] (str/split l #" +")]] [name (into {} (map #(str/split % #"=" 2) files))]))
+(defn- given "#{[PATH DIGITS]...} that init/claude/older has." [text] (set (for [l (lines text) :let [[digest path] (str/split l #" +")]] [path (if (= "-" digest) "-" (subs digest 0 16))])))
+(defn- line "A version's line." [name files] (str name (str/join (for [[path digest] (sort files)] (str " " path "=" (subs digest 0 16))))))
+
+(def now "{PATH DIGEST} of this repository's files on a disk of Claude's machine, that of x86-64: no other was given out."
+  (do (folder! (at))
+      (with-redefs [files/here (assoc files/here :console "ttyS0")] (files/lay-out! (files/ours) (host/file (at "now"))))
+      (into (sorted-map) (for [f (host/files-under (at "now"))] [f (host/digest (at "now/" f))]))))
+
+(defn- refused "What a disk of a version in PUBLISHED would be refused for, a line each, where this checkout has the files NOW." [now older published]
+  (let [older (given older)]
+    (for [[name has] (versions published), [path digest] now
+          :let [had (has path), why (cond (nil? had) (str "its line says nothing of " path) (not (or (= had (subs digest 0 16)) (older [path had]))) (str "its " path " (" had ") is neither the present one nor in init/claude/older"))] :when why]
+      (str name ": " why))))
+(defn- keyless "From the first version that has a program of the commands each line has its key." [published]
+  (let [[before [some & since]] (split-with #(nil? (get (second %) "commands")) (versions published)), key? #(re-matches #"[0-9a-f]{16}" (get (second %) "commands" ""))]
+    (if (nil? some) ["no version has one"] (for [v (cons some since) :when (not (key? v))] (str (first v) ": no key of its commands")))))
+(defn- keys-given "What the update gets." [published] (put! (at "published") published) (set (host/lines (files/given (at "published")))))
+
+(defn- commands-key [] (let [{:keys [exit out]} (host/run {} (here "bin/commands") "--key"), key (str/trim out)] (if (and (zero? exit) (re-matches #"[0-9a-f]{16}" key)) key (host/die (str me ": no key of the commands (bin/commands --key)")))))
+(defn- without "TEXT without the line L." [text l] (str (str/join "\n" (remove #{l} (str/split-lines text))) "\n"))
+
+(def controls "[WHAT, what is said then, its words; nil, nothing is to be said]."
+  (let [own (line "now" now), last-name (first (last (versions published)))]
+    (concat
+      (mapcat (fn [[path digest]]
+                (let [changed (assoc now path "0123456789abcdef"), l (str digest "  " path), unsaid (without older l)]
+                  [[(str path " changed without a word") #(refused changed unsaid own) (str "now: its " path " ")]
+                   [(str path " changed, and its older digest given") #(refused changed (str unsaid l "\n") own) nil]])) now)
+      (let [l (first (for [l (lines older) :let [[digest path] (str/split l #" +")] :when (and (not= "-" digest) (str/includes? published (str " " path "=" (subs digest 0 16))))] l)), path (last (str/split l #" +"))]
+        [["a digest gone from init/claude/older" #(refused now (without older l) published) (str ": its " path " ")]])
+      [["a version's line without a file" #(refused now older (line "short" (dissoc now "etc/start"))) "short: its line says nothing of etc/start"]
+       ["a version's line without the key of its commands" #(keyless (str/replace published #" commands=[0-9a-f]*(?=\s*\z)" "")) (str last-name ": no key")]])))
+
+(defn- judged []
+  (let [fail (fn [& ws] (host/say (str me ": FAIL: " (str/join ws))) false), n (count now), rows? (= ["--rows"] (vec *command-line-args*))
+        fine (and (or (<= 14 n) (fail "only " n " files found: bin/lib/claude-files.ae lays too few"))
+                  (or (empty? (refused now older published))
+                      (fail "a disk of an earlier version would not be brought up to date:\n  " (str/join "\n  " (refused now older published)) "\n  (the digest of the version before goes into init/claude/older, all of it: git show VERSION:FILE | sha256sum)"))
+                  (or (empty? (keyless published)) (fail "init/claude/published: " (str/join "\n" (keyless published)) " (commands=KEY, bin/commands --key)"))
+                  (or (= (keys-given published) (set (keep #(get (second %) "commands") (versions published)))) (fail "the update doesn't get the keys: " (keys-given published))))
+        told (count (filter true? (doall (for [[what said words] controls :let [said (said)]]
+                                           (do (when rows? (host/say (str what " | " (or (first said) "nothing, as it must be"))))
+                                               (or (if words (and (seq said) (every? #(str/includes? % words) said)) (empty? said)) (fail what ": " (str/join "\n" said))))))))]
+    (when (and fine (= told (count controls) (+ (* 2 n) 3)))
+      (host/say (str me ": ok: " n " files of a disk of Claude's machine as " (count (versions published)) " versions had them, each the present one or in init/claude/older; " told " of " (count controls) " controls as they must be"))
+      true)))
+
+(let [[step name & more] *command-line-args*, own (fn [name] (str (line name now) " commands=" (commands-key)))]
+  (host/end
+    (case step
+      (nil "--rows") (if (judged) 0 1)
+      "--line" (if (and name (re-matches #"[^\s#=]+" name)) (do (host/say (own name)) 0) (do (host/warn (str me " --line NAME: a name without spaces")) 2))
+      "--published" (let [[last-name] (last (versions published)), there? (= (last (lines published)) (own last-name))]
+                      (host/say (str me (if there? ": ok: the last version in init/claude/published has these files" ": init/claude/published has no line of these files at its end (--line NAME)"))) (if there? 0 1))
+      (do (host/warn (str me ": " step "?")) 2))))

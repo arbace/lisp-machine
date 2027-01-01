@@ -1,60 +1,10 @@
-;; bin/prompt-speed: how fast the prompt answers on several kernels (its head says how it is asked, and what a row is). A machine is typed at through a pseudo-terminal; the clock is
-;; asked just before the key goes in and as soon as the answer's last byte is there, the counters before and after both.
-(doseq [f ["host" "terminal" "counters"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
-(ns prompt-speed (:require [arbace.string :as str] [host] [go.terminal :as terminal] [go.counters :as counters]))
+;; bin/prompt-speed: how fast the prompt answers on several kernels (its head says how it is asked, and what a row is). A machine is typed at by typed.ae.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/typed.ae"))
+(ns prompt-speed (:require [arbace.string :as str] [host] [typed :refer [lines a-program ms counted start stop hear until quiet so-far since prompted? press told cells ask]]))
 
-(def lines "What is typed, in this order: each line finds what those before it left."
-  ["(+ 1 2)" "(services)" "(init/kernel)" "(ls \"/\")" "(count (ls \"/proc\"))" "(mem)" "(now)" "(uptime)" "(machine)" "(mounts)" "(count (ps))" "(df)" "(cd \"/tmp\")" "(mkdir \"a/b\")"
-   "(spit \"a/one\" \"first\\nsecond\\n\")" "(slurp \"a/one\")" "(cp \"a\" \"copy\")" "(mv \"copy/one\" \"a/b/two\")" "(ls \"a\")" "(show \"a/one\" 2 2)" "(find-text \"sec\" \"a\")" "(rm \"copy\" :all)" "(rm \"a\" :all)" "(cd \"/\")"])
-(def a-program "The line that starts one." "(run \"/arbace\" \"-e\" \"(System/exit 3)\")")
-(def prompt "user=> ")
 (defn- fail [& words] (throw (ex-info (apply str "prompt-speed: " words) {:told true})))
-(defn- ms "Nanoseconds as milliseconds." [ns] (/ ns 1e6))
 
 ;; ---- a machine
-(defn- counter [kind config pid user] (let [fd (counters/Counter kind config pid user)] (if (neg? fd) (fail "perf_event_open: " (counters/Why (- fd))) fd)))
-(defn- start
-  "Starts the program WORDS at a terminal of its own, its errors in the file ERR. It is a shell first, which says that it is there and waits for a key: then the counters are at their place
-  before the program begins, whose process it becomes."
-  [err words]
-  (let [[ours its] (or (terminal/Open 0 0) (fail "no pseudo-terminal here")), _ (terminal/Raw its)
-        pid (terminal/Start its (str/join "\u0000" (concat ["/bin/sh" "-c" "printf .; read -r go; exec \"$@\" 2> \"$0\"" err] words)) (str/join "\u0000" (for [[k v] (System/getenv)] (str k "=" v))))]
-    (terminal/Close its)
-    (when (neg? pid) (fail "no /bin/sh"))
-    (terminal/Wait ours 10000) (terminal/Hear ours)
-    ;; the milliseconds of processor; the instructions, and those in user mode
-    {:ours ours :pid pid :said (StringBuilder.) :counters [(counter 1 1 pid false) (counter 0 1 pid false) (counter 0 1 pid true)] :kvm (atom nil)}))
-(defn- stop [{:keys [ours pid counters]}] (terminal/Close ours) (run! counters/Stop counters) (terminal/Kill pid) (while (neg? (terminal/Ended pid)) (Thread/sleep 5)))
-
-(defn- kvm "Where the host's KVM counts for the machine, by the number of one of its threads; nil before it has one." [{:keys [pid kvm]}]
-  (or @kvm (let [threads (set (.list (host/file "/proc/" pid "/task"))), all "/sys/kernel/debug/kvm"]
-             (reset! kvm (first (for [d (.list (host/file all)) :when (threads (str/replace d #"-.*" ""))] (str all "/" d)))))))
-(defn- counted "[processor-ns instructions in-user-mode exits by-ports by-memory halts]" [{:keys [counters] :as machine}]
-  (let [at (kvm machine)] (into (mapv counters/Counted counters) (for [n ["exits" "io_exits" "mmio_exits" "halt_exits"]] (if at (parse-long (str/trim (host/text (str at "/" n)))) 0)))))
-
-(defn- hear "Waits MS at most for what the machine says, and takes it: whether there was something." [{:keys [ours ^StringBuilder said]} ms]
-  (and (terminal/Wait ours (int (max 0 ms))) (let [s (terminal/Hear ours)] (if (= s "\u0100") false (do (.append said ^String s) true)))))
-(defn- until "Hears until DONE? is true, so many SECONDS at most: whether it was." [machine seconds done?]
-  (let [end (+ (System/nanoTime) (long (* 1e9 seconds)))] (loop [] (cond (done?) true (hear machine (long (ms (- end (System/nanoTime))))) (recur) :else false))))
-(defn- quiet "Hears until nothing came for so many milliseconds." [machine ms] (while (hear machine ms)))
-(defn- so-far [{:keys [^StringBuilder said]}] (.length said))
-(defn- since [{:keys [^StringBuilder said]} from] (.substring said (int from)))
-(defn- prompted? "Is a prompt the last thing that was said, and behind the place FROM?" [{:keys [^StringBuilder said]} from]
-  (let [n (.length said)] (and (< from n) (<= 0 (.indexOf said ^String prompt (int (max 0 (- n (count prompt)))))))))
-(defn- press [{:keys [ours]} keys] (terminal/Say ours keys))
-
-(defn- told "What was said, the first or the last 300 bytes." [s] (host/shown s))
-(defn- cells "The numbers of a row: what passed between two times that the counters were read." [took before after]
-  (let [[processor all user exits ports memory halts] (map - after before)]
-    [(host/decimals 2 (ms took)) (host/decimals 2 (ms processor)) (host/decimals 3 (/ all 1e6)) (host/decimals 3 (/ user 1e6)) exits (+ ports memory) halts]))
-(defn- ask "Types LINE and waits for the prompt behind its answer: the numbers." [machine nm line]
-  (quiet machine 250) (press machine line) (quiet machine 250)
-  (let [from (so-far machine), before (counted machine), began (System/nanoTime)]
-    (press machine "\r")
-    (let [answered (until machine 120 #(prompted? machine from)), took (- (System/nanoTime) began), after (counted machine), said (since machine from)]
-      (when-not answered (fail nm ": no answer to " line ": " (told (subs said (max 0 (- (count said) 300))))))
-      (when (re-find #"Unable to resolve|xception" said) (fail nm ": " line ": " (told (subs said 0 (min 300 (count said))))))
-      (cells took before after))))
 (defn- a-key "Types a line key by key: the numbers of the middle one, from the key to its echo." [machine]
   (quiet machine 250)
   (let [now (counted machine), took (doall (for [c "(str :twenty :four :keys"]

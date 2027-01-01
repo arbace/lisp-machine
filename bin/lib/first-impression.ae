@@ -1,0 +1,296 @@
+;; bin/first-impression: the seven conditions of a first impression, measured now (its head says how it is asked). A condition has a judge, a function of what was measured and of nothing else,
+;; and a measurer, which runs what measures and hands the judge its words. The judge gives {:said :met}; what can't be measured is {:missing WHY}, which is not met.
+;; The controls give each judge right numbers and the same with a fault planted.
+(doseq [f ["typed" "timed" "own-record"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns first-impression (:require [arbace.string :as str] [host] [typed] [go.timed :as timed] [own-record :as own]))
+
+(defn- missing "What couldn't be measured, and why." [& why] (throw (ex-info (apply str why) {:missing true})))
+(def ^:private out-of host/decimals)
+(defn- times "A factor, for a reader." [x] (str (out-of 2 x) "x"))
+(defn- env ^String [k] (System/getenv k))
+(def work "What this run makes, each run a folder of its own." (str (or (not-empty (env "TMPDIR")) (str host/repo "/.tmp")) "/first-impression." (.pid (java.lang.ProcessHandle/current))))
+(def store (env "LISPM_STORE"))
+(def user "Who the commands run as where this is root: nobody." (if (zero? (parse-long (str/trim (:out (host/run {} "id" "-u"))))) 65534 -1))
+(def arbace (or (env "ARBACE_EXE") (str (env "ARBACE") "/target/seed/amd64/arbace")))
+(defn- there? [path] (.exists (host/file path)))
+(defn- note "Said at once, on standard error: what runs, for it takes its time." [& words] (apply host/warn "first-impression:" words))
+
+(defn- tool "Runs a tool of this repository for so many SECONDS at most, what it says in the file NAME of this run: {:exit :said}." [nm seconds vars & words]
+  (let [to (str work "/" nm ".said")]
+    (note (str/join " " (concat vars words)))
+    (let [{:keys [exit err]} (apply host/run {:in host/repo :to to} "env" "-u" "LISPM_RESOLVE_ONLY" (concat vars ["timeout" (str seconds)] words))]
+      {:exit exit :said (str (host/text to) err)})))
+
+;; ---- a busy host
+(defn- load-now [] (parse-double (first (str/split (slurp "/proc/loadavg") #" "))))
+(def cpus (.availableProcessors (Runtime/getRuntime)))
+(defn- busy "Why the times of a measure are not a quiet host's, or nil. LOADS: what the host had to do before and after; SPREAD: how many times the middle repeat took as long as the best one."
+  [{:keys [loads cpus spread]}]
+  (let [most (apply max loads), words (remove nil? [(when (> most (/ cpus 4)) (str "load " (out-of 0 most) " on " cpus " processors")) (when (and spread (> spread 1.3)) (str "the middle repeat " (times spread) " the best"))])]
+    (when (seq words) (str "BUSY HOST: " (str/join ", " words)))))
+(defmacro with-load "What BODY measures, with the host's load before and after." [& body]
+  `(let [before# (load-now), m# (do ~@body)] (assoc m# :loads [before# (load-now)] :cpus cpus)))
+(defn- hurried "The judge's words and, where the host was busy, that." [verdict m] (if-let [b (busy m)] (update verdict :said str "; " b) verdict))
+(defn- spread-of "How far the middle of some repeats lies above the best." [xs] (/ (host/median xs) (double (apply min xs))))
+
+;; ---- 1: a download, one command, as a stranger
+(defn- judge-stranger [{:keys [exit said]}]
+  (let [[_ s] (re-find #"(?m)^stranger: the prompt after ([0-9.]+) s" said), s (some-> s parse-double)]
+    (cond (nil? s) {:said (str "bin/stranger came to no prompt, exit " exit) :met false}
+          (not= 0 exit) {:said (str (out-of 0 s) " s, but bin/stranger ended with " exit) :met false}
+          :else {:said (str "the prompt after " (out-of 0 s) " s") :met (<= s 300)})))
+(defn- measure-stranger []
+  (when-not (there? (str host/repo "/bin/stranger")) (missing "there is no bin/stranger yet"))
+  (tool "stranger" 1800 [] "bin/stranger"))
+
+;; ---- 2: one machine
+(def ^:private their-xz "The digest of this host's xz, which is not Arbace's packer of that name; nil without one." (delay (when (there? "/usr/bin/xz") (host/sha256 (host/bytes-of "/usr/bin/xz")))))
+(defn- judge-one
+  "What bin/one-offline found, and its :exit. RECORD: how the kernel was made; IMAGE: the digest of the one that was started; SAID: the whole transcript. Its own verdict isn't taken: what it tells is judged here."
+  [{:keys [record image by claude prompt network said faults exit]}]
+  (let [foreign (concat (remove own/may-start (map first (:started record)))
+                        (for [[program sha] (:started record) :when (and (= program "xz") (= sha @their-xz))] "this host's xz"))
+        tools (when (own/may-start "kernel-tools") ((resolve 'own-record/not-ours) record)) ; (that list has the name and its question together, or neither)
+        others (remove #(str/starts-with? (str %) "Arbace's") (distinct (mapcat keys (vals (:bytes record)))))
+        version (re-matches #"\d+\.\d+\.\d+ \(Claude Code\)" (str claude))
+        found (remove nil? [(when (not= by "arbace") (str "the kernel was built by " (or by "nobody named"))) (when (empty? (:started record)) "the kernel's record names no program")
+                            (when (empty? (:bytes record)) "the kernel's record doesn't say whose its bytes are") (when (seq foreign) (str "the kernel's build started " (str/join ", " foreign)))
+                            (when (seq others) (str "in the kernel: " (str/join ", " others))) (when (or (nil? image) (not= image (:bzImage-sha256 record))) "the kernel that ran is not the recorded one")
+                            (when-not (re-find #"init: process 1 is Arbace" (str said)) "Arbace is not process 1") (when-not (and version (str/includes? (str said) version)) "no answer of claude --version")
+                            (when (not= "42" (:answer prompt)) "the prompt doesn't answer") (when (not= network ["lo"]) (str "its network is " (pr-str network) ", not the machine's own alone"))])
+        all (concat found tools (map #(str "bin/one-offline: " %) faults) (when (and (empty? found) (empty? faults) (not= 0 exit)) [(str "bin/one-offline ended with " exit)]))]
+    (if (empty? all) {:said (str "our kernel " (subs image 0 12) ", Arbace is process 1, claude --version answers " version) :met true} {:said (str/join "; " all) :met false})))
+(defn- measure-one
+  "By bin/one-offline alone: no network, a disk made for it. `bin/boot-user one` is a person's machine, on the disk that is kept and with the internet: no measure starts it."
+  []
+  (when-not (there? (str host/repo "/bin/one-offline")) (missing "no bin/one-offline yet (`bin/boot-user one` is a person's, with the internet and the kept disk: never started from here)"))
+  (let [{:keys [exit said]} (tool "one" 1200 [] "bin/one-offline" (str work "/one"))]
+    (when (= 3 exit) (missing (str/trim said)))
+    (when-not (str/starts-with? (str/triml said) "{") (missing "bin/one-offline ended with " exit " and no form: " (host/shown said)))
+    (assoc (read-string said) :exit exit)))
+
+;; ---- 3: the commands, and how they compare
+(def judges "[THE FILE, WORDS OF THE ENVIRONMENT] of each test that holds commands beside busybox; those that aren't in this checkout are left out."
+  [["test/commands-test"] ["test/commands-search"] ["test/commands-files-test"] ["test/commands-small"] ["test/commands-archive"] ["test/commands-archive" "SET=disk"] ["test/commands-archive" "SET=calc"] ["test/commands-awk"]
+   ["test/commands-sh"] ["test/commands-screen"]])
+(def no-judges "The tests of that name that compare no command's cases with busybox's by themselves." #{"commands-load-test" "commands-manner" "commands-runtime-test" "commands-start" "commands-files-guest" "commands-files-machine" "commands-files-time"})
+
+(defn- cases "{NAME [CASES GOOD]} of what a judge said, and under :made how many cases it set out to run. A command's line counts what it compared; what was made and is in no line never ran."
+  [said]
+  (let [lines (into {} (for [[_ nm n same meant moved] (re-seq #"(?m)^(\S+) +(\d+) cases: (\d+) as Alpine's, (\d+) different as meant,(?: (\d+) of numbers that moved,)? \d+ faults$" said)]
+                         [nm [(parse-long n) (+ (parse-long same) (parse-long meant) (parse-long (or moved "0")))]]))
+        whole (into {} (for [[_ n all nm] (re-seq #"(?m)^ok: (\d+) of (\d+) cases of (\S+) as Alpine's, \d+ of them different as meant$" said)] [nm [(parse-long all) (parse-long n)]]))
+        failed (into {} (for [[_ bad all nm] (re-seq #"(?m)^FAIL: (\d+) of (\d+) cases of (\S+) differ from Alpine's$" said)] [nm [(parse-long all) (- (parse-long all) (parse-long bad))]]))
+        made (reduce + (map #(parse-long (second %)) (re-seq #"(?m)^(\d+) cases(?: of [^,]*(?:, [^,\d]*)*)?, \d+ (?:of them )?made by hand" said)))]
+    (assoc (merge lines whole failed) :made made)))
+(defn- judge-commands "NAMES: busybox's; OURS: the program's; RUNS: {JUDGE WHAT IT SAID}; STRANGERS: tests nobody told this of." [{:keys [names ours runs strangers]}]
+  (let [all (map (comp cases :said val) runs), each (apply merge (map #(dissoc % :made) all)), known (set names), held (filter known ours), unseen (remove #(pos? (first (each % [0]))) held), n (- (count held) (count unseen))
+        ran (reduce + (map #(reduce + (map first (vals (dissoc % :made)))) all)), total (reduce + (map (fn [m] (max (:made m) (reduce + (map first (vals (dissoc m :made)))))) all)), good (reduce + (map #(reduce + (map second (vals (dissoc % :made)))) all))
+        silent (for [[j {:keys [said]}] runs :when (empty? (dissoc (cases said) :made))] j), share (if (pos? total) (* 100.0 (/ good total)) 0.0)]
+    {:met (and (>= n 200) (>= share 99) (empty? silent))
+     :said (str n " of " (count names) " names in our forms and compared; of " total " cases " (out-of 2 share) " % as Alpine's or different as meant"
+                (when (< ran total) (str "; " (- total ran) " cases never ran")) (when (seq silent) (str "; no case from " (str/join ", " silent)))
+                (when (seq unseen) (str "; held, and no case compared: " (str/join " " unseen))) (when (seq strangers) (str "; not asked, unknown here: " (str/join " " strangers))))}))
+(defn- measure-commands []
+  (when-not (there? "/bin/busybox") (missing "no /bin/busybox here to compare with"))
+  (when (neg? user) (missing "the commands that change files are compared in a jail, which takes root"))
+  (let [names (remove #(str/starts-with? % "# ") (host/lines (host/text (str host/repo "/pin/busybox-names.txt"))))
+        {:keys [exit said]} (tool "program" 600 [] "bin/commands")
+        present (filter #(there? (str host/repo "/" (first %))) judges), files (map #(.getName %) (.listFiles (host/file host/repo "/test")))]
+    (when (not= 0 exit) (missing "bin/commands: " (last (host/lines said))))
+    {:names names :ours (remove str/blank? (host/lines said))
+     :strangers (sort (remove (into no-judges (map #(subs (first %) 5) judges)) (filter #(and (re-find #"^commands-[^.]*$" %) (.canExecute (host/file host/repo "/test/" %))) files)))
+     :runs (into {} (for [[f & vars] present] [(str/join " " (concat vars [f])) (tool (str/join "-" (cons (subs f 5) vars)) 3000 vars f)]))}))
+
+;; ---- 4: the forms
+(defn- judge-forms [{:keys [said]}]
+  (let [[_ share all] (re-find #"^([0-9.]+) % of the ([0-9,]+) bytes of this repository's code are forms" said)]
+    (if share {:said (str share " % of " all " bytes of code") :met (>= (parse-double share) 90)} {:said (str "bin/numbers says no share: " (host/shown said)) :met false})))
+(defn- measure-forms [] (tool "forms" 300 [] "bin/numbers" "--forms"))
+
+;; ---- 5: the start, and short lines
+(defn- judge-start "STARTS: seconds from the command to the prompt; LINES: {LINE [MILLISECONDS..]}; PAUSED: what a line that waits 150 ms took, the clock's control." [{:keys [starts lines paused kernel] :as m}]
+  (let [middle (host/median starts), [worst ms] (apply max-key val (update-vals lines host/median)), once (apply max (mapcat val lines)), over (count (filter #(> (host/median (val %)) 100) lines))]
+    (-> {:met (and (>= (count starts) 5) (<= middle 10) (>= (count lines) 24) (zero? over) (<= 150 paused 400))
+         :said (str "the prompt after " (out-of 1 middle) " s (median of " (count starts) ", the worst " (out-of 1 (apply max starts)) "), on " kernel "; " (count lines) " short lines, " (if (zero? over) "none" over) " over 0.1 s, the worst `" worst "` "
+                    (out-of 3 (/ ms 1000)) " s, once " (out-of 3 (/ once 1000)) (when-not (<= 150 paused 400) (str "; THE CLOCK IS WRONG: a pause of 150 ms took " (out-of 0 paused))))}
+        (hurried m))))
+(defn- started "One start of bin/boot-user tty as a person types it: {:seconds :lines :kernel}; the lines are typed once. FILES: what it wrote, and its disk." [round]
+  (let [machine (typed/start (str work "/tty-" round ".err") ["/usr/bin/env" "-u" "LISPM_RESOLVE_ONLY" "KEPT=0" (str "DIR=" work "/tty") (str host/repo "/bin/boot-user") "tty"] true)]
+    (try
+      (let [began (System/nanoTime), _ (typed/press machine "\n"), up (typed/until machine 200 #(typed/prompted? machine 0)), took (/ (- (System/nanoTime) began) 1e9), said (typed/since machine 0)]
+        (when-not up (missing "no prompt: " (host/shown (subs said (max 0 (- (count said) 300))))))
+        (let [ms #(parse-double (first (typed/ask machine "tty" %))), lines (doall (for [line typed/lines] [line (ms line)])), paused (ms "(Thread/sleep 150)")]
+          (typed/press machine "(halt)\r") (typed/until machine 30 #(re-find #"kdvmm: |boot-user: .* ended" (typed/since machine (count said))))
+          (note (str "start " round ": " (out-of 1 took) " s"))
+          {:seconds took :lines lines :paused paused :kernel (if (re-find #"Arbace's own tools built this kernel" said) "our kernel" "gcc's kernel")}))
+      (finally (host/write! (str work "/tty-" round ".said") (typed/since machine 0)) (typed/stop machine)))))
+(defn- measure-start []
+  (when-not (there? "/dev/kvm") (missing "no /dev/kvm here"))
+  (let [{:keys [exit said]} (tool "image" 600 ["KEPT=0" (str "DIR=" work "/tty")] "bin/boot-user" "image")] (when (not= 0 exit) (missing "bin/boot-user image: " (last (host/lines said)))))
+  (with-load
+    (let [all (mapv started (range 1 6)), starts (mapv :seconds all)]
+      {:starts starts :lines (update-vals (group-by first (mapcat :lines all)) #(mapv second %)) :paused (host/median (map :paused all)) :kernel (:kernel (first all)) :spread (spread-of starts)})))
+
+;; ---- 6: everyday commands
+(defn- judge-everyday "ROWS: {:line :theirs :ours, milliseconds :why, what is wrong with it} of each command." [{:keys [rows] :as m}]
+  (let [held (remove :why rows), none (filter :why rows), factor #(/ (:ours %) (:theirs %)), worst (when (seq held) (apply max-key factor held)), slow (count (filter #(> (factor %) 2) held))
+        middle (when (seq rows) (host/median (concat (map factor held) (repeat (count none) ##Inf))))]
+    (-> {:met (and (>= (count rows) 40) (empty? none) (<= middle 2) (<= (factor worst) 5))
+         :said (str (count held) " of " (count rows) " commands measured" (when (seq held) (str ", their median " (times (host/median (map factor held))) ", " slow " above 2, the worst `" (:line worst) "` " (times (factor worst))))
+                    (when (seq none) (str "; not: " (str/join ", " (for [{:keys [line why]} none] (str "`" line "` (" why ")"))))))}
+        (hurried m))))
+(defn- a-run "One run of the program at PATH called by WORDS, in the folder AT: [MILLISECONDS STATUS]." [path words at in to]
+  (let [[ns status] (timed/Run path (str/join "\u0000" words) "PATH=/usr/bin:/bin\u0000HOME=/\u0000LC_ALL=C.UTF-8\u0000USER=nobody" at user (if in (str at "/" in) "/dev/null") (str to ".out") (str to ".err"))]
+    (when (neg? status) (missing path ": it can't be started"))
+    [(/ ns 1e6) status]))
+(defn- raced "A command, theirs and ours in turns: the best of each of at least 7 and at most 60 runs, until both have run for a second. An answer that isn't Alpine's has no time."
+  [ours at [words _ {:keys [in before moves]}]]
+  (let [line (str/join " " words), to (str work "/race"), answer #(vector (host/text (str to ".out")) (host/text (str to ".err")))
+        one (fn [path] (doseq [b before] (a-run "/bin/busybox" b at nil to)) (let [[ms status] (a-run path words at in to)] [ms (if moves status [status (answer)])]))]
+    (loop [n 1 mine [] theirs []]
+      (let [pair (if (odd? n) [(one "/bin/busybox") (one ours)] (reverse [(one ours) (one "/bin/busybox")])), [[a said-a] [b said-b]] pair, theirs (conj theirs a), mine (conj mine b)]
+        (cond (not= said-a said-b) {:line line :why "another answer than Alpine's"}
+              (or (< n 7) (and (< n 60) (< (min (reduce + mine) (reduce + theirs)) 1000))) (recur (inc n) mine theirs)
+              :else {:line line :theirs (apply min theirs) :ours (apply min mine) :spread (spread-of theirs) :n n})))))
+(defn- folder! "The folder that the commands of 6 run in, by busybox's own hand; the same each time." [at]
+  (.mkdirs (host/file at "/tree"))
+  (let [words ["the" "old" "gate" "speak" "friend" "and" "enter" "mellon" "error" "Warning" "door" "42" "service" "started" "10.0.2.15" "stopped"], line (fn [i] (str/join " " (for [k (range 9)] (words (mod (+ (* i 7) (* k k i) (* k 5)) 16)))))
+        text (fn [from n] (str/join (for [i (range from (+ from n))] (str i " " (line i) "\n"))))]
+    (host/write! (str at "/text") (text 1 2000)) (host/write! (str at "/text2") (str/replace (text 1 2000) #"(?m)^(\d*00) .*$" "$1 another"))
+    (host/write! (str at "/sorted") (str/join (sort (for [i (range 2000)] (str (words (mod (* i i) 16)) "\n")))))
+    (host/write! (str at "/passwd") (str/join (for [i (range 40)] (str "user" i ":x:" (+ 1000 i) ":" (+ 1000 i) ":User " i ":/home/user" i ":/bin/sh\n"))))
+    (host/write! (str at "/script") "for i in 1 2 3 4 5 6 7 8 9 10; do x=$((i * i)); case $x in *1) y=\"$y $x\" ;; *) z=$x ;; esac; done; echo \"$y $z\"\n")
+    (doseq [d (range 12)] (.mkdir (host/file at "/tree/f" d)) (doseq [f (range 25)] (host/write! (str at "/tree/f" d "/" (words (mod f 12)) f (if (zero? (mod f 4)) ".conf" ".txt")) (text (* 31 d f) (+ 5 (mod (* d f) 40))))))
+    (host/out-of {:in at} "/bin/busybox" "sh" "-c" "find tree -type f > list && touch a1 && tar -czf given.tgz tree && chmod 755 . && find . -exec touch -h -d '2026-12-01 10:00:00' {} +")
+    (when-not (neg? user) (host/out-of {} "/bin/busybox" "chown" "-R" (str user ":" user) at))))
+(defn- measure-everyday []
+  (when-not (there? "/bin/busybox") (missing "no /bin/busybox here to compare with"))
+  (let [{:keys [exit said]} (tool "build" 600 [] "bin/commands" "--build"), made (last (host/lines said)), exe "../program", at (str work "/everyday")]
+    (when (not= 0 exit) (missing "bin/commands --build: " made))
+    (folder! at) (host/copy! made (str work "/program")) (.setExecutable (host/file work "/program") true false) ; (the store may be closed to nobody)
+    (let [names (set (host/lines (host/out-of {} made)))]
+      (with-load
+        (let [rows (vec (for [[words :as c] (read-string (slurp (str host/repo "/test/everyday.edn")))] (if (names (first words)) (raced exe at c) {:line (str/join " " words) :why "not ours yet"}))), held (remove :why rows)]
+          (host/write! (str work "/everyday.tsv") (str/join (for [{:keys [line theirs ours why n]} rows] (str (if why (str line "\t-\t-\t-\t" why) (str line "\t" (out-of 3 theirs) "\t" (out-of 3 ours) "\t" (out-of 2 (/ ours theirs)) "\tbest of " n)) "\n"))))
+          {:rows rows :spread (when (seq held) (host/median (map :spread held)))})))))
+
+;; ---- 7: our kernel against gcc's
+(defn- judge-kernel
+  "LINES: {KERNEL milliseconds of the short lines}; STARTS: {KERNEL [nanoseconds of a thousand starts..]}; TWICE: ours with two programs in the place of one, the control; WORK: {KERNEL instructions of them}."
+  [{:keys [lines starts twice work same] :as m}]
+  (let [a (/ (lines "own") (lines "gcc")), best #(apply min (starts %)), b (/ (best "own") (double (best "gcc"))), c (/ (apply min twice) (double (best "own")))]
+    (-> {:met (and same (<= a 1.5) (<= b 1.5) (<= 1.4 c 2.6))
+         :said (str "the short lines " (times a) ", a program's start " (times b) " (" (out-of 0 (/ (best "own") 1e6)) " against " (out-of 0 (/ (best "gcc") 1e6)) " us" (when work (str "; the kernel's instructions " (times (/ (work "own") (double (work "gcc")))))) ")"
+                    (when (:kernels m) (str "; " (:kernels m))) (when-not same "; NOT THE SAME CONFIGURATION") (when-not (<= 1.4 c 2.6) (str "; THE MEASURE IS WRONG: two programs for one took " (times c))))}
+        (hurried m))))
+(defn- starter "The program of test/starts.c, by Arbace's own compiler and linker; kept in the store by what it is made of." []
+  (let [c (str host/repo "/test/starts.c"), lds (str host/repo "/init/first.lds"), exe (str store "/first-impression/starts-" (subs (host/sha256 (host/latin-bytes (str (host/text c) (host/text lds)))) 0 12)), o (str work "/starts"), a (env "ARBACE")]
+    (when-not (there? exe)
+      (.mkdirs (host/file o)) (host/write! (str o "/units.tsv") (str "starts\t" c "\t-std=gnu11 -ffreestanding\n"))
+      (let [vars [(str "ARBACE_HOST_EXE=" arbace)], a1 (tool "starts-compiled" 600 vars (str a "/bin/core-kernel") "native-obj" (str o "/units.tsv") o "--skip-rax-setup"), a2 (tool "starts-linked" 600 vars (str a "/bin/repr-asm") "gld" "-T" lds "-o" (str o "/starts") (str o "/starts.o"))]
+        (when-not (and (= 0 (:exit a1) (:exit a2)) (there? (str o "/starts"))) (missing "test/starts.c can't be compiled: " (last (host/lines (str (:said a1) (:said a2)))))))
+      (host/copy! (str o "/starts") (str exe ".new")) (.renameTo (host/file exe ".new") (host/file exe)))
+    exe))
+(defn- thousand "A machine whose first program is the starter: {:times [nanoseconds..] :work instructions of kernel mode, the host's with them}, or without them where the host counts none." [monitor image disk words]
+  (let [err (str work "/starts.err"), command [monitor "-mem" "256" "-disk" disk "-timeout" "100s" "-tty" "-cmdline" (str "console=ttyS0 quiet root=/dev/vda rootfstype=ext2 rw init=/starts -- " words) image]
+        machine (try (typed/start err command) (catch arbace.lang.ExceptionInfo _ (typed/start err command true))), said #(typed/since machine 0)]
+    (try
+      (typed/press machine "\n") (when-not (typed/until machine 60 #(str/includes? (said) "starts: begin")) (missing "the starter doesn't begin: " (host/shown (said))))
+      (let [[_ all own] (typed/counted machine), done (typed/until machine 90 #(re-find #"starts: (end|failed)" (said))), [_ all2 own2] (typed/counted machine), ts (mapv #(parse-long (second %)) (re-seq #"starts: (\d+) ns" (said)))]
+        (when-not (and done (= 5 (count ts))) (missing "the starter didn't end: " (host/shown (said))))
+        {:times ts :work (let [n (- (- all2 all) (- own2 own))] (when (pos? n) n))})
+      (finally (typed/stop machine)))))
+(defn- short-lines "{KERNEL milliseconds of the 24 lines together}, the middle one of each line's times, from a file of bin/prompt-speed's." [file]
+  (let [by (group-by first (for [l (host/lines (host/text file)) :when (not (str/starts-with? l "#"))] (str/split l #"\t")))]
+    (update-vals by (fn [rows] (let [lines (group-by #(nth % 3) (filter #(some #{(nth % 3)} typed/lines) rows))] (when (not= (count lines) (count typed/lines)) (missing "bin/prompt-speed typed " (count lines) " lines")) (host/sum (for [[_ rs] lines] (host/median (map #(parse-double (nth % 4)) rs)))))))))
+(defn- measure-kernel []
+  (when-not (there? "/dev/kvm") (missing "no /dev/kvm here"))
+  (let [own (str store "/own/b4-own/arch/x86/boot/bzImage"), gcc (str (env "LISPM_WORK") "/b4/a/out/arch/x86/boot/bzImage"), record (read-string (host/text (str host/repo "/results/k3/b4-own.own.edn")))]
+    (doseq [[f how] [[own "bin/own-kernel"] [gcc "bin/gcc-kernel b4 config build"]]] (when-not (there? f) (missing "no kernel at " f " (" how ")")))
+    (when (not= (:bzImage-sha256 record) (host/sha256 (host/bytes-of own))) (missing "the kernel at " own " is not the one of results/k3/b4-own.own.edn"))
+    (let [tree (str work "/starts-tree"), disk (str work "/starts.img"), exe (host/file arbace), monitor (first (str/split (:said (tool "monitor" 600 [] "bin/kdvmm" "--build")) #"\s+"))
+          image (tool "image" 600 ["KEPT=0" (str "DIR=" work "/tty")] "bin/boot-user" "image"), exe-disk (str (env "LISPM_WORK") "/user/arbace-" (.length exe) "-" (quot (.lastModified exe) 1000) ".img")]
+      (when (or (not= 0 (:exit image)) (not (there? exe-disk))) (missing "no disk of the prompt's: " (last (host/lines (:said image)))))
+      (doseq [d ["/proc" "/sys" "/dev"]] (.mkdirs (host/file tree d)))
+      (host/copy! (starter) (str tree "/starts")) (.setExecutable (host/file tree "/starts") true false)
+      (let [{:keys [exit said]} (tool "starts-disk" 120 ["INODES=1024" "LABEL=starts"] arbace "init/machine.ae" "mkfs" disk tree "4")] (when (not= 0 exit) (missing "the starter's disk: " (last (host/lines said)))))
+      (with-load
+        (let [all (vec (for [_ (range 3)] {"own" (thousand monitor own disk "") "gcc" (thousand monitor gcc disk "")})), twice (thousand monitor own disk "twice"), of (fn [k] (mapcat #(:times (% k)) all)), work-of (fn [k] (map #(:work (% k)) all))
+              file (str work "/kernels.tsv"), speed (tool "kernels" 1800 [] "bin/prompt-speed" file "3" (str work "/tty/prompt.img") exe-disk (str "own=" own) (str "gcc=" gcc))]
+          (when (not= 0 (:exit speed)) (missing "bin/prompt-speed: " (last (host/lines (:said speed)))))
+          {:kernels (let [day #(subs (str (java.time.Instant/ofEpochMilli (.lastModified (.getCanonicalFile (host/file %))))) 0 10)] ; (its own banner repeats gcc's day and compiler: the build is the same for every day)
+                      (str "ours the one built on " (day own) " by Arbace's own compiler, assembler and linker" (when-let [a (:arbace record)] (str " of " (subs (str a) 0 10))) ", SHA-256 " (subs (:bzImage-sha256 record) 0 12) "; gcc's the one built on " (day gcc)))
+           :lines (short-lines file) :starts {"own" (of "own") "gcc" (of "gcc")} :twice (:times twice) :work (when (every? some? (concat (work-of "own") (work-of "gcc"))) {"own" (host/median (work-of "own")) "gcc" (host/median (work-of "gcc"))})
+           :same (= (:configuration-sha256 record) (host/sha256 (host/bytes-of (str (env "LISPM_WORK") "/b4/a/out/.config")))) :spread (spread-of (of "gcc"))})))))
+
+;; ---- the table
+(def conditions
+  [{:what "a download, one command, the prompt within 300 s, as a stranger" :by "bin/stranger" :measure measure-stranger :judge judge-stranger}
+   {:what "one machine: a kernel made by Arbace alone, Arbace process 1, `claude --version` answers in it" :by "bin/one-offline" :measure measure-one :judge judge-one}
+   {:what "at least 200 of busybox's 309 commands in our forms, at least 99 % of their cases as Alpine's or listed as meant" :by "the tests test/commands-*" :quick true :measure measure-commands :judge judge-commands}
+   {:what "at least 90 % of this repository's code are forms" :by "bin/numbers --forms" :quick true :measure measure-forms :judge judge-forms}
+   {:what "the prompt within 10 s of the command (median of 5), each of 24 short lines within 0.1 s" :by "bin/boot-user tty, typed at" :measure measure-start :judge judge-start}
+   {:what "everyday commands: the median at most 2x Alpine's time, the worst at most 5x" :by "test/everyday.edn, in turns" :quick true :measure measure-everyday :judge judge-everyday}
+   {:what "our kernel at most 1.5x gcc's time: short lines, and a program's start" :by "bin/prompt-speed; test/starts.c" :measure measure-kernel :judge judge-kernel}])
+(defn- asked "A condition measured and judged: {:said :verdict}." [{:keys [measure judge]}]
+  (try (let [{:keys [said met]} (judge (measure))] {:said said :verdict (if met "met" "NOT met")})
+       (catch Throwable e {:said (str "not measured: " (if (:missing (ex-data e)) "" "a fault: ") (str/replace (str (ex-message e)) "\n" " ")) :verdict "NOT met"})))
+(defn- table [rows] (host/say "| | condition | now | | measured by |\n|---|---|---|---|---|") (doseq [[n {:keys [what by]} {:keys [said verdict]}] rows] (host/say (str "| " n " | " what " | " said " | " verdict " | `" by "` |"))))
+(defn- verdicts "All or some of the lines, and the status." [wanted why]
+  (.mkdirs (host/file work)) (when-not (neg? user) (host/out-of {} "chmod" "755" work))
+  (let [rows (vec (for [[i c] (map-indexed vector conditions) :let [n (inc i)]] [n c (if (wanted n) (asked c) {:said (str "not measured: " why) :verdict "NOT met"})])), met (count (filter #(= "met" (:verdict (peek %))) rows))]
+    (table rows)
+    (host/say (str "first-impression: " met " of " (count rows) " met")) (if (= met (count rows)) 0 1)))
+
+;; ---- the controls
+(def ^:private quiet {:loads [0.5 0.6] :cpus 64 :spread 1.05})
+(def ^:private commands-right {:names (map str (range 200)) :ours (map str (range 200)) :runs {"a" {:said (str "20000 cases, 7 of them made by hand\n" (str/join (for [i (range 200)] (format "%-9s %5d cases: 90 as Alpine's, 10 different as meant, 0 faults\n" (str i) 100))))}}})
+(def ^:private one-right {:record {:started [["arbace" "x" 3] ["cirun" "y" 8]] :bytes {"the kernel" {"Arbace's compiler" [1 2 3]}} :bzImage-sha256 "0123456789abcdef"} :image "0123456789abcdef" :exit 0 :by "arbace"
+                          :claude "2.1.0 (Claude Code)" :prompt {:asked "(* 6 7)" :answer "42"} :network ["lo"] :faults [] :said "init: process 1 is Arbace x, on Linux 7\n2.1.0 (Claude Code)\n"})
+(def ^:private start-right (merge quiet {:starts [8 8 9 9 30] :lines (into {} (for [l typed/lines] [l [20 30 200]])) :paused 155 :kernel "our kernel"}))
+(def ^:private everyday-right (merge quiet {:rows (for [i (range 40)] {:line (str i) :theirs 1.0 :ours (if (< i 21) 1.5 4.0)})}))
+(def ^:private kernel-right (merge quiet {:lines {"own" 600.0 "gcc" 500.0} :starts {"own" [140 120] "gcc" [100 130]} :twice [230 240] :same true}))
+(def planted "[THE LINE, its judge, right numbers, {THE FAULT: the same with it}]"
+  [[1 judge-stranger {:exit 0 :said "stranger: the prompt after 200 s\n"}
+    {"301 s" {:exit 0 :said "stranger: the prompt after 301 s\n"} "no prompt" {:exit 0 :said "stranger: unpacked\n"} "the prompt came, and then it failed" {:exit 1 :said "stranger: the prompt after 200 s\n"}}]
+   [2 judge-one one-right
+    {"gcc was started for the kernel" (update-in one-right [:record :started] conj ["gcc" "z" 1]) "an object of gcc's in the kernel" (assoc-in one-right [:record :bytes "the kernel" "gcc"] [1 1 1]) "another kernel ran" (assoc one-right :image "ffff456789abcdef")
+     "Arbace isn't process 1" (update one-right :said str/replace "process 1" "process 71") "claude doesn't answer" (assoc one-right :claude nil) "an answer of claude's that the transcript hasn't" (update one-right :said str/replace "2.1.0" "2.1.9")
+     "gcc's kernel" (assoc one-right :by "gcc") "a prompt without an answer" (assoc-in one-right [:prompt :answer] nil) "a network card" (assoc one-right :network ["eth0" "lo"]) "a fault that it names itself" (assoc one-right :faults ["x"])
+     "the host's xz" (update-in one-right [:record :started] conj ["xz" @their-xz 1]) "tools that say nothing of their making" (update-in one-right [:record :started] conj ["kernel-tools" "k" 1])
+     "nobody's bytes" (update one-right :record dissoc :bytes) "a status of 1 and no reason" (assoc one-right :exit 1) "a record that names no program" (assoc-in one-right [:record :started] [])}]
+   [3 judge-commands commands-right
+    {"one name fewer" (update commands-right :ours butlast) "a name that busybox hasn't" (assoc commands-right :ours (cons "x" (map str (range 1 200)))) "2 faults in 100 cases" (update-in commands-right [:runs "a" :said] str/replace "90 as Alpine's, 10 different as meant, 0 faults" "90 as Alpine's, 8 different as meant, 2 faults")
+     "cases that never ran" (update-in commands-right [:runs "a" :said] str/replace-first "20000 cases" "20300 cases") "a judge that fell over" (assoc-in commands-right [:runs "b"] {:said "Segmentation fault\n"})}]
+   [4 judge-forms {:said "90.0 % of the 3,000,000 bytes of this repository's code are forms; 40 %"} {"89.9 %" {:said "89.9 % of the 3,000,000 bytes of this repository's code are forms; 95.0 %"} "no share" {:said "numbers: a record is gone"}}]
+   [5 judge-start start-right
+    {"the median 11 s" (assoc start-right :starts [8 8 11 12 12]) "four starts" (update start-right :starts pop) "one line of 0.11 s" (assoc-in start-right [:lines "(ls \"/\")"] [110 111 20]) "a line not typed" (update start-right :lines dissoc "(df)")
+     "a clock that runs slow" (assoc start-right :paused 60)}]
+   [6 judge-everyday everyday-right
+    {"one of them 5.1 times" (update everyday-right :rows #(cons {:line "x" :theirs 1.0 :ours 5.1} (rest %))) "half of them above 2" (update everyday-right :rows #(concat (map (fn [r] (assoc r :ours 2.5)) (take 2 %)) (drop 2 %)))
+     "one not ours" (update everyday-right :rows #(cons {:line "x" :why "not ours yet"} (rest %))) "too few" (update everyday-right :rows #(take 39 %))}]
+   [7 judge-kernel kernel-right
+    {"lines 1.6 times" (assoc-in kernel-right [:lines "own"] 800.0) "starts 1.6 times" (assoc-in kernel-right [:starts "own"] [160 170]) "another configuration" (assoc kernel-right :same false) "two programs take as long as one" (assoc kernel-right :twice [121 140])}]])
+(defn- controls []
+  (.mkdirs (host/file work)) (when-not (neg? user) (host/out-of {} "chmod" "755" work))
+  (let [tell (fn [ok what] (host/say (str (if ok "ok: " "WRONG: ") what)) (boolean ok))
+        by-judge (doall (for [[n judge right faults] planted, [what m] (cons [nil right] faults)]
+                          (let [{:keys [met said]} (judge m)] (if what (tell (not met) (str n ": told: " what ": " said)) (tell met (str n ": right numbers are met: " said))))))
+        by-load (doall (for [[what m told] [["a quiet host" quiet false] ["a load of 50 on 64" (assoc quiet :loads [0.5 50]) true] ["repeats far apart" (assoc quiet :spread 1.8) true]]] (tell (= told (some? (busy m))) (str "a busy host: " what (if told " is told" " isn't called busy")))))
+        at (str work "/everyday")
+        by-clock (if-not (there? "/bin/busybox") [(tell false "no /bin/busybox here: the clock of 6 wasn't tried")]
+                   (do (folder! at)
+                     (let [program (fn [nm text] (let [f (str work "/" nm)] (host/write! f (str "#!/bin/busybox sh\n" text "\n")) (.setReadable (host/file f) true false) (.setExecutable (host/file f) true false) (str "../" nm))), race #(raced % at [["echo" "hello"] ""])
+                           same (race "/bin/busybox"), slow (race (program "slow" "/bin/busybox usleep 20000; echo \"$@\"")), other (race (program "other" "echo hallo")), factor #(/ (:ours %) (:theirs %))]
+                       [(tell (< 0.7 (factor same) 1.4) (str "6: busybox beside itself: " (times (factor same)))) (tell (and (:ours slow) (< 5 (factor slow))) (str "6: a program that waits 20 ms is slow: " (times (factor slow))))
+                        (tell (:why other) "6: a program with another answer has no time")]))), all (concat by-judge by-load by-clock), n (count (filter true? all))]
+    (host/say (str "first-impression: controls: " n " of " (count all) " as they have to be")) (if (= n (count all)) 0 1)))
+
+(let [args (vec *command-line-args*), i (.indexOf args "--keep"), keep-at (when (<= 0 i) (get args (inc i))), args (if keep-at (into (subvec args 0 i) (subvec args (+ i 2))) args), [what which] args
+      numbers (when (and (= "--only" what) which (re-matches #"[1-7](,[1-7])*" which)) (set (map parse-long (str/split which #","))))
+      status (try (cond (empty? args) (verdicts (constantly true) "") (= ["--quick"] args) (verdicts #(:quick (conditions (dec %))) "it takes a guest (--quick)") (and numbers (= 2 (count args))) (verdicts numbers "not asked for (--only)")
+                        (= ["--controls"] args) (controls)
+                        :else (do (host/warn "usage: bin/first-impression [--quick | --only N,N.. | --controls] [--keep DIR]") 2))
+                  (finally (when (there? work) (when keep-at (host/run {} "cp" "-r" work keep-at)) (host/run {} "rm" "-rf" work))))]
+  (host/end status))

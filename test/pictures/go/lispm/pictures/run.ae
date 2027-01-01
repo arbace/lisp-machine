@@ -1,0 +1,126 @@
+(in-ns 'go.lispm.pictures)
+(go/file "run.go" :doc "A program on a terminal.\n" :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [filepath "path/filepath"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+;; The jail holds no /dev and no /proc. So whoever starts this opens the terminals' masters and /proc before it enters, and the numbers of those descriptors are the last words: first /proc's, then two masters for each that runs beside the others.
+(go/func control ^syscall/Errno [^int fd ^uintptr request ^{:tag unsafe/Pointer} at] (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) request (conv uintptr at))] e))
+(go/type terminal "A master, its other end, and the settings that one had at first.\n" (struct ^int ours ^int its ^syscall/Termios first))
+(go/func newTerminal ^{:tag (* terminal)} [^int fd]
+  (let [t (addr (lit terminal :ours fd))
+        ^int32 no 0
+        (values its _ e) (values (conv uintptr 0) (conv uintptr 0) (control fd syscall/TIOCSPTLCK (conv unsafe/Pointer (addr no))))]
+    (when (== e 0) (set! (values its _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) 0x5441 (conv uintptr (bit-or syscall/O_RDWR syscall/O_NOCTTY syscall/O_CLOEXEC))))) ; TIOCGPTPEER: the other end, by no name
+    (when (!= e 0) (panic (fmt/Sprint "no terminal: " e)))
+    (set! (.-its t) (conv int its))
+    (syscall/CloseOnExec fd)
+    (syscall/SetNonblock fd true)
+    (control (.-its t) syscall/TCGETS (conv unsafe/Pointer (addr (.-first t))))
+    t))
+
+(go/type program "What runs on a terminal. status: -1 while it does.\n" (struct (* terminal) ^int pid ^{:tag (* screen)} screen ^int status ^string at ^{:tag (slice byte)} raw))
+(go/method start "start begins the program of WORDS in the folder AT, which is its HOME too: the head of a session on this terminal.\n" ^{:tag (* program)} [^{:tag (* terminal)} t ^string at ^{:tag (slice string)} words ^int rows ^int cols ^{:tag (slice string)} env]
+  (let [p (addr (lit program :terminal t :screen (newScreen rows cols) :status -1 :at at))
+        fd (conv uintptr (.-its t))]
+    (control (.-its t) 0x540b nil) ; TCFLSH, TCIFLUSH: what was typed and not read is gone
+    (.hear p)
+    (set! (.-raw p) nil)
+    (set! (.-screen p) (newScreen rows cols))
+    (control (.-its t) syscall/TCSETS (conv unsafe/Pointer (addr (.-first t))))
+    (.size p rows cols)
+    (let [all (append (lit (slice string) (+ "PATH=/bin:/" (filepath/Base at)) "TERM=xterm" "LC_ALL=C.UTF-8" (+ "HOME=" at) "SHELL=/bin/sh" "PS1=> ") (spread env))
+          (values pid err) (syscall/ForkExec (aget words 0) words (addr (lit syscall/ProcAttr :Dir at :Env all :Files (lit (slice uintptr) fd fd fd) :Sys (addr (lit syscall/SysProcAttr :Setsid true :Setctty true)))))]
+      (when (!= err nil) (panic (fmt/Sprint (aget words 0) ": " err)))
+      (set! (.-pid p) pid))
+    p))
+(go/method size [^{:tag (* program)} p ^int rows ^int cols]
+  (let [size (lit (array 4 uint16) (conv uint16 rows) (conv uint16 cols) 0 0)]
+    (.size (.-screen p) rows cols)
+    (control (.-ours p) syscall/TIOCSWINSZ (conv unsafe/Pointer (addr size)))))
+(go/method hear "hear takes in what was written since: whether there was any. Whoever asks where the cursor is, a shell does, is answered; what comes within 50 ms of it, a shell takes for a part of the answer.\n" ^bool [^{:tag (* program)} p]
+  (let [b (make (slice byte) 65536)
+        some false]
+    (while true
+      (let [(values n err) (syscall/Read (.-ours p) b)]
+        (when (or (!= err nil) (<= n 0)) (return some))
+        (set! some true)
+        (when (< (len (.-raw p)) 200000) (set! (.-raw p) (append (.-raw p) (spread (subslice b _ n)))))
+        (.write (.-screen p) (subslice b _ n))
+        (when (.-asked (.-screen p)) (set! (.-asked (.-screen p)) false) (syscall/Write (.-ours p) (conv (slice byte) (fmt/Sprintf "\u001b[%d;%dR" (+ (.-y (.-screen p)) 1) (+ (.-x (.-screen p)) 1))))
+          (time/Sleep (* 60 time/Millisecond)))))))
+(go/var ^int procAt)
+(go/method asleep "asleep says whether the program waits, or has ended, and has read all that was typed.\n" ^bool [^{:tag (* program)} p]
+  (let [^int32 left 0]
+    (when (>= (.-status p) 0) (return true))
+    (let [^syscall/WaitStatus how (zero syscall/WaitStatus)
+          (values pid _) (syscall/Wait4 (.-pid p) (addr how) syscall/WNOHANG nil)]
+      (when (== pid (.-pid p))
+        (set! (.-status p) (.ExitStatus how))
+        (when (.Signaled how) (set! (.-status p) (+ 128 (conv int (.Signal how)))))
+        (return true)))
+    (control (.-its p) 0x541b (conv unsafe/Pointer (addr left))) ; FIONREAD
+    (when (> left 0) (return false))
+    (let [job (.job p)]
+      (when (not (waits job)) (return false))
+      (range [_ child (strings/Fields (string (told job (+ "/task/" job "/children"))))] ; the program sleeps too while one that it started runs, or has ended and it hasn't heard of that
+        (when (not (waits child)) (return false)))
+      true)))
+(go/func waits ^bool [^string pid]
+  (let [b (told pid "/stat")
+        i (bytes/LastIndexByte b \))]
+    (and (> i 0) (< (+ i 2) (len b)) (or (== (aget b (+ i 2)) \S) (== (aget b (+ i 2)) \T)))))
+(go/method job "job is the number of what has the terminal, the program itself or one of a shell's.\n" ^string [^{:tag (* program)} p]
+  (let [^int32 job 0]
+    (control (.-ours p) 0x540f (conv unsafe/Pointer (addr job))) ; TIOCGPGRP
+    (when (<= job 1) (set! job (conv int32 (.-pid p))))
+    (fmt/Sprint job)))
+(go/func told "told is what the kernel says in NAME of a process.\n" ^{:tag (slice byte)} [^string pid ^string name]
+  (let [(values fd err) (syscall/Openat procAt (+ pid name) syscall/O_RDONLY 0)
+        b (make (slice byte) 4096)]
+    (when (!= err nil) (return nil))
+    (let [(values n _) (syscall/Read fd b)]
+      (syscall/Close fd)
+      (subslice b _ (max n 0)))))
+(go/method about ^{:tag (slice byte)} [^{:tag (* program)} p ^string name] (told (.job p) name))
+(go/method turns "turns is how often that job has waited so far, as the kernel writes it.\n" ^string [^{:tag (* program)} p]
+  (let [(values _ rest _) (strings/Cut (string (.about p "/status")) "\nvoluntary_ctxt_switches:")
+        (values n _ _) (strings/Cut rest "\n")]
+    n))
+(go/method stirred "stirred waits until the program has taken notice of what was done to it, which the kernel tells it a little later: until it has waited once more than BEFORE.\n" [^{:tag (* program)} p ^string before]
+  (for [end (.Add (time/Now) (* 40 time/Millisecond))] (and (< (.-status p) 0) (.Before (time/Now) end) (== (.turns p) before)) _
+    (.hear p)
+    (.asleep p)
+    (time/Sleep (* 100 time/Microsecond))))
+(go/method settle "settle waits until the program waits and is quiet.\n" [^{:tag (* program)} p ^time/Duration most]
+  (let [calm 0]
+    (for [end (.Add (time/Now) most)] (.Before (time/Now) end) _
+      (let [still (.asleep p)]
+        (if (and (not (.hear p)) still) (inc! calm) (set! calm 0))
+        (when (>= calm 8) (return))
+        (time/Sleep (* 300 time/Microsecond))))))
+(go/method wake "wake waits until the program has written its first.\n" [^{:tag (* program)} p]
+  (for [end (.Add (time/Now) (* 5 time/Second))] (and (not (.hear p)) (.Before (time/Now) end) (or (not (.asleep p)) (< (.-status p) 0))) _ (time/Sleep time/Millisecond))
+  (.settle p (* 3 time/Second)))
+(go/method say [^{:tag (* program)} p ^string keys]
+  (for [end (.Add (time/Now) (* 5 time/Second))] (and (!= keys "") (.Before (time/Now) end)) _
+    (let [(values n err) (syscall/Write (.-ours p) (conv (slice byte) keys))]
+      (if (and (== err nil) (> n 0)) (set! keys (subslice keys n)) (time/Sleep time/Millisecond))
+      (when (!= keys "") (.hear p)))))
+(go/method settings "settings says what a person who comes back to the shell would find of the terminal.\n" ^string [^{:tag (* program)} p]
+  (let [^syscall/Termios now (zero syscall/Termios)]
+    (control (.-its p) syscall/TCGETS (conv unsafe/Pointer (addr now)))
+    (if (== now (.-first p)) (return "as before") (return (fmt/Sprintf "%x %x %x %x %x" (.-Iflag now) (.-Oflag now) (.-Cflag now) (.-Lflag now) (.-Cc now))))))
+(go/method end "end ends what still runs.\n" [^{:tag (* program)} p]
+  (when (< (.-status p) 0)
+    (syscall/Kill (- (.-pid p)) syscall/SIGKILL)
+    (syscall/Kill (.-pid p) syscall/SIGKILL)
+    (let [^syscall/WaitStatus how (zero syscall/WaitStatus)] (syscall/Wait4 (.-pid p) (addr how) 0 nil)))
+  (.hear p))
+
+(go/func files "files is what stands in a folder: the names, kinds and modes, and the texts.\n" ^string [^string at]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (filepath/Walk at (fn ^error [^string path ^os/FileInfo info ^error err]
+                        (when (or (!= err nil) (== path at)) (return nil))
+                        (fmt/Fprintf (addr b) "%s %v" (strings/TrimPrefix path at) (.Mode info))
+                        (when (.IsRegular (.Mode info)) (let [(values text _) (os/ReadFile path)] (fmt/Fprintf (addr b) " %q" text)))
+                        (.WriteString b "\n")
+                        nil))
+    (.String b)))

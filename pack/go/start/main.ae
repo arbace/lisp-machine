@@ -1,0 +1,262 @@
+;; The Lisp machine for somebody who has nothing of it: this one program looks at the computer, fetches the rest of itself, unpacks it, and has the machine at the terminal. All that it
+;; writes lies in one folder (plan/PACK.md). It is Arbace's Go forms; bin/pack builds it and puts the parts behind it (list.ae).
+;;
+;;   start              (or no word) the machine
+;;   claude             or what other ways the list has: the machine with what that way opens, once the person has said yes to it
+;;   ... anyway         behind one of these: on a Linux that is older than any it was tried on
+;;   check              what this computer lacks for it, if anything
+;;   remove             the folder deleted, with all that was made in the machine
+;;   taken DISK         the monitor's word for a disk that is to be kept (run.ae); nobody types it
+(in-ns 'go.start)
+
+(go/file "main.go"
+  :imports [[bufio "bufio"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"] [filepath "path/filepath"] [strings "strings"] [syscall "syscall"]])
+
+(go/func say [^string format & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ format "\n") (spread a)))
+
+(go/func die [^string format & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ "\nlisp-machine: " format "\n") (spread a))
+  (os/Exit 1))
+
+(go/func folder "folder is where everything lies.\n" ^string []
+  (when [d (os/Getenv "XDG_DATA_HOME")] (filepath/IsAbs d)
+    (return (+ (strings/TrimRight d "/") "/lisp-machine")))
+  (let [h (os/Getenv "HOME")]
+    (when (not (filepath/IsAbs h))
+      (die "HOME names no folder; `export XDG_DATA_HOME=/some/folder` says where the machine may lie."))
+    (+ (strings/TrimRight h "/") "/.local/share/lisp-machine")))
+
+(go/func lock "lock takes the folder for this start, for as long as the program lives.\n" [^string dir]
+  (let [(values fd err) (syscall/Open (+ dir "/lock") (bit-or syscall/O_RDWR syscall/O_CREAT syscall/O_CLOEXEC) 8r600)]
+    (when (!= err nil)
+      (die "%s can't be written: %v." dir err))
+    (do
+      (set! err (syscall/Flock fd (bit-or syscall/LOCK_EX syscall/LOCK_NB)))
+      (while (== err syscall/EINTR)
+        (set! err (syscall/Flock fd (bit-or syscall/LOCK_EX syscall/LOCK_NB))))
+      (when (== err syscall/EWOULDBLOCK)
+        (die "it is started already, in another window perhaps: one at a time works in %s." dir))
+      (when (!= err nil)
+        (die "%s can't be locked (%v), and two machines on one disk would spoil it: `export XDG_DATA_HOME=/another/folder` names a place on this computer's own disk." dir err)))))
+
+(go/func failed "failed says what the system said, for a person.\n" ^string [^error err ^string dir]
+  (when (or (errors/Is err syscall/ENOSPC) (errors/Is err syscall/EDQUOT))
+    (return (fmt/Sprintf "no room is left in %s. Make some, and start this once more: it goes on with what is there." dir)))
+  (let [^{:tag (* stopped)} s nil]
+    (when (errors/As err (addr s))
+      (when [n (free dir)] (and (>= n 0) (< n 20))
+        (return (failed syscall/ENOSPC dir)))
+      (return (fmt/Sprintf "%v. Start this once more: it goes on where it stopped." err))))
+  (let [^{:tag (* damaged)} d nil]
+    (when (errors/As err (addr d))
+      (return (fmt/Sprintf "%v, and nothing was unpacked. Start this once more; a file that you carried here yourself has to be fetched anew." err))))
+  (fmt/Sprintf "%v." err))
+
+(go/func main []
+  (syscall/Umask 8r077)
+  (let [(values word dir anyway) (values "start" (folder) false)
+      me "/proc/self/exe"] ; the file that runs, whatever it is called now
+    (when [n (len os/Args)] (and (> n 1) (== (aget os/Args (- n 1)) "anyway"))
+      (set! (values anyway os/Args) (values true (subslice os/Args _ (- n 1)))))
+    (when (> (len os/Args) 1)
+      (set! word (aget os/Args 1)))
+    (when (and (== word "taken") (== (len os/Args) 3)) ; 3 and 1 are the monitor's: refused, failed
+      (let [(values why err) (taken (aget os/Args 2))]
+        (when (!= err nil)
+          (say "lisp-machine: %v" err)
+          (os/Exit 1))
+        (when (!= why "")
+          (say "lisp-machine: %s" why)
+          (os/Exit 3))
+        (return)))
+    (when (== word "remove")
+      (remove dir)
+      (return))
+    (let [(values l err) (readList me)]
+      (when (!= err nil)
+        (die "%v; fetch it anew." err))
+      (switch word
+        (case ["check"]
+          (when [why (missing (look dir) (.-memory l) (needs l dir))] (!= why "")
+            (die "%s" why))
+          (say "This computer has what the machine needs."))
+        (default
+          (when [w (.way l word)] (!= w nil)
+            (start l w me dir anyway)
+            (return))
+          (let [^{:tag (slice string)} names nil]
+            (range [_ w (.-ways l)]
+              (set! names (append names (.-name w))))
+            (say "lisp-machine [%s | check | remove]: the machine, started as without a word, or with what the word opens, which it says and asks; what this computer lacks for it; everything of it deleted.\n`anyway` behind a word: on an older Linux than it was tried on.\nIt lies in %s." (strings/Join names " | ") dir))
+          (when (!= word "help")
+            (os/Exit 2)))))))
+
+(go/func there ^bool [^string path]
+  (let [(values _ err) (os/Lstat path)]
+    (== err nil)))
+
+(go/func needs "needs is the room that is still to be taken, in MB.\n" ^int64 [^{:tag (* list)} l ^string dir]
+  (when (there (+ dir "/machine-" (.-id l)))
+    (return 50))
+  (.-room l))
+
+(go/func wrapped "wrapped is the line S for the window there is, broken between words; what goes on below stands as far in as the line did.\n" ^string [^string s]
+  (let [(values _ cols) (window 0)]
+    (wrap s cols)))
+
+(go/func wrap ^string [^string s ^int cols]
+  (let [in (subslice s _ (- (len s) (len (strings/TrimLeft s " "))))
+      out ""]
+    (while (> (len s) cols)
+      (let [i (strings/LastIndex (subslice s _ (+ cols 1)) " ")]
+        (when (<= i (len in)) ; one word is wider than the window
+          (break))
+        (set! out + (+ (subslice s _ i) "\n"))
+        (set! s (+ in (subslice s (+ i 1) _)))))
+    (+ out s)))
+
+(go/func asks "asks tells the person what a way opens, and waits for a yes; once, for the yes is written down.\n" [^{:tag (* way)} w ^string dir]
+  (let [yes (+ dir "/yes-" (.-name w))
+      told (strings/Join (.-ask w) "\n")]
+    (when [(values b _) (os/ReadFile yes)] (or (== told "") (== (conv string b) told)) ; (what was said yes to is these very words)
+      (return))
+    (say "")
+    (range [_ l (.-ask w)]
+      (say "%s" (wrapped l)))
+    (fmt/Fprint os/Stderr "Type yes, or anything else to leave it: ")
+    (let [(values a _) (.ReadString (bufio/NewReader os/Stdin) \newline)]
+      (when (!= (strings/TrimSpace a) "yes")
+        (say "Nothing was started or fetched for it. Without the word %s the machine has no network card." (.-name w))
+        (os/Exit 1)))
+    (when [err (os/WriteFile yes (conv (slice byte) told) 8r600)] (!= err nil)
+      (die "%s" (failed err dir)))))
+
+(go/func start [^{:tag (* list)} l ^{:tag (* way)} w ^string me ^string dir ^bool anyway]
+  (when (or (== (terminal 0) nil) (== (terminal 1) nil))
+    (die "it needs a terminal, a window to type in: start it there, without a pipe."))
+  (let [(values f room) (values (look dir) (needs l dir))]
+    (when (not (there (+ dir "/yes-" (.-name w))))
+      (set! room + (.-room w)))
+    (when anyway
+      (set! (.-kernel f) ""))
+    (when [why (missing f (.-memory l) room)] (!= why "")
+      (die "%s" why)))
+  (when [err (os/MkdirAll dir 8r700)] (!= err nil)
+    (die "%v." err))
+  (lock dir)
+  (asks w dir)
+  (let [(values machineDir disk program log) (values (+ dir "/machine-" (.-id l)) (+ dir "/disk") (+ dir "/lisp-machine") (+ dir "/last.log"))]
+    (when [err (settle me program)] (!= err nil)
+      (die "%s" (failed err dir)))
+    (when (not (there machineDir))
+      (obtain l me dir machineDir))
+    (when (and (!= (.-disk l) "") (not (there disk)))
+      (when [err (copyDisk (+ machineDir "/" (.-disk l)) disk)] (!= err nil)
+        (die "%s" (failed err dir))))
+    (when (there (+ disk ".after")) ; of a start that was killed
+      (after disk))
+    (say "")
+    (range [_ s (.-say w)]
+      (say "%s" (wrapped s)))
+    (let [(values rows cols) (window 0)
+        reached (+ dir "/reached.log")
+        (values why err) (machine (+ machineDir "/" (.-run w)) (filled (.-args w) program machineDir disk reached rows cols) log)]
+      (when (!= err nil)
+        (die "the monitor can't be started: %v." err))
+      (when (there (+ disk ".after"))
+        (after disk))
+      (wentTo reached)
+      (os/Remove reached)
+      (ended why dir log))))
+
+(go/func settle "settle puts this program's head into the folder, for the starts to come.\n" ^error [^string me ^string program]
+  (when [(values a err) (os/Stat me)] (== err nil)
+    (when [(values b err) (os/Stat program)] (and (== err nil) (os/SameFile a b))
+      (return nil)))
+  (let [(values f err) (os/OpenFile (+ program ".part") (bit-or os/O_RDWR os/O_CREATE os/O_TRUNC) 8r700)]
+    (when (!= err nil)
+      (return err))
+    (set! err (begin f me))
+    (when [e (.Close f)] (== err nil)
+      (set! err e))
+    (when (!= err nil)
+      (return err))
+    (os/Rename (+ program ".part") program)))
+
+(go/func obtain "obtain has the parts unpacked, and takes away what an earlier machine and the download leave. A download that is whole, as a person carried it here, is unpacked from where it lies.\n"
+  [^{:tag (* list)} l ^string me ^string dir ^string machineDir]
+  (let [(values file own) (values (+ dir "/download-" (.-id l)) false)]
+    (when [(values st err) (os/Stat me)] (and (== err nil) (== (.Size st) (.-whole l)))
+      (set! (values file own) (values me true)))
+    (when (not own)
+      (say "lisp-machine: fetching %d MB into %s" (/ (.-whole l) 1000000) dir))
+    (when [err (bring l machineDir file me true)] (!= err nil)
+      (die "%s" (failed err dir)))
+    (let [(values names _) (os/ReadDir dir)]
+      (range [_ n names]
+        (when (or (and (strings/HasPrefix (.Name n) "machine-") (!= (+ dir "/" (.Name n)) machineDir)) (strings/HasPrefix (.Name n) "download-"))
+          (os/RemoveAll (+ dir "/" (.Name n))))))))
+
+(go/func after "after has what the machine left become the disk.\n" [^string disk]
+  (let [(values why err) (taken disk)]
+    (when (!= err nil)
+      (say "lisp-machine: what the machine left could not be kept (%v); it lies in %s.after" err disk))
+    (when (!= why "")
+      (say "lisp-machine: what the machine left can't be gone on with: %s. Your disk is as it was last kept." why))))
+
+(go/func wentTo "wentTo says where the machine went, by name, and what was refused, out of the monitor's own lines: TIME NAME ADDRESS WHAT OUT IN, a tab between.\n" [^string log]
+  (let [(values b _) (os/ReadFile log)
+      ^{:tag (slice string)} names nil
+      often (make (map string int))]
+    (range [_ l (strings/Split (conv string b) "\n")]
+      (let [c (strings/Split l "\t")]
+        (when (!= (len c) 6)
+          (continue))
+        (let [(values name what) (values (aget c 1) (aget c 3))]
+          (when (!= what "begins")
+            (when (not (or (strings/HasPrefix what "refused") (strings/HasPrefix what "the policy forbade")))
+              (continue))
+            (set! name + (+ " (" what ")")))
+          (when (== (aget often name) 0)
+            (set! names (append names name)))
+          (aset often name (+ (aget often name) 1)))))
+    (when (> (len names) 0)
+      (say "\nWhere the machine went:"))
+    (range [_ n names]
+      (say "  %s, %d times" n (aget often n)))))
+
+(go/func ended "ended says how it ended, and how to come back.\n" [^string why ^string dir ^string log]
+  (let [again (fmt/Sprintf "Again: %s/lisp-machine\nRemove everything: %s/lisp-machine remove" dir dir)]
+    (switch
+      (case [(or (strings/HasPrefix why "system halted") (strings/HasPrefix why "powered off"))]
+        (say "\nThe machine has halted, and what you made in it is kept.\n%s" again))
+      (case [(strings/HasPrefix why "left by")]
+        (say "\nYou pulled the machine's plug: what you made is there as it was last kept.\n%s" again))
+      (default
+        (say "\nlisp-machine: the machine stopped by itself. What its monitor said last (%s):\n  %s\n%s" log (lastWords log) again)
+        (os/Exit 1)))))
+
+(go/func remove "remove deletes what this program has made in the folder, and the folder when nothing else is in it.\n" [^string dir]
+  (when (not (there dir))
+    (say "lisp-machine: there is nothing to remove: no %s" dir)
+    (return))
+  (lock dir)
+  (when (and (there (+ dir "/disk")) (not (and (== (len os/Args) 3) (== (aget os/Args 2) "--yes"))))
+    (fmt/Fprintf os/Stderr "This deletes %s and everything that you made in the machine. Type yes: " dir)
+    (let [(values a err) (.ReadString (bufio/NewReader os/Stdin) \newline)]
+      (when (or (and (!= err nil) (!= err io/EOF)) (!= (strings/TrimSpace a) "yes"))
+        (say "Nothing is removed.")
+        (os/Exit 1))))
+  (let [(values names err) (os/ReadDir dir)]
+    (when (!= err nil)
+      (die "%v." err))
+    (range [_ n names]
+      (switch
+        (case [(or (== (.Name n) "lisp-machine") (== (.Name n) "lock") (== (.Name n) "last.log") (== (.Name n) "reached.log") (== (.Name n) "disk"))
+               (or (strings/HasPrefix (.Name n) "machine-") (strings/HasPrefix (.Name n) "download-") (strings/HasPrefix (.Name n) "yes-") (strings/HasPrefix (.Name n) "disk.") (strings/HasPrefix (.Name n) "lisp-machine."))]
+          (when [err (os/RemoveAll (+ dir "/" (.Name n)))] (!= err nil)
+            (die "%v." err)))))
+    (when [err (os/Remove dir)] (!= err nil)
+      (die "the machine is removed; %s stays, for something else lies in it." dir)))
+  (say "%s is removed; nothing else of the machine is on this computer but the file that you fetched." dir))

@@ -1,0 +1,276 @@
+(in-ns 'go.lispm.text)
+(go/file "bzip.go" :doc "Writing what bzip2 reads, from the description of its format. The order of a block's turns comes from the order of its suffixes, which takes the same time whatever the block holds: the method of Nong, Zhang and Chan (2009),\nin the shape that the AtCoder Library gives it (CC0).\n")
+
+;; ---- the order of all suffixes
+(go/func ordered "ordered are the places in S where its suffixes begin, the smallest suffix first. S holds numbers from 0 to MOST.\n" ^{:tag (slice int32)} [^{:tag (slice int32)} s ^int32 most]
+  (let [n (len s)
+        sa (make (slice int32) n)]
+    (when (== n 0) (return sa))
+    (when (== n 1) (return sa))
+    (let [less (make (slice bool) n) ; the suffix is smaller than the one behind it
+          lows (make (slice int32) (+ most 1))
+          highs (make (slice int32) (+ most 1))
+          ends (make (slice int32) (+ most 1))
+          last (conv int32 (- n 1))]
+      (for [i (- n 2)] (>= i 0) (dec! i)
+        (if (== (aget s i) (aget s (+ i 1))) (set! (aget less i) (aget less (+ i 1))) (set! (aget less i) (< (aget s i) (aget s (+ i 1))))))
+      (range [i c s] (if (not (aget less i)) (inc! (aget highs c)) (inc! (aget lows (+ c 1)))))
+      (range [i lows]
+        (set! (aget highs i) + (aget lows i))
+        (when (< (conv int32 i) most) (set! (aget lows (+ i 1)) + (aget highs i))))
+      (let [induce (fn [^{:tag (slice int32)} firsts]
+                     (range [i sa] (set! (aget sa i) -1))
+                     (copy ends highs)
+                     (range [_ d firsts]
+                       (let [c (aget s d)] (set! (aget sa (aget ends c)) d) (inc! (aget ends c))))
+                     (copy ends lows)
+                     (let [c (aget s last)] (set! (aget sa (aget ends c)) last) (inc! (aget ends c)))
+                     (range [i sa]
+                       (let [v (aget sa i)]
+                         (when (and (>= v 1) (not (aget less (- v 1))))
+                           (let [c (aget s (- v 1))] (set! (aget sa (aget ends c)) (- v 1)) (inc! (aget ends c))))))
+                     (copy ends lows)
+                     (for [i (- n 1)] (>= i 0) (dec! i)
+                       (let [v (aget sa i)]
+                         (when (and (>= v 1) (aget less (- v 1)))
+                           (let [c (+ (aget s (- v 1)) 1)] (dec! (aget ends c)) (set! (aget sa (aget ends c)) (- v 1)))))))
+            number (make (slice int32) (+ n 1))
+            ^{:tag (slice int32)} firsts (zero (slice int32))]
+        (range [i number] (set! (aget number i) -1))
+        (for [i 1] (< i n) (inc! i)
+          (when (and (not (aget less (- i 1))) (aget less i))
+            (set! (aget number i) (conv int32 (len firsts)))
+            (set! firsts (append firsts (conv int32 i)))))
+        (induce firsts)
+        (when (> (len firsts) 0)
+          (let [m (len firsts)
+                sorted (make (slice int32) 0 m)
+                names (make (slice int32) m)
+                name (conv int32 0)]
+            (range [_ v sa] (when (>= (aget number v) 0) (set! sorted (append sorted v))))
+            (set! (aget names (aget number (aget sorted 0))) 0)
+            (for [i 1] (< i m) (inc! i)
+              (let [(values l r) (values (aget sorted (- i 1)) (aget sorted i))
+                    (values to end) (values (conv int32 n) (conv int32 n))
+                    same true]
+                (when (< (+ (conv int (aget number l)) 1) m) (set! to (aget firsts (+ (aget number l) 1))))
+                (when (< (+ (conv int (aget number r)) 1) m) (set! end (aget firsts (+ (aget number r) 1))))
+                (if (!= (- to l) (- end r)) (set! same false)
+                  (do (while (and (< l to) (== (aget s l) (aget s r))) (inc! l) (inc! r))
+                      (when (or (== l (conv int32 n)) (== r (conv int32 n)) (!= (aget s l) (aget s r))) (set! same false))))
+                (when (not same) (inc! name))
+                (set! (aget names (aget number (aget sorted i))) name)))
+            (let [inner (ordered names name)]
+              (range [i v inner] (set! (aget sorted i) (aget firsts v)))
+              (induce sorted))))))
+    sa))
+(go/func leastTurn "leastTurn is where the smallest of B's turns begins.\n" ^int [^{:tag (slice byte)} b]
+  (let [(values i j k n) (values 0 1 0 (len b))]
+    (while (and (< i n) (< j n) (< k n))
+      (let [(values x y) (values (+ i k) (+ j k))]
+        (when (>= x n) (set! x - n))
+        (when (>= y n) (set! y - n))
+        (let [(values p q) (values (aget b x) (aget b y))]
+          (cond (== p q) (do (inc! k) (continue))
+                (> p q) (set! i + (+ k 1))
+                :else (set! j + (+ k 1)))
+          (when (== i j) (inc! j))
+          (set! k 0))))
+    (min i j)))
+
+;; ---- the packed file
+(go/var ^{:tag (* (array 256 uint32))} turns) ; for the sum of a block
+(go/type bzipper (struct ^{:tag (* Out)} to ^{:tag (slice byte)} block ^int most ^uint32 sum ^uint32 all ^byte run ^int times ^uint64 bits ^uint held))
+(go/func bzipTo ^{:tag (* bzipper)} [^{:tag (* Out)} to ^int level]
+  (when (== turns nil)
+    (set! turns (new (array 256 uint32)))
+    (range [i turns]
+      (let [v (<< (conv uint32 i) 24)]
+        (range [8] (if (!= (bit-and v 0x80000000) 0) (set! v (bit-xor (<< v 1) 0x04c11db7)) (set! v << 1)))
+        (set! (aget turns i) v))))
+  (let [z (addr (lit bzipper :to to :most (- (* 100000 level) 19) :sum 0xffffffff))]
+    (set! (.-block z) (make (slice byte) 0 (* 100000 level)))
+    (range [_ c (conv (slice byte) "BZh")] (.say z 8 (conv uint64 c)))
+    (.say z 8 (conv uint64 (+ 48 level)))
+    z))
+(go/method say "say writes the lowest N bits of V.\n" [^{:tag (* bzipper)} z ^uint n ^uint64 v]
+  (set! (.-bits z) (bit-or (<< (.-bits z) n) v))
+  (set! (.-held z) + n)
+  (while (>= (.-held z) 8)
+    (set! (.-held z) - 8)
+    (.Byte (.-to z) (conv byte (>> (.-bits z) (.-held z))))))
+(go/method Write [^{:tag (* bzipper)} z ^{:tag (slice byte)} b] :results [int error]
+  (let [sum (.-sum z)]
+    (range [_ c b]
+      (when (and (== c (.-run z)) (> (.-times z) 0) (< (.-times z) 255))
+        (inc! (.-times z))
+        (set! sum (bit-xor (<< sum 8) (aget turns (bit-xor (conv byte (>> sum 24)) c))))
+        (when (<= (.-times z) 4) (set! (.-block z) (append (.-block z) c)))
+        (continue))
+      (.stop z)
+      (when (>= (len (.-block z)) (.-most z))
+        (set! (.-sum z) sum)
+        (.flush z)
+        (set! sum (.-sum z)))
+      (set! (values (.-run z) (.-times z)) (values c 1))
+      (set! (.-block z) (append (.-block z) c))
+      (set! sum (bit-xor (<< sum 8) (aget turns (bit-xor (conv byte (>> sum 24)) c)))))
+    (set! (.-sum z) sum))
+  (return (len b) (.-Err (.-to z))))
+(go/method stop "stop ends a run of one byte: behind four of them stands how many more there were.\n" [^{:tag (* bzipper)} z]
+  (when (>= (.-times z) 4) (set! (.-block z) (append (.-block z) (conv byte (- (.-times z) 4)))))
+  (set! (.-times z) 0))
+(go/method Close ^error [^{:tag (* bzipper)} z]
+  (.stop z)
+  (when (> (len (.-block z)) 0) (.flush z))
+  (.say z 24 0x177245)
+  (.say z 24 0x385090)
+  (.say z 32 (conv uint64 (.-all z)))
+  (when (> (.-held z) 0) (.say z (- 8 (.-held z)) 0))
+  (.-Err (.-to z)))
+(go/method flush "flush writes the block.\n" [^{:tag (* bzipper)} z]
+  (let [b (.-block z)
+        n (len b)
+        from (leastTurn b)
+        text (make (slice int32) n)
+        sum (bit-not (.-sum z))
+        (values origin last) (values 0 (make (slice byte) n))]
+    (range [i c (subslice b from)] (set! (aget text i) (conv int32 c)))
+    (range [i c (subslice b _ from)] (set! (aget text (+ (- n from) i)) (conv int32 c)))
+    (range [i v (ordered text 255)] ; the smallest turn is smaller than all its suffixes: their order is that of the turns
+      (let [at (+ (conv int v) from)]
+        (when (>= at n) (set! at - n))
+        (when (== at 0) (set! origin i) (set! at n))
+        (set! (aget last i) (aget b (- at 1)))))
+    (set! (.-all z) (bit-xor (bit-or (<< (.-all z) 1) (>> (.-all z) 31)) sum))
+    (.say z 24 0x314159)
+    (.say z 24 0x265359)
+    (.say z 32 (conv uint64 sum))
+    (.say z 1 0)
+    (.say z 24 (conv uint64 origin))
+    (.coded z last)
+    (set! (.-block z) (subslice b _ 0))
+    (set! (.-sum z) 0xffffffff)))
+(go/method coded "coded writes the bytes of a block as how far back each was seen last, runs of none counted, in codes that are short for what comes often.\n" [^{:tag (* bzipper)} z ^{:tag (slice byte)} last]
+  (let [^{:tag (array 256 bool)} there (zero (array 256 bool))
+        ^{:tag (slice byte)} front (zero (slice byte))]
+    (range [_ c last] (set! (aget there c) true))
+    (range [i is there] (when is (set! front (append front (conv byte i)))))
+    (range [i 16] (let [any (conv uint64 0)] (range [k 16] (when (aget there (+ (* 16 i) k)) (set! any 1))) (.say z 1 any)))
+    (range [i 16]
+      (let [any false]
+        (range [k 16] (when (aget there (+ (* 16 i) k)) (set! any true)))
+        (when any (range [k 16] (if (aget there (+ (* 16 i) k)) (.say z 1 1) (.say z 1 0))))))
+    (let [end (conv uint16 (+ (len front) 1))
+          marks (make (slice uint16) 0 (+ (len last) 1))
+          none 0
+          runs (fn [] (while (> none 0) ; in two digits that stand for 1 and 2
+                        (if (== (bit-and none 1) 1) (do (set! marks (append marks 0)) (set! none (/ (- none 1) 2)))
+                          (do (set! marks (append marks 1)) (set! none (/ (- none 2) 2))))))]
+      (range [_ c last]
+        (when (== (aget front 0) c) (inc! none) (continue))
+        (runs)
+        (let [k 1 before (aget front 0)]
+          (while true
+            (set! (values (aget front k) before) (values before (aget front k)))
+            (when (== before c) (break))
+            (inc! k))
+          (set! (aget front 0) c)
+          (set! marks (append marks (conv uint16 (+ k 1))))))
+      (runs)
+      (set! marks (append marks end))
+      (.tables z marks (+ (conv int end) 1)))))
+(go/method tables "tables writes the marks, fifty at a time by the best of two to six tables of codes; the tables are made better four times.\n" [^{:tag (* bzipper)} z ^{:tag (slice uint16)} marks ^int size]
+  (let [many 6
+        ^{:tag (array 6 (array 258 byte))} wide (zero (array 6 (array 258 byte)))
+        ^{:tag (array 258 int)} count (zero (array 258 int))
+        chosen (make (slice byte) (/ (+ (len marks) 49) 50))]
+    (range [_ m marks] (inc! (aget count m)))
+    (cond (< (len marks) 200) (set! many 2)
+          (< (len marks) 600) (set! many 3)
+          (< (len marks) 1200) (set! many 4)
+          (< (len marks) 2400) (set! many 5))
+    (let [(values left at) (values (len marks) 0)] ; at first each table is good for a part of the marks, all parts as often needed
+      (range [t many]
+        (let [(values want got from) (values (/ left (- many t)) 0 at)]
+          (while (and (< at size) (or (< got want) (== at from))) (set! got + (aget count at)) (inc! at))
+          (when (== t (- many 1)) (set! at size))
+          (range [i size] (if (and (>= i from) (< i at)) (set! (aget (aget wide t) i) 0) (set! (aget (aget wide t) i) 15)))
+          (set! left - got))))
+    (range [4]
+      (let [^{:tag (array 6 (array 258 int))} seen (zero (array 6 (array 258 int)))]
+        (range [g chosen]
+          (let [part (subslice marks (* 50 g) (min (len marks) (+ (* 50 g) 50)))
+                (values best cost) (values 0 (<< 1 30))]
+            (range [t many]
+              (let [w (addr (aget wide t)) sum 0]
+                (range [_ m part] (set! sum + (conv int (aget w m))))
+                (when (< sum cost) (set! (values best cost) (values t sum)))))
+            (set! (aget chosen g) (conv byte best))
+            (range [_ m part] (inc! (aget (aget seen best) m)))))
+        (range [t many] (widths (subslice (aget seen t) _ size) (subslice (aget wide t) _ size) 17))))
+    (.say z 3 (conv uint64 many))
+    (.say z 15 (conv uint64 (len chosen)))
+    (let [^{:tag (array 6 byte)} front (zero (array 6 byte))]
+      (range [i front] (set! (aget front i) (conv byte i)))
+      (range [_ t chosen]
+        (let [k 0 before (aget front 0)]
+          (while (!= before t) (inc! k) (.say z 1 1) (set! (values (aget front k) before) (values before (aget front k))))
+          (set! (aget front 0) t)
+          (.say z 1 0))))
+    (let [^{:tag (array 6 (array 258 uint32))} codes (zero (array 6 (array 258 uint32)))]
+      (range [t many]
+        (let [w (subslice (aget wide t) _ size)
+              now (aget w 0)
+              code (conv uint32 0)]
+          (.say z 5 (conv uint64 now))
+          (range [_ v w]
+            (while (< now v) (.say z 2 2) (inc! now))
+            (while (> now v) (.say z 2 3) (dec! now))
+            (.say z 1 0))
+          (range [bits 18]
+            (range [i v w] (when (== (conv int v) bits) (set! (aget (aget codes t) i) code) (inc! code)))
+            (set! code << 1))))
+      (range [g t chosen]
+        (let [(values w c) (values (addr (aget wide t)) (addr (aget codes t)))]
+          (range [_ m (subslice marks (* 50 g) (min (len marks) (+ (* 50 g) 50)))] (.say z (conv uint (aget w m)) (conv uint64 (aget c m)))))))))
+(go/func widths "widths gives each mark a width by how often it comes (Huffman's), none above MOST: when one is, the counts are brought nearer to each other.\n" [^{:tag (slice int)} count ^{:tag (slice byte)} wide ^int most]
+  (let [n (len count)
+        weigh (make (slice int) n)
+        heap (make (slice int) 0 n)
+        weight (make (slice int) (* 2 n))
+        above (make (slice int) (* 2 n))
+        sink (fn [^int i]
+               (let [v (aget heap i)]
+                 (while true
+                   (let [k (+ (* 2 i) 1)]
+                     (when (>= k (len heap)) (break))
+                     (when (and (< (+ k 1) (len heap)) (< (aget weight (aget heap (+ k 1))) (aget weight (aget heap k)))) (inc! k))
+                     (when (<= (aget weight v) (aget weight (aget heap k))) (break))
+                     (set! (aget heap i) (aget heap k))
+                     (set! i k)))
+                 (set! (aget heap i) v)))]
+    (range [i c count] (set! (aget weigh i) (max c 1)))
+    (while true
+      (set! heap (subslice heap _ 0))
+      (range [i w weigh] (set! (aget weight i) w) (set! heap (append heap i)))
+      (for [i (/ n 2)] (>= i 0) (dec! i) (when (< i n) (sink i)))
+      (let [next n]
+        (while (> (len heap) 1)
+          (let [a (aget heap 0)]
+            (set! (aget heap 0) (aget heap (- (len heap) 1)))
+            (set! heap (subslice heap _ (- (len heap) 1)))
+            (sink 0)
+            (let [b (aget heap 0)]
+              (set! (aget weight next) (+ (aget weight a) (aget weight b)))
+              (set! (values (aget above a) (aget above b)) (values next next))
+              (set! (aget heap 0) next)
+              (sink 0)
+              (inc! next))))
+        (let [deep (make (slice int) next)
+              high 0]
+          (for [i (- next 2)] (>= i 0) (dec! i)
+            (set! (aget deep i) (+ (aget deep (aget above i)) 1))
+            (when (< i n) (set! (aget wide i) (conv byte (aget deep i))) (set! high (max high (aget deep i)))))
+          (when (<= high most) (return))))
+      (range [i w weigh] (set! (aget weigh i) (+ (/ w 2) 1))))))

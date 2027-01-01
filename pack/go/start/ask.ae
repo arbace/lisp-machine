@@ -1,0 +1,98 @@
+;; What the machine needs of this computer, looked at before anything large is fetched, and each thing that is missing in one sentence with what to do.
+(in-ns 'go.start)
+
+(go/file "ask.go"
+  :imports [[fmt "fmt"] [errors "errors"] [os "os"] [user "os/user"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+(go/type facts "facts is what was found here.\n"
+  (struct
+    ^string kernel ; this Linux, as `uname -r` has it; "" when the person goes on with it all the same
+    ^error kvm ; what /dev/kvm said: nil when a machine could be made
+    ^bool able ; the processor says that it can
+    ^string group ^string who ; whose /dev/kvm is, and who asks
+    ^int64 memory ; what programs may still take, MB; below 0: not known
+    ^int64 room ; what the folder's disk has free, MB; below 0: not known
+    ^string place)) ; the folder
+
+(go/func missing "missing is the sentence about the first thing that is missing, \"\" when nothing is. MEMORY and ROOM are what is needed, in MB.\n"
+  ^string [^facts f ^int64 memory ^int64 room]
+  (switch
+    (case [(old (.-kernel f))]
+      (return (fmt/Sprintf "This computer's Linux is %s, and the machine was not tried on one before 5.4. Start it with the word `anyway` behind, to go on all the same." (.-kernel f))))
+    (case [(and (errors/Is (.-kvm f) syscall/ENOENT) (.-able f))]
+      (return "There is no /dev/kvm, though this processor can run machines: `sudo modprobe -a kvm_intel kvm_amd` makes it until the next start of this computer. In a container it must be handed in (`--device /dev/kvm`)."))
+    (case [(or (errors/Is (.-kvm f) syscall/ENOENT) (errors/Is (.-kvm f) syscall/ENXIO) (errors/Is (.-kvm f) syscall/ENODEV))]
+      (return "This computer can't run a machine: its processor offers no virtualization (no /dev/kvm). In a PC it is switched on in the BIOS (VT-x, AMD-V or SVM); in a rented or virtual computer its host must allow it (\"nested virtualization\")."))
+    (case [(and (or (errors/Is (.-kvm f) syscall/EACCES) (errors/Is (.-kvm f) syscall/EPERM)) (!= (.-group f) "") (!= (.-group f) "root"))]
+      (return (fmt/Sprintf "You may not open /dev/kvm; the group %s may. `sudo usermod -aG %s %s` puts you in it; then log out and in again, and start this once more." (.-group f) (.-group f) (.-who f))))
+    (case [(or (errors/Is (.-kvm f) syscall/EACCES) (errors/Is (.-kvm f) syscall/EPERM))]
+      (return (fmt/Sprintf "You may not open /dev/kvm, it is root's alone. `sudo chown %s /dev/kvm` makes it yours until the next start of this computer." (.-who f))))
+    (case [(errors/Is (.-kvm f) syscall/EBUSY)]
+      (return "Another program has the processor's virtualization for itself, VirtualBox or VMware for instance: end its machines, and start this once more."))
+    (case [(!= (.-kvm f) nil)]
+      (return (fmt/Sprintf "/dev/kvm doesn't make a machine here: %v." (.-kvm f))))
+    (case [(and (>= (.-memory f) 0) (< (.-memory f) memory))]
+      (return (fmt/Sprintf "The machine needs %s of free memory, and %s are free: close some programs, and start this once more." (amount memory) (amount (.-memory f)))))
+    (case [(and (>= (.-room f) 0) (< (.-room f) room))]
+      (return (fmt/Sprintf "The machine needs %s of room in %s, and there are %s: make room, or name another place for it: `export XDG_DATA_HOME=/another/folder`, and start this once more."
+                           (amount room) (.-place f) (amount (.-room f))))))
+  "")
+
+(go/func old "old says whether a kernel's name is that of one before 5.4; one that isn't understood is not old.\n" ^bool [^string kernel]
+  (let [(values ^int a ^int b) (values 0 0)]
+    (when [(values n _) (fmt/Sscanf kernel "%d.%d" (addr a) (addr b))] (!= n 2)
+      (return false))
+    (or (< a 5) (and (== a 5) (< b 4)))))
+
+(go/func amount "amount is so many MB as a person says it.\n" ^string [^int64 mb]
+  (when (< mb 1000)
+    (return (fmt/Sprintf "%d MB" mb)))
+  (fmt/Sprintf "%.1f GB" (/ (conv float64 mb) 1000)))
+
+(go/func look "look finds the facts, for the folder PLACE.\n" ^facts [^string place]
+  (let [f (lit facts :kvm (tryKVM) :memory (meminfo) :room (free place) :place place :who (os/Getenv "USER"))]
+    (when [(values b err) (os/ReadFile "/proc/sys/kernel/osrelease")] (== err nil)
+      (set! (.-kernel f) (strings/TrimSpace (conv string b))))
+    (when (== (.-who f) "")
+      (set! (.-who f) "YOUR-NAME"))
+    (when [(values b err) (os/ReadFile "/proc/cpuinfo")] (== err nil)
+      (range [_ w (strings/Fields (conv string b))]
+        (when (or (== w "vmx") (== w "svm"))
+          (set! (.-able f) true)
+          (break))))
+    (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+      (when [err (syscall/Stat "/dev/kvm" (addr st))] (and (== err nil) (!= (bit-and (.-Mode st) 8r060) 0))
+        (set! (.-group f) (strconv/Itoa (conv int (.-Gid st))))
+        (when [(values g err) (user/LookupGroupId (.-group f))] (== err nil)
+          (set! (.-group f) (.-Name g)))))
+    f))
+
+(go/func tryKVM "tryKVM makes a machine of nothing and lets it go.\n" ^error []
+  (let [(values fd err) (syscall/Open "/dev/kvm" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (!= err nil)
+      (return err))
+    (defer (syscall/Close fd))
+    (while true
+      (let [(values vm _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) 0xAE01 0)] ; KVM_CREATE_VM
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return e))
+        (syscall/Close (conv int vm))
+        (return nil)))))
+
+(go/func meminfo ^int64 []
+  (let [(values b _) (os/ReadFile "/proc/meminfo")]
+    (range [_ l (strings/Split (conv string b) "\n")]
+      (let [^int64 n 0]
+        (when [(values k _) (fmt/Sscanf l "MemAvailable: %d kB" (addr n))] (== k 1)
+          (return (/ (* n 1024) 1000000)))))
+    -1))
+
+(go/func free "free is what an ordinary user may still write at PLACE, or at the nearest folder above it that is there.\n" ^int64 [^string place]
+  (let [^syscall/Statfs_t s (zero syscall/Statfs_t)]
+    (while (!= place "")
+      (when [err (syscall/Statfs place (addr s))] (== err nil)
+        (return (conv int64 (/ (* (.-Bavail s) (conv uint64 (.-Bsize s))) 1000000))))
+      (set! place (subslice place _ (max 0 (strings/LastIndex place "/")))))
+    -1))

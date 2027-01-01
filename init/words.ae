@@ -7,25 +7,10 @@
   (:require [go.syscall :as sc] [arbace.string :as str])
   (:import (java.io File)))
 
-;; What the kernel tells of files, file systems and processes is found by Go forms that the commands ls, stat, df, du and ps share with these words (plan/COMMANDS.md): look.ae, on the machine's disk
-;; a file beside this one, in the repository a link to cmd/go/lispm/look.ae. A row there is a list of numbers, and a name such as look/Size says which.
-(let [at (or (.getParent (File. ^String *file*)) ".")]
-  (binding [*ns* *ns*]
-    (load-file (str at "/look.ae"))
-    (arbace.lang.RT/afterLoad "/go/lispm/look" true)))
-(alias 'look 'go.lispm.look) ; look/File, look/Mode ...
-(ns go.words (:require [arbace.go :as go]))
-(go/file "words.go" :imports [[syscall "syscall"]])
-
-(go/func Log
-  "Log is what the kernel's log holds, the newest 256 KiB of it.\n"
-  ^string []
-  (let [b (make (slice byte) (<< 1 18))
-        (values n err) (syscall/Klogctl 3 b)]
-    (when (!= err nil) (return ""))
-    (return (conv string (subslice b _ n)))))
-
-(in-ns 'words)
+;; What the kernel tells of files, file systems and processes is found by look.ae beside this file, which also has the way to ask it (kernel-call). A row there is a list of numbers, and a name such as look/Size says which.
+(let [at (or (.getParent (File. ^String *file*)) ".")] (binding [*ns* *ns*] (load-file (str at "/look.ae"))))
+(alias 'look 'look) (alias 'kernel-call 'kernel-call)
+(defn- kernel-log "What the kernel's log holds, the newest 256 KiB of it; \"\" where that may not be read." [] (let [r (byte-array 262144), [n _] (kernel-call/call sc/SYS_SYSLOG 3 r 262144)] (String. r 0 (int (max 0 n)) "UTF-8")))
 
 ;; ---- a list drawn as a table: the value stays data
 (defn- table "The maps MS as a list to be drawn with the columns KS." [ks ms] (with-meta (vec ms) {::columns ks}))
@@ -42,8 +27,8 @@
     (let [rows (cons (map name ks) (for [m v] (map #(cell % (get m %)) ks)))
           right? (for [k ks] (every? #(or (nil? %) (number? %)) (map k v)))
           wide (apply map (fn [& cs] (reduce max (map count cs))) rows)]
-      (doseq [r rows]
-        (println (str/trimr (str/join "  " (map (fn [c w r?] (let [gap (apply str (repeat (- w (count c)) " "))] (if r? (str gap c) (str c gap)))) r wide right?))))))
+      (doseq [rs (partition-all 64 rows)] ; many rows at a time: the prompt's writer hands on what each print gives it, and on a serial line every time costs
+        (print (apply str (for [r rs] (str (str/trimr (str/join "  " (map (fn [c w r?] (let [gap (apply str (repeat (- w (count c)) " "))] (if r? (str gap c) (str c gap)))) r wide right?))) "\n")))) (flush)))
     (prn v)))
 
 ;; ---- names: the runtime keeps the directory it was started in for whole names (getAbsolutePath, getCanonicalPath, mkdirs), so a name is made whole here, by the
@@ -58,7 +43,7 @@
 (defn- refuse [& ws] (throw (ex-info (str/join " " (remove nil? ws)) {::refused true})))
 (def ^:private trial "The directory a test may change things in, its true name; nil without one."
   (delay (when-let [d (System/getenv "WORDS_TRIAL")] (let [f (File. ^String d) c (.getCanonicalPath f)] (when (and (.isAbsolute f) (.isDirectory f) (< 3 (count (str/split c #"/")))) c)))))
-(defn- mounted "What is mounted: [WHAT AT KIND] of each." [] (mapv vec (first (look/Mounts))))
+(defn- mounted "What is mounted: [WHAT AT KIND] of each." [] (mapv vec (first (look/mounts))))
 (defn- within? "Whether the true name B is A or below it." [^String a ^String b] (or (= a b) (= a "/") (str/starts-with? b (str a "/"))))
 (defn- true-name "The name of the place F itself: that of its directory followed through links, F's own last part not." [^File f]
   (let [a (file f) nm (.getName a) up (.getParentFile a)] (if (or (nil? up) (#{"" "." ".."} nm)) (.getCanonicalPath a) (let [u (.getCanonicalPath up)] (str (when-not (= "/" u) u) "/" nm)))))
@@ -80,10 +65,10 @@
 (defn- stamp [^java.time.Instant t] (.format ^java.time.format.DateTimeFormatter day (.atZone t java.time.ZoneOffset/UTC)))
 (defn- need "The file F, or a refusal that names it." ^File [f] (let [f (file f)] (if (or (.exists f) (link? f)) f (throw (ex-info (str "there is no " (called f)) {})))))
 (defn- facts [^File f nm]
-  (let [[row] (look/File (str f) false)
-        kind (if row ({\l :link \d :dir \- :file} (char (look/Kind (nth row look/Mode))) :device) :device)]
+  (let [[row] (look/file (str f) false)
+        kind (if row ({\l :link \d :dir \- :file} (char (look/kind (nth row look/Mode))) :device) :device)]
     {:name nm :kind kind :size (when (= :file kind) (nth row look/Size)) :changed (when row (stamp (java.time.Instant/ofEpochSecond (nth row look/Written))))
-     :to (when (= :link kind) (first (look/Target (str f))))}))
+     :to (when (= :link kind) (first (look/target (str f))))}))
 (defn- children [f] (sort-by #(.getName ^File %) (or (.listFiles (file f)) [])))
 
 (defn ls "The files in the directory AT, or here; of a file its own facts."
@@ -143,7 +128,7 @@
 
 (defn df "The file systems that hold something: how large, how much used and free." []
   (table [:at :kind :all :used :free]
-         (for [[_ at fs] (mounted) :let [[row] (look/Space at) [b all free may] (map #(nth row %) (when row [look/Block look/All look/Free look/Usable]))] :when (and all (pos? all))] {:at at :kind fs :all (* b all) :used (* b (- all free)) :free (* b may)})))
+         (for [[_ at fs] (mounted) :let [[row] (look/space at) [b all free may] (map #(nth row %) (when row [look/Block look/All look/Free look/Usable]))] :when (and all (pos? all))] {:at at :kind fs :all (* b all) :used (* b (- all free)) :free (* b may)})))
 
 (defn- pattern [p] (if (string? p) (re-pattern (str "(?i)" (java.util.regex.Pattern/quote p))) p))
 (defn- below "The files below AT, without the kernel's own (/proc, /sys, /dev) unless AT is one of them, and no link followed." [at]
@@ -165,15 +150,15 @@
 ;; ---- processes and memory
 (def ^:private states {"R" :runs "S" :waits "D" :waits-for-a-device "Z" :ended "T" :stopped "t" :traced "I" :idle})
 (defn- process "The process PID as /proc/PID/stat tells of it, or nil when it is gone. The clock ticks 100 times a second there (USER_HZ), a page has 4096 bytes." [pid]
-  (let [at (str "/proc/" pid), [nm state row] (look/Process at), n #(nth row %)]
+  (let [at (str "/proc/" pid), [nm state row] (look/process at), n #(nth row %)]
     (when row
       {:pid pid :name nm :state (states state (keyword state)) :parent (n look/Parent) :threads (n look/Threads) :seconds (quot (+ (n look/Ticks) (n look/KernelTicks)) 100) :memory (* 4096 (n look/Pages))
-       :words (let [w (str/trim (str/replace (look/Words at) "\u0000" " "))] (when (not= "" w) (if (> (count w) 60) (str (subs w 0 57) "...") w)))})))
+       :words (let [w (str/trim (str/replace (look/words at) "\u0000" " "))] (when (not= "" w) (if (> (count w) 60) (str (subs w 0 57) "...") w)))})))
 
 (defn ps "What runs: number, state, the processor's seconds, memory. With :kernel the kernel's own threads too."
   ([] (ps nil))
   ([all] (table [:pid :name :state :parent :threads :seconds :memory :words]
-                (->> (look/Processes "/proc") sort (keep process) (remove #(and (not= :kernel all) (or (= 2 (:pid %)) (= 2 (:parent %)))))))))
+                (->> (look/processes "/proc") sort (keep process) (remove #(and (not= :kernel all) (or (= 2 (:pid %)) (= 2 (:parent %)))))))))
 
 (def stop-named "How a service is stopped by its name; init/serve.ae gives it." (atom nil))
 (declare stop-pid)
@@ -215,7 +200,7 @@
 (def ^:private levels [:panic :alert :critical :error :warning :notice :info :debug])
 (defn messages "The kernel's messages, the last N of them (40), or those that hold P, a text or a #\"pattern\"."
   ([] (messages 40))
-  ([n-or-p] (let [ls (for [l (str/split-lines (go.words/Log)) :let [[_ p t s] (re-matches #"<(\d+)>(?:\[\s*([\d.]+)(?:@\d+)?\] ?)?(.*)" l)] :when p] {:at (some-> t Double/parseDouble) :level (levels (bit-and 7 (parse-long p))) :text s})]
+  ([n-or-p] (let [ls (for [l (str/split-lines (kernel-log)) :let [[_ p t s] (re-matches #"<(\d+)>(?:\[\s*([\d.]+)(?:@\d+)?\] ?)?(.*)" l)] :when p] {:at (some-> t Double/parseDouble) :level (levels (bit-and 7 (parse-long p))) :text s})]
               (table [:at :level :text] (if (number? n-or-p) (take-last n-or-p ls) (filter #(re-find (pattern n-or-p) (:text %)) ls))))))
 
 ;; ---- help

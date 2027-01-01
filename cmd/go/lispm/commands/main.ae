@@ -1,9 +1,12 @@
 (in-ns 'go.lispm.commands)
-(go/file "main.go" :imports [[os "os"] [text "lispm/text"]])
+(go/file "main.go" :imports [[os "os"] [shell "lispm/shell"] [syscall "syscall"] [text "lispm/text"]])
 
 (go/func main
-  "The command is the name this file was called by; called by its own, the first word names it: commands cat FILE.\n"
+  "The command is the name this file was called by; called by its own, the first word names it: commands cat FILE. The shell, sh, isn't in the table of the others: it starts programs.\n"
   []
   (let [args os/Args]
-    (when (and (> (len args) 1) (not (text/Known (aget args 0)))) (set! args (subslice args 1)))
+    (when (and (> (len args) 1) (not (text/Known (aget args 0))) (not (shell/Known (aget args 0)))) (set! args (subslice args 1)))
+    (let [(values me as) (values (syscall/Getuid) (syscall/Geteuid))] ; the file may run as root for anybody, for the sake of su: nothing but those that ask for a password does
+      (when (and (!= me as) (not (text/Asks (aget args 0))) (or (!= (syscall/Setgid (syscall/Getgid)) nil) (!= (syscall/Setuid me) nil))) (os/Exit 126)))
+    (when (shell/Known (aget args 0)) (os/Exit (shell/Main args)))
     (os/Exit (text/Run args (text/From 0) (text/To 1) (text/To 2)))))

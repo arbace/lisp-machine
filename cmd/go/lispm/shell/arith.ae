@@ -1,0 +1,191 @@
+(in-ns 'go.lispm.shell)
+(go/file "arith.go" :imports [[strings "strings"]])
+
+;; Arithmetic is done while it is read: 64 bits that wrap around. What && || and ?: pass over is read with idle above 0, and changes nothing.
+(go/type sum (struct ^{:tag (* Shell)} s ^string t ^int at ^int idle ^int deep ^int from)) ; from: where a name may stand that is assigned to
+(go/type wrongSum string) ; the panic that ends one
+(go/const unread "arithmetic syntax error")
+
+(go/method arithmetic "arithmetic is the value of an expression, or what is wrong with it.\n" [^{:tag (* Shell)} s ^string t] :results [^int64 v ^string why]
+  (defer ((fn []
+            (when [e (recover)] (!= e nil)
+              (let [(values w ok) (assert wrongSum e)]
+                (when (not ok) (panic e))
+                (set! why (conv string w)))))))
+  (let [m (lit sum :s s :t t)]
+    (return (.all m) "")))
+(go/method bad [^{:tag (* sum)} m ^string why] (panic (conv wrongSum why)))
+(go/method all ^int64 [^{:tag (* sum)} m]
+  (.blanks m)
+  (when (== (.-at m) (len (.-t m))) (return 0))
+  (let [v (.comma m)]
+    (when (.is m ":") ; what is behind it is looked at all the same
+      (let [rest (subslice (.-t m) (.-at m))]
+        (while (!= rest "")
+          (let [n (nameEnd rest)]
+            (if (== n 0) (set! n 1) (.of m (subslice rest _ n)))
+            (set! rest (subslice rest n)))))
+      (.bad m "malformed ?: operator"))
+    (when (!= (.-at m) (len (.-t m))) (.bad m unread))
+    v))
+(go/method blanks [^{:tag (* sum)} m]
+  (while (and (< (.-at m) (len (.-t m))) (or (== (aget (.-t m) (.-at m)) \space) (== (aget (.-t m) (.-at m)) \tab) (== (aget (.-t m) (.-at m)) \newline))) (inc! (.-at m))))
+(go/method is "is takes the sign W when it comes next, and the blanks behind it.\n" ^bool [^{:tag (* sum)} m ^string w]
+  (when (strings/HasPrefix (subslice (.-t m) (.-at m)) w)
+    (set! (.-at m) + (len w))
+    (.blanks m)
+    (return true))
+  false)
+(go/method comma ^int64 [^{:tag (* sum)} m]
+  (let [v (.gives m)]
+    (while (.is m ",") (set! v (.gives m)))
+    v))
+(go/method gives "gives reads what may be an assignment.\n" ^int64 [^{:tag (* sum)} m]
+  (set! (.-from m) (.-at m))
+  (.choice m))
+(go/method choice ^int64 [^{:tag (* sum)} m]
+  (let [v (.climb m 1)]
+    (when (.is m "?")
+      (let [yes (!= v 0)
+            a (.unless m (not yes) (fn ^int64 [] (.comma m)))]
+        (when (not (.is m ":")) (.bad m unread))
+        (let [b (.unless m yes (fn ^int64 [] (.choice m)))]
+          (if yes (return a) (return b)))))
+    v))
+(go/method unless "unless reads on, and only reads when PASSED.\n" ^int64 [^{:tag (* sum)} m ^bool passed ^{:tag (func [] [int64])} what]
+  (when passed (inc! (.-idle m)))
+  (let [v (what)]
+    (when passed (dec! (.-idle m)))
+    v))
+
+(go/type operator (struct ^string sign ^int level))
+(go/var operators ; a longer sign before the shorter it begins with
+  (lit (slice operator) (lit _ "||" 1) (lit _ "&&" 2) (lit _ "|" 3) (lit _ "^" 4) (lit _ "&" 5) (lit _ "==" 6) (lit _ "!=" 6) (lit _ "<<" 8) (lit _ ">>" 8) (lit _ "<=" 7) (lit _ ">=" 7) (lit _ "<" 7) (lit _ ">" 7)
+    (lit _ "+" 9) (lit _ "-" 9) (lit _ "**" 11) (lit _ "*" 10) (lit _ "/" 10) (lit _ "%" 10)))
+(go/method climb "climb reads operators that bind at least as LEVEL does.\n" ^int64 [^{:tag (* sum)} m ^int level]
+  (let [v (.signed m)]
+    (while (< (.-at m) (len (.-t m)))
+      (let [o (lit operator)]
+        (range [_ one operators] (when (strings/HasPrefix (subslice (.-t m) (.-at m)) (.-sign one)) (set! o one) (break)))
+        (when (or (== (.-level o) 0) (< (.-level o) level)) (break))
+        (.is m (.-sign o))
+        (let [more (+ (.-level o) 1)]
+          (when (== (.-sign o) "**") (set! more 11))
+          (let [first v
+                w (.unless m (or (and (== (.-sign o) "&&") (== first 0)) (and (== (.-sign o) "||") (!= first 0))) (fn ^int64 [] (.climb m more)))]
+            (set! v (.does m (.-sign o) v w))))))
+    v))
+(go/func truth ^int64 [^bool b] (if b (return 1) (return 0)))
+(go/method does "does is V SIGN W.\n" ^int64 [^{:tag (* sum)} m ^string sign ^int64 v ^int64 w]
+  (switch sign
+    (case ["+"] (return (+ v w)))
+    (case ["-"] (return (- v w)))
+    (case ["*"] (return (* v w)))
+    (case ["/" "%"]
+      (when (> (.-idle m) 0) (return 0))
+      (when (== w 0) (.bad m "divide by zero"))
+      (if (== sign "/") (return (/ v w)) (return (% v w))))
+    (case ["**"]
+      (when (> (.-idle m) 0) (return 0))
+      (when (< w 0) (.bad m "exponent less than 0"))
+      (let [^int64 p 1]
+        (while (> w 0) (when (== (bit-and w 1) 1) (set! p (* p v))) (set! v (* v v)) (set! w (>> w 1)))
+        (return p)))
+    (case ["<<"] (return (<< v (bit-and (conv uint64 w) 63))))
+    (case [">>"] (return (>> v (bit-and (conv uint64 w) 63))))
+    (case ["&"] (return (bit-and v w)))
+    (case ["|"] (return (bit-or v w)))
+    (case ["^"] (return (bit-xor v w)))
+    (case ["=="] (return (truth (== v w))))
+    (case ["!="] (return (truth (!= v w))))
+    (case ["<"] (return (truth (< v w))))
+    (case [">"] (return (truth (> v w))))
+    (case ["<="] (return (truth (<= v w))))
+    (case [">="] (return (truth (>= v w))))
+    (case ["&&"] (return (truth (and (!= v 0) (!= w 0))))))
+  (truth (or (!= v 0) (!= w 0))))
+
+(go/method signed ^int64 [^{:tag (* sum)} m]
+  (let [rest (subslice (.-t m) (.-at m))]
+    (when (or (strings/HasPrefix rest "++") (strings/HasPrefix rest "--"))
+      (let [name (strings/TrimLeft (subslice rest 2) " \t\n")
+            n (nameEnd name)]
+        (when (> n 0)
+          (let [^int64 by 1]
+            (when (== (aget rest 0) \-) (set! by -1))
+            (set! (.-at m) (+ (- (len (.-t m)) (len name)) n))
+            (.blanks m)
+            (return (.becomes m (subslice name _ n) (+ (.of m (subslice name _ n)) by))))))))
+  (cond (.is m "-") (return (- (.signed m)))
+        (.is m "+") (return (.signed m))
+        (.is m "~") (return (bit-not (.signed m)))
+        (and (not (strings/HasPrefix (subslice (.-t m) (.-at m)) "!=")) (.is m "!")) (return (truth (== (.signed m) 0)))
+        (.is m "(")
+        (let [v (.comma m)]
+          (when (not (.is m ")")) (.bad m unread))
+          (return v)))
+  (let [rest (subslice (.-t m) (.-at m))
+        n (nameEnd rest)]
+    (when (> n 0) (let [free (== (.-at m) (.-from m))] (.skip_ m n) (return (.named m (subslice rest _ n) free))))
+    (while (and (< n (len rest)) (or (nameByte (conv int (aget rest n))) (== (aget rest n) \#) (== (aget rest n) \@))) (inc! n))
+    (let [(values v ok) (number (subslice rest _ n))]
+      (when (not ok) (.bad m unread))
+      (.skip_ m n)
+      v)))
+(go/method skip_ [^{:tag (* sum)} m ^int n] (set! (.-at m) + n) (.blanks m))
+
+(go/func number "number reads 12, 0x1f, 017 and 2#101, and lets the bits above 64 go.\n" [^string t] :results [int64 bool]
+  (let [^uint64 base 10
+        (values before digits sharp) (strings/Cut t "#")]
+    (cond sharp
+          (let [(values b ok) (number before)]
+            (when (or (not ok) (< b 2) (> b 64)) (return 0 false))
+            (set! base (conv uint64 b)))
+          :else (do (set! digits t)
+                    (cond (or (strings/HasPrefix t "0x") (strings/HasPrefix t "0X")) (do (set! (values base digits) (values 16 (subslice t 2))) (when (== digits "") (return 0 true)))
+                          (and (> (len t) 1) (== (aget t 0) \0)) (set! base 8))))
+    (when (== digits "") (return 0 false))
+    (let [^uint64 v 0]
+      (for [i 0] (< i (len digits)) (inc! i)
+        (let [c (aget digits i)
+              ^uint64 d 64]
+          (cond (and (>= c \0) (<= c \9)) (set! d (conv uint64 (- c \0)))
+                (and (>= c \a) (<= c \z)) (set! d (+ 10 (conv uint64 (- c \a))))
+                (and (>= c \A) (<= c \Z)) (do (set! d (+ 36 (conv uint64 (- c \A)))) (when (<= base 36) (set! d - 26)))
+                (== c \@) (set! d 62)
+                (== c \_) (set! d 63))
+          (when (>= d base) (return 0 false))
+          (set! v (+ (* v base) d))))
+      (return (conv int64 v) true))))
+
+(go/var changes (lit (slice string) "=" "*=" "/=" "%=" "+=" "-=" "<<=" ">>=" "&=" "^=" "|="))
+(go/method named "named is the value of a name, which an = or a ++ behind it changes.\n" ^int64 [^{:tag (* sum)} m ^string name ^bool free]
+  (let [rest (subslice (.-t m) (.-at m))]
+    (range [_ sign changes]
+      (when (and (strings/HasPrefix rest sign) (not (strings/HasPrefix rest "==")))
+        (when (not free) (.bad m unread))
+        (.is m sign)
+        (let [^int64 was 0]
+          (when (!= sign "=") (set! was (.of m name))) ; before what is on the right changes it
+          (let [v (.gives m)]
+          (when (!= sign "=") (set! v (.does m (subslice sign _ (- (len sign) 1)) was v)))
+          (return (.becomes m name v))))))
+    (when (or (strings/HasPrefix rest "++") (strings/HasPrefix rest "--"))
+      (let [v (.of m name)
+            ^int64 by 1]
+        (when (== (aget rest 0) \-) (set! by -1))
+        (.skip_ m 2)
+        (.becomes m name (+ v by))
+        (return v)))
+    (.of m name)))
+(go/method becomes ^int64 [^{:tag (* sum)} m ^string name ^int64 v]
+  (when (== (.-idle m) 0) (.assign (.-s m) name (decimal (conv int v)) 0))
+  v)
+(go/method of "of is the value of a name: what it holds is an expression too.\n" ^int64 [^{:tag (* sum)} m ^string name]
+  (when (> (.-idle m) 0) (return 0))
+  (let [(values t _) (.look (.-s m) name)]
+    (when (== t "") (return 0))
+    (when [(values v ok) (number t)] ok (return v))
+    (when (> (.-deep m) 60) (.bad m "expression recursion loop detected"))
+    (let [n (lit sum :s (.-s m) :t t :deep (+ (.-deep m) 1))]
+      (.all n))))

@@ -1,7 +1,7 @@
 #!/bin/bash
 # bin/user-prompt [--controls]: the two prompts on one line (init/prompt.ae, plan/SERVE.md) and a program with the terminal (init/program.ae, plan/CLAUDE.md) tried on this host at a pseudo-terminal, without a kernel of their own (init/prompt-check.ae).
 # It types and reads what a person would see; the one file it writes is in a directory of its own. Seconds. (bin/lib/user-prompt.ae)
-#   --controls   thirteen faults planted in copies of those files, each of which must be told: three minutes
+#   --controls   eighteen faults planted in copies of those files, each of which must be told: side by side, half a minute
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 exec "$repo/bin/lib/tool" user-prompt "$@"

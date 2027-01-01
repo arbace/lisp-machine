@@ -1,12 +1,10 @@
 ;; The way out of this monitor, and what closes behind it. Every build but one has neither the list nor the code: bin/vmm64 --outside alone links the list's digest in
-;; (outside.ae, outsideList) and compiles open.ae, so that no other program here can make a connection, whatever it is told.
+;; (outside.ae, outsideList) and compiles open.ae (kdvmm's, shared), so that no other program here can make a connection, whatever it is told.
 (in-ns 'go.vmm64)
 
 (go/file "outward.go"
   :imports [[fmt "fmt"]])
 
-(go/var
-  ^{:doc "opens makes the real outside, in the one build that has it (open.ae).\n"} ^{:tag (func [^{:tag (* policy)} p] [outside error])} opens)
 (go/var
   ^{:doc "closes shuts the program in for good, before the guest's first instruction: nothing may come in, and with SOCKETS some may go out.\n"} ^{:tag (func [^bool sockets] [error])} closes)
 

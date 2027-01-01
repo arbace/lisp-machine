@@ -1,0 +1,5 @@
+#!/bin/bash
+# test/kept-rule-test: when a disk can be yours again (bin/boot-user tty) stands twice, in a shell's words, bin/lib/kept.bash, by e2fsprogs, and in Arbace's forms, init/machine.ae. Both are given the same disks, whole and
+# not, and must say the same of each; so must both of whether one takes your disk's place. The controls: the shell's rule and the forms' with one question taken out, which the other must then contradict. Files alone, no guest.
+# Without dumpe2fs, e2fsck or debugfs it says "not run" and which are missing, and ends with status 3.
+exec "${0%/*}/../bin/lib/tool" test/kept-rule "$@"

@@ -10,6 +10,9 @@ The host had other work at the time.
 the kernel's 773 units for the shapes known by then named 52 places to look at; 50 were tried with the compiler telling where its old answer and the right one part, two were read, and none of them was wrong. That is no proof for the rest: the kernel is to be made
 again with a compiler that has the cure, and its objects compared with these. The numbers below are of the kernel as it was made.
 
+A build may start Arbace itself, `cirun`, which is its interpreter of C, `xz`, its packer, and, with `KERNEL_EXE=compiled`, `kernel-tools`: the same tools of Arbace, compiled by Arbace ahead of time. The last is allowed as nothing else: the program says from which commit
+it was compiled, and `test/own-kernel-test` wants the commit and the digest that the record names (`:compiled` in `NAME.own.edn`).
+
 **The switches**, decided for kernel objects on 2026-12-28 (`pin/b4-own.tsv`): the register allocator, each `always_inline` function written into its callers, and `--known-calls`,
 which follows a constant into a call where gcc would have put the function in place. With these, four units still call something that no object defines, because gcc never keeps the call. Each such call is a
 trap, by name, in `arch/x86/kernel/fpu/signal`, `fs/proc/array`, `kernel/sched/build_policy` and `mm/swap_state`. No boot below met one.
@@ -43,5 +46,25 @@ functions too, 10 of functions gcc's kernel also has, 3 of our compiler's own `m
 What the second walk takes for granted: that nothing but its own code writes the places off `%rbp` in which our compiler keeps values. `bin/window-check --controls` has ten small texts it must tell apart.
 
 **What stays outside**: `bin/lib/kernel-build` of Arbace, which starts the build, is a shell script that uses the host's `find`, `sha256sum` and `cp`; the list of started programs is the build driver's own and doesn't have
-those. And `.config` was written from its fragment by the kernel's `conf`, compiled by gcc. One thing is left as it is: the file `orc_hash.h` holds the SHA-1 of an empty text, as in the builds by make, where the script that
+those. One thing is left as it is: the file `orc_hash.h` holds the SHA-1 of an empty text, as in the builds by make, where the script that
 should make a digest fails without a word.
+
+**The configuration file.** For `b4-own` it was written by the kernel's `conf` as gcc compiled it. Since 2026-12-31 `bin/own-config` has `conf` compiled and linked by Arbace with its own C library, 294,104 bytes; the first time that takes
+8 minutes, then a configuration takes two seconds. `conf` reads the kernel's Kconfig files and asks a shell 106 questions on the way: does gcc take this option, what is the assembler called. Here it asks no
+shell: the answers stand in `pin/conf-answers.tsv`, and a question that isn't there ends it, by name. All four files of `plan/` come out byte for byte as from gcc's `conf`: 1,097 options for the smallest kernel, 1,299 for the machine's,
+1,537 with sockets, 4,832 for Alpine's. Given an incomplete list, one with faulty lines, a Kconfig file with an error in its grammar or two options that need each other, both programs say the same words and end with the same status (`bin/own-config judge`). `bin/own-kernel` takes this file
+where the Arbace at hand can compile such a program, which the released one can't yet, and gcc's otherwise; it must have the digest of gcc's in both cases. `conf`'s lexer and parser are C that flex and bison made in the kernel's build by gcc (`pin/kconfig-made.edn`).
+
+**What else is started that isn't Arbace's**, counted on 2026-12-31 with `strace`, or read in the scripts where it says so. The small programs of a shell (cp, sed, mkdir and the like) are left out of the table: a step that is a script starts 30 to 60 of them.
+`bin/own-config`, `bin/own-kernel`, `bin/gcc-kernel`, `bin/diskimage`, `bin/fetch`, `bin/check` and `bin/vdso-check` are Arbace programs since that day, behind a script of one line: `bin/own-config b4` starts 6 programs, it was 27. Whole build trees are still copied by the host's `cp`.
+
+| step | programs of others | what it would need |
+|---|---|---|
+| the configuration, `bin/own-config b4` | none | flex's and bison's work, once |
+| the kernel, `bin/own-kernel build` (its record) | git, for Arbace's commit; and what `bin/lib/kernel-build` starts, above | |
+| the prompt's disk, `bin/boot-user image` | none | |
+| the disk with the kernel's sources, `image-kernel` | git and tar, once each, for Arbace's sources of one commit. Until 2026-12-31 also nm 772 times and ar once: the same disk's files come out without them | those sources as a pinned archive that Arbace unpacks |
+| the first archive of Alpine's kernel, `first-cpio` | strip, once for each of 3 to 7 modules | `bin/repr-asm objcopy -g IN OUT` of an Arbace newer than the released one: the same bytes as strip's for 25 of 25 modules, 3 seconds each. `bin/boot-user` doesn't call it yet |
+| the first program of the reference boots and its disk, `bin/diskimage` | gcc with its cc1 and as, ld, mke2fs, once each | `MAKER=arbace bin/diskimage` makes them with none of these: e2fsck finds nothing wrong with the disk, and its files, inodes, owners and times are those of mke2fs's. gcc's kernel booted with them on 2026-12-31 (`MAKER=arbace bin/gcc-kernel b4 boot`): every line of the first program is the reference's, and three lines of the kernel's tell of an archive 12 KiB larger. With `RECORD=1` they become the reference |
+| the key that signs Alpine's modules, `bin/gcc-kernel alp` | none: `bin/lib/certificate.ae` makes the key and its certificate, once (`test/certificate-test` holds them to openssl; a small kernel with such a certificate, told to take signed modules alone, took one signed with the key and refused the same with a byte turned, without a signature and with another key's) | |
+| the kernel that ours is compared with, `bin/gcc-kernel` (read) | make, gcc, binutils, perl, flex, bison and more | nothing: it is the judge |

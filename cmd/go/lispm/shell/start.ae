@@ -1,0 +1,316 @@
+(in-ns 'go.lispm.shell)
+(go/file "start.go" :imports [[strings "strings"] [syscall "syscall"] [text "lispm/text"]])
+
+(go/func begin "begin is the one function of the shell that starts a program: the file, the words, the environment, and the process's own descriptors that it gets as its 0, 1, 2 and so on, -1 for one that is closed. It waits for nothing. With ALONE the signals of the keyboard don't reach it. GROUP: of which group of processes it is to be, 0 a new one, below 0 ours; it gets the terminal TTY when that is above 0.\n"
+  [^string path ^{:tag (slice string)} words ^{:tag (slice string)} env ^{:tag (slice int)} table ^bool alone ^int group ^int tty] :results [int error]
+  (let [files (make (slice uintptr) (len table))]
+    (range [i fd table] (set! (aget files i) (conv uintptr fd)))
+    (range [n yes deaf] (when (and yes (not (and alone (== n 3)))) (action (conv syscall/Signal n) 0) (defer (action (conv syscall/Signal n) 1))))
+    (when alone
+      (let [(values int_ quit) (values (action syscall/SIGINT 1) (action syscall/SIGQUIT 1))]
+        (defer (restored syscall/SIGINT int_))
+        (defer (restored syscall/SIGQUIT quit))))
+    (let [how (addr (lit syscall/ProcAttr :Env env :Files files))]
+      (when (>= group 0) (set! (.-Sys how) (addr (lit syscall/SysProcAttr :Setpgid true :Pgid group :Foreground (> tty 0) :Ctty tty))))
+      (syscall/ForkExec path words how))))
+
+(go/method find "find is the file that NAME starts, looked for in PATH and remembered; why there is none.\n" [^{:tag (* Shell)} s ^string name ^string path] :results [string error]
+  (when (>= (strings/IndexByte name \/) 0) (return name nil))
+  (let [own (== path "")]
+    (when own
+      (when [(values at there) (aget (.-places s) name)] there (return at nil))
+      (let [(values p there) (.look s "PATH")]
+        (set! path p)
+        (when (not there) (set! own false))))
+    (let [^error why syscall/ENOENT]
+      (range [_ at (strings/Split path ":")]
+        (let [full (+ at "/" name)
+              ^syscall/Stat_t st (zero syscall/Stat_t)]
+          (when (== at "") (set! full (+ "./" name)))
+          (when (!= (syscall/Stat full (addr st)) nil) (continue))
+          (when (or (!= (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (!= (syscall/Access full 1) nil)) (set! why syscall/EACCES) (continue))
+          (when own (set! (aget (.-places s) name) full))
+          (return full nil)))
+      (return "" why))))
+(go/method reals "reals is the table as descriptors of the process.\n" ^{:tag (slice int)} [^{:tag (* Shell)} s]
+  (let [n (len (.-table s))]
+    (while (and (> n 0) (== (aget (.-table s) (- n 1)) nil)) (dec! n))
+    (let [all (make (slice int) n)]
+      (range [i all] (set! (aget all i) (.real s (aget (.-table s) i))))
+      all)))
+(go/method given "given is the terminal for what is started now, when it is to have it.\n" ^int [^{:tag (* Shell)} s] (when (.-fore s) (return (.-tty (.-all s)))) 0)
+(go/method self "self is this very program as a file.\n" ^string [^{:tag (* Shell)} s]
+  (when (== (syscall/Access "/proc/self/exe" 1) nil) (return "/proc/self/exe"))
+  (.-exe (.-all s)))
+
+(go/method launch "launch starts a program; its process, or 0 and the status when it can't be, which has been told.\n" [^{:tag (* Shell)} s ^{:tag (slice string)} args ^{:tag (slice string)} env ^string path ^bool alone] :results [int int]
+  (let [(values at err) (.find s (aget args 0) path)
+        pid 0]
+    (when (== err nil)
+      (set! (values pid err) (begin at args env (.reals s) alone (.-joins s) (.given s)))
+      (when (and (== err syscall/ENOENT) (< (strings/IndexByte (aget args 0) \/) 0)) ; it isn't there any more, perhaps elsewhere
+        (delete (.-places s) (aget args 0))
+        (let [(values again e) (.find s (aget args 0) path)]
+          (when (and (== e nil) (!= again at)) (set! (values pid err) (begin again args env (.reals s) alone (.-joins s) (.given s))))))
+      (when (== err syscall/ENOEXEC) ; a script without a first line that says whose
+        (set! (values pid err) (begin (.self s) (append (lit (slice string) (.-called (.-all s)) at) (spread (subslice args 1))) env (.reals s) alone (.-joins s) (.given s)))))
+    (when (!= err nil) (return 0 (.unstarted s (aget args 0) err)))
+    (return pid 0)))
+(go/method unstarted "unstarted tells why a program couldn't be started; the status.\n" ^int [^{:tag (* Shell)} s ^string name ^error err]
+  (when (or (== err syscall/ENOENT) (== err syscall/ENOTDIR)) (.complain s (+ name ": not found")) (return 127))
+  (.complain s (+ name ": " (text/Reason err)))
+  (if (< (strings/IndexByte name \/) 0) (return 127) (return 126)))
+
+(go/var deaths (lit (map int string) [1 "Hangup"] [3 "Quit"] [4 "Illegal instruction"] [5 "Trace/breakpoint trap"] [6 "Aborted"] [7 "Bus error"] [8 "Arithmetic exception"] [9 "Killed"] [10 "User defined signal 1"] [11 "Segmentation fault"] [12 "User defined signal 2"]
+                  [14 "Alarm clock"] [15 "Terminated"] [16 "Stack fault"] [24 "CPU time limit exceeded"] [25 "File size limit exceeded"] [26 "Virtual timer expired"] [27 "Profiling timer expired"] [29 "I/O possible"] [30 "Power failure"] [31 "Bad system call"]))
+(go/func outcome "outcome is the status of a process that has ended, and the signal that ended it.\n" [^syscall/WaitStatus w] :results [int int]
+  (when (.Signaled w) (return (+ 128 (conv int (.Signal w))) (conv int (.Signal w))))
+  (return (.ExitStatus w) 0))
+(go/method ended "ended waits for a process in the foreground; its status. What other programs write into our memory is taken meanwhile.\n" ^int [^{:tag (* Shell)} s ^int pid]
+  (let [^syscall/WaitStatus w (zero syscall/WaitStatus)
+        held (.holding s)]
+    (when (.waits s)
+      (let [(values fd _ e) (syscall/Syscall 434 (conv uintptr pid) 0 0)] ; pidfd_open
+        (when (== e 0)
+          (.await s (conv int fd) 1)
+          (syscall/Close (conv int fd)))))
+    (while true
+      (let [(values _ err) (syscall/Wait4 pid (addr w) 0 nil)]
+        (cond (== err syscall/EINTR) (continue)
+              (!= err nil) (do (.freed s held) (return 127)))
+        (break)))
+    (.freed s held)
+    (let [(values status signal) (outcome w)]
+      (when [why (aget deaths signal)] (!= why "") (.say s 2 (+ why "\n")))
+      (when (> (len (.-watched (.-all s))) 0) (.flush s))
+      status)))
+
+;; ---- a process of our own
+(go/const handed "LISPM_SHELL") ; in its environment: the descriptor where it finds the state
+(go/method another "another is a new process of this program that goes on as the subshell S and does F there; its process.\n" ^int [^{:tag (* Shell)} s ^{:tag (* Form)} f ^bool alone]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (.Forms (.state s f) (addr b) true false 0)
+    (let [table (.reals s)
+          d (document (.String (addr b)))]
+      (while (< (len table) 10) (set! table (append table -1)))
+      (let [n (len table)
+            env (append (append (conv (slice string) nil) (spread (.environment s))) (+ handed "=" (decimal n)))
+            (values pid err) (begin (.self s) (.-words (.-all s)) env (append table (.-fd d)) alone (.-joins s) (.given s))]
+        (syscall/Close (.-fd d))
+        (when (!= err nil) (.fatal s (+ "can't fork: " (text/Reason err))))
+        pid))))
+(go/func words_ ^{:tag (* Form)} [^string name & ^{:tag (slice string)} all]
+  (let [f (form Cmd "" (form Lit name))]
+    (range [_ t all] (set! (.-Parts f) (append (.-Parts f) (form Lit t))))
+    f))
+(go/method state "state is all that makes the shell what it is, and F behind it, as one form.\n" ^{:tag (* Form)} [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [all (form List "")
+        add (fn [^{:tag (* Form)} one] (set! (.-Parts all) (append (.-Parts all) one)))
+        opts (make (slice byte) 0 16)]
+    (range [_ o options] (when (aget (.-opts s) (.-letter o)) (set! opts (append opts (.-letter o)))))
+    (range [i on_ (.-opts s)] (when (and on_ (< (strings/IndexByte (conv string opts) (conv byte i)) 0)) (set! opts (append opts (conv byte i)))))
+    (add (words_ "self" (decimal (.-pid (.-all s))) (decimal (.-status s)) (decimal (.-background s)) (decimal (.-line s)) (.-name s) (.-doing s) (.-dir s) (decimal (.-calls s)) (decimal (.-loops s)) (decimal (.-tested s)) (decimal (.-letter s)) (conv string opts) (decimal (.-filed s))))
+    (add (words_ "args" (spread (.-args s))))
+    (range [name v (.-vars s)] (add (words_ "var" name (.-value v) (decimal (conv int (.-marks v))))))
+    (range [name to (.-aliases s)] (add (words_ "alias" name to)))
+    (range [n what (.-traps s)] (when (== what "") (add (words_ "ignored" (decimal n)))))
+    (range [name body (.-fns s)] (add (form Fn name body)))
+    (add f)
+    all))
+(go/method adopt "adopt makes the shell the one whose state was handed over, and gives what it is to do.\n" ^{:tag (* Form)} [^{:tag (* Shell)} s ^{:tag (* Form)} all]
+  (let [last (- (len (.-Parts all)) 1)]
+    (range [_ f (subslice (.-Parts all) _ last)]
+      (if (== (.-Kind f) Fn) (set! (aget (.-fns s) (.-Text f)) (aget (.-Parts f) 0))
+        (let [w (make (slice string) 0 16)]
+          (range [_ p (.-Parts f)] (set! w (append w (.-Text p))))
+          (switch (aget w 0)
+            (case ["self"]
+              (let [n (fn ^int [^int i] (when (== (aget w i) "-1") (return -1)) (numbered (aget w i)))]
+                (set! (values (.-pid (.-all s)) (.-status s) (.-background s) (.-line s)) (values (n 1) (n 2) (n 3) (n 4)))
+                (set! (values (.-name s) (.-doing s) (.-dir s)) (values (aget w 5) (aget w 6) (aget w 7)))
+                (set! (values (.-calls s) (.-loops s) (.-tested s) (.-letter s)) (values (n 8) (n 9) (n 10) (n 11)))
+                (for [i 0] (< i (len (aget w 12))) (inc! i) (set! (aget (.-opts s) (aget (aget w 12) i)) true))
+                (set! (values (.-pipefail s) (.-filed s)) (values (aget (.-opts s) \P) (n 13)))))
+            (case ["args"] (set! (.-args s) (subslice w 1)))
+            (case ["var"] (set! (aget (.-vars s) (aget w 1)) (lit variable (aget w 2) (conv mark (numbered (aget w 3))))))
+            (case ["alias"] (set! (aget (.-aliases s) (aget w 1)) (aget w 2)))
+            (case ["ignored"] (set! (aget (.-traps s) (numbered (aget w 1))) ""))))))
+    (set! (.-sub s) 0)
+    (aget (.-Parts all) last)))
+
+;; ---- pipelines and what runs in the background
+(go/func holds "holds says whether there is a form of that kind within F.\n" ^bool [^{:tag (* Form)} f ^Kind k]
+  (when (== (.-Kind f) k) (return true))
+  (range [_ p (.-Parts f)] (when (holds p k) (return true)))
+  false)
+(go/method manner "manner says what a part of a pipeline is: p a program, q a command of the shell that says a few words and ends, s any other work of the shell.\n" ^byte [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (when (!= (.-Kind f) Cmd) (return \s))
+  (range [_ p (.-Parts f)]
+    (when (and (!= (.-Kind p) Set) (!= (.-Kind p) To))
+      (let [(values name ok) (plain p)]
+        (when (not ok) (return \s))
+        (when [(values _ there) (aget (.-fns s) name)] there (return \s))
+        (switch name (case ["echo" "printf" "test" "[" "[[" "true" "false" ":" "pwd" "jobs" "history"] (return \q)))
+        (when (!= (builtinOf name) nil) (return \s))
+        (return \p))))
+  \q)
+(go/method parts_ "parts_ starts the parts of a pipeline, each in a subshell: the processes, 0 and a status where there is none; and the part that is to be done in this process when the others run, if there is one. Of LATER ones none is.\n"
+  [^{:tag (* Shell)} s ^{:tag (slice (* Form))} parts ^bool later] :results [^{:tag (slice int)} pids ^{:tag (slice int)} statuses ^{:tag (* Shell)} guest ^int host]
+  (let [n (len parts)
+        kinds (make (slice byte) n)
+        ^{:tag (* desc)} in nil
+        (values grouped group) (values (.controls s) 0)
+        calm false] ; what the next part reads is all there, and nobody writes more
+    (set! host -1)
+    (set! pids (make (slice int) n))
+    (set! statuses (make (slice int) n))
+    (range [i f parts] (set! (aget kinds i) (.manner s f)) (when (== (aget kinds i) \s) (set! host i)))
+    (when (and (< host 0) (== (aget kinds (- n 1)) \p)) ; the last, when it needs no process of its own
+      (let [(values name _) (plain (aget (.-Parts (aget parts (- n 1))) 0))]
+        (when (.homely s name) (set! host (- n 1)))))
+    (when (or later grouped) (set! host -1))
+    (when (>= host 0) (range [_ f (subslice parts (+ host 1))] (when (or (holds f Out) (holds f From) (holds f Into)) (set! host -1) (break)))) ; it may read what the part in this process hasn't written yet
+    (range [i f parts]
+      (let [c (.fork s)
+            (values from to) (values -1 -1)
+            ^{:tag (slice undone)} none nil]
+        (if (!= in nil) (.drop c (.-was (aget (.place c none 0 in) 0)))
+          (when (and later (== i 0) (not grouped)) (.drop c (.-was (aget (.place c none 0 (nothing)) 0)))))
+        (when grouped
+          (set! (values (.-joins c) (.-fore c)) (values group (not later)))
+          (when (== (aget kinds i) \q) (set! (values (.-jobs c) (.-order c)) (values (append (conv (slice (* job)) nil) (spread (.-jobs s))) (.-order s)))))
+        (when (< i (- n 1))
+          (set! (values from to) (pipe))
+          (when (< from 0) (.fatal s "can't create pipe: No file descriptors available"))
+          (.drop c (.-was (aget (.place c none 1 (addr (lit desc :fd to))) 0)))
+          (set! in (addr (lit desc :fd from))))
+        (cond
+          (== i host) (do (set! guest c) (when (== (aget kinds i) \p) (set! (.-fate c) kept_by)) (set! calm false) (continue))
+          (== (aget kinds i) \p)
+          (let [^{:tag (* desc)} d nil
+                got (addr (lit capture :from -1 :to -1))]
+              (set! (.-fate c) kept_by)
+              (when (and (< i (- n 1)) (not later) (not grouped)) (set! d (.at c 1)))
+              (when (.caught c (fn [^{:tag (* Shell)} c] (set! (values (aget pids i) (aget statuses i)) (.begun_ c f (and later (not grouped)) d got calm)))) (set! (aget statuses i) (.-status c)))
+              (.pays s c)
+              (when (> (len (.-b got)) 0) (set! in (handedOn to from (.-b got) in)))
+              (when (and later (== (aget pids i) 0)) (set! (aget pids i) (.another c (words_ "exit" (decimal (aget statuses i))) (and later (not grouped)))))) ; $! is to be some process's
+          (and (== (aget kinds i) \q) (< i (- n 1)))
+          (let [b (.gathered c f)]
+            (set! (aget statuses i) (.-status c))
+            (set! in (handedOn to from b in)))
+          :else (set! (aget pids i) (.another c f (and later (not grouped)))))
+        (set! calm (and (== (aget pids i) 0) (or (== i 0) calm)))
+        (when (and grouped (== group 0)) (set! group (aget pids i)))
+        (.release c)))
+    (return pids statuses guest host)))
+(go/func nothing ^{:tag (* desc)} []
+  (let [(values fd err) (syscall/Open "/dev/null" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (return nil))
+    (opened fd)))
+(go/func handedOn "handedOn gives the next part what this one has written: through the pipe, or as a file without a name when that wouldn't take it all.\n" ^{:tag (* desc)} [^int to ^int from ^{:tag (slice byte)} b ^{:tag (* desc)} in]
+  (when (> (len b) (holdsOf to (len b)))
+    (syscall/Close from)
+    (return (document (conv string b))))
+  (while (> (len b) 0)
+    (let [(values n err) (syscall/Write to b)]
+      (cond (== err syscall/EINTR) (continue) (!= err nil) (break))
+      (set! b (subslice b n))))
+  in)
+(go/func holdsOf "holdsOf is how much a pipe takes that nobody reads yet.\n" ^int [^int fd ^int n]
+  (when (<= n 4096) (return 4096))
+  (let [(values size _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) 1032 0)] ; F_GETPIPE_SZ
+    (when (!= e 0) (return 4096))
+    (conv int size)))
+(go/method gathered "gathered does a command in this subshell and gives what it writes to the script's 1.\n" ^{:tag (slice byte)} [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [c (addr (lit capture :from -1 :to -1))
+        ^{:tag (slice undone)} none nil
+        kept (.place s none 1 (addr (lit desc :fd -1 :into c)))]
+    (set! (.-open (.-all s)) (append (.-open (.-all s)) c))
+    (.caught s (fn [^{:tag (* Shell)} s] (.walk s f)))
+    (.undo_ s kept)
+    (when (>= (.-to c) 0) (syscall/Close (.-to c)) (while (.take_ c) (do)) (syscall/Close (.-from c)))
+    (set! (.-open (.-all s)) (subslice (.-open (.-all s)) _ (- (len (.-open (.-all s))) 1)))
+    (.-b c)))
+(go/method release "release lets go what the table of a subshell holds.\n" [^{:tag (* Shell)} s]
+  (range [i d (.-table s)] (.drop s d) (set! (aget (.-table s) i) nil)))
+(go/method begun_ "begun_ starts the program of a simple command and doesn't wait. D is the pipe it writes to, when what it writes may be taken into GOT instead, which is done with a command of ours that needs no process.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^bool alone ^{:tag (* desc)} d ^{:tag (* capture)} got ^bool calm] :results [int int]
+  (set! (.-line s) (.-Line f))
+  (let [args (.arguments s f)]
+    (let [to (.tracer s)
+          (values kept ok) (.redirect s (.-Parts f))
+          (values env path) (.surroundings s f)]
+      (when (not ok) (return 0 1))
+      (.stay s kept)
+      (.trace s to args)
+      (when (and (!= d nil) (.homely s (aget args 0)) (.brief s args 65536 calm))
+        (set! (.-into d) got)
+        (let [(values status done) (.within s f args)]
+          (set! (.-into d) nil)
+          (when done (return 0 status))))
+      (.launch s args env path alone))))
+
+(go/method pipeline [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (when (.controls s) (.fronted s f (.-Parts f)) (return))
+  (let [(values pids statuses guest host) (.parts_ s (.-Parts f) false)]
+    (when (>= host 0)
+      (.whole guest (fn [^{:tag (* Shell)} c] (.walk c (aget (.-Parts f) host))))
+      (set! (aget statuses host) (.-status guest))
+      (.release guest)
+      (.passed_ s))
+    (let [held (.holding s)]
+      (range [i pid pids] (when (> pid 0) (set! (aget statuses i) (.ended s pid))))
+      (.freed s held))
+    (when (>= host 0) (.pays s guest))
+    (set! (.-status s) (joint statuses (.-pipefail s)))))
+(go/func joint ^int [^{:tag (slice int)} statuses ^bool pipefail]
+  (let [status (aget statuses (- (len statuses) 1))]
+    (when pipefail (range [_ one statuses] (when (!= one 0) (set! status one))))
+    status))
+(go/method later "later starts what stands before a &.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [parts (lit (slice (* Form)) f)]
+    (when (== (.-Kind f) Pipe) (set! parts (.-Parts f)))
+    (let [whole false]
+      (range [_ p parts] (when (!= (.manner s p) \p) (set! whole true)))
+      (when whole (set! parts (lit (slice (* Form)) f))))
+    (let [(values pids statuses _ _) (.parts_ s parts true)
+          j (jobOf f parts pids statuses)]
+      (range [_ pid pids] (when (> pid 0) (when (and (.controls s) (== (.-group j) 0)) (set! (.-group j) pid)) (set! (.-background s) pid)))
+      (.enlist s j)
+      (set! (.-status s) 0))))
+(go/method stream "stream starts the list of a <( ) or >( ) and gives the name of the file that leads there.\n" ^string [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [(values from to) (pipe)
+        (values ours theirs at) (values from to 1)
+        n 64
+        c (.fork s)
+        ^{:tag (slice undone)} none nil]
+    (when (== (.-Kind f) Into) (set! (values ours theirs at) (values to from 0)))
+    (.drop c (.-was (aget (.place c none at (addr (lit desc :fd theirs))) 0)))
+    (.another c (aget (.-Parts f) 0) false)
+    (.release c)
+    (while (!= (.at s n) nil) (inc! n))
+    (.place s none n (addr (lit desc :fd ours)))
+    (set! (.-borrowed s) (append (.-borrowed s) n))
+    (+ "/dev/fd/" (decimal n))))
+
+(go/method replace "replace puts a program in the shell's own place; it comes back only when that can't be, with the status.\n" ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args ^{:tag (slice string)} env ^string path]
+  (let [(values at err) (.find s (aget args 0) path)]
+    (when (!= err nil) (return (.unstarted s (aget args 0) err)))
+    (when (> (.-sub s) 0)
+      (let [(values pid status) (.launch s args env path false)]
+        (when (== pid 0) (return status))
+        (.leave s (.ended s pid))))
+    (let [table (.reals s)
+          high (make (slice int) (len table))]
+      (range [i fd table] ; first all out of the way, then each to its place
+        (set! (aget high i) -1)
+        (when (>= fd 0)
+          (let [(values n _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) 1030 (conv uintptr (+ (len table) 10)))]
+            (when (== e 0) (set! (aget high i) (conv int n))))))
+      (range [i fd high] (if (>= fd 0) (syscall/Dup3 fd i 0) (syscall/Close i)))
+      (.uncontrol s)
+      (range [n yes deaf] (when yes (action (conv syscall/Signal n) 0)))
+      (let [why (syscall/Exec at args env)]
+        (when (== why syscall/ENOEXEC) (set! why (syscall/Exec (.self s) (append (lit (slice string) (.-called (.-all s)) at) (spread (subslice args 1))) env)))
+        (range [n yes deaf] (when yes (action (conv syscall/Signal n) 1)))
+        (.unstarted s (aget args 0) why)))))

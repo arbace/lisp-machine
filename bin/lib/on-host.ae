@@ -1,0 +1,16 @@
+;; What bin/user-words and bin/user-serve have in common: a part of the prompt tried on this host by a program of init/, in a directory of its own, and what it writes held to the recorded text.
+(when-not (find-ns 'host) (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae")))
+(ns on-host (:require [arbace.string :as str] [host]))
+
+(defn tried
+  "Runs init/CHECK, SECONDS at most, in a new directory W/trial with the variables that VARIABLES gives for W beside the others: {:exit, :said and :err, two files}."
+  [name check seconds variables]
+  (let [w (host/scratch name (System/getenv "TMPDIR")), said (str w "/said"), err (str w "/err")]
+    (.mkdirs (host/file w "/trial"))
+    {:said said :err err
+     :exit (host/pass {:in (str w "/trial") :with (variables w) :log said} "bash" "-c" "exec 2> \"$1\"; shift; exec \"$@\"" "bash" err "timeout" (str seconds) host/exe (str host/repo "/init/" check))})) ; (bash: the two streams into two files)
+(defn held "What a trial of NAME wrote, held to results/user/WANT or, with --record, written there; the status." [name want {:keys [said]} option]
+  (let [want (str host/repo "/results/user/" want), n (fn [] (count (host/lines (host/text want))))]
+    (cond (= option "--record") (do (host/copy! said want) (host/say (str "recorded: " want ", " (n) " lines")) 0)
+          (= (host/text said) (host/text want)) (do (host/say (str "ok: " name ": " (n) " lines, as recorded")) 0)
+          :else (do (host/pass {} "diff" want said) (host/say (str "FAIL: " name ": not as recorded")) 1))))

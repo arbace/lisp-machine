@@ -3,8 +3,8 @@
 
 (go/package main
   :path "shared"
-  :files ["cage.go" "callsamd64.go" "callsarm64.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go"
-          "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "wire.go" "program.go"]
+  :files ["cage.go" "callsamd64.go" "callsarm64.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "open.go" "outside.go"
+          "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "way.go" "wire.go" "program.go"]
   :test-files ["dhcp_test.go" "disk_test.go" "ends_test.go" "hello_test.go" "layers_test.go" "memory_test.go" "nic_test.go"
                "secret_test.go" "session_test.go" "tcp_test.go" "virtio_test.go" "wire_test.go" "program_test.go"])
 
@@ -20,6 +20,7 @@
 (load "../../../vmm/go/kdvmm/layers")
 (load "../../../vmm/go/kdvmm/memory")
 (load "../../../vmm/go/kdvmm/nic")
+(load "../../../vmm/go/kdvmm/open")
 (load "../../../vmm/go/kdvmm/outside")
 (load "../../../vmm/go/kdvmm/policy")
 (load "../../../vmm/go/kdvmm/secret")
@@ -27,6 +28,7 @@
 (load "../../../vmm/go/kdvmm/store")
 (load "../../../vmm/go/kdvmm/tcp")
 (load "../../../vmm/go/kdvmm/virtio")
+(load "../../../vmm/go/kdvmm/way")
 (load "../../../vmm/go/kdvmm/wire")
 (load "../../../vmm/go/kdvmm/dhcp_test")
 (load "../../../vmm/go/kdvmm/disk_test")

@@ -2,34 +2,4 @@
 # test/regex-test [SEED [N]] [--controls]: the regular expressions of cmd/go/lispm/regex beside the C library's own (musl's regcomp and regexec, called by test/regex-oracle.c, which the pinned gcc compiles): the classes and
 # cases of every character, the patterns made by hand and N drawn ones (default 20000), four texts each: the words of a refusal, or where the match and every group begin and end. --controls: three faults are planted, one
 # at a time, and each must be told. Slow only in the build of the programs; needs the C library's static form (Alpine: musl-dev).
-set -euo pipefail
-export LC_ALL=C.UTF-8
-repo=$(cd "$(dirname "$0")/.." && pwd)
-. "$repo/bin/lib/store.bash"
-controls=; [ "${*: -1}" != --controls ] || { controls=1; set -- "${@:1:$#-1}"; }
-seed=${1:-1} n=${2:-20000} exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
-lispm_cc
-w=$(mktemp -d "$TMPDIR/regex-test.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
-build() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --arch "$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)" --root "$1" -o "$w/ours" "$repo/test/regex" > "$w/log" 2>&1 || { cat "$w/log" >&2; echo "regex-test: not built" >&2; exit 1; }; }
-"$LISPM_CC" -O2 -static -o "$w/theirs" "$repo/test/regex-oracle.c"
-"$exe" "$repo/test/regex.ae" make "$w/cases" "$seed" "$n"
-(ulimit -v 300000; "$w/theirs" "$w/cases" > "$w/a")
-if [ -z "$controls" ]; then
-  build "$repo/cmd"; bad=0
-  if cmp -s <("$w/theirs" - classes) <("$w/ours" - classes); then echo "ok: the classes and cases of every character"; else echo "FAIL: the classes or cases of a character differ"; bad=1; fi
-  timeout 300 "$w/ours" "$w/cases" "$w/a" > "$w/b" || bad=1
-  "$exe" "$repo/test/regex.ae" judge "$w/cases" "$w/a" "$w/b" || bad=1
-  exit $bad
-fi
-bad=0
-planted() { # WHAT FILE OLD NEW
-  rm -rf "${w:?}/cmd"; cp -r "$repo/cmd" "$w/cmd"
-  "$exe" -e '(let [[f a b] (map #(System/getenv %) ["F" "A" "B"]) s (slurp f)] (when-not (= 2 (count (arbace.string/split s (re-pattern (java.util.regex.Pattern/quote a)) -1))) (println "regex-test: the text to change is not there once") (System/exit 1)) (spit f (arbace.string/replace s a b)))'
-  build "$w/cmd"; timeout 300 "$w/ours" "$w/cases" "$w/a" > "$w/b" || true
-  echo "planted: $1"; "$exe" "$repo/test/regex.ae" judge "$w/cases" "$w/a" "$w/b" faults | tail -1 | tee "$w/said"; grep -q '^ok' "$w/said" || bad=1
-}
-F=$w/cmd/go/lispm/regex/tre.ae A='(set! (.-larger t) true)))))' B='(set! (.-larger t) false)))))' planted "behind a choice the smaller tag is the better one"
-F=$w/cmd/go/lispm/regex/automaton.ae A='(when (!= (bit-and to hit) 0) (set! end i))
-            ' B='' planted "the automaton overlooks a match that a condition ends"
-F=$w/cmd/go/lispm/regex/pattern.ae A='from (not (.-late p)) within)' B='from true within)' planted "a later match never takes the place of the first"
-exit $bad
+exec "${0%/*}/../bin/lib/tool" --makes test/commands-drive regex-test "$@"

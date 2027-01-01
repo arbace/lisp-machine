@@ -1,0 +1,344 @@
+(in-ns 'go.lispm.shell)
+(go/file "job.go" :imports [[runtime "runtime"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+;; What a shell has started and not yet waited for; and with -m, at a terminal, each command as a group of processes of its own, which has the terminal until it ends or is stopped.
+(go/type job "A job is a pipeline: its processes, a number below 0 when that one has ended.\n"
+  (struct ^{:tag (slice int)} pids ^{:tag (slice int)} statuses ^{:tag (slice int)} signals ^{:tag (slice bool)} halts ^int left ^int status ^int signal ^string text ^{:tag (slice string)} texts ^bool told ; left: how many of them still run
+          ^int number ^int group ^int stopped ^bool changed)) ; group: of processes, 0 without -m; stopped: the signal that did it; changed: the person hasn't been told yet
+(go/func jobOf ^{:tag (* job)} [^{:tag (* Form)} f ^{:tag (slice (* Form))} parts ^{:tag (slice int)} pids ^{:tag (slice int)} statuses]
+  (let [j (addr (lit job :pids pids :statuses statuses :signals (make (slice int) (len pids)) :halts (make (slice bool) (len pids)) :text (.short_ f)))]
+    (range [_ pid pids] (when (> pid 0) (inc! (.-left j))))
+    (range [_ p parts] (set! (.-texts j) (append (.-texts j) (.short_ p))))
+    j))
+(go/method enlist "enlist gives a job its number and its place among the others.\n" [^{:tag (* Shell)} s ^{:tag (* job)} j]
+  (when (== (.-number j) 0)
+    (let [n (len (.-jobs s))]
+      (range [i one (.-jobs s)] (when (or (== one nil) (and (== (.-left one) 0) (== (.-group one) 0))) (set! n i) (break)))
+      (when (== n (len (.-jobs s))) (set! (.-jobs s) (append (.-jobs s) nil)))
+      (when [old (aget (.-jobs s) n)] (!= old nil) (.dismiss s old))
+      (set! (aget (.-jobs s) n) j)
+      (set! (.-number j) (+ n 1))))
+  (.foremost s j))
+(go/method dismiss [^{:tag (* Shell)} s ^{:tag (* job)} j]
+  (when (> (.-number j) 0) (set! (aget (.-jobs s) (- (.-number j) 1)) nil))
+  (let [rest (make (slice (* job)) 0 (len (.-order s)))]
+    (range [_ one (.-order s)] (when (!= one j) (set! rest (append rest one))))
+    (set! (.-order s) rest)))
+(go/method foremost "foremost makes a job the one that fg means, + in the list; a stopped one is before all that run.\n" [^{:tag (* Shell)} s ^{:tag (* job)} j]
+  (let [(values all in) (values (make (slice (* job)) 0 (+ (len (.-order s)) 1)) false)]
+    (range [_ one (.-order s)]
+      (when (== one j) (continue))
+      (when (and (not in) (or (!= (.-stopped j) 0) (== (.-stopped one) 0))) (set! all (append all j)) (set! in true))
+      (set! all (append all one)))
+    (when (not in) (set! all (append all j)))
+    (set! (.-order s) all)))
+
+(go/method ofJob "ofJob is the job that %1, %%, %-, %NAME, %?TEXT or a process's number means; why there is none.\n" [^{:tag (* Shell)} s ^string w] :results [(* job) string]
+  (when (strings/HasPrefix w "%")
+    (let [(values what at) (values (subslice w 1) -1)]
+      (switch what
+        (case ["" "%" "+"] (set! at 0))
+        (case ["-"] (set! at 1)))
+      (when (>= at 0) (when (< at (len (.-order s))) (return (aget (.-order s) at) "")) (return nil "no such job"))
+      (when [n (numbered what)] (>= n 0)
+        (when (and (> n 0) (<= n (len (.-jobs s))) (!= (aget (.-jobs s) (- n 1)) nil)) (return (aget (.-jobs s) (- n 1)) ""))
+        (return nil "no such job")))
+    (let [^{:tag (* job)} found nil
+          (values part inside) (strings/CutPrefix (subslice w 1) "?")]
+      (range [_ j (.-order s)]
+        (when (or (strings/HasPrefix (.-text j) part) (and inside (strings/Contains (.-text j) part)))
+          (when (!= found nil) (return nil "ambiguous"))
+          (set! found j)))
+      (when (== found nil) (return nil "no such job"))
+      (return found "")))
+  (let [pid (numbered w)]
+    (range [_ j (.-jobs s)]
+      (when (and (!= j nil) (> (len (.-pids j)) 0))
+        (let [last (aget (.-pids j) (- (len (.-pids j)) 1))] (when (or (== last pid) (== last (- pid))) (return j ""))))))
+  (return nil "no such job"))
+
+(go/method learns "learns takes up what has become of one of a job's processes.\n" [^{:tag (* job)} j ^int i ^syscall/WaitStatus w]
+  (cond (.Stopped w) (set! (aget (.-halts j) i) true)
+        (.Continued w) (do (range [n _ (.-halts j)] (set! (aget (.-halts j) n) false)) (set! (values (.-stopped j) (.-changed j)) (values 0 false)) (return))
+        :else (do (set! (aget (.-pids j) i) (- (aget (.-pids j) i)))
+                  (dec! (.-left j))
+                  (set! (aget (.-halts j) i) false)
+                  (set! (values (aget (.-statuses j) i) (aget (.-signals j) i)) (outcome w))
+                  (when (== i (- (len (.-pids j)) 1)) (set! (.-signal j) (aget (.-signals j) i)))
+                  (when (== (.-left j) 0) (set! (values (.-stopped j) (.-changed j)) (values 0 true)))))
+  (let [n 0]
+    (range [_ one (.-halts j)] (when one (inc! n)))
+    (when (and (> n 0) (== n (.-left j)) (or (== (.-stopped j) 0) (.Stopped w)))
+      (when (.Stopped w) (set! (.-stopped j) (conv int (.StopSignal w))))
+      (when (== (.-stopped j) 0) (set! (.-stopped j) 20))
+      (set! (.-changed j) true))))
+(go/method tend "tend asks for the processes of a job that have ended; with WAITS it waits for them, or until it is stopped, or until a signal with a trap has come: then false.\n" ^bool [^{:tag (* Shell)} s ^{:tag (* job)} j ^bool waits]
+  (range [i pid (.-pids j)]
+    (while (and (> pid 0) (> (aget (.-pids j) i) 0))
+      (let [^syscall/WaitStatus w (zero syscall/WaitStatus)
+            how syscall/WNOHANG
+            watched (> (len (.-watched (.-all s))) 0)]
+        (when (and waits (not watched) (not (.waits s))) (set! how 0))
+        (when (> (.-group j) 0) (set! how (bit-or how syscall/WUNTRACED syscall/WCONTINUED)))
+        (when (and waits (!= (.-stopped j) 0)) (return true))
+        (let [(values got err) (syscall/Wait4 pid (addr w) how nil)]
+          (cond (== err syscall/EINTR) (continue)
+                (!= err nil) (do (set! (aget (.-pids j) i) (- pid)) (dec! (.-left j)) (set! (.-changed j) true))
+                (== got pid) (let [before (.-stopped j)]
+                                 (.learns j i w)
+                                 (when (and (!= before (.-stopped j)) (> (.-number j) 0) (> (.-left j) 0)) (.foremost s j)) ; it was stopped, or goes on, by a signal from elsewhere
+                                 (when (and waits watched) (.flush s)))
+                (not waits) (break)
+                (or (.broken s) (not (.pause s pid (> (.-group j) 0)))) (return false)))))) ; it still runs
+  (when (== (.-left j) 0) (set! (.-status j) (joint (.-statuses j) (.-pipefail s))))
+  (when (and waits (.broken s)) (return false)) ; it came before the end of the last one
+  true)
+(go/method broken "broken says whether a signal has come that ends waiting.\n" ^bool [^{:tag (* Shell)} s]
+  (range [_ n (.-pending (.-all s))] (when (not (minor n)) (return true)))
+  false)
+(go/method pause "pause waits until a process ends or a signal comes that has a trap: then false. ONCE: it may have been stopped, so it is asked for soon again.\n" ^bool [^{:tag (* Shell)} s ^int pid ^bool once]
+  (let [(values fd _ e) (syscall/Syscall 434 (conv uintptr pid) 0 0)] ; pidfd_open
+    (when (!= e 0) (return true))
+    (defer (syscall/Close (conv int fd)))
+    (when (== (len (.-watched (.-all s))) 0) (.await s (conv int fd) 1) (return true))
+    (while true
+      (let [p (lit pollFd (conv int32 fd) 1 0)]
+        (when (> (poll (addr p) (* 20 time/Millisecond)) 0) (return true)) ; a signal ends it earlier
+        (runtime/Gosched)
+        (range [_ c (.-open (.-all s))] (.drained c))
+        (select (case [one (<! (.-told (.-all s)))]
+                  (let [n (conv int (assert syscall/Signal one))]
+                    (when (!= n marker)
+                      (set! (.-pending (.-all s)) (append (.-pending (.-all s)) n))
+                      (when (not (minor n)) (return false)))))
+                (default (do)))
+        (when once (return true))))
+    (return true)))
+(go/func wait ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [status 0
+        broken_ (fn ^int [] (+ 128 (aget (.-pending (.-all s)) (- (len (.-pending (.-all s))) 1))))]
+    (when (== (len args) 1)
+      (range [_ j (.-jobs s)] (when (and (!= j nil) (not (.tend s j true))) (return (broken_))))
+      (range [_ j (.-jobs s)] (when (!= j nil) (set! (.-told j) true)))
+      (return 0))
+    (range [_ w (subslice args 1)]
+      (let [(values j why) (.ofJob s w)]
+        (when (== j nil)
+          (cond (strings/HasPrefix w "%") (return (.wrong s (+ w ": " why)))
+                (< (numbered w) 0) (return (.wrong s (+ "Illegal number: " w))))
+          (set! status 127)
+          (continue))
+        (when (not (.tend s j true)) (return (broken_)))
+        (when [why (aget deaths (.-signal j))] (and (!= why "") (not (.-told j)) (== (.-group j) 0)) (.say s 2 (+ why "\n")))
+        (set! (.-told j) true)
+        (set! status (.-status j))
+        (when (!= (.-stopped j) 0) (set! status (+ 128 (.-stopped j))))))
+    status))
+
+;; ---- the list
+(go/method row "row tells of a job in a line, or with LONG in one for each process.\n" ^string [^{:tag (* Shell)} s ^{:tag (* job)} j ^bool long]
+  (let [(values what sign) (values "Running" " ")
+        head (+ "[" (decimal (.-number j)) "]")]
+    (cond (== (.-left j) 0)
+          (do (set! what "Done")
+              (cond (== (.-signal j) 2) (set! what "Interrupt")
+                    (== (.-signal j) 13) (set! what "Broken pipe")
+                    (!= (.-signal j) 0) (set! what (aget deaths (.-signal j)))
+                    (!= (.-status j) 0) (set! what (+ "Done(" (decimal (.-status j)) ")"))))
+          (!= (.-stopped j) 0)
+          (do (set! what "Stopped")
+              (switch (.-stopped j)
+                (case [19] (set! what + " (signal)"))
+                (case [21] (set! what + " (tty input)"))
+                (case [22] (set! what + " (tty output)")))))
+    (range [i one (.-order s)] (when (and (== one j) (< i 2)) (set! sign (subslice "+-" i (+ i 1)))))
+    (set! head + (+ sign "  "))
+    (when (not long)
+      (let [text ""]
+        (when (> (.-group j) 0) (set! text (.-text j)))
+        (return (+ head what (strings/Repeat " " (max 1 (- 27 (len what)))) text "\n"))))
+    (let [out ""]
+      (range [i pid (.-pids j)]
+        (let [(values n text) (values (decimal (max pid (- pid))) "")]
+          (when (and (> (.-group j) 0) (< i (len (.-texts j)))) (set! text (aget (.-texts j) i)))
+          (if (== i 0) (set! out + (+ head n " " what (strings/Repeat " " (max 1 (- 26 (len n) (len what)))) text "\n"))
+            (set! out + (+ (strings/Repeat " " (len head)) n (strings/Repeat " " (max 1 (- 27 (len n)))) "| " text "\n")))))
+      out)))
+(go/func jobs ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "lp")
+        ^{:tag (slice (* job))} all nil]
+    (when (not ok) (return 2))
+    (set! all (append all (spread (.-order s))))
+    (when (> (len rest) 0)
+      (set! all nil)
+      (range [_ w rest]
+        (let [(values j why) (.ofJob s w)]
+          (when (== j nil) (return (.wrong s (+ w ": " why))))
+          (set! all (append all j)))))
+    (range [_ j (.-order s)] (.tend s j false))
+    (range [_ j all]
+      (if (strings/Contains given "p") (.tell s (+ (decimal (max (aget (.-pids j) 0) (- (aget (.-pids j) 0)))) "\n"))
+        (.tell s (.row s j (strings/Contains given "l"))))
+      (set! (.-changed j) false)
+      (when (== (.-left j) 0) (.dismiss s j)))
+    0))
+(go/method notices "notices tells the person what has become of the jobs since.\n" [^{:tag (* Shell)} s]
+  (range [_ j (append (conv (slice (* job)) nil) (spread (.-order s)))]
+    (.tend s j false)
+    (when (and (.-changed j) (> (.-group j) 0))
+      (.say s 2 (.row s j false))
+      (set! (.-changed j) false)
+      (when (== (.-left j) 0) (.dismiss s j)))))
+(go/method stays "stays says whether the shell is not to end yet, since there are jobs that are stopped: the first time.\n" ^bool [^{:tag (* Shell)} s]
+  (when (or (not (.-interactive (.-all s))) (> (.-sub s) 0) (> (.-warned (.-all s)) 0)) (return false))
+  (range [_ j (.-order s)]
+    (when (!= (.-stopped j) 0)
+      (.say s 2 "You have stopped jobs.\n")
+      (set! (.-warned (.-all s)) 2)
+      (return true)))
+  false)
+
+;; ---- the terminal
+(go/method controls "controls says whether what this shell starts is a job with the terminal.\n" ^bool [^{:tag (* Shell)} s] (and (== (.-sub s) 0) (> (.-tty (.-all s)) 0)))
+(go/func belongs "belongs gives the terminal to a group of processes.\n" [^int fd ^int group]
+  (let [n (conv int32 group)] (tty fd syscall/TIOCSPGRP (conv unsafe/Pointer (addr n)))))
+(go/func owner "owner is the group that has the terminal, below 0 when it isn't the one of this session.\n" ^int [^int fd]
+  (let [^int32 n -1]
+    (when (!= (tty fd syscall/TIOCGPGRP (conv unsafe/Pointer (addr n))) 0) (return -1))
+    (conv int n)))
+(go/method control "control begins or ends job control, as -m has changed.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)
+        on_ (aget (.-opts s) \m)]
+    (when (or (> (.-sub s) 0) (== on_ (> (.-tty all) 0))) (return))
+    (when (not on_) (.uncontrol s) (return))
+    (let [(values fd err) (syscall/Open "/dev/tty" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+      (when (!= err nil)
+        (set! fd -1)
+        (range [_ n (lit (slice int) 2 1 0)] (when (terminal n) (set! fd n) (break))))
+      (when (or (< fd 0) (< (owner fd) 0))
+        (.remark s "can't access tty; job control turned off")
+        (set! (aget (.-opts s) \m) false)
+        (return))
+      (let [(values high _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) 1030 10)]
+        (when (== err nil) (syscall/Close fd))
+        (when (!= e 0) (set! (aget (.-opts s) \m) false) (return))
+        (set! fd (conv int high)))
+      (while true ; in the background: until it is brought to the front
+        (when [n (owner fd)] (or (< n 0) (== n (syscall/Getpgrp))) (break))
+        (syscall/Kill 0 syscall/SIGTTIN))
+      (set! (values (.-tty all) (.-before all)) (values fd (syscall/Getpgrp)))
+      (range [_ n (lit (slice int) 20 21 22)] (.rests s n))
+      (syscall/Setpgid 0 0)
+      (belongs fd (syscall/Getpid)))))
+(go/method uncontrol "uncontrol gives the terminal back to the group that had it.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)
+        fd (.-tty all)]
+    (when (<= fd 0) (return))
+    (when (!= (.-before all) (syscall/Getpid)) (belongs fd (.-before all)) (syscall/Setpgid 0 (.-before all)))
+    (set! (.-tty all) 0)
+    (syscall/Close fd)
+    (range [_ n (lit (slice int) 20 21 22)] (when (aget deaf n) (set! (aget deaf n) false) (action (conv syscall/Signal n) 0)))))
+
+(go/method fronted "fronted does parts of a pipeline, each in a process, as a job with the terminal.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^{:tag (slice (* Form))} parts]
+  (let [(values pids statuses _ _) (.parts_ s parts false)]
+    (set! (.-status s) (.attend s (jobOf f parts pids statuses)))))
+(go/method attend "attend waits for the job that has the terminal until it ends or is stopped; the status. Then the terminal is the shell's again.\n" ^int [^{:tag (* Shell)} s ^{:tag (* job)} j]
+  (range [_ pid (.-pids j)] (when (and (> pid 0) (== (.-group j) 0)) (set! (.-group j) pid)))
+  (range [i pid (.-pids j)] (when (< pid 0) (when [n (- pid)] (and (== i 0) (== (.-group j) 0)) (set! (.-group j) n))))
+  (let [whom (- (.-group j))]
+    (while (and (> (.-left j) 0) (== (.-stopped j) 0))
+      (let [^syscall/WaitStatus w (zero syscall/WaitStatus)
+            (values got err) (syscall/Wait4 whom (addr w) syscall/WUNTRACED nil)]
+        (when (== err syscall/EINTR) (continue))
+        (when (!= err nil) ; one that has made itself a group of its own, or none
+          (range [_ pid (.-pids j)] (when (and (> pid 0) (!= pid whom)) (set! whom pid) (break)))
+          (when (> whom 0) (let [(values again e2) (syscall/Wait4 whom (addr w) syscall/WUNTRACED nil)] (set! (values got err) (values again e2))))
+          (when (!= err nil)
+            (range [i pid (.-pids j)] (when (> pid 0) (set! (aget (.-pids j) i) (- pid))))
+            (set! (.-left j) 0)
+            (break))
+          (set! whom (- (.-group j))))
+        (range [i pid (.-pids j)] (when (== pid got) (.learns j i w)))))
+    (when (.controls s) (belongs (.-tty (.-all s)) (syscall/Getpid)))
+    (.flush s)
+    (when (!= (.-stopped j) 0)
+      (set! (.-changed j) true)
+      (.enlist s j)
+      (return (+ 128 (.-stopped j))))
+    (.dismiss s j)
+    (range [_ n (.-signals j)] (when [why (aget deaths n)] (!= why "") (.say s 2 (+ why "\n"))))
+    (when (== (.-signal j) 2) (set! (.-pending (.-all s)) (append (.-pending (.-all s)) 2))) ; Ctrl-C meant the shell too
+    (joint (.-statuses j) (.-pipefail s))))
+(go/func front "front is fg and bg.\n" ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (== (len args) 1)
+    (when (== (len (.-order s)) 0) (return (.wrong s "No current job")))
+    (set! args (append args "%%")))
+  (range [_ w (subslice args 1)]
+    (let [(values j why) (.ofJob s w)
+          back_ (== (aget args 0) "bg")]
+      (when (== j nil) (return (.wrong s (+ w ": " why))))
+      (when (== (.-group j) 0) (return (.wrong s "job (null) not created under job control")))
+      (if back_ (.tell s (+ "[" (decimal (.-number j)) "] " (.-text j) "\n")) (.tell s (+ (.-text j) "\n")))
+      (when (and (not back_) (not (.controls s))) (return (.wrong s "can't set tty process group: Bad file descriptor")))
+      (.tend s j false)
+      (range [i _ (.-halts j)] (set! (aget (.-halts j) i) false))
+      (set! (values (.-stopped j) (.-changed j)) (values 0 (== (.-left j) 0)))
+      (.foremost s j)
+      (when (not back_) (belongs (.-tty (.-all s)) (.-group j)))
+      (when (> (.-left j) 0) (syscall/Kill (- (.-group j)) syscall/SIGCONT))
+      (when (not back_) (return (.attend s j)))))
+  0)
+
+;; ---- a shell at a prompt and its signals
+(go/var lasting (lit (slice int) 1 2 10 12 14 28)) ; they come to the shell itself, so that the terminal is as it was when it ends by one of them
+(go/method heeds "heeds says whether a signal is to come to the shell itself.\n" ^bool [^{:tag (* Shell)} s ^int n ^string what ^bool there]
+  (when there (return (!= what "")))
+  (when (.-interactive (.-all s)) (range [_ one lasting] (when (== one n) (return true))))
+  false)
+(go/func minor "minor says whether it is a signal that ends no waiting.\n" ^bool [^int n] (or (== n 17) (== n 28)))
+(go/method trapped ^bool [^{:tag (* Shell)} s ^int n] (let [(values _ there) (aget (.-traps s) n)] there))
+(go/method rests "rests has the shell ignore a signal that what it starts doesn't ignore.\n" [^{:tag (* Shell)} s ^int n]
+  (when [(values _ trapped) (aget (.-traps s) n)] trapped (return))
+  (when (== (aget (handed_ n) 0) 0) (action (conv syscall/Signal n) 1) (set! (aget deaf n) true)))
+(go/method attentive "attentive is what a shell at a prompt does with signals: it goes on after a fault in these forms too.\n" [^{:tag (* Shell)} s]
+  (when (== (syscall/Gettid) (syscall/Getpid)) (runtime/LockOSThread)) ; a signal comes to the first thread, so it is that one that waits for a key
+  (range [_ n lasting] (.settle s n))
+  (.rests s 15)
+  (range [_ n (lit (slice int) 7 8 11)] (.minds s n)))
+(go/method minds "minds has the kernel hand a fault of these forms themselves to Go's runtime, as SIGINT is: that makes a panic of it.\n" [^{:tag (* Shell)} s ^int n]
+  (let [taken (handed_ 2)]
+    (when (and single (aget (.-watched (.-all s)) syscall/SIGINT) (> (aget taken 0) 1) (== (aget (handed_ n) 0) 0))
+      (set! (aget noted n) 1)
+      (restored (conv syscall/Signal n) taken))))
+(go/method listen "listen takes up the signals that have been told.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)]
+    (while true
+      (select (case [one (<! (.-told all))] (when (!= one (conv syscall/Signal marker)) (set! (.-pending all) (append (.-pending all) (conv int (assert syscall/Signal one))))))
+              (default (return))))))
+
+(go/method set_ "set_ gives the terminal its settings back; then what came meanwhile may end the shell.\n" [^{:tag (* Shell)} s ^int fd ^{:tag (* syscall/Termios)} was]
+  (tty fd 0x5403 (conv unsafe/Pointer was))
+  (let [all (.-all s)]
+    (when (> (.-guard all) 0)
+      (syscall/Close (.-guard all))
+      (set! (.-guard all) 0)
+      (masked (.-held all)))))
+(go/method guards "guards has the signals that end the shell wait as long as the terminal isn't as it was found.\n" [^{:tag (* Shell)} s ^int fd ^{:tag (* syscall/Termios)} was]
+  (when (or (not single) (> (len (.-watched (.-all s))) 0)) (return))
+  (let [^uint64 those 0x7a07] ; HUP INT QUIT USR1 USR2 PIPE ALRM TERM
+    (set! (.-held (.-all s)) (masked 0))
+    (masked (bit-or (.-held (.-all s)) those))
+    (let [(values n _ e) (syscall/Syscall6 syscall/SYS_SIGNALFD4 0xffffffffffffffff (conv uintptr (conv unsafe/Pointer (addr those))) 8 syscall/O_CLOEXEC 0 0)]
+      (if (== e 0) (set! (.-guard (.-all s)) (conv int n)) (masked (.-held (.-all s)))))))
+(go/method typing "typing waits at a terminal until there is something to read; false when Ctrl-C ends that.\n" ^bool [^{:tag (* Shell)} s ^int fd]
+  (let [all (.-all s)]
+    (when (> (.-guard all) 0)
+      (let [p (lit (array 2 pollFd) (lit _ (conv int32 fd) 1 0) (lit _ (conv int32 (.-guard all)) 1 0))]
+        (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr p))) 2 0 0 0 0)
+        (return (== (.-got (aget p 1)) 0))))
+    (when (not (.-interactive all)) (return true))
+    (while true
+      (.flush s)
+      (range [_ n (.-pending all)] (when (and (== n 2) (not (.trapped s 2))) (return false)))
+      (let [p (lit pollFd (conv int32 fd) 1 0)]
+        (when (!= (poll (addr p) time/Second) 0) (return true)))))) ; a signal that comes just before is heard a little later

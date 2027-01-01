@@ -1,0 +1,300 @@
+(in-ns 'go.lispm.shell)
+(go/file "walk.go" :imports [[strings "strings"]])
+
+;; ---- the walk over the forms of a script
+(go/method walk "walk does what a form says; the status says how it went.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (when (!= (.-skip s) on) (return))
+  (switch (.-Kind f)
+    (case [Cmd] (.simple s f) (.check s))
+    (case [List Group]
+      (range [_ p (.-Parts f)]
+        (when (or (== (.-Kind p) Note) (== (.-Kind p) Aside)) (continue))
+        (.walk s p)
+        (when (!= (.-skip s) on) (return))))
+    (case [And Or]
+      (let [last (- (len (.-Parts f)) 1)]
+        (range [i p (.-Parts f)]
+          (when (< i last) (inc! (.-tested s)))
+          (.walk s p)
+          (when (< i last) (dec! (.-tested s)))
+          (when (or (!= (.-skip s) on) (!= (== (.-status s) 0) (== (.-Kind f) And))) (return)))))
+    (case [Not]
+      (.test_ s (aget (.-Parts f) 0))
+      (if (== (.-status s) 0) (set! (.-status s) 1) (set! (.-status s) 0)))
+    (case [Pipe] (set! (.-line s) (.-Line f)) (.pipeline s f) (.heard s) (.check s))
+    (case [Later] (set! (.-line s) (.-Line f)) (.later s (aget (.-Parts f) 0)))
+    (case [Sub] (set! (.-line s) (.-Line f)) (if (.controls s) (.fronted s f (lit (slice (* Form)) f)) (set! (.-status s) (.inside s (fn [^{:tag (* Shell)} c] (.walk c (aget (.-Parts f) 0)))))) (.heard s) (.check s))
+    (case [With]
+      (set! (.-line s) (.-Line f))
+      (let [(values kept ok) (.redirect s (.-Parts f))]
+        (when (not ok)
+          (set! (.-status s) 1)
+          (when (== (.-Kind (aget (.-Parts f) 0)) Sub) (set! (.-status s) 2))
+          (.check s)
+          (return))
+        (.around s kept (fn [] (.walk s (aget (.-Parts f) 0))))))
+    (case [If] (.if_ s f))
+    (case [While Until] (.while_ s f))
+    (case [For] (.for_ s f))
+    (case [Case] (.case_ s f))
+    (case [Fn]
+      (when (.-fnsLent s)
+        (let [own (make (map string (* Form)))]
+          (range [name body (.-fns s)] (set! (aget own name) body))
+          (set! (values (.-fns s) (.-fnsLent s)) (values own false))))
+      (set! (aget (.-fns s) (.-Text f)) (aget (.-Parts f) 0))
+      (set! (.-status s) 0))))
+(go/method around "around does WHAT, and the redirections before it are undone however that ends.\n" [^{:tag (* Shell)} s ^{:tag (slice undone)} kept ^{:tag (func [])} what]
+  (when (== (len kept) 0) (what) (return))
+  (defer (.undo_ s kept))
+  (what))
+(go/method check "check ends the shell after a command that failed, when -e is set and nobody asks.\n" [^{:tag (* Shell)} s]
+  (when (or (== (.-status s) 0) (> (.-tested s) 0) (!= (.-skip s) on)) (return))
+  (let [status (.-status s)]
+    (when [(values what there) (aget (.-traps s) 65)] (and there (!= what ""))
+      (when (or (== (.-calls s) 0) (aget (.-opts s) \E))
+        (inc! (.-tested s))
+        (.evaluate s what (.-doing s))
+        (dec! (.-tested s))
+        (set! (.-status s) status)))
+    (when (aget (.-opts s) \e) (.quits s status))))
+(go/method test_ "test_ does a command whose status is asked for.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (inc! (.-tested s))
+  (.walk s f)
+  (dec! (.-tested s)))
+
+(go/method if_ [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [parts (.-Parts f)]
+    (.test_ s (aget parts 0))
+    (when (!= (.-skip s) on) (return))
+    (when (== (.-status s) 0) (.walk s (aget parts 1)) (return))
+    (range [_ p (subslice parts 2)]
+      (when (== (.-Kind p) Else) (.walk s (aget (.-Parts p) 0)) (return))
+      (when (== (.-Kind p) Elif)
+        (.test_ s (aget (.-Parts p) 0))
+        (when (!= (.-skip s) on) (return))
+        (when (== (.-status s) 0) (.walk s (aget (.-Parts p) 1)) (return))))
+    (set! (.-status s) 0)))
+(go/method stops "stops says whether break, continue or return has the loop end that has just done a part of its work.\n" ^bool [^{:tag (* Shell)} s]
+  (switch (.-skip s)
+    (case [on] (return false))
+    (case [returned] (return true)))
+  (dec! (.-skips s))
+  (when (> (.-skips s) 0) (return true))
+  (let [was (.-skip s)]
+    (set! (.-skip s) on)
+    (== was broken)))
+(go/method while_ [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [status 0]
+    (inc! (.-loops s))
+    (while true
+      (.test_ s (aget (.-Parts f) 0))
+      (when (!= (.-skip s) on)
+        (when (.stops s) (set! status (.-status s)) (break))
+        (continue))
+      (when (!= (== (.-status s) 0) (== (.-Kind f) While)) (break))
+      (.walk s (aget (.-Parts f) 1))
+      (set! status (.-status s))
+      (when (.stops s) (break)))
+    (dec! (.-loops s))
+    (set! (.-status s) status)))
+(go/method for_ [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [all (.-args s)
+        body (aget (.-Parts f) (- (len (.-Parts f)) 1))]
+    (set! (.-line s) (.-Line f))
+    (when (== (.-Kind (aget (.-Parts f) 0)) In)
+      (set! all (make (slice string) 0 8))
+      (range [_ w (.-Parts (aget (.-Parts f) 0))] (set! all (.fields s all w)))
+      (.returned_ s 0))
+    (when (== (len all) 0) (set! (.-status s) 0))
+    (inc! (.-loops s))
+    (range [_ one all]
+      (.assign s (.-Text f) one 0)
+      (.walk s body)
+      (when (.stops s) (break)))
+    (dec! (.-loops s))))
+(go/method case_ [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (set! (.-line s) (.-Line f))
+  (let [word (.single s (aget (.-Parts f) 0) false)]
+    (range [_ on_ (subslice (.-Parts f) 1)]
+      (when (!= (.-Kind on_) On) (continue))
+      (range [_ p (.-Parts (aget (.-Parts on_) 0))]
+        (when (.Fits (.wild s p) word)
+          (when (== (len (.-Parts (aget (.-Parts on_) 1))) 0) (set! (.-status s) 0))
+          (.walk s (aget (.-Parts on_) 1))
+          (return))))
+    (set! (.-status s) 0)))
+
+;; ---- a simple command
+(go/func declares "declares says whether a command takes x=word as an assignment.\n" ^bool [^{:tag (slice string)} args]
+  (let [i 0]
+    (when (and (> (len args) 1) (== (aget args 0) "command")) (set! i 1))
+    (and (< i (len args)) (or (== (aget args i) "export") (== (aget args i) "readonly") (== (aget args i) "local")))))
+(go/method arguments "arguments are the words of a command, expanded.\n" ^{:tag (slice string)} [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [args (make (slice string) 0 8)]
+    (range [_ p (.-Parts f)]
+      (when (or (== (.-Kind p) Set) (== (.-Kind p) To)) (continue))
+      (when (declares args)
+        (when [a (assignment p)] (!= a nil)
+          (set! args (append args (+ (.-Text a) "=" (.assigned s (aget (.-Parts a) 0)))))
+          (continue)))
+      (set! args (.fields s args p)))
+    args))
+(go/method setting "setting does an assignment; the name and the value. KEPT: the name is to have its old one again.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} a ^mark marks ^bool kept] :results [string string]
+  (let [name (.-Text a)
+        v (.assigned s (aget (.-Parts a) 0))]
+    (when kept (.keep s name))
+    (.assign s name v marks)
+    (when (aget (.-opts s) \x) (set! (.-showing s) (append (.-showing s) (+ name "=" (typed v)))))
+    (return name v)))
+(go/method surroundings "surroundings is the environment of a program with the assignments before it, and the PATH among those.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f] :results [(slice string) string]
+  (let [env (.environment s)
+        path ""
+        ^{:tag (slice kept_)} none nil]
+    (range [_ a (.-Parts f)]
+      (when (== (.-Kind a) Set)
+        (when (== none nil)
+          (set! none (make (slice kept_) 0 4))
+          (let [n (len (.-locals s))]
+            (defer (.back s n))))
+        (let [(values name v) (.setting s a exported true)]
+          (when (== name "PATH") (set! path v)))))
+    (when (!= none nil) (set! env (.environment s)))
+    (return env path)))
+
+(go/method simple "simple does a command: its words, then its redirections, then its assignments.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (set! (.-line s) (.-Line f))
+  (let [borrowed (len (.-borrowed s))]
+    (set! (.-last s) 0)
+    (let [args (.arguments s f)]
+      (if (== (len args) 0) (.bare_ s f) (.named_ s f args)))
+    (.returned_ s borrowed))
+  (.heard s))
+(go/method returned_ "returned_ closes what the <( ) of a command has opened.\n" [^{:tag (* Shell)} s ^int borrowed]
+  (while (> (len (.-borrowed s)) borrowed)
+    (let [n (aget (.-borrowed s) (- (len (.-borrowed s)) 1))]
+      (.drop s (aget (.-table s) n))
+      (set! (aget (.-table s) n) nil)
+      (set! (.-borrowed s) (subslice (.-borrowed s) _ (- (len (.-borrowed s)) 1))))))
+(go/method bare_ "bare_ does a command without words: assignments, files made.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [(values kept ok) (.redirect s (.-Parts f))]
+    (when (not ok) (set! (.-status s) 1) (return))
+    (.around s kept
+      (fn []
+        (let [to (.tracer s)]
+          (range [_ a (.-Parts f)] (when (== (.-Kind a) Set) (.setting s a 0 false)))
+          (.trace s to nil))))
+    (set! (.-status s) (.-last s))))
+(go/method named_ "named_ does a command that has a name: a function, one of the shell's own, a program.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^{:tag (slice string)} args]
+  (let [name (aget args 0)
+        (values body there) (aget (.-fns s) name)]
+    (when there (.call s f args body) (return))
+    (when [b (builtinOf name)] (!= b nil) (.builtin_ s f args b) (return))
+    (let [to (.tracer s)
+          (values kept ok) (.redirect s (.-Parts f))]
+      (when (not ok) (set! (.-status s) 1) (return))
+      (.around s kept
+        (fn []
+          (let [(values env path) (.surroundings s f)]
+            (.trace s to args)
+            (when [(values status done) (.within s f args)] done (set! (.-status s) status) (return))
+            (when (.-final s)
+              (set! (.-final s) false)
+              (set! (.-status s) (.replace s args env path))
+              (return))
+            (if (.controls s) (set! (values (.-joins s) (.-fore s)) (values 0 true)) (set! (.-joins s) -1))
+            (let [(values pid status) (.launch s args env path false)]
+              (set! (values (.-joins s) (.-fore s)) (values -1 false))
+              (cond (<= pid 0) (do)
+                    (.controls s) (set! status (.attend s (jobOf f (lit (slice (* Form)) f) (lit (slice int) pid) (lit (slice int) 0))))
+                    :else (set! status (.ended s pid)))
+              (set! (.-status s) status))))))))
+(go/method call "call does a function.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^{:tag (slice string)} args ^{:tag (* Form)} body]
+  (let [to (.tracer s)
+        (values kept ok) (.redirect s (.-Parts f))
+        was (.-args s)
+        n (len (.-locals s))
+        line (.-line s)
+        final (.-final s)]
+    (when (not ok) (set! (.-status s) 1) (return))
+    (set! (.-final s) false)
+    (.around s kept
+      (fn []
+        (range [_ a (.-Parts f)] (when (== (.-Kind a) Set) (.setting s a exported true)))
+        (.trace s to args)
+        (set! (.-args s) (subslice args 1))
+        (inc! (.-calls s))
+        (.walk s body)
+        (dec! (.-calls s))
+        (when (== (.-skip s) returned) (set! (.-skip s) on))
+        (set! (values (.-args s) (.-line s)) (values was line))
+        (.back s n)))
+    (set! (.-final s) final)))
+(go/method builtin_ "builtin_ does a command of the shell's own.\n" [^{:tag (* Shell)} s ^{:tag (* Form)} f ^{:tag (slice string)} args ^{:tag (* builtin)} b]
+  (let [to (.tracer s)
+        (values kept ok) (.redirect s (.-Parts f))
+        doing (.-doing s)
+        n (len (.-locals s))]
+    (set! (.-final s) false)
+    (when (not ok)
+      (when (.-special b) (.leave s 1))
+      (set! (.-status s) 1)
+      (return))
+    (range [_ a (.-Parts f)]
+      (when (== (.-Kind a) Set) (if (.-special b) (.setting s a 0 false) (.setting s a exported true))))
+    (.trace s to args)
+    (when (== (.-Name b) "exec")
+      (when (== (len args) 1) ; the redirections stay
+        (.stay s kept)
+        (set! (.-status s) 0)
+        (return)))
+    (set! (.-doing s) (.-Name b))
+    (.around s kept (fn [] (set! (.-status s) ((.-Does b) s args))))
+    (set! (.-doing s) doing)
+    (when (not (.-special b)) (.back s n))))
+
+;; ---- set -x
+(go/func typed "typed is a text as it would have to be typed.\n" ^string [^string t]
+  (for [i 0] (< i (len t)) (inc! i)
+    (let [c (conv int (aget t i))]
+      (when (not (or (nameByte c) (>= c 128) (>= (strings/IndexByte "+,-./:@]^" (conv byte c)) 0)))
+        (return (quoted_ t)))))
+  t)
+(go/func shown_ "shown_ is a word of a command as it would have to be typed.\n" ^string [^string t] (if (reserved t) (return (quoted_ t)) (return (typed t))))
+(go/func quoted_ "quoted_ is a text in single quotes.\n" ^string [^string t]
+  (when (== t "") (return "''"))
+  (let [^strings/Builder b (zero strings/Builder)]
+    (while (!= t "")
+      (let [n (strings/IndexByte t \')]
+        (when (< n 0) (set! n (len t)))
+        (.WriteString (addr b) (+ "'" (subslice t _ n) "'"))
+        (set! t (subslice t n))
+        (set! n 0)
+        (while (and (< n (len t)) (== (aget t n) \')) (inc! n))
+        (when (> n 0) (.WriteString (addr b) (+ "\"" (subslice t _ n) "\"")) (set! t (subslice t n)))))
+    (.String (addr b))))
+(go/method tracer "tracer is where the words of a command are shown, if they are: what the script's 2 is before its redirections.\n" ^{:tag (* desc)} [^{:tag (* Shell)} s]
+  (let [d (.at s 2)]
+    (when (or (not (aget (.-opts s) \x)) (== d nil)) (return nil))
+    (inc! (.-refs d))
+    d))
+(go/method trace "trace shows the assignments and the words of a command.\n" [^{:tag (* Shell)} s ^{:tag (* desc)} to ^{:tag (slice string)} args]
+  (when (== to nil) (return))
+  (let [(values before _) (.look s "PS4")
+        all (.-showing s)
+        ^{:tag (slice undone)} none nil]
+    (range [_ a args] (set! all (append all (shown_ a))))
+    (set! (.-showing s) nil)
+    (let [kept (.place s none 2 to)]
+      (.say s 2 (+ (.prompt_ s before) (strings/Join all " ") "\n"))
+      (.undo_ s kept))
+    (.drop s to)))
+(go/method prompt_ "prompt_ is the text of PS4, PS1 or PS2 with what is in it expanded.\n" ^string [^{:tag (* Shell)} s ^string t]
+  (when (< (strings/IndexAny t "$`\\") 0) (return t))
+  (let [(values f bad) (Pieces t)
+        was (aget (.-opts s) \x)]
+    (when (!= bad nil) (return t))
+    (set! (aget (.-opts s) \x) false)
+    (let [text (.flat s f true)]
+      (set! (aget (.-opts s) \x) was)
+      text)))

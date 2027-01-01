@@ -1,0 +1,4 @@
+#!/bin/bash
+# test/signal-test [--rows]: a maker of bin/ that is sent TERM, INT or HUP in the middle of its work, or Ctrl-C with all that it started, leaves nothing: what it started has ended, its scratch folder is gone, though it was being written into, and its status is
+# 128 and the signal's number. Small makers in the three ways of bin/lib/steps.ae and host.ae, none of bin/'s own. Each rule has its planted fault. No guest. (test/signal.ae, test/trials.ae)
+exec "${0%/*}/../bin/lib/tool" test/signal "$@"

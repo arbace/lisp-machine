@@ -8,7 +8,7 @@
    ["the policy asked once instead of twice, outside" "outside.go" "network != \"tcp4\" || o.policy.allows(to) == \"\"" "network != \"tcp4\""]
    ["no last question" "outside.go" ", Control: o.control}" "}"]
    ["any list taken by the open monitor" "outside.go" "sha256.Sum256(list)) != outsideList" "sha256.Sum256(list)) == \"\""]
-   ["a closed monitor that takes -net outside" "main.go" "mode == \"outside\" && outsideList == \"\"" "false"]
+   ["a closed monitor that takes -net outside" "way.go" "mode == \"outside\" && outsideList == \"\"" "false"]
    ["hello: any name" "hello.go" "w.policy.leads(name, f.at.to)" "true"]
    ["hello: another address's name" "policy.go" "slices.Contains(p.learned[to.Addr()], name) && " ""]
    ["hello: not asked for" "tcp.go" "f.gated && !f.vouched()" "false"]
@@ -126,9 +126,9 @@
    ["the window's size told for ever" "session.go" "asked.Store(h > l)" "asked.Store(true)"]
    ["an order for it written out where it comes in pieces" "session.go" "n > 0; n--" "n > 9; n--"]])
 
-(def way-out "The files on the way out that the arm64 monitor takes from kdvmm, each with its tests." #{"inside.go" "outside.go" "policy.go" "hello.go" "tcp.go" "wire.go" "dhcp.go" "secret.go" "cage.go"})
+(def way-out "The files on the way out that the arm64 monitor takes from kdvmm, each with its tests." #{"inside.go" "outside.go" "policy.go" "hello.go" "tcp.go" "wire.go" "dhcp.go" "secret.go" "cage.go" "way.go"})
 (def arm64 "The same faults, those on the way out, and what is written differently there."
-  (concat (for [[what file from to :as fault] faults :let [file (if (str/includes? from "outsideList == ") "way.go" file)] :when (or (way-out file) (= file "way.go"))] [what file from to])
+  (concat (filter #(way-out (second %)) faults)
           [["the network's own disk refusal forgotten" "way.go" "case keep:" "case keep && false:"]
            ["listen by another number, arm64" "callsarm64.go" "198, 202, 200, 201, 199" "198, 202, 200, 50, 199"]
            ["a mount by another number, arm64" "callsarm64.go" "41, 51, 40, 39, 142" "41, 51, 165, 39, 142"]

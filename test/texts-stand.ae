@@ -16,7 +16,7 @@
   (concat
     (for [[what file text] (defined "test/net-mutants.ae" 'faults)] ["test/net-mutants" what (str go "/" file) text])
     (for [[what file text] (defined "bin/lib/user-prompt.ae" 'controls)] ["bin/user-prompt --controls" what (path (str "init/" file)) text])
-    (for [[text] (calls "bin/lib/userkept.ae" 'faulty)] ["bin/boot-user kept" "its control" (path "bin/boot-user") text])
+    (for [[file text] (calls "bin/lib/userkept.ae" 'faulty)] ["bin/boot-user kept" "its control" (path file) text])
     (for [[_ table] (defined "test/commands-faults.ae" 'faults) [what [file text]] table] ["test/commands-faults" what (path (str "cmd/go/lispm/text/" file)) text])
     (for [table (all-in "test/commands-files-faults.ae") :when (and (map? table) (table "realpath")) [what [file text]] table] ["test/commands-files-faults" what (path (str "cmd/go/lispm/text/" file)) text])))
 (defn- times [text whole] (loop [n 0 at (.indexOf ^String whole ^String text)] (if (neg? at) n (recur (inc n) (.indexOf ^String whole ^String text (int (inc at)))))))
@@ -28,11 +28,12 @@
 (def awaited (let [f "bin/lib/userkept.ae"]
   (distinct (for [s (concat (map second (calls f 'has?)) (map second (calls f 'until))) :when (and (string? s) (< 5 (count (str/trim s))) (not (theirs s)))] (str/trim s)))))
 (def refusals "Why a kept disk is refused, as the trials have it behind `your disk can't be used, `: so each must begin what kept_why says." (distinct (filter string? (map second (calls "bin/lib/userkept.ae" 'refused)))))
-(def speakers (str/join "\n" (map #(host/text (path %)) ["bin/boot-user" "init/user.ae" "init/editor.ae" "init/words.ae" "init/prompt.ae" "init/first.c"])))
+(def own-files "The machine's own files, as they are named one after another to whoever starts it: init/machine.ae's list." (str/join " " (let [[_ first-ones _ more] (defined "init/machine.ae" 'root-files)] (concat (map first first-ones) more))))
+(def speakers (str/join "\n" (cons own-files (map #(host/text (path %)) ["bin/boot-user" "bin/lib/kept.bash" "init/machine.ae" "init/user.ae" "init/editor.ae" "init/words.ae" "init/prompt.ae" "init/first.c.ae"]))))
 ;; a sentence with a place or a number of its own in it, or two sentences, are put together where they are said: each part must be there
 (defn- said? [s] (or (str/includes? speakers s) (every? #(str/includes? speakers %) (remove #(< (count %) 6) (str/split s #"(?:^|(?<=[:,] ))/\S+|\d+|'[^']*'|, 1 lines|: |(?<=\.) |(?= and kept)")))))
 (defn- unsaid [sentences] (for [s sentences :when (not (said? s))] (str "bin/boot-user kept waits for what nobody says: " (host/shown s))))
-(defn- unrefused [whys] (for [s whys :when (not (str/includes? (whole (path "bin/boot-user")) (str "echo \"" (first (str/split s #"'")))))] (str "bin/boot-user kept waits for a refusal that doesn't begin so: " (host/shown s))))
+(defn- unrefused [whys] (for [s whys :when (not (str/includes? (whole (path "bin/lib/kept.bash")) (str "echo \"" (first (str/split s #"'")))))] (str "bin/boot-user kept waits for a refusal that doesn't begin so: " (host/shown s))))
 
 (def bad (concat (astray taken) (unsaid awaited) (unrefused refusals)))
 (run! #(host/say (str "texts-stand-test: " %)) bad)

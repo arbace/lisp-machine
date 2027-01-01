@@ -1,0 +1,39 @@
+#!/bin/busybox sh
+# test/commands-root-guest PROGRAM: the cases in /cases, by root. FOR A MACHINE OF ITS OWN ALONE, never a host: it goes on only as root where the kernel was started with the word commands-root-guest on its command
+# line and /init.ae is there. test/commands-root makes two such machines, gives one /bin/busybox and the other /bin/commands as PROGRAM, and compares what the two write. Before each case /etc, /home, /root and /work
+# are made anew; behind it what was said, the status, and what is there now.
+b=/bin/busybox p=$1
+[ "$($b id -u)" = 0 ] && [ -f /init.ae ] && $b grep -qw commands-root-guest /proc/cmdline && [ -x "$p" ] ||
+  { echo 'commands-root-guest: this is no machine of its own that was started for it: nothing is done' >&2; exit 3; }
+for m in /m/*.ko; do [ ! -f $m ] || $b insmod $m; done
+umask 022; export PATH=/bin TZ=UTC LC_ALL=C.UTF-8 HOME=/root
+$b cp -a /etc /etc.first; $b chmod 755 / /bin; $b mkdir /suid; $b cp $p /suid/; $b chmod 4755 /suid/*
+printf '%s\n' '#!/bin/sh' '# what a command says, without how it is to be called, and its status' '"$@" > /tmp/one 2>&1; s=$?; sed "/^BusyBox v/,\$d; /^Usage: /,\$d" /tmp/one; echo "= $s"' > /bin/one; $b chmod 755 /bin/one; $b chmod 666 /tmp/one 2> /dev/null
+printf '%s\n' '#!/bin/sh' '# a command at a terminal of its own, without the lines in which script tells of itself' 'echo "$1" > /tmp/at.sh; script -q -c "sh /tmp/at.sh" /tmp/at.out; sed "1d;\$d" /tmp/at.out > /work/o; cat -A /work/o' > /bin/at; $b chmod 755 /bin/at
+fresh() {
+  cd /; $b rm -rf /etc /home /work /root /var/mail; $b cp -a /etc.first /etc; $b mkdir -p /home/ann /work /root /var/mail; $b chown 1000:1000 /home/ann; $b chmod 750 /home/ann; echo ann > /home/ann/.hers; $b chown 1000:1000 /home/ann/.hers; cd /work; }
+plain() { # a salt is drawn, and so is a process's number
+  $b sed -E 's,\$6\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]{86},SHA512,g; s,\$5\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]{43},SHA256,g; s,\$1\$[./0-9A-Za-z]{8}\$[./0-9A-Za-z]{22},MD5,g; /^BusyBox v/,$d; /^Usage: /,$d'; }
+there() { # what is another than before: kinds, modes, owners, sizes, names, and what small files hold; of a file in /etc the lines that changed
+  $b find /etc /home /work /root /var/mail | $b sort | while IFS= read -r f; do
+    o=/etc.first${f#/etc}
+    case $f in
+      /etc/*) [ ! -e "$o" ] || [ "$($b stat -c '%f%u%g' "$f")" != "$($b stat -c '%f%u%g' "$o")" ] || [ -d "$f" ] || ! $b cmp -s "$f" "$o" || continue; [ ! -d "$o" ] || continue ;;
+      /etc | /home | /home/ann | /home/ann/.hers | /work | /root | /var/mail) case $($b stat -c '%f%u%g' "$f") in 41ed00 | 41e810001000 | 81a410001000) continue ;; esac ;;
+    esac
+    size=; [ ! -f "$f" ] || size=" $(plain < "$f" | $b wc -c)"
+    echo "  $($b stat -c '%A %u:%g %t,%T' "$f")$size $($b stat -c %N "$f")"
+    case $f in
+      /etc/*) o=${o%-}; if [ -e "$o" ]; then $b diff -U 0 "$o" "$f" | $b sed '1,2d; /^@/d; s/^/    |/'; else $b sed 's/^/    |/' "$f"; fi | plain ;;
+      /work/* | /home/* | /root/*) [ ! -f "$f" ] || [ "$($b stat -c %s "$f")" -gt 3000 ] || $b sed 's/^/    |/' "$f" | plain ;;
+    esac
+  done
+  for f in passwd group shadow shells hosts hostname; do [ -e "/etc/$f" ] || echo "  no /etc/$f"; done; }
+n=0
+while IFS='|' read -r who line <&3; do
+  case $who in '' | '#'*) continue ;; esac
+  n=$((n + 1)); fresh; echo "=== $n $who|$line"
+  line=$(echo "$line" | $b sed 's#\(^\|[ (;|`"'"'"']\)% #\1'$p' #g; s#\(^\|[ (;|`"'"'"']\)%% #\1/suid'${p#/bin}' #g')
+  $b timeout -s KILL 15 $b sh -c "$line" < /dev/null > /tmp/out 2> /tmp/err; s=$?
+  plain < /tmp/out; plain < /tmp/err | $b sed 's/^/! /'; echo "status $s"; there
+done 3< /cases

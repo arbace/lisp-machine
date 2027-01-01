@@ -1,0 +1,100 @@
+;; What bin/boot-user's machines make of kernels at their prompt: one linked again, one changed, one booted inside, one that takes the running one's place, a module. `doing` has the steps. Loaded by boot-user.ae.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [session "user-session"] [prompt-steps "user-own"] [kernel-facts "kernel-facts"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns linked-steps (:require [arbace.string :as str] [host] [elf] [kernels] [disks] [user-steps] [session] [prompt-steps] [kernel-facts] [diskfs]))
+
+(def fail session/fail)
+(def k0 "The small kernel that a machine links: gcc's build, whose record it follows." (kernels/build "k0"))
+(defn- told "Says how a trial came out: whether OK." [ok words else] (host/say (str (if ok "ok: " "FAIL: ") (if ok words else))) (boolean ok))
+(defn- same? "Two files, byte for byte." [a b] (and (host/there? a) (host/there? b) (= (.length (host/file a)) (.length (host/file b))) (= (host/digest a) (host/digest b))))
+(defn- taken-off! "The file PATH of the disk IMAGE as TO on the host; where the disk hasn't it, there is none." [image path to]
+  (.delete (host/file to)) (diskfs/with-disk [d image] (when-let [n (diskfs/lookup d path)] (with-open [o (java.io.FileOutputStream. (host/file to))] (diskfs/read-content d n (fn [b off len] (.write o ^bytes b (int off) (int len))))))))
+(defn- dumped! "Files of the disk AFTER, each as DIR/klink.NAME; the disk goes." [m after paths] (doseq [p paths] (taken-off! after (str "/" p) (session/at m "klink." (.getName (host/file p))))) (.delete (host/file after)))
+
+(defn- on-klink-disk "The machine of STEP on klink's disk, or next's, made where it isn't there, typed at: [MACHINE AFTER]. What took how long is said." [k step record?]
+  (let [m (user-steps/machine k step record?)] (disks/image m (:disk m)) [m (session/typed! m step)]))
+
+;; ---- a kernel that a machine made, judged on the host
+(defn- booted "That kernel, DIR/klink.NAME, started as the reference was: 128 MiB, no disk; with the records that bin/judge-boot reads: the numbers that may differ from the reference's are the classes of
+  test/classes-k0.edn alone, each held to this image's symbols. Whether it came to its end." [{:keys [forms] :as m} name]
+  (let [judged (session/at m "judged"), image (session/at m "klink." name), of #(str judged "/" name %)]
+    (host/copy! (str host/repo "/pin/linux.edn") (str judged "/pin/linux.edn"))
+    (let [{:keys [exit err]} (apply host/run {:to (of ".txt")} (concat [(str host/repo "/bin/kdvmm")] (when forms ["--forms"]) ["-mem" "128" "-timeout" "60s" "-cmdline" "console=ttyS0" image]))]
+      (host/write! (of ".err") err)
+      (if-not (and (zero? exit) (re-find #"(?m)^kdvmm: panic end marker;" err)) (told false nil (str "klink: " name ": " (last (host/lines err))))
+        (let [vmlinux (host/bytes-of (str image ".vmlinux")), {:keys [banner symbols]} (kernel-facts/facts vmlinux)]
+          (host/write! (str judged "/build-" name ".edn") (str "{:tree " (host/quoted name) " :config {:fragment \"plan/k0.config\"} :banner " (host/quoted banner) " :symbols {" (str/join (for [[s a] (sort symbols)] (str (host/quoted s) " \"" a "\" "))) "}}\n"))
+          (host/write! (of ".edn") (str "{:build \"build-" name ".edn\" :bzImage-sha256 \"" (host/digest image) "\"\n :cmdline \"console=ttyS0\" :mem-mib 128 :stop \"panic end marker\" :elapsed-ns " (second (re-find #"; elapsed_ns ([0-9]*);" err))
+                                         "\n :host " (kernel-facts/this-host) "}\n"))
+          true)))))
+(defn- judge-of-boots "What bin/judge-boot says of it, in NAME.out; whether it passes." [m name]
+  (zero? (host/pass {:log (session/at m "judged/" name ".out")} (str host/repo "/bin/judge-boot") (str host/repo "/ref/boot-k0.txt") (session/at m "judged/" name ".txt"))))
+(defn- as-the-reference? "It boots with 0 problems." [m name]
+  (let [out #(host/lines (host/text (session/at m "judged/" name ".out")))]
+    (if (and (booted m name) (judge-of-boots m name)) (told true (str "klink: " name ": " (last (out))) nil)
+        (do (told false nil (str "klink: " name)) (when (host/there? (session/at m "judged/" name ".out")) (doseq [l (take-last 5 (out))] (host/say l))) false))))
+(defn- the-change-shows? "The kernel with init/calibrate's constant doubled: the judge must refuse it, and for one line alone, the number halved, what it is made of the same." [m]
+  (and (booted m "changed")
+       (let [out (session/at m "judged/changed.out")] (judge-of-boots m "changed")
+         (or (zero? (host/pass {} (str host/repo "/bin/lib/tool") "klink-changed" out (second (re-find #"(?m)^CONFIG_HZ=(.*)$" (host/text (str k0 "/.config"))))))
+             (do (doseq [l (host/lines (host/text out))] (host/say l)) false)))))
+
+(defn- klink [record?]
+  (fn [k]
+    (let [[m after] (on-klink-disk k "klink" record?)]
+      (session/times! m "klink" #" ms$") (when record? (session/recorded! m "klink"))
+      (dumped! m after ["out/arch/x86/boot/bzImage" "kept/changed" "kept/changed.vmlinux"])
+      (session/all-of! (session/judged? m "klink" (session/record m "klink") (session/at m "klink.session"))
+                       (told (same? (session/at m "klink.bzImage") (kernels/image-of k0)) "klink: the bzImage made in the machine, the change undone, is the host's, byte for byte" "klink: the bzImage isn't the host's")
+                       (the-change-shows? m)))))
+(defn- klink-units "Kernels with more units compiled at the prompt; each that it kept boots as the reference does." [record?]
+  (fn [k]
+    (let [[m after] (on-klink-disk k "klink-units" record?), names (map second (re-seq #"(?m)^\(keep-as \"(.*)\"\)$" (host/text (str host/repo "/init/klink-units.session"))))]
+      (session/times! m "klink-units" #" ms$") (when record? (session/recorded! m "klink-units"))
+      (dumped! m after (mapcat #(vector (str "kept/" %) (str "kept/" % ".vmlinux")) names))
+      (apply session/all-of! (session/judged? m "klink-units" (session/record m "klink-units") (session/at m "klink-units.session")) (mapv #(as-the-reference? m %) names)))))
+(defn- apart [record?]
+  (fn [k] (let [[m after] (on-klink-disk k "apart" record?)] (session/dropped! after) (when record? (session/recorded! m "apart")) (session/judge! m "apart"))))
+
+(defn- inside "What the machine's own machine said of the kernel made there: the host's says it of the record's vmlinux, and that passes K0's judge." [record?]
+  (fn [k]
+    (let [[m after] (on-klink-disk k "inside" record?), at #(apply session/at m %&), boot #(at "klink.boot-" % ".txt"), host-said (at "inside.host.txt")]
+      (when record? (session/recorded! m "inside"))
+      (dumped! m after (map #(str "kept/boot-" % ".txt") [1 2 3]))
+      (let [recorded (session/judged? m "inside" (session/record m "inside") (at "inside.session")), x86m (at "inside.x86m")]
+        (taken-off! (at "klink.img") "/src/x86m" x86m) (.setExecutable (host/file x86m) true false)
+        (host/write! (at "inside.cpuid") (disks/cpuid))
+        (let [{:keys [out err]} (host/run {} x86m "run" "--cpuid" (at "inside.cpuid") "--mem" "128" "--until" "---[ end Kernel panic" (str k0 "/vmlinux"))] (host/write! host-said (str/replace out "\r" "")) (host/write! (at "inside.host.err") err))
+        (session/all-of! recorded
+                         (told (same? (boot 1) host-said) "inside: boot 1, of the kernel made there, is the host's of the record's own kernel, byte for byte" "inside: boot 1")
+                         (told (same? (boot 3) host-said) "inside: boot 3, of the kernel made there, is the host's of the record's own kernel, byte for byte" "inside: boot 3")
+                         (told (not (same? (boot 2) host-said)) "inside: boot 2, of the changed kernel, is not" "inside: boot 2 says nothing of the change"))))))
+
+;; ---- a kernel in the place of the running one
+(defn- next-kernel "The vmlinux is asked for: the image around it holds the payload our own gzip made, some KB smaller than the host's and the same file unpacked." [record?]
+  (fn [k]
+    (let [[m after] (on-klink-disk k "next" record?), theirs (str "\"" (host/digest (:linked m) "/vmlinux") "\"")]
+      (session/dropped! after) (session/times! m "next" #" ms$")
+      (when-not (told (some #{theirs} (host/lines (host/text (session/at m "next.session")))) "next: the vmlinux made in the machine, before the change, is the host's, gcc's and ld's, byte for byte" "next: the vmlinux isn't the host's") (fail))
+      (when record? (session/recorded! m "next")) (session/judge! m "next"))))
+(defn- kexec [record?]
+  (fn [k]
+    (let [m (user-steps/machine k "kexec" record?)]
+      (disks/image! m "kexec") (session/dropped! (session/typed! m "kexec"))
+      (let [said (or record? (not (false? (prompt-steps/as-gcc's! m "kexec"))))]
+        (when record? (session/recorded! m "kexec"))
+        (session/all-of! said (session/judged? m "kexec" (session/record m "kexec") (session/at m "kexec.session")))))))
+
+;; ---- code of the prompt's in the running kernel
+(defn- module "Nothing is recorded of a session in which a line that should work did not. With modules of its own (KO) the kernel says other sizes, each held to its file." [record?]
+  (fn [k]
+    (let [{:keys [modules] :as m} (user-steps/machine k "module" record?), at #(apply session/at m %&), want (session/record m "module")]
+      (disks/initramfs m "first") (disks/image m "module") (session/dropped! (session/typed! m "module")) (session/times! m "module" #" ms")
+      (when (str/includes? (host/text (at "module.session")) "Execution error") (fail "FAIL: module: an error in the session: " (at "module.session")))
+      (let [sizes (or (nil? modules)
+                      (let [files (doall (for [f ["ext2" "mbcache" "virtio_blk"] :let [to (at "ko/" f ".ko")]] (do (.mkdirs (host/file (at "ko"))) (host/pass {} "strip" "-g" "-o" to (str modules "/" f ".ko")) to)))]
+                        (host/copy! (at "module.session") (at "module.said"))
+                        (zero? (apply host/pass {} (str host/repo "/bin/lib/tool") "usermods" (at "module.said") (at "module.session") want files))))]
+        (when record? (session/recorded! m "module"))
+        (session/all-of! sizes (session/judged? m "module" want (at "module.session")))))))
+
+(def doing (into {} (for [[step f] {"klink" klink "klink-units" klink-units "apart" apart "inside" inside "next" next-kernel "kexec" kexec "module" module}, [end record?] [["" false] ["-record" true]]] [(str step end) (f record?)])))

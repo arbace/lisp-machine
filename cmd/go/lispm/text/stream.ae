@@ -1,11 +1,11 @@
 (in-ns 'go.lispm.text)
-(go/file "stream.go" :imports [[bytes "bytes"] [os "os"] [syscall "syscall"]])
+(go/file "stream.go" :imports [[bytes "bytes"] [io "io"] [os "os"] [syscall "syscall"]])
 
 (go/type In "What a command reads: a file of the kernel's, or a text in memory (fd -1). buf[at:end] is read and not used yet.\n"
-  (struct ^string Name ^int fd ^{:tag (slice byte)} buf ^int at ^int end ^bool over ^error Err ^{:tag (* Out)} before)) ; before: written out before a read that may wait
+  (struct ^string Name ^int fd ^{:tag (slice byte)} buf ^int at ^int end ^bool over ^error Err ^{:tag (* Out)} before ^io/Reader from ^bool lent)) ; before: written out before a read that may wait; from: what gives the bytes when it isn't the kernel; lent: the caller's, who closes it
 
 (go/type Out "What a command writes, kept until there is a buffer full; in memory (fd -1) all of it.\n"
-  (struct ^int fd ^{:tag (slice byte)} buf ^error Err))
+  (struct ^int fd ^{:tag (slice byte)} buf ^error Err ^io/Writer into ^bool ends)) ; into: what takes the bytes when it isn't the kernel; ends: a write that nobody reads ends the command
 
 (go/const full 65536)
 
@@ -19,6 +19,15 @@
     (let [(values n err) (syscall/Read fd b)]
       (when (!= err syscall/EINTR) (return n err)))))
 
+(go/func Through "Through is a stream that reads what FROM gives.\n" ^{:tag (* In)} [^io/Reader from] (addr (lit In :from from)))
+(go/method ask "ask reads into B what there is, from the kernel or what stands in its place; nothing at the end.\n" [^{:tag (* In)} in ^{:tag (slice byte)} b] :results [int error]
+  (when (== (.-from in) nil) (return (read (.-fd in) b)))
+  (while true
+    (let [(values n err) (.Read (.-from in) b)]
+      (cond (> n 0) (return n nil) ; an error with them comes again when it is asked once more
+            (== err io/EOF) (return 0 nil)
+            (!= err nil) (return 0 err)))))
+
 (go/method more "more reads on behind what is there; false at the end, or at an error, which Err keeps.\n" ^bool [^{:tag (* In)} in]
   (when (.-over in) (return false))
   (cond (== (.-at in) (.-end in)) (set! (values (.-at in) (.-end in)) (values 0 0))
@@ -27,8 +36,8 @@
     (let [wider (make (slice byte) (max full (* 2 (len (.-buf in)))))]
       (copy wider (subslice (.-buf in) _ (.-end in)))
       (set! (.-buf in) wider)))
-  (when (!= (.-before in) nil) (.Flush (.-before in)))
-  (let [(values n err) (read (.-fd in) (subslice (.-buf in) (.-end in)))]
+  (when (!= (.-before in) nil) (flush (.-before in)))
+  (let [(values n err) (.ask in (subslice (.-buf in) (.-end in)))]
     (when (!= err nil) (set! (.-Err in) err))
     (when (<= n 0) (set! (.-over in) true) (return false))
     (set! (.-end in) + n)
@@ -55,12 +64,36 @@
           (set! (.-at in) (.-end in))
           (return line false (> (len line) 0)))))))
 
+(go/method Peek "Peek is what comes, N bytes or more, without taking them; fewer only at the end.\n" ^{:tag (slice byte)} [^{:tag (* In)} in ^int n]
+  (while (< (- (.-end in) (.-at in)) n) (when (not (.more in)) (break)))
+  (subslice (.-buf in) (.-at in) (.-end in)))
+(go/method Skip "Skip takes N bytes that Peek has shown.\n" [^{:tag (* In)} in ^int n] (set! (.-at in) + n))
+(go/method Take "Take puts into B what there is, at least a byte; 0 and why at the end.\n" [^{:tag (* In)} in ^{:tag (slice byte)} b] :results [int error]
+  (let [n (copy b (.Peek in 1))]
+    (when (and (== n 0) (> (len b) 0)) (return 0 (.ending in)))
+    (.Skip in n)
+    (return n nil)))
+(go/method Byte "Byte is the next one.\n" [^{:tag (* In)} in] :results [byte error]
+  (when (and (== (.-at in) (.-end in)) (not (.more in))) (return 0 (.ending in)))
+  (inc! (.-at in))
+  (return (aget (.-buf in) (- (.-at in) 1)) nil))
+(go/method ending ^error [^{:tag (* In)} in] (when (!= (.-Err in) nil) (return (.-Err in))) io/EOF)
+
 (go/method Rest "Rest is all that is still to come.\n" ^{:tag (slice byte)} [^{:tag (* In)} in]
+  (let [^syscall/Stat_t about (zero syscall/Stat_t)] ; a file's size is known: so it is there once, not twice while the buffer grows
+    (when (and (== (.-buf in) nil) (>= (.-fd in) 0) (not (.-over in)) (== (syscall/Fstat (.-fd in) (addr about)) nil) (== (bit-and (.-Mode about) syscall/S_IFMT) syscall/S_IFREG) (> (.-Size about) full))
+      (set! (.-buf in) (make (slice byte) (+ (.-Size about) 1)))))
   (while (.more in))
   (.Piece in))
 
-(go/method Close [^{:tag (* In)} in]
-  (when (> (.-fd in) 0) (syscall/Close (.-fd in))))
+(go/func giveBack "giveBack sets standard input back to what wasn't used, if it is a file: who reads it next begins there, as behind a command of Alpine's.\n" [^{:tag (* In)} in]
+  (when (and (>= (.-fd in) 0) (== (.-from in) nil) (not (.own in)) (< (.-at in) (.-end in)))
+    (syscall/Seek (.-fd in) (conv int64 (- (.-at in) (.-end in))) 1)))
+(go/func shut [^{:tag (* In)} in]
+  (when (.own in) (syscall/Close (.-fd in)) (set! (.-fd in) -1)))
+(go/var ^{:tag (slice (* In)) :doc "What a command done within another program has opened to read: it is closed behind it, whatever the command does.\n"} reads)
+(go/var noting false)
+(go/method own "own says whether the command opened it itself.\n" ^bool [^{:tag (* In)} in] (and (> (.-fd in) 0) (not (.-lent in))))
 
 (go/func writeAll "writeAll writes B. When nobody reads any more, Go's own standard output ends the command by SIGPIPE, silently, as Alpine's ends; a call of the kernel alone would only say so.\n" ^error [^int fd ^{:tag (slice byte)} b]
   (while (> (len b) 0)
@@ -71,20 +104,30 @@
       (set! b (subslice b n))))
   nil)
 
-(go/method Flush [^{:tag (* Out)} o]
+(go/method put ^error [^{:tag (* Out)} o ^{:tag (slice byte)} b]
+  (when (!= (.-into o) nil) (let [(values _ err) (.Write (.-into o) b)] (return err)))
+  (let [err (writeAll (.-fd o) b)]
+    (when (and (.-ends o) (== err syscall/EPIPE)) (panic readerGone))
+    err))
+(go/type noReader (struct))
+(go/var readerGone (addr (lit noReader))) ; nobody reads any more: what ends a command that is done in the shell's own process, as SIGPIPE ends another
+(go/method turn "turn has all that is written from now on go to the file FD.\n" [^{:tag (* Out)} o ^int fd]
+  (flush o)
+  (set! (values (.-into o) (.-fd o)) (values nil fd)))
+(go/func flush [^{:tag (* Out)} o]
   (when (and (>= (.-fd o) 0) (> (len (.-buf o)) 0))
-    (when (== (.-Err o) nil) (set! (.-Err o) (writeAll (.-fd o) (.-buf o))))
+    (when (== (.-Err o) nil) (set! (.-Err o) (.put o (.-buf o))))
     (set! (.-buf o) (subslice (.-buf o) _ 0))))
 
 (go/method room "room writes out what is kept when N bytes more would pass the buffer.\n" [^{:tag (* Out)} o ^int n]
   (when (< (.-fd o) 0) (return))
   (when (== (.-buf o) nil) (set! (.-buf o) (make (slice byte) 0 full)))
-  (when (> (+ (len (.-buf o)) n) full) (.Flush o)))
+  (when (> (+ (len (.-buf o)) n) full) (flush o)))
 
 (go/method Write [^{:tag (* Out)} o ^{:tag (slice byte)} b]
   (.room o (len b))
   (if (and (>= (len b) full) (>= (.-fd o) 0))
-    (when (== (.-Err o) nil) (set! (.-Err o) (writeAll (.-fd o) b)))
+    (when (== (.-Err o) nil) (set! (.-Err o) (.put o b)))
     (set! (.-buf o) (append (.-buf o) (spread b)))))
 (go/method Say [^{:tag (* Out)} o ^string s] (.room o (len s)) (set! (.-buf o) (append (.-buf o) (spread s))))
 (go/method Byte [^{:tag (* Out)} o ^byte c] (.room o 1) (set! (.-buf o) (append (.-buf o) c)))

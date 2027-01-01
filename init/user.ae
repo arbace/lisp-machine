@@ -3,7 +3,7 @@
 ;; editor are in files of their own beside it, words.ae and editor.ae; so are the terminal with its two prompts (prompt.ae), the services (serve.ae) and the network inside (net.ae).
 (ns init
   (:refer-clojure :exclude [keep])                       ; the word (keep) below; with arguments it is the language's
-  (:require [go.syscall :as sc] [arbace.string :as str] [arbace.main :as main])
+  (:require [arbace.go :as go] [go.os :as os] [go.os.signal :as signal] [go.reflect :as reflect] [go.syscall :as sc] [arbace.string :as str] [arbace.main :as main])
   (:import (java.io File)))
 (doseq [f ["words.ae" "editor.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
 
@@ -49,19 +49,20 @@
       (swap! reaped conj (select-keys z [:name :status])))
     (into #{} (comp (map :pid) (remove before)) now)))
 
-(ns go.child (:require [arbace.go :as go]))
-(go/file "child.go" :imports [[os "os"] [signal "os/signal"] [syscall "syscall"]])
-(go/var ^{:tag (chan os/Signal)} ended (make (chan os/Signal) 1))
-(go/func Watch "Watch has the kernel's word that a child ended (SIGCHLD) kept, one at the most: who looks after it sees all that ended before.\n" [] (signal/Notify ended syscall/SIGCHLD))
-(go/func Wait "Wait returns when a child has ended since it returned last.\n" [] (<! ended))
-(in-ns 'init)
+;; (Arbace's own way to hear a signal is compiled in, go.os.signal; the channel's type is built by go.reflect, for a form that names it would bring in the check of Go forms, seconds at the start)
+(def ^:private ended "Where the kernel's word that a child ended (SIGCHLD) is kept, one at the most: who looks after it sees all that ended before."
+  (delay (let [of #(reflect/Type.Elem (reflect/TypeOf %)), sort (of (go/new os/Signal)), words (reflect/MakeSlice (reflect/SliceOf sort) 1 1), kept (reflect/MakeChan (reflect/ChanOf reflect/BothDir sort) 1)]
+           (reflect/Value.Set (reflect/Value.Index words 0) (reflect/Value.Convert (reflect/ValueOf (long sc/SIGCHLD)) (of (go/new sc/Signal))))
+           (let [child (reflect/Value.Interface words)] (signal/Notify (reflect/Value.Interface kept) (go/spread child)))
+           kept)))
+(defn- await-end "Returns when a child has ended since it returned last." [] (reflect/Value.Recv @ended))
 
 (def looks "How often the init has looked for orphans: only when a child ended." (atom 0))
 (defn- reaper "Looks for orphans when a child ended, and again after a quarter of a second while a zombie stands there; the first look is for those of before." []
-  (go.child/Watch)
+  @ended
   (doto (Thread. (fn [] (loop []
                           (loop [before #{}] (swap! looks inc) (let [left (try (reap-once before) (catch Throwable _ #{}))] (when (seq left) (Thread/sleep 250) (recur left))))
-                          (go.child/Wait) (recur))))
+                          (await-end) (recur))))
     (.setDaemon true) (.start)))
 
 (defn run "Runs a program to its end, its lines on the console; its exit status."
@@ -73,116 +74,79 @@
 (defn kernel "The running kernel, in its own words." [] (str/trim (slurp "/proc/version")))
 
 ;; ---- the disk kept, and the network inside
-(ns go.disk (:require [arbace.go :as go]))
-(go/file "disk.go" :imports [[os "os"] [strconv "strconv"] [syscall "syscall"] [unsafe "unsafe"]])
+(ns disk (:require [arbace.go :as go] [arbace.string :as str] [go.syscall :as sc] [kernel-call :refer [call little request]]) (:import (java.io File)))
+(defn- with-open-at "F of the file at a place, open for reading, closed behind it; 2 when it can't be opened." [at f]
+  (let [[fd e] (sc/Open at sc/O_RDONLY 0)] (if e 2 (try (f fd) (finally (sc/Close fd))))))
+(defn keep!
+  "Holds the root's file system still, which leaves it whole and marked clean on the disk, and has the disk flushed: the monitor answers that when the host's file
+   has it. 0, -1 when the file system isn't whole, or the error's number. Unless it goes on it stays still, for the machine's end."
+  [goes-on]
+  (with-open-at "/dev/vda"
+    (fn [disk]
+      (with-open-at "/"
+        (fn [root]
+          (let [still (request root 0xc0045877 0)]          ; FIFREEZE
+            (if-not (zero? still) still
+              (let [state (byte-array 2), [n e] (call sc/SYS_PREAD64 disk state 2 1082), whole (and (zero? e) (= n 2) (= 1 (bit-and (nth state 0) 1))) ; the superblock's s_state
+                    flushed (if whole (second (call sc/SYS_FSYNC disk)) 0)]
+                (when goes-on (request root 0xc0045878 0))  ; FITHAW
+                (if whole flushed -1)))))))))
 
-(go/func Keep
-  "Keep holds the root's file system still, which leaves it whole and marked clean on the disk, and has the disk flushed: the monitor answers that when the host's file
-   has it. 0, -1 when the file system isn't whole, or the error's number. Unless it goes on it stays still, for the machine's end.\n"
-  ^int [^bool goes-on]
-  (let [(values disk e0) (syscall/Open "/dev/vda" syscall/O_RDONLY 0)]
-    (when (!= e0 nil) (return 2))
-    (defer (syscall/Close disk))
-    (let [(values root e1) (syscall/Open "/" syscall/O_RDONLY 0)]
-      (when (!= e1 nil) (return 2))
-      (defer (syscall/Close root))
-      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045877 0)] ; FIFREEZE
-        (when (!= e2 0) (return (conv int e2)))
-        (let [state (make (slice byte) 2)
-              (values n _) (syscall/Pread disk state 1082)                 ; the superblock's s_state
-              r (conv syscall/Errno 0)]
-          (when (and (== n 2) (== (bit-and (aget state 0) 1) 1))
-            (let [(values _ _ e3) (syscall/Syscall (conv uintptr syscall/SYS_FSYNC) (conv uintptr disk) 0 0)] (set! r e3)))
-          (when goes-on (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045878 0)) ; FITHAW
-          (when (or (!= n 2) (!= (bit-and (aget state 0) 1) 1)) (return -1))
-          (return (conv int r)))))))
+(defn shut!
+  "Closes each file of the root's file system that this program itself still has open for writing, or has open though it was removed, and gives their names, a blank before each:
+   while there is one the kernel refuses to make the file system read-only."
+  []
+  (let [root (go/new sc/Stat_t)]
+    (if (sc/Stat "/" root) ""
+      (str/join (for [n (sort (keep parse-long (.list (File. "/proc/self/fd")))) :when (< 2 n)
+                      :let [s (go/new sc/Stat_t)] :when (and (nil? (sc/Fstat n s)) (= (:Dev s) (:Dev root)) (= sc/S_IFREG (bit-and (:Mode s) sc/S_IFMT)))
+                      :let [[flags e] (call sc/SYS_FCNTL n sc/F_GETFL 0)] :when (and (zero? e) (or (not= sc/O_RDONLY (bit-and flags sc/O_ACCMODE)) (zero? (:Nlink s))))
+                      :let [[at _] (look/target (str "/proc/self/fd/" n))]]
+                  (do (sc/Close n) (str " " at)))))))
 
-(go/func Shut
-  "Shut closes each file of the root's file system that this program itself still has open for writing, or has open though it was removed, and gives their names, a blank before each:
-   while there is one the kernel refuses to make the file system read-only.\n"
-  ^string []
-  (let [^syscall/Stat_t root (zero syscall/Stat_t) said ""
-        (values list e0) (os/ReadDir "/proc/self/fd")]
-    (when (or (!= e0 nil) (!= (syscall/Stat "/" (addr root)) nil)) (return ""))
-    (range [_ d list]
-      (let [^syscall/Stat_t s (zero syscall/Stat_t)
-            (values n e1) (strconv/Atoi (.Name d))]
-        (when (or (!= e1 nil) (< n 3) (!= (syscall/Fstat n (addr s)) nil) (!= (.-Dev s) (.-Dev root)) (!= (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG)) (continue))
-        (let [(values flags _ e2) (syscall/Syscall (conv uintptr syscall/SYS_FCNTL) (conv uintptr n) (conv uintptr syscall/F_GETFL) 0)]
-          (when (or (!= e2 0) (and (== (bit-and flags syscall/O_ACCMODE) syscall/O_RDONLY) (!= (.-Nlink s) 0))) (continue))
-          (let [(values at _) (os/Readlink (+ "/proc/self/fd/" (.Name d)))]
-            (syscall/Close n)
-            (set! said (+ said " " at))))))
-    said))
+(defn read-only! "Makes the root's file system read-only, which leaves it whole and marked clean; \"\", or why the kernel doesn't." []
+  (str (sc/Mount "" "/" "" (bit-or sc/MS_REMOUNT sc/MS_RDONLY) "")))
 
-(go/func ReadOnly "ReadOnly makes the root's file system read-only, which leaves it whole and marked clean; \"\", or why the kernel doesn't.\n"
-  ^string []
-  (when [e (syscall/Mount "" "/" "" (bit-or syscall/MS_REMOUNT syscall/MS_RDONLY) "")] (!= e nil) (return (.Error e)))
-  "")
-
-(go/func Loopback
-  "Loopback sets the device lo up, the kernel's own network inside the machine, to which it gives 127.0.0.1 by itself; 0, or the error's number.\n"
-  ^int []
-  (let [(values s e) (syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0)]
-    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
-    (defer (syscall/Close s))
-    (let [r (make (slice byte) 40)]                       ; struct ifreq: the name, then the flags
-      (copy r "lo")
-      (set! (aget r 16) syscall/IFF_UP)
-      (let [(values _ _ e2) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr s) (conv uintptr syscall/SIOCSIFFLAGS) (conv uintptr (conv unsafe/Pointer (addr (aget r 0)))))]
-        (return (conv int e2))))))
-
-;; ---- the network card (word `outside`): the monitor's own small network is behind it, at the addresses that vmm/go/kdvmm/wire.ae has
-(go/func ask-net
-  "ask-net makes one request of the kernel's network with the bytes of its structure; 0, or the error's number.\n"
-  ^int [^int s ^uintptr request ^{:tag (slice byte)} r]
-  (let [(values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr s) request (conv uintptr (conv unsafe/Pointer (addr (aget r 0)))))]
-    (return (conv int e))))
-(go/func Ether
-  "Ether gives eth0 its address, 10.0.2.15 of a network of 24 bits, sets it up and takes 10.0.2.2 as the way to all others; 0, or the error's number.\n"
-  ^int []
-  (let [(values s e) (syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0)]
-    (when (!= e nil) (return (conv int (assert syscall/Errno e))))
-    (defer (syscall/Close s))
-    (let [a (make (slice byte) 40) m (make (slice byte) 40) f (make (slice byte) 40) r (make (slice byte) 120)] ; struct ifreq, the name and an address; struct rtentry
-      (copy a "eth0") (copy m "eth0") (copy f "eth0")
-      (copy (subslice a 16) (lit (slice byte) 2 0 0 0 10 0 2 15))
-      (copy (subslice m 16) (lit (slice byte) 2 0 0 0 255 255 255 0))
-      (set! (aget f 16) syscall/IFF_UP)
-      (set! (aget r 8) 2)                                 ; to all
-      (copy (subslice r 24) (lit (slice byte) 2 0 0 0 10 0 2 2))
-      (set! (aget r 40) 2)
-      (set! (aget r 56) (bit-or syscall/RTF_UP syscall/RTF_GATEWAY))
-      (let [e1 (ask-net s (conv uintptr syscall/SIOCSIFADDR) a)] (when (!= e1 0) (return e1)))
-      (let [e2 (ask-net s (conv uintptr syscall/SIOCSIFNETMASK) m)] (when (!= e2 0) (return e2)))
-      (let [e3 (ask-net s (conv uintptr syscall/SIOCSIFFLAGS) f)] (when (!= e3 0) (return e3)))
-      (return (ask-net s (conv uintptr syscall/SIOCADDRT) r)))))
+(defn- asked-net "Makes requests of the kernel's network, each [REQUEST STRUCTURE], until one is refused; 0, or the error's number." [& requests]
+  (let [[s e] (sc/Socket sc/AF_INET sc/SOCK_DGRAM 0)]
+    (if e (long e) (try (reduce (fn [_ [what r]] (let [e (request s what r)] (if (zero? e) 0 (reduced e)))) 0 requests) (finally (sc/Close s))))))
+(defn- structure "N bytes with some put at their places: {PLACE BYTES}." ^bytes [n parts] (let [b (byte-array n)] (doseq [[at ^bytes x] parts] (System/arraycopy x 0 b at (alength x))) b))
+(defn- address "struct sockaddr_in of a number of four." ^bytes [& four] (byte-array (map unchecked-byte (concat [2 0 0 0] four))))
+(defn- device "struct ifreq: the name, then what is said of it." [^String nm said] (structure 40 {0 (.getBytes nm) 16 said}))
+(defn loopback! "Sets the device lo up, the kernel's own network inside the machine, to which it gives 127.0.0.1 by itself; 0, or the error's number." []
+  (asked-net [sc/SIOCSIFFLAGS (device "lo" (little 2 sc/IFF_UP))]))
+;; the network card (word `outside`): the monitor's own small network is behind it, at the addresses that vmm/go/kdvmm/wire.ae has
+(defn ether! "Gives eth0 its address, 10.0.2.15 of a network of 24 bits, sets it up and takes 10.0.2.2 as the way to all others; 0, or the error's number." []
+  (asked-net [sc/SIOCSIFADDR (device "eth0" (address 10 0 2 15))] [sc/SIOCSIFNETMASK (device "eth0" (address 255 255 255 0))] [sc/SIOCSIFFLAGS (device "eth0" (little 2 sc/IFF_UP))]
+             [sc/SIOCADDRT (structure 120 {8 (address 0 0 0 0) 24 (address 10 0 2 2) 40 (little 2 2) 56 (little 2 (bit-or sc/RTF_UP sc/RTF_GATEWAY))})])) ; struct rtentry
 
 (in-ns 'init)
 ;; ---- the end
 (def ending "Whether the machine is being halted." (atom false))
 (def at-end "What is to be done first at the end: the services aren't started again; or, not as process 1, the terminal is set back." (atom (fn [])))
+(def written-out "Has all that was said written to the line; the prompt gathers what it says (prompt.ae), and puts its own way here." (atom flush))
 (defn- end! "Ends what runs, writes the disk, leaves it clean, and asks the kernel for HOW, a number of reboot(2). Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
   [said how]
-  (when-not first? (println "init: not a machine's first program: this program alone ends") (@at-end) (flush) (.halt (Runtime/getRuntime) 0))
-  (reset! ending true) (@at-end) (println said) (flush)
+  (when-not first? (println "init: not a machine's first program: this program alone ends") (@at-end) (@written-out) (.halt (Runtime/getRuntime) 0))
+  (reset! ending true) (@at-end) (println said) (@written-out)
   (doseq [sig [15 9]]
     (doseq [p (all) :when (not= 1 (:pid p))] (try (sc/Kill (:pid p) sig) (catch Throwable _)))
     (Thread/sleep 200))
   (sc/Sync)
   (doseq [at ["/tmp" "/sys"]] (sc/Unmount at 0))
-  (let [open (go.disk/Shut)] (when-not (= "" open) (println (str "init: still open here, and closed now:" open))))
-  (let [why (go.disk/ReadOnly)]
+  (let [open (disk/shut!)] (when-not (= "" open) (println (str "init: still open here, and closed now:" open))))
+  (let [why (disk/read-only!)]
     (cond (= "" why) (sc/Sync)
-          (zero? (@words/rooted #(go.disk/Keep false))) (println (str "init: the disk can't be made read-only (" why ") and is held still instead: it is whole"))
+          (zero? (@words/rooted #(disk/keep! false))) (println (str "init: the disk can't be made read-only (" why ") and is held still instead: it is whole"))
           :else (println (str "init: THE DISK IS NOT LEFT CLEAN (" why "): what was written last may be missing, and the next start has to put it in order"))))
-  (flush)
+  (@written-out)
   (Thread/sleep 100)                                     ; the serial line's last bytes
   (sc/Reboot how))
 (defn halt "Ends what runs, writes the disk, leaves it clean, and asks for the power off. Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
   [] (end! "init: the end" 0x4321fedc))                    ; LINUX_REBOOT_CMD_POWER_OFF
 
 (load-file (str (or (.getParent (File. ^String *file*)) ".") "/prompt.ae"))
+(reset! written-out #(do (flush) (terminal/send!)))
 (let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/program.ae"))] (when (.exists f) (load-file (str f)))) ; (sh): on a disk that has a shell
 (let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/cc.ae"))] ; (cc): on a disk that has the compiler's sources
   (when (.exists f) (load-file (str f)) (words/add! "programs in C" (resolve 'cc/cc))))
@@ -191,7 +155,7 @@
   [] (while (let [own (set (map :pid (serve/services)))] (some #(and (= 1 (:parent %)) (not= "Z" (:state %)) (not (own (:pid %)))) (all))) (Thread/sleep 100)) (Thread/sleep 1000))
 (words/add! "what runs" #'run #'reaped)
 (when (some #{"kept"} *command-line-args*)               ; the monitor has a disk file for this machine
-  (reset! words/keeper #(let [e (@words/rooted (fn [] (go.disk/Keep true)))] (case e 0 nil -1 "a file that was removed is still open in a program" 5 (let [s (try (slurp "/sys/block/vda/serial") (catch Throwable _ ""))] ; (the monitor's word for why: vmm/go/kdvmm/disk.ae)
+  (reset! words/keeper #(let [e (@words/rooted (fn [] (disk/keep! true)))] (case e 0 nil -1 "a file that was removed is still open in a program" 5 (let [s (try (slurp "/sys/block/vda/serial") (catch Throwable _ ""))] ; (the monitor's word for why: vmm/go/kdvmm/disk.ae)
                                                                                                     (cond (str/includes? s "refused") "the host put the disk aside, it has faults" (str/includes? s "full") "the host has no room for it" :else "the host could not write its file")) (str "error " e)))))
 (defn keep "Has this machine's disk on the host's file now, whole, as (halt) does at the end: what is written stays, even if the machine is cut off right after. The editor does it
   at each save. With a function it is the language's own keep."
@@ -214,9 +178,9 @@
       (when-let [e (mount! p)] (println "init:" at (str e)))))
   (when-not (some #{"noreap"} *command-line-args*) (reaper))
   (when (and (.exists (File. "/proc/net/dev")) (not (some #{"nonet"} *command-line-args*)))
-    (let [e (go.disk/Loopback)] (when-not (zero? e) (println "init: lo stays down, error" e))))
+    (let [e (disk/loopback!)] (when-not (zero? e) (println "init: lo stays down, error" e))))
   (when (some #{"outside"} *command-line-args*)
-    (let [e (go.disk/Ether)]
+    (let [e (disk/ether!)]
       (if (zero? e) (do (.mkdirs (File. "/etc")) (spit "/etc/resolv.conf" "nameserver 10.0.2.3\n")) (println "init: eth0 stays down, error" e))))
   (reset! at-end #(reset! serve/over true))
   (when person ((resolve 'init/begin-for) person))        ; init/who.ae, which Arbace's own disk has not
@@ -231,9 +195,9 @@
 (refer 'words :only (into '[help draw add!] (for [[_ vs] @words/words v vs :when (= "words" (str (:ns (meta v))))] (:name (meta v)))))
 (when (find-ns 'cc) (refer 'cc :only '[cc]))
 (when-not init/first?                                    ; whoever started this has the terminal back as it was, however it ends; but for a kill, which leaves nobody here to do it
-  (reset! init/at-end #(go.term/Back))
-  (.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (go.term/Back))))
+  (reset! init/at-end #(terminal/back!))
+  (.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (terminal/back!))))
   (reset! init/no-more #(if (seq (when-let [f (resolve 'init/jobs)] (f))) (println ";; programs run here or are stopped, (jobs): (halt) ends them too") (init/halt))))
-(let [e (go.term/Raw)] (when-not (zero? e) (println "init: the terminal keeps its own ways, error" e)))
+(let [e (terminal/raw!)] (when-not (zero? e) (println "init: the terminal keeps its own ways, error" e)))
 (#'init/prompt-thread *ns*)
 (#'init/console)

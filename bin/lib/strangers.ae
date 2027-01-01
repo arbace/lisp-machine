@@ -1,0 +1,60 @@
+;; bin/stranger: the download that is judged, made where it is a trial's own, and the judge, stranger.ae, started in a network namespace without a network (bin/stranger's head says how it is asked).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/steps.ae"))
+(ns strangers (:require [arbace.string :as str] [host] [steps]) (:import (java.nio.file Files) (java.nio.file.attribute PosixFilePermissions)))
+
+(def repo host/repo)
+(def tool (str repo "/bin/lib/tool"))
+(defn- apart "WORDS in a network namespace of their own, with nothing in it: the status. test/no-mount-test has the line below whole, the one way from here into a namespace." [opts & words]
+  (apply steps/step opts "unshare" "-n" words))
+(defn- judge "The judge of the download in OUT, its own folder below T: the status." [opts t out & words]
+  (steps/make-directory! (str t "/computer"))
+  (apply apart (assoc opts :in (str t "/computer")) tool "stranger" t out words))
+(defn- pack! "The parts in DIR packed as OUT, quietly unless it fails." [t dir out & {:as env}]
+  (steps/must "pack" {:said (str t "/pack.log") :env env :or "the trial's package was not made"} (str repo "/bin/pack") dir out))
+(defn- small! "The stand-in of a machine (test/stranger), packed." [t & env]
+  (let [parts (steps/make-directory! (str t "/parts")), at #(str parts "/" %)]
+    (steps/copy! (str repo "/test/stranger/monitor") (at "monitor")) (steps/copy! (str repo "/test/stranger/small.edn") (at "machine.edn"))
+    (steps/must "noise" {} tool "noise" 40000000 (at "noise"))
+    (with-open [f (java.io.RandomAccessFile. (str (at "first-disk")) "rw")] (.setLength f 1048576))
+    (apply pack! t parts (str t "/out") env)
+    (host/tree! parts) (str t "/out")))
+
+(defn- controls "The judge with a fault planted in the program, one at a time: each must be told, by the case that is for it." [t]
+  (let [all (for [l (host/lines (host/text (str repo "/test/stranger/controls"))) :when (not (str/blank? l))] (str/split l #"\|" 5)), said (str t "/said")]
+    (doseq [[file from to case what] all :let [forms (str t "/forms/go"), path (str forms "/start/" file)]]
+      (doseq [d ["forms" "out"]] (when (.exists (host/file t "/" d)) (host/tree! (str t "/" d))))
+      (steps/make-directory! forms) (host/copy-tree! (str repo "/pack/go") forms)
+      (let [text (host/text path), [before behind more] (str/split text (re-pattern (java.util.regex.Pattern/quote from)) -1)]
+        (when (or (nil? behind) more) (steps/fail "the control finds its place in" file "not once:" from))
+        (host/write! path (str before to behind)))
+      (let [status (judge {:said said} t (small! t "PACK_FORMS" forms) "faults" case), told (first (filter #(str/starts-with? % (str "FAIL: " case)) (host/lines (host/text said))))]
+        (cond (zero? status) (steps/fail "FAIL: not told:" what)
+              (nil? told) (do (host/say (host/text said)) (steps/fail "FAIL: told otherwise:" what))
+              :else (host/say (str "told: " what ": " (subs told 0 (min 160 (count told))))))))
+    (host/say (str "stranger: " (count all) " planted faults told"))))
+
+(defn- claude "The word claude: PARTS once more, with the monitor's invented network, and the stand-in of the installer that it has." [t parts]
+  (let [parts (host/real parts), mine (steps/make-directory! (str t "/parts"))]
+    (doseq [f (steps/names-in parts #"") :when (not (#{"machine.edn" "claude.session"} f))] (steps/link-to! (str mine "/" f) (str parts "/" f)))
+    (host/write! (str mine "/claude.session") (str/replace (host/text (str parts "/claude.session")) "https://claude.ai/" "http://web.test/"))
+    (steps/must "invented" {} tool "invented" (str parts "/machine.edn") (str mine "/machine.edn"))
+    (pack! t mine (str t "/out"))
+    (judge {} t (str t "/out") "claude")))
+
+(defn- judged "F of a scratch folder that the stranger, another user, may go through. With KEEP a trial that failed is left to be looked at." [f]
+  (let [t (steps/scratch! "stranger"), _ (Files/setPosixFilePermissions (.toPath (host/file t)) (PosixFilePermissions/fromString "rwxr-xr-x")), status (atom 1)]
+    (try (reset! status (let [s (f t)] (if (integer? s) s 0)))
+         (finally (if (and (not= 0 @status) (steps/env "KEEP")) (host/warn "stranger: left to be looked at:" t) (steps/gone! t))))))
+
+(steps/tool "stranger"
+  (fn [& [a b]]
+    (when (contains? #{nil "-h" "--help"} a) (host/usage "stranger"))
+    (when-not (= "0" (str/trim (host/out-of {} "id" "-u"))) (steps/fail "root alone can start another user's programs"))
+    (when-not (zero? (apart {} "true")) (steps/fail "no network namespace can be made here, which takes root and a kernel that has them: without one the trial could reach a network, so nothing is tried"))
+    (judged (case a
+              "faults" #(judge {} % (small! %) "faults" (or b ""))
+              "control" controls
+              "claude" (if b #(claude % b) (steps/end-with 2 "claude PARTS"))
+              (let [out (host/real a)]
+                (fn [t] (or (first (remove zero? (map #(judge {} t out % (or b "1500000")) (str/split (steps/env "TOOLS" "busybox gnu") #" ")))) 0))))))
+  *command-line-args*)

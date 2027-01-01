@@ -1,5 +1,0 @@
-Arbace VERSION is process 1
-user=> (slurp "/proc/uptime")
-"UPTIME"
-user=> (halt)
-init: the end

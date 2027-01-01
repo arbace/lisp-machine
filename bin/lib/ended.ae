@@ -1,0 +1,8 @@
+;; The signals that end a tool of bin/ (steps.ae), as Go forms: it has to put its scratch folders away before it goes.
+(ns go.ended (:require [arbace.go :as go]))
+(go/file "ended.go" :imports [[os "os"] [signal "os/signal"] [syscall "syscall"]])
+(go/var ^{:tag (chan os/Signal)} came (make (chan os/Signal) 1))
+(go/func Ready "Ready has them kept from now on; one that whoever started the tool had ignored stays so.\n" []
+  (range [_ s (lit (slice os/Signal) syscall/SIGHUP syscall/SIGINT syscall/SIGTERM)]
+    (when (not (signal/Ignored s)) (signal/Notify came s))))
+(go/func Await "Await waits for the first and says its number.\n" ^int [] (return (conv int (assert syscall/Signal (<! came)))))

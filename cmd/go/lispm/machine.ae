@@ -1,0 +1,114 @@
+;; What the kernel tells of the machine itself: its counters, disks, modules, a process's memory, its own settings; found once for the commands that show it (cmd/go/lispm/text) and for the prompt, which loads
+;; this file when it is first asked for. As in look.ae nothing is drawn here, and what has many numbers is a row of them with named places.
+(ns go.lispm.machine (:require [arbace.go :as go]))
+(go/package machine :path "lispm/machine" :files ["machine.go"])
+(go/file "machine.go" :doc "Package machine finds what the kernel tells of the machine: plan/COMMANDS.md.\n" :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"] [look "lispm/look"]])
+
+(go/type Line "A line of the kernel's: a name, the numbers after it up to the first word that is none, and the rest.\n" (struct ^string Name ^{:tag (slice int64)} Row ^string Rest))
+(go/func Lines "Lines are the lines of a file such as /proc/stat, /proc/vmstat, /proc/interrupts.\n" [^string at] :results [(slice Line) error]
+  (let [(values text err) (look/Text at)
+        ^{:tag (slice Line)} all (zero (slice Line))]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)]
+        (when (== (len f) 0) (continue))
+        (let [one (lit Line :Name (strings/TrimSuffix (aget f 0) ":"))]
+          (range [i word (subslice f 1)]
+            (let [(values n err) (strconv/ParseInt word 10 64)]
+              (when (!= err nil) (set! (.-Rest one) (strings/Join (subslice f (+ i 1)) " ")) (break))
+              (set! (.-Row one) (append (.-Row one) n))))
+          (set! all (append all one)))))
+    (return all err)))
+(go/func First "First is the row of the line NAME, FILL zeros when there is none.\n" ^{:tag (slice int64)} [^{:tag (slice Line)} all ^string name ^int fill]
+  (range [_ one all] (when (and (== (.-Name one) name) (>= (len (.-Row one)) fill)) (return (.-Row one))))
+  (make (slice int64) fill))
+(go/func Uptime "Uptime is how long the machine has been running, in hundredths of a second.\n" ^int64 []
+  (let [(values text _) (look/Text "/proc/uptime")
+        (values whole rest _) (strings/Cut text ".")
+        (values a _) (strconv/ParseInt whole 10 64)
+        (values part _ _) (strings/Cut rest " ")
+        (values b _) (strconv/ParseInt part 10 64)]
+    (+ (* a 100) b)))
+
+;; what a processor did, in hundredths of a second: for programs, for those that are nice, for the kernel, nothing, waiting for a disk, for the devices at once and a little later, what other machines had of it; in the first two also what its own guests had
+(go/const [User iota] [Nice] [System] [Idle] [Waiting] [Interrupts] [Later] [Stolen] [Guest] [NiceGuest])
+(go/const [Reads iota] [Writes] [SectorsRead] [SectorsWritten])
+(go/func Disks "Disks are the disks and their parts, each with what was read and written.\n" [] :results [(slice Line) error]
+  (let [(values text err) (look/Text "/proc/diskstats")
+        ^{:tag (slice Line)} all (zero (slice Line))]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)
+            row (make (slice int64) 4)]
+        (when (< (len f) 11) (continue))
+        (range [i at (lit (slice int) 3 7 5 9)] (set! (values (aget row i) _) (strconv/ParseInt (aget f at) 10 64)))
+        (set! all (append all (lit Line :Name (aget f 2) :Row row)))))
+    (return all err)))
+
+(go/type Region "A part of a process's memory: what may be done there, the file it is of.\n" (struct ^{:tag (slice int64)} Row ^string Rights ^string Name))
+(go/const [From iota] [Held] [Shared] [Dirty] [Swapped]) ; where it begins; in KiB how much it is, its share of what is there, what it alone has changed of it, what of it is on the swap
+(go/func Maps "Maps is the memory of the process at /proc/N.\n" [^string at] :results [(slice Region) error]
+  (let [(values text err) (look/Text (+ at "/smaps"))
+        ^{:tag (slice Region)} all (zero (slice Region))]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)
+            to (strings/IndexByte (aget f 0) \-)]
+        (when (and (> to 0) (> (len f) 4))
+          (let [(values from _) (strconv/ParseUint (subslice (aget f 0) _ to) 16 64)
+                (values _ name _) (strings/Cut line (+ " " (aget f 4) " "))]
+            (set! all (append all (lit Region (lit (slice int64) (conv int64 from) 0 0 0 0) (aget f 1) (strings/TrimSpace name))))
+            (continue)))
+        (when (or (== (len all) 0) (< (len f) 2)) (continue))
+        (let [place 0
+              (values n _) (strconv/ParseInt (aget f 1) 10 64)]
+          (switch (aget f 0) (case ["Size:"] (set! place Held)) (case ["Pss:"] (set! place Shared)) (case ["Private_Dirty:"] (set! place Dirty)) (case ["Swap:"] (set! place Swapped)))
+          (when (> place 0) (set! (aget (.-Row (aget all (- (len all) 1))) place) n)))))
+    (return all err)))
+
+(go/type Block "A disk or a part of one, and where it is mounted.\n" (struct ^string Name ^{:tag (slice int64)} Row ^{:tag (slice string)} Places))
+(go/const [Major iota] [Minor] [Sectors] [Part]) ; Part: 1 for a part of a disk
+(go/func Blocks "Blocks are the disks and their parts, in the order of their names.\n" [] :results [(slice Block) error]
+  (let [(values names err) (look/Names "/sys/block")
+        places (make (map string (slice string)))
+        (values mounts _) (look/Text "/proc/self/mountinfo")
+        ^{:tag (slice Block)} all (zero (slice Block))
+        add (fn ^bool [^string at ^string name]
+              (let [(values device err) (look/Text (+ at "/dev"))
+                    (values size _) (look/Text (+ at "/size"))
+                    (values _ whole) (look/File (+ at "/partition") true)
+                    row (make (slice int64) 4)
+                    (values a b ok) (strings/Cut (strings/TrimSpace device) ":")]
+                (when (or (!= err nil) (not ok)) (return false))
+                (set! (values (aget row Major) _) (strconv/ParseInt a 10 64))
+                (set! (values (aget row Minor) _) (strconv/ParseInt b 10 64))
+                (set! (values (aget row Sectors) _) (strconv/ParseInt (strings/TrimSpace size) 10 64))
+                (when (== whole nil) (set! (aget row Part) 1))
+                (set! all (append all (lit Block name row (aget places (+ a ":" b)))))
+                true))]
+    (range [line (strings/Lines mounts)]
+      (let [f (strings/Fields line)]
+        (when (> (len f) 4) (set! (aget places (aget f 2)) (append (aget places (aget f 2)) (Plain (aget f 4)))))))
+    (range [_ name names]
+      (let [at (+ "/sys/block/" name)
+            (values below _) (look/Names at)]
+        (add at name)
+        (range [_ one below] (when (strings/HasPrefix one name) (add (+ at "/" one) one)))))
+    (return all err)))
+(go/func Plain "Plain is a name with what the kernel writes as \\040 read.\n" ^string [^string s]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (while (!= s "")
+      (when (and (== (aget s 0) \\) (> (len s) 3))
+        (let [(values n err) (strconv/ParseUint (subslice s 1 4) 8 8)]
+          (when (== err nil) (.WriteByte b (conv byte n)) (set! s (subslice s 4)) (continue))))
+      (.WriteByte b (aget s 0))
+      (set! s (subslice s 1)))
+    (.String b)))
+
+(go/func Messages "Messages are what the kernel has said and still keeps, at most SIZE bytes of it, all when SIZE is 0; each line begins with <N>, N its weight.\n" [^int size] :results [string error]
+  (when (<= size 0)
+    (let [(values n _ err) (syscall/Syscall syscall/SYS_SYSLOG 10 0 0)] ; how much it may keep
+      (when (!= err 0) (return "" err))
+      (set! size (conv int n))))
+  (when (== size 0) (return "" nil))
+  (let [b (make (slice byte) size)
+        (values n _ err) (syscall/Syscall syscall/SYS_SYSLOG 3 (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr size))]
+    (when (!= err 0) (return "" err))
+    (return (conv string (subslice b _ n)) nil)))

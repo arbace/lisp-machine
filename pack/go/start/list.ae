@@ -1,0 +1,97 @@
+;; What the download holds. The file is one program with its parts behind it:
+;;
+;;   0                this program, zeros behind it up to listAt
+;;   listAt           the list, a text: what the parts are, how the monitor is called, the first screen; zeros up to headSize
+;;   headSize         the parts, in blocks, each an .xz file of its own (`tail -c +N FILE | xz -d` reads the first)
+;;
+;; The first headSize bytes are a whole program and know the SHA-256 of every block. So whoever has checked them, as lisp-machine.sh does, has checked all that follows.
+(in-ns 'go.start)
+
+(go/file "list.go"
+  :imports [[bytes "bytes"] [errors "errors"] [fmt "fmt"] [os "os"] [strings "strings"]])
+
+(go/const "Where the list stands and where the parts begin; bin/lib/pack.ae has the same two numbers.\n"
+  [listAt (<< 3 20)]
+  [headSize (+ listAt (<< 64 10))])
+
+(go/type block "block is a piece of a part: PACKED bytes at AT of the download become SIZE bytes at TO of the part. What no block covers is zeros.\n"
+  (struct ^int64 at ^int64 packed ^int64 to ^int64 size ^string sum))
+
+(go/type part (struct ^string name ^int64 size ^{:tag (slice block)} blocks))
+
+(go/type list (struct
+    ^string id ; of the parts and of the call: another one is another machine
+    ^string from ; where the whole download lies
+    ^int64 whole ; its bytes
+    ^int64 memory ^int64 room ; what the machine needs free, and what its files take, in MB
+    ^string disk ; the part that is the person's: each start goes on with it
+    ^{:tag (slice part)} parts
+    ^{:tag (slice way)} ways))
+
+(go/type way "way is a word that starts the machine, the first one without a word too; another has another monitor, a network card for instance.\n"
+  (struct
+    ^string name
+    ^string run ; the part that is the monitor
+    ^{:tag (slice string)} args ; what it is given
+    ^{:tag (slice string)} ask ; what the person is told, and has to answer with yes, before its first start
+    ^{:tag (slice string)} say ; the first screen
+    ^int64 room)) ; what its first start takes beside the machine's files, in MB
+
+(go/method way "way is the way of that name, or nil.\n" ^{:tag (* way)} [^{:tag (* list)} l ^string name]
+  (range [i (.-ways l)]
+    (when (== (.-name (aget (.-ways l) i)) name)
+      (return (addr (aget (.-ways l) i)))))
+  nil)
+
+(go/func readList "readList is the list of the download FILE, or of its head.\n" [^string file] :results [(* list) error]
+  (let [(values f err) (os/Open file)]
+    (when (!= err nil)
+      (return nil err))
+    (defer (.Close f))
+    (let [b (make (slice byte) (- headSize listAt))]
+      (when [(values _ err) (.ReadAt f b listAt)] (!= err nil)
+        (return nil (errors/New "this program has lost its list: it is cut short")))
+      (parseList (conv string (bytes/TrimRight b "\u0000"))))))
+
+(go/func parseList [^string text] :results [(* list) error]
+  (let [(values text whole) (strings/CutSuffix text "\nend\n")
+      lines (strings/Split text "\n")
+      l (addr (lit list))]
+    (when (or (not whole) (!= (aget lines 0) "lisp-machine 1"))
+      (return nil (errors/New "this program has lost its list")))
+    (range [_ line (subslice lines 1)]
+      (let [(values word rest _) (strings/Cut line " ")
+          ^error err (zero error)]
+        (switch word
+          (case ["id"] (set! (.-id l) rest))
+          (case ["from"] (set! (.-from l) rest))
+          (case ["disk"] (set! (.-disk l) rest))
+          (case ["way"] (set! (.-ways l) (append (.-ways l) (lit way :name rest))))
+          (case ["run" "arg" "ask" "say" "room"]
+            (when (== (len (.-ways l)) 0)
+              (return nil (errors/New "the list has a word of no way")))
+            (let [w (addr (aget (.-ways l) (- (len (.-ways l)) 1)))]
+              (switch word
+                (case ["run"] (set! (.-run w) rest))
+                (case ["arg"] (set! (.-args w) (append (.-args w) rest)))
+                (case ["ask"] (set! (.-ask w) (append (.-ask w) rest)))
+                (case ["say"] (set! (.-say w) (append (.-say w) rest)))
+                (case ["room"] (set! (values _ err) (fmt/Sscanf rest "%d" (addr (.-room w))))))))
+          (case ["needs"] (set! (values _ err) (fmt/Sscanf rest "%d %d %d" (addr (.-whole l)) (addr (.-memory l)) (addr (.-room l)))))
+          (case ["part"]
+            (let [^part p (zero part)]
+              (set! (values _ err) (fmt/Sscanf rest "%s %d" (addr (.-name p)) (addr (.-size p))))
+              (set! (.-parts l) (append (.-parts l) p))))
+          (case ["block"]
+            (let [^block b (zero block)]
+              (set! (values _ err) (fmt/Sscanf rest "%d %d %d %d %s" (addr (.-at b)) (addr (.-packed b)) (addr (.-to b)) (addr (.-size b)) (addr (.-sum b))))
+              (when (== (len (.-parts l)) 0)
+                (return nil (errors/New "the list has a block of no part")))
+              (let [p (addr (aget (.-parts l) (- (len (.-parts l)) 1)))]
+                (set! (.-blocks p) (append (.-blocks p) b)))))
+          (default (set! err (errors/New "an unknown word"))))
+        (when (!= err nil)
+          (return nil (fmt/Errorf "the list's line %q: %w" line err)))))
+    (when (== (.way l "start") nil)
+      (return nil (errors/New "the list says of no way to start")))
+    (return l nil)))

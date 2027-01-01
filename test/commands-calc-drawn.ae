@@ -1,0 +1,19 @@
+;; The cases that test/commands-archive.ae draws with SET=calc.
+(in-ns 'commands-archive)
+(defn digits [] (str (one ["" "-" ""]) (one ["0" "1" "7" "12" "100" (n< 100000) (str (n< 1000000) (n< 1000000) (n< 1000000))]) (one ["" "" (str "." (n< 10)) (str ".0" (n< 1000)) (str "." (n< 1000000))])))
+(defn value "An expression so deep at most." [deep]
+  (if (or (zero? deep) (zero? (n< 4))) (one [(digits) (digits) "x" "y" "a[1]" "(x+1)"])
+    (let [a (value (dec deep)) b (value (dec deep))]
+      (one [(str a "+" b) (str a "-" (str "(" b ")")) (str a "*" b) (str "(" a ")/" b) (str a "%" b) (str "(" a ")^" (one ["0" "1" "2" "3" "-1" "-2"])) (str "sqrt(" a ")") (str "length(" a ")") (str "scale(" a ")")
+            (str "(" a (one ["<" ">" "<=" ">=" "==" "!="]) b ")") (str "(z" (one ["=" "+=" "-=" "*="]) a ")") (str "-(" a ")") (str "!(" a ")") (one ["z++" "++z" "a[2]--" "--z"])]))))
+(defn quoted [s] (str "'" s "'"))
+(def drawn
+  {"bc" (fn []
+          (if (zero? (n< 3))
+            (str "echo " (quoted (str "scale=" (n< 60) "; " (str/join "; " (repeatedly 3 #(one [(str "e(" (one ["" "-"]) (n< 40) "." (n< 1000) ")") (str "l(" (inc (n< 1000000)) "." (n< 1000) ")") (str "s(" (one ["" "-"]) (n< 400) "." (n< 1000) ")") (str "c(" (n< 400) "." (n< 1000) ")") (str "a(" (one ["" "-"]) (n< 400) "." (n< 1000) ")") (str "j(" (n< 5) "," (n< 20) "." (n< 100) ")")]))))) " | % bc -l")
+            (str "echo " (quoted (str "scale=" (n< 30) "; x=" (digits) "; y=" (digits) "; a[1]=" (digits) "; " (maybe 3 (str "obase=" (+ 2 (n< 30)) "; ")) (maybe 4 (str "ibase=" (+ 2 (n< 15)) "; ")) (str/join "; " (repeatedly 3 #(value 3))))) " | % bc")))
+   "dc" (fn []
+          (str "echo " (quoted (str (n< 20) "k " (maybe 3 (str (+ 2 (n< 30)) "o ")) (maybe 4 (str (+ 2 (n< 15)) "i "))
+                                    (str/replace (str/join " " (repeatedly 4 digits)) "-" "_") " "
+                                    (str/join " " (repeatedly (+ 2 (n< 6)) #(one ["+" "-" "*" "/" "%_1*" "~" "v" "d" "r" "Z" "X" "z" "p" "G" "(" "{" "N" "sa" "la" "Sa" "La" "2^" "_1^" "3 2:b" "[lap]x" "2;c" "3R" "K" "[1]Z" "2 3<a" "5 7|"]))) " f")) " | % dc"))})
+(defn spoilt "None here." [_] nil)

@@ -1,0 +1,142 @@
+(in-ns 'go.lispm.text)
+(go/file "mail.go" :doc "makemime and reformime, which make a letter of files and files of a letter (RFC 2045, 2046, 2183).\n"
+  :imports [[bytes "bytes"] [errors "errors"] [rand "math/rand/v2"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+(go/func makemime ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        out (.-Out c)
+        mark (+ (decimal (conv int64 (rand/Uint32))) "-" (decimal (conv int64 (rand/Uint32))) "-" (decimal (conv int64 (rand/Uint32))))
+        file (.Last c \o "")]
+    (when (!= file "")
+      (let [(values fd err) (syscall/Open file (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)]
+        (when (!= err nil) (.cant c (+ "open '" file "'") err) (return 1))
+        (set! out (To fd))))
+    (when (== (len names) 0) (set! names (lit (slice string) "-")))
+    (range [_ o (.-given c)] (when (== (.-letter o) \a) (.Say out (+ (.-value o) "\n"))))
+    (.Say out (+ "Mime-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"" mark "\"\n\n"))
+    (range [_ name names]
+      (let [(values in err) (.open c name)
+            shown (.Replace (strings/NewReplacer "\\" "\\\\" "\"" "\\\"") (masked (base name)))] ; so that it can't end its own text
+        (when (!= err nil) (.cant c (+ "open '" name "'") err) (break))
+        (.Say out (+ "--" mark "\nContent-Type: " (.Last c \c "application/octet-stream") "; charset=" (.Last c \C "us-ascii") "\nContent-Disposition: inline; filename=\"" shown "\"\nContent-Transfer-Encoding: base64\n\n"))
+        (encoded in out 76)
+        (when (!= (.-Err in) nil) (.complain c (+ name ": " (reason (.-Err in)))))
+        (shut in)))
+    (when (== (.-status c) 0) (.Say out (+ "--" mark "--\n\n"))) ; a letter that isn't whole has no end
+    (when (!= out (.-Out c))
+      (flush out)
+      (let [err (.-Err out) why (syscall/Close (.-fd out))]
+        (when (== err nil) (set! err why))
+        (when (!= err nil) (.complain c (+ "write error: " (reason err))))))
+    0))
+
+(go/type post "One run of reformime: the marks of the parts we are in, the outer first, and the line that was read and not used.\n"
+  (struct (* Call) ^{:tag (slice string)} marks ^string front ^int files))
+(go/func reformime ^int [^{:tag (* Call)} c]
+  (when (.Has c \X) (return (.fail c "starting a program for each part isn't done here: -x PREFIX makes files of them")))
+  (let [l (addr (lit post :Call c :front (.Last c \x "")))]
+    (.part l (.-In c) 0)
+    (.unread c (.-In c))
+    0))
+(go/var noEnd (errors/New "unexpected end of file"))
+(go/method ended "ended says what a line is to the parts we are in: -1 a line, else the place in marks of the one it stands for, and whether that one is over.\n" [^{:tag (* post)} l ^{:tag (slice byte)} line] :results [int bool]
+  (when (not (bytes/HasPrefix line (conv (slice byte) "--"))) (return -1 false))
+  (let [s (strings/TrimRight (conv string (subslice line 2)) " \t\r")]
+    (for [i (- (len (.-marks l)) 1)] (>= i 0) (dec! i)
+      (cond (== s (aget (.-marks l) i)) (return i false)
+            (== s (+ (aget (.-marks l) i) "--")) (return i true))))
+  (return -1 false))
+(go/func valueIn "valueIn is what a field says of KEY: text/plain; name=\"a b\".\n" ^string [^string field ^string key]
+  (let [i (strings/IndexByte field \;)]
+    (while (>= i 0)
+      (set! field (strings/TrimLeft (subslice field (+ i 1)) " \t;"))
+      (let [(values name value has) (strings/Cut field "=")
+            ^{:tag (slice byte)} b (zero (slice byte))
+            n 0]
+        (when (not has) (return ""))
+        (set! value (strings/TrimLeft value " \t"))
+        (if (strings/HasPrefix value "\"")
+          (do (set! n 1)
+              (while (and (< n (len value)) (!= (aget value n) \"))
+                (when (and (== (aget value n) \\) (< (+ n 1) (len value))) (inc! n))
+                (set! b (append b (aget value n)))
+                (inc! n)))
+          (while (and (< n (len value)) (!= (aget value n) \;) (not (blank (aget value n)))) (set! b (append b (aget value n))) (inc! n)))
+        (when (strings/EqualFold (strings/TrimSpace name) key) (return (conv string b)))
+        (set! field (subslice value (min n (len value))))
+        (set! i (strings/IndexByte field \;)))))
+  "")
+(go/method part "part reads one part: its head, and its parts or what it holds; the place in marks of the line that ended it, and whether that one is over. -1: the letter's end.\n" [^{:tag (* post)} l ^{:tag (* In)} in ^int deep] :results [int bool]
+  (let [fields (make (map string string))
+        last ""
+        lines 0]
+    (while true
+      (let [(values line _ ok) (.Line in \newline)
+            s (strings/TrimSuffix (conv string line) "\r")]
+        (when (not ok) (break))
+        (let [(values at over) (.ended l line)] (when (>= at 0) (return at over)))
+        (when (== s "") (break))
+        (inc! lines)
+        (when (> lines 10000) (.complain l "a head without an end") (return -1 true))
+        (if (and (blank (aget s 0)) (!= last "")) (when (< (len (aget fields last)) 65536) (set! (aget fields last) + (+ " " (strings/TrimSpace s))))
+          (let [(values name value _) (strings/Cut s ":")]
+            (set! last (strings/ToLower (strings/TrimSpace name)))
+            (set! (aget fields last) (strings/TrimSpace value))))))
+    (let [kind (aget fields "content-type")
+          (values bare _ _) (strings/Cut kind ";")]
+      (when (and (== deep 0) (== lines 0) (== (len (.Peek in 1)) 0)) (return -1 true)) ; nothing at all
+      (if (strings/HasPrefix (strings/ToLower (strings/TrimSpace bare)) "multipart/")
+        (let [mark (valueIn kind "boundary")
+              mine (len (.-marks l))]
+          (when (== mark "") (.complain l "not found: 'boundary'") (return -1 true))
+          (when (> deep 20) (.complain l "parts within parts, too deep") (return -1 true))
+          (set! (.-marks l) (append (.-marks l) mark))
+          (defer ((fn [] (set! (.-marks l) (subslice (.-marks l) _ mine)))))
+          (let [(values at over) (.skipped l in)]
+            (while (and (== at mine) (not over)) (set! (values at over) (.part l in (+ deep 1))))
+            (when (< at mine) (return at over)) ; the letter's end, or an outer one's line
+            (set! (.-marks l) (subslice (.-marks l) _ mine))
+            (return (.skipped l in)))) ; what follows the last part
+        (return (.held l in fields))))))
+(go/method skipped [^{:tag (* post)} l ^{:tag (* In)} in] :results [int bool]
+  (while true
+    (let [(values line _ ok) (.Line in \newline)]
+      (when (not ok) (return -1 true))
+      (let [(values at over) (.ended l line)] (when (>= at 0) (return at over))))))
+(go/method held "held makes a file of what a part holds. Of the name that the letter gives it only the last part counts, so that it lies where PREFIX says; one that is there is replaced when the new one is whole.\n" [^{:tag (* post)} l ^{:tag (* In)} in ^{:tag (map string string)} fields] :results [^int at ^bool over]
+  (let [name (valueIn (aget fields "content-disposition") "filename")
+        how (strings/ToLower (strings/TrimSpace (aget fields "content-transfer-encoding")))
+        letters (lettersNew)]
+    (set! name (subslice name (+ (strings/LastIndexByte name \/) 1)))
+    (when (or (== name "") (== name ".") (== name "..") (strings/Contains name "\u0000")) (set! name (+ (decimal (.UnixMicro (time/Now))) "." (decimal (conv int64 (+ (syscall/Getpid) (.-files l)))))))
+    (inc! (.-files l))
+    (when (and (!= how "") (!= how "7bit") (!= how "8bit") (!= how "binary") (!= how "base64") (!= how "quoted-printable")) (.complain l (+ "no support of encoding '" (masked how) "'")) (return (.skipped l in)))
+    (let [place (+ (.-front l) name)
+          (values fd made err) (beside place 0600)
+          out (To fd)]
+      (when (!= err nil) (.cant l (+ "create '" (masked place) "'") err) (return -1 true))
+      (set! (values at over) (values -1 (> (len (.-marks l)) 0)))
+      (while true
+        (let [(values line whole ok) (.Line in \newline)]
+          (when (not ok) (break))
+          (let [(values to end) (.ended l line)] (when (>= to 0) (set! (values at over) (values to end)) (break)))
+          (switch how
+            (case ["base64"] (.take letters line out))
+            (case ["quoted-printable"]
+              (let [b (bytes/TrimRight line " \t\r")
+                    soft (bytes/HasSuffix b (conv (slice byte) "="))]
+                (when soft (set! b (subslice b _ (- (len b) 1))))
+                (for [i 0] (< i (len b)) (inc! i)
+                  (if (and (== (aget b i) \=) (< (+ i 2) (len b)) (hexDigit (aget b (+ i 1))) (hexDigit (aget b (+ i 2))))
+                    (do (.Byte out (conv byte (+ (* 16 (hexOf (aget b (+ i 1)))) (hexOf (aget b (+ i 2)))))) (set! i + 2))
+                    (.Byte out (aget b i))))
+                (when (and whole (not soft)) (.Byte out \newline))))
+            (default (.keep out line whole)))))
+      (flush out)
+      (set! err (.-Err out))
+      (when (== err nil) (set! err (.-Err in)))
+      (when (== err nil) (set! err (syscall/Fchmod fd (conv uint32 (bit-and-not 0666 (heldBack))))))
+      (let [why (syscall/Close fd)] (when (== err nil) (set! err why)))
+      (when (and (== err nil) (!= made place)) (set! err (syscall/Rename made place)))
+      (when (!= err nil) (syscall/Unlink made) (.cant l (+ "create '" (masked place) "'") err) (return -1 true))
+      (return))))

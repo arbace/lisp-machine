@@ -1,0 +1,134 @@
+;; What the tests in forms have in common, those of a person's disks (test/kept-own-test, machine-left-test, asked-steps-test, disk-update-test, older-disk-test, disk-modes-test, kept-full-test, signal-test) and the drivers of other programs
+;; (commands-drive.ae, more-drive.ae): a place of the test's own and the words for what is done there; functions taken out of a script and called with what they start played by forms (test/played.bash); and the table of planted faults,
+;; each of which must be told by its own words while the text as it is passes. Of these words themselves: test/trials-test.
+;; (load-file ".../trials.ae"), then
+;;   (judge "NAME" '{trial "what it holds"} faults "what all of it says")    each key a function of no argument, which says what is wrong by (is "its words" TEST)
+;; A row of FAULTS: [trial, what the fault is, the file, the text that stands once in it, the text in its place, the words that tell it].
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/steps.ae"))
+(ns trials
+  (:require [arbace.string :as str] [host] [steps])
+  (:import (java.io BufferedInputStream ByteArrayOutputStream File) (java.nio.file CopyOption Files LinkOption Path) (java.nio.file.attribute FileAttribute FileTime)))
+
+;; ---- a place of the test's own
+(declare ran)
+(defn- away! "The folder D goes, whatever lies in it: by programs that take any name for one, for some are no text, and with what was closed opened first. Also where the program is at its end already, with no thread left for host/run." [d]
+  (when (host/there? d) (ran {} "chmod" "-R" "u+rwX" "--" d) (ran {} "rm" "-rf" "--" d)))
+(def place "This run's folder; it goes at the end, however that comes, a signal too (steps.ae)." (let [d (steps/scratch! "trial")] (.mkdirs (host/file d "/w")) (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn [] (away! d)))) d))
+(defn at "A path in the folder where the test works; each trial of a table finds it empty." [& more] (apply str place "/w" (when (seq more) "/") more))
+(def checkout (host/real host/repo))
+(defn here "A path in this checkout." [& more] (apply str checkout "/" more))
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(defn- p ^Path [path] (.toPath (host/file path)))
+(defn stat "What the host says of PATH itself, a link's not its file's; nil where nothing is." [path]
+  (try (into {} (Files/readAttributes (p path) "unix:mode,uid,nlink,size,ino" ^"[Ljava.nio.file.LinkOption;" no-follow)) (catch java.io.IOException _ nil)))
+(defn mode "The rights of PATH, as 0644." [path] (bit-and 07777 (long (get (stat path) "mode" 0))))
+(defn modes "Those of all of PATHS, in octal." [& paths] (mapv #(format "%o" (mode %)) paths))
+(defn there? [path] (some? (stat path)))
+(defn file? [path] (= 0100000 (bit-and 0170000 (long (get (stat path) "mode" 0)))))
+(defn link? [path] (= 0120000 (bit-and 0170000 (long (get (stat path) "mode" 0)))))
+(defn names "What lies in the folder PATH, in order." [path] (vec (sort (.list (host/file path)))))
+(defn launch "Starts WORDS in the directory :dir, its streams the files :in, :out and :err, or as they are here; :both, errors where the output goes; :open, its two ends for this program; :with {NAME VALUE}, more of the environment." ^Process [{:keys [dir in out err both open with]} words]
+  (let [pb (ProcessBuilder. ^java.util.List (mapv str words))]
+    (when-not open (.inheritIO pb)) (.put (.environment pb) "LC_ALL" "C.UTF-8") (doseq [[k v] with] (.put (.environment pb) k v))
+    (when dir (.directory pb (host/file dir))) (when in (.redirectInput pb (host/file in))) (when out (.redirectOutput pb (host/file out))) (when err (.redirectError pb (host/file err))) (when both (.redirectErrorStream pb true))
+    (.start pb)))
+(defn ran "The same, to its end: the status." [opts & words] (.waitFor (launch opts words)))
+(defn must "The same; one that fails ends the trial, or a driver's test (end!)." [opts & words] (let [st (apply ran opts words)] (when-not (zero? st) (throw (ex-info (str (str/join " " (take 6 words)) ": exit " st) {::failed true})))))
+(defn chmod! [mode & paths] (apply must {} "chmod" (format "%o" mode) paths))
+(defn folder! "Each of PATHS a folder, those above it too." [& paths] (doseq [d paths] (.mkdirs (host/file d))))
+(defn put! "TEXT as the file PATH, the folders above it made; MODE is a number, 0644." ([path text] (folder! (.getParent (host/file path))) (host/write! path text)) ([path text mode] (put! path text) (chmod! mode path)))
+(defn more! "TEXT behind what PATH holds." [path text] (put! path (str (host/text path) text)))
+(defn link! "As `ln -s TARGET PATH`: the target first, as it is to stand in the link, then the link's own name, a whole one: what has the two the other way round would else write where the test was started." [target path]
+  (when-not (str/starts-with? (str path) "/") (throw (ex-info (str "link!: the name of the link is no whole one: " path) {::failed true})))
+  (folder! (.getParent (host/file path))) (Files/createSymbolicLink (p path) (Path/of target (make-array String 0)) (make-array FileAttribute 0)))
+(defn leads-to [path] (when (link? path) (str (Files/readSymbolicLink (p path)))))
+(defn move! [from to] (Files/move (p from) (p to) (make-array CopyOption 0)))
+(defn date! "PATH is of SECONDS since 1970." [path seconds] (Files/setLastModifiedTime (p path) (FileTime/fromMillis (* 1000 seconds))))
+(defn gone! "PATH and all that lies in it deleted; what a link leads to stays." [path]
+  (when (there? path) (when-not (or (link? path) (file? path)) (run! gone! (map #(str path "/" %) (.list (host/file path))))) (Files/delete (p path))))
+(defn holds? "Does the file PATH say TEXT, and nothing more but an end of line?" [path text] (and (file? path) (= text (str/trim-newline (host/text path)))))
+
+;; ---- what a trial says
+(defmacro is "The trial goes on where TEST holds; else it ends, and TOLD is what it says." [told test] `(when-not ~test (throw (ex-info (str ~told) {::told true}))))
+(defn says? [text & words] (every? #(if (string? %) (str/includes? text %) (re-find % text)) words))
+
+;; ---- functions out of a script
+(def ^:dynamic ^:private *planted* "{FILE its text with the fault}" {})
+(defn source "FILE of this checkout as the trial is to see it." [file] (let [file file] (or (*planted* file) (host/text (here file)))))
+(defn function "The text of the shell function NAME in FILE: one line, or all to the brace that closes it at the line's start." [file name]
+  (let [start (str name "() {"), [line & more :as ls] (drop-while #(not (str/starts-with? % start)) (str/split-lines (source file)))]
+    (cond (nil? line) (throw (ex-info (str "no function " name " in " file) {}))
+          (re-find #"\}( *#.*)?$" line) line
+          :else (str (str/join "\n" (take-while #(not (str/starts-with? % "}")) ls)) "\n}"))))
+(defn- worded "X as a word of the shell's, a vector as a list of them." [x] (if (vector? x) (str "(" (str/join " " (map worded x)) ")") (str "'" (str/replace (str x) "'" "'\\''") "'")))
+
+(defn begin-call
+  "Calls in a bash of their own, WORDS with \";\" behind each call, or \"&\" for one beside the next: {:process :end}, :end a promise of {:exit :out :err}.
+  :from [FILE NAME...]... the functions it has, :vars {NAME VALUE} its variables, :in its directory, :umask, and :played {NAME F}, what is not run: F of the words behind the name says what they do: nil, nothing; a text, which is said;
+  {:exit :out :err}; :real, they are run after all; a function, which is given what stands on standard input and answers so."
+  [{:keys [from vars played in umask]} & words]
+  (let [at (str (Files/createTempDirectory (p place) "call." (make-array FileAttribute 0))), file #(str at "/" %), fs (file "functions")
+        _ (host/write! fs (str/join "\n" (concat (for [[k v] vars] (str k "=" (worded v))) (for [[f & ns] from, n ns] (function f n)) [""])))
+        b (ProcessBuilder. ^java.util.List (into ["bash" (here "test/played.bash") fs] (concat (when umask ["umask" umask ";"]) words (when-not (#{";" "&"} (last words)) [";"]))))
+        _ (doto (.environment b) (.put "AT" at) (.put "LC_ALL" "C") (.put "PLAYED" (str/join " " (keys played))))
+        _ (when in (.directory b (host/file in)))
+        _ (doseq [f ["out" "err" "say" "warn"]] (host/write! (file f) ""))
+        pr (.start (.redirectError b (host/file (file "shell")))), asks (BufferedInputStream. (.getInputStream pr)), answers (.getOutputStream pr)
+        word #(let [o (ByteArrayOutputStream.)] (loop [] (let [c (.read asks)] (cond (neg? c) nil (zero? c) (host/latin (.toByteArray o)) :else (do (.write o c) (recur))))))
+        answer (fn [line] (.write answers (host/latin-bytes (str line "\n"))) (.flush answers))
+        end (promise)]
+    (future
+      (deliver end
+        (try
+          (loop []
+            (when-let [n (word)]
+              (let [[name & ws] (doall (repeatedly (parse-long n) word))
+                    said (when-let [f (get played name)] (apply f ws))
+                    said (if (fn? said) (do (answer "input") (word) (said (host/text (file "input")))) said)
+                    {:keys [exit out err]} (if (map? said) said {:out (when (string? said) said)})]
+                (host/write! (file "say") (str out)) (host/write! (file "warn") (str err))
+                (answer (if (= :real said) "real" (or exit 0))))
+              (recur)))
+          {:exit (.waitFor pr) :out (host/text (file "out")) :err (str (host/text (file "err")) (host/text (file "shell")))}
+          (catch Throwable e {:exit (.waitFor pr) :out (host/text (file "out")) :err (str (host/text (file "err")) "the trial's own: " e)}))))
+    {:process pr :end end}))
+(defn call "The same, to its end: {:exit :out :err}." [opts & words] @(:end (apply begin-call opts words)))
+(defn good? "Did the call end with 0?" [{:keys [exit]}] (zero? exit))
+(defn all-said [{:keys [out err]}] (str out err))
+
+;; ---- the table
+(defn once "TEXT with NEW in the place of OLD; nil where OLD doesn't stand in it just once." [^String text ^String old new]
+  (let [at (.indexOf text old)] (when (and (<= 0 at) (neg? (.indexOf text old (int (inc at))))) (str (subs text 0 at) new (subs text (+ at (count old)))))))
+(defn- tried "What the trial F says is wrong; nil when nothing is." [f]
+  (away! (at)) (folder! (at))
+  (try (f) nil (catch Throwable e (if (::told (ex-data e)) (ex-message e) (str "broken off: " e)))))
+(def planters "{FILE F}: a file that isn't read by `source`: F of its text with the fault and the text as it is runs the trial, its last argument, with the one and puts the other back." (atom {}))
+(defn form-at "The form of the text TEXT, from a line's start to the next, that has the place AT in it." [^String text at]
+  (let [from (inc (.lastIndexOf text "\n(" (int at))), to (.indexOf text "\n(" (int from))] (subs text from (if (neg? to) (count text) to))))
+(defn planter "Plants in what is loaded already, the namespace NS: the one form that has the text is read anew, and again as it was." [ns]
+  (fn [faulty whole f]
+    (let [at (count (take-while true? (map = faulty whole))), read! #(binding [*ns* (the-ns ns), *err* (java.io.StringWriter.)] (load-string (form-at % at)))]
+      (try (read! faulty) (f) (finally (read! whole))))))
+(defn- with-fault [file text f] (binding [*planted* {file text}] (if-let [plant (@planters file)] (plant text (host/text (here file)) f) (f))))
+(defn judge
+  "Each of TRIALS passes as all is; each of FAULTS, planted, makes its trial say the words it is told by. Then the line of it, and the end. With the argument --rows each row is listed, and what was said."
+  [test trials faults ok]
+  (let [wrong (atom 0), fail (fn [& ws] (swap! wrong inc) (host/say (str test ": FAIL: " (apply str ws)))), list? (= ["--rows"] (vec *command-line-args*))
+        fs (into {} (for [[t] trials] [t (or (ns-resolve *ns* t) (host/die (str test ": no trial " t)))]))
+        whole (into {} (for [[t what] trials] [t (when-let [said (tried (fs t))] (fail what ": " said) said)]))
+        told (count (filter true?
+               (doall (for [[t what file old new words] faults :let [text (once (host/text (here file)) old new)]]
+                 (cond (not (contains? whole t)) (fail what ": a trial that isn't there: " t)
+                       (nil? text) (fail file " has not once: " old)
+                       (whole t) nil
+                       :else (let [said (with-fault file text #(tried (fs t)))]
+                               (when list? (host/say (str t " | " what " | " file " | " (subs (str said) 0 (min 400 (count (str said)))))))
+                               (cond (nil? said) (fail "the planted fault isn't told: " what) (not (str/includes? said words)) (fail what ": told by other words: " said) :else true)))))))]
+    (when (or (empty? faults) (empty? trials)) (fail "no rows"))
+    (when (zero? @wrong) (host/say (str test ": ok: " ok "; " told " of " (count faults) " planted faults told")))
+    (host/end (if (and (zero? @wrong) (= told (count faults))) 0 1))))
+
+;; ---- a driver: a file of several tests, each by its name, the first word of the command line
+(def me "The test's name." (first *command-line-args*)) (def args (rest *command-line-args*))
+(defn no "Ends the test: it can't be asked here, or so." [status & why] (host/warn (str me ": " (apply str why))) (host/end status))
+(defmacro end! "The test's end: BODY says whether all is fine, or a program that had to end well didn't." [& body] `(host/end (try (if (false? (do ~@body)) 1 0) (catch Throwable e# (when-not (::failed (ex-data e#)) (throw e#)) (no 1 (ex-message e#))))))

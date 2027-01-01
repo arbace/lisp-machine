@@ -1,0 +1,18 @@
+;; For test/commands-machine-real: arbace test/commands-machine-real.ae THEIRS OURS: what the two machines of test/commands-machine-guest said, case by case. Exit 0 when each case is the same or different as meant.
+(ns commands-machine-real (:require [arbace.string :as str]))
+(def meant "The differences on purpose: a case's words, and what ours do."
+  [[#"^timeout itself gets" "timeout: nothing of it is left once its program has ended"]
+   [#"^fuser( -4)? 700[12]/tcp$" "fuser: who holds a port is found"]
+   [#"^(ip( -4)? neigh|ipneigh)" "ip neigh: how many seconds ago a neighbour was used, confirmed and changed is told"]])
+(defn cases [f] (into {} (for [c (rest (str/split (slurp f) #"(?m)^=== "))] (let [[head & lines] (str/split-lines c)] [head (vec (remove #(or (str/starts-with? % "### ") (str/includes? % "reboot: Power down")) lines))]))))
+(let [[theirs ours] (map cases *command-line-args*)
+      words #(str/replace % #"^\d+( \(.*\))?: " "")
+      why #(some (fn [[re reason]] (when (re-find re (words %)) reason)) meant)
+      differ (filter #(not= (theirs %) (ours %)) (keys theirs))
+      faults (sort-by #(parse-long (re-find #"^\d+" %)) (remove why differ))]
+  (doseq [c (take 60 faults)]
+    (println "DIFFERENT" c)
+    (let [[a b] [(theirs c) (ours c)]] (doseq [l (remove (set b) a)] (println "   Alpine's" l)) (doseq [l (remove (set a) b)] (println "   ours    " l)) (when (= (set a) (set b)) (println "   the lines in another order"))))
+  (doseq [[reason cs] (group-by why (filter why differ))] (println (format "meant: %3d %s" (count cs) reason)))
+  (println (if (and (empty? faults) (= (set (keys theirs)) (set (keys ours)))) "ok:" "FAIL:") (- (count theirs) (count faults)) "of" (count theirs) "cases of the commands that show a machine, in a machine of their own, as Alpine's, or different as meant")
+  (System/exit (if (empty? faults) 0 1)))

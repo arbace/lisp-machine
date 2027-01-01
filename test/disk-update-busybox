@@ -1,0 +1,11 @@
+#!/bin/sh
+# What stands for busybox in the first root of test/disk-update-test, beside the real one, busybox-itself: each word that writes is counted, and at the one that CUT names the power goes, a copy half done; nothing waits for the host's disk.
+# /inodes says how many files the disk has room for, /blind what looking through it ends with.
+case $1 in cp | mv | ln | rm | mkdir | rmdir | chmod | chown | fsync | sync)
+  n=$(($(/bin/busybox-itself cat /count) + 1)); echo $n > /count; echo "$n $1" >> /steps
+  if [ $n = "$CUT" ]; then [ $1 != cp ] || /bin/busybox-itself head -c 7 "$2" > "$3"; kill -9 $PPID; exit 9; fi ;;
+esac
+case $1 in fsync | sync) exit 0 ;; esac
+[ "$1 $2" != "stat -f" ] || exec /bin/busybox-itself cat /inodes
+case "$1 $*" in find*-xdev*) /bin/busybox-itself "$@"; exit "$(/bin/busybox-itself cat /blind)" ;; esac
+exec /bin/busybox-itself "$@"

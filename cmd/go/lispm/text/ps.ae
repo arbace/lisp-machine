@@ -6,6 +6,10 @@
 (go/type column "A column of ps: its name and heading, how wide, whether it is a number, which stands at the right and isn't cut.\n"
   (struct ^string name ^string head ^int width ^bool number ^{:tag (func [(* watcher) (* running)] [string])} show))
 
+(go/func processAt "processAt is what look tells of a process, its name no longer than the 15 bytes that a program's name may have: the kernel's own have more.\n" [^string at] :results [^string name ^string state ^{:tag (slice int64)} row]
+  (set! (values name state row) (look/Process at))
+  (set! name (subslice name _ (min 15 (len name))))
+  (return))
 (go/func columnOf "columnOf is the column of a name; NAMES are all there are.\n" [^string name] :results [^column found ^string names]
   (let [owner (fn ^{:tag (func [(* watcher) (* running)] [string])} [^int which]
                 (fn ^string [^{:tag (* watcher)} w ^{:tag (* running)} p]
@@ -119,7 +123,7 @@
                      (when (and (> screen 0) (> (len text) screen)) (set! text (subslice text _ screen)))
                      (.Say (.-Out c) (+ text "\n")))))
           tell (fn [^string at ^int64 number]
-                 (let [(values name state row) (look/Process at)
+                 (let [(values name state row) (processAt at)
                        p (addr (lit running at number name state row))]
                    (when (!= row nil)
                      (line (fn ^string [^column k]

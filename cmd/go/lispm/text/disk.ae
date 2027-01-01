@@ -1,0 +1,250 @@
+(in-ns 'go.lispm.text)
+(go/file "disk.go" :doc "dd, and the commands that do something to a file as it lies on the disk: sync, fsync, truncate, shred.\n"
+  :imports [[rand "math/rand/v2"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+;; ---- dd, as POSIX has it
+(go/func large "large reads a size, 12, 3k: after the number one of ENDS, each a name, a = and by how much; why not, if so it is.\n" [^string s ^string ends] :results [int64 string]
+  (let [n (digits s)
+        ^int64 times 0]
+    (when (== n (len s)) (set! times 1))
+    (range [_ end (strings/Fields ends)]
+      (let [(values name by _) (strings/Cut end "=")]
+        (when (== (subslice s n) name) (let [(values v _) (strconv/ParseInt by 10 64)] (set! times v)))))
+    (let [(values v err) (strconv/ParseUint (subslice s _ n) 10 64)]
+      (when (or (== times 0) (!= err nil)) (return 0 (+ "invalid number '" s "'")))
+      (when (> v (conv uint64 (/ 9223372036854775807 times))) (return 0 (+ "number " s " is not in 0..9223372036854775807 range")))
+      (return (* (conv int64 v) times) ""))))
+(go/var kilos "k=1024 K=1024 kB=1000 KB=1000 M=1048576 MB=1000000 G=1073741824 GB=1000000000")
+
+(go/type copying "One run of dd.\n"
+  (struct (* Call) ^string from ^string to ^int64 in ^int64 out ^int64 count ^int64 skip ^int64 seek ^bool counted ^string flags ; flags: |trunc|sync| and so on, those that were given
+          ^{:tag (array 4 int64)} blocks ^int64 bytes ^time/Time since))
+(go/method is ^bool [^{:tag (* copying)} d ^string flag] (strings/Contains (.-flags d) (+ "|" flag "|")))
+(go/func dd ^int [^{:tag (* Call)} c]
+  (let [d (addr (lit copying :Call c :in 512 :out 512 :flags "|" :since (time/Now)))
+        args (.-Args c)]
+    (when (and (> (len args) 0) (== (aget args 0) "--")) (set! args (subslice args 1)))
+    (range [_ a args]
+      (let [(values key value has) (strings/Cut a "=")
+            ^{:tag (* int64)} number nil
+            known ""
+            from ""]
+        (when (not has) (return (.wrong c "")))
+        (switch key
+          (case ["if"] (set! (.-from d) a))
+          (case ["of"] (set! (.-to d) a))
+          (case ["bs"] (set! number (addr (.-in d))))
+          (case ["ibs"] (set! number (addr (.-in d))))
+          (case ["obs"] (set! number (addr (.-out d))))
+          (case ["count"] (set! number (addr (.-count d))) (set! (.-counted d) true))
+          (case ["skip"] (set! number (addr (.-skip d))))
+          (case ["seek"] (set! number (addr (.-seek d))))
+          (case ["conv"] (set! known "|notrunc|noerror|sync|fsync|swab|"))
+          (case ["iflag"] (set! known "|skip_bytes|count_bytes|fullblock|direct|") (set! from "i"))
+          (case ["oflag"] (set! known "|seek_bytes|append|direct|") (set! from "o"))
+          (case ["status"] (set! known "|noxfer|none|"))
+          (default (return (.wrong c ""))))
+        (when (!= number nil)
+          (let [(values v why) (large value (+ "c=1 w=2 b=512 " kilos))]
+            (when (!= why "") (return (.fail c why)))
+            (when (and (== v 0) (strings/HasSuffix key "bs")) (return (.fail c "number 0 is not in 1..9223372036854775807 range")))
+            (set! (deref number) v)
+            (when (== key "bs") (set! (.-out d) v))))
+        (when (!= known "")
+          (range [_ word (strings/Split value ",")]
+            (when (== key "status") (set! word value))
+            (when (or (== word "") (not (strings/Contains known (+ "|" word "|")))) (return (.fail c (+ "invalid argument '" word "' to '" key "'"))))
+            (when (== word "direct") (set! word (+ from word)))
+            (set! (.-flags d) + (+ word "|"))))))
+    (when (or (> (.-in d) (<< 1 30)) (> (.-out d) (<< 1 30))) (return (.fail c "out of memory")))
+    (let [whole (.copy d)]
+      (flush (.-Out c))
+      (when (not whole) (return 1)))
+    (when (not (.is d "none"))
+      (let [b (.-blocks d)
+            took (.Seconds (time/Since (.-since d)))]
+        (.Say (.-Err c) (+ (decimal (aget b 0)) "+" (decimal (aget b 1)) " records in\n" (decimal (aget b 2)) "+" (decimal (aget b 3)) " records out\n"))
+        (when (not (.is d "noxfer"))
+          (.Say (.-Err c) (+ (decimal (.-bytes d)) " bytes (" (human (.-bytes d)) "B) copied, " (strconv/FormatFloat took \f 6 64) " seconds, " (human (conv int64 (/ (conv float64 (.-bytes d)) (max took 0.000001)))) "B/s\n")))))
+    0))
+(go/func squarely "squarely is N bytes of memory that begin at a multiple of 4096, which O_DIRECT asks for.\n" ^{:tag (slice byte)} [^int64 n]
+  (let [b (make (slice byte) (+ n 4096))
+        off (conv int64 (bit-and (- (conv uintptr (conv unsafe/Pointer (addr (aget b 0))))) 4095))]
+    (subslice b off (+ off n) (+ off n))))
+(go/method copy "copy opens the two files and copies; false when it can't go on, which it tells.\n" ^bool [^{:tag (* copying)} d]
+  (let [c (.-Call d)
+        (values in out) (values (.-fd (.-In c)) (.-fd (.-Out c)))
+        (values from to) (values "standard input" "standard output")
+        skip (.-skip d)
+        seek (.-seek d)
+        left (.-count d)
+        memory (.-Out c)]
+    (when (not (.is d "skip_bytes")) (set! skip * (.-in d)))
+    (when (not (.is d "seek_bytes")) (set! seek * (.-out d)))
+    (when (!= (.-from d) "")
+      (set! from (subslice (.-from d) 3))
+      (let [how (bit-or syscall/O_RDONLY syscall/O_CLOEXEC)]
+        (when (.is d "idirect") (set! how bit-or syscall/O_DIRECT))
+        (let [(values fd err) (syscall/Open from how 0)]
+          (when (!= err nil) (.cant c (+ "open '" from "'") err) (return false))
+          (set! in fd)
+          (defer (syscall/Close fd)))))
+    (when (!= (.-to d) "")
+      (set! to (subslice (.-to d) 3))
+      (let [how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_CLOEXEC)]
+        (when (.is d "append") (set! how bit-or syscall/O_APPEND))
+        (when (.is d "odirect") (set! how bit-or syscall/O_DIRECT))
+        (when (and (== seek 0) (not (.is d "notrunc"))) (set! how bit-or syscall/O_TRUNC))
+        (let [(values fd err) (syscall/Open to how 0666)]
+          (when (!= err nil) (.cant c (+ "open '" to "'") err) (return false))
+          (set! out fd)
+          (set! memory nil)
+          (defer (syscall/Close fd))))
+      (when (and (> seek 0) (not (.is d "notrunc"))) ; what stands before the place stays; of what can't be cut, as a device, nothing is said
+        (let [err (syscall/Ftruncate out seek)]
+          (when (and (!= err nil) (!= err syscall/EINVAL)) (.complain c (+ to ": " (reason err))) (return false)))))
+    (flush (.-Out c))
+    (let [block (squarely (.-in d))
+          ^{:tag (slice byte)} held (zero (slice byte))
+          failed false
+          take (fn [^{:tag (slice byte)} b] :results [int error]
+                 (when (< in 0) (let [(values n err) (.Take (.-In c) b)] (when (== n 0) (return 0 (.-Err (.-In c)))) (return n err)))
+                 (return (read in b)))
+          give (fn ^bool [^{:tag (slice byte)} b]
+                 (let [n (len b)
+                       ^error err nil]
+                   (if (and (!= memory nil) (< out 0)) (.Write memory b)
+                     (while (> (len b) 0)
+                       (let [(values w why) (syscall/Write out b)]
+                         (when (== why syscall/EINTR) (continue))
+                         (when (!= why nil) (set! err why) (break))
+                         (set! b (subslice b w)))))
+                   (set! (.-bytes d) + (conv int64 (- n (len b))))
+                   (when (!= err nil)
+                     (when (and (== err syscall/EPIPE) (== out 1)) (writeAll 1 b)) ; nobody reads any more
+                     (.complain c (+ "error writing '" to "': " (reason err)))
+                     (return false))
+                   (if (== (conv int64 n) (.-out d)) (inc! (aget (.-blocks d) 2)) (inc! (aget (.-blocks d) 3)))
+                   true))]
+      (when (> skip 0)
+        (let [(values _ err) (syscall/Seek in skip 1)]
+          (when (or (< in 0) (!= err nil))
+            (while (> skip 0)
+              (let [(values n err) (take (subslice block _ (min skip (.-in d))))]
+                (when (!= err nil) (.complain c (+ from ": " (reason err))) (return false))
+                (when (== n 0) (break))
+                (set! skip - (conv int64 n)))))))
+      (when (> seek 0)
+        (let [(values _ err) (syscall/Seek out seek 1)]
+          (when (!= err nil) (.complain c (+ to ": " (reason err))) (return false))))
+      (while (or (not (.-counted d)) (> left 0))
+        (let [want (.-in d)
+              n 0]
+          (when (and (.-counted d) (.is d "count_bytes")) (set! want (min want left)))
+          (while true
+            (let [(values m err) (take (subslice block n want))]
+              (when (!= err nil)
+                (.complain c (+ from ": " (reason err)))
+                (when (not (.is d "noerror")) (set! failed true) (break))
+                (syscall/Seek in want 1)
+                (when (not (.is d "sync")) (set! n -1))
+                (break))
+              (set! n + m)
+              (when (or (== m 0) (not (.is d "fullblock")) (== (conv int64 n) want)) (break))))
+          (when failed (break))
+          (when (== n -1) (dec! left) (continue))
+          (when (and (== n 0) (not (and (.is d "noerror") (.is d "sync") (!= (.-status c) 0)))) (break))
+          (if (.is d "count_bytes") (set! left - (conv int64 n)) (dec! left))
+          (if (== (conv int64 n) (.-in d)) (inc! (aget (.-blocks d) 0)) (inc! (aget (.-blocks d) 1)))
+          (let [b (subslice block _ n)
+                odd (== (bit-and n 1) 1)]
+            (when (.is d "swab") (for [i 0] (< (+ i 1) n) (set! i + 2) (set! (values (aget b i) (aget b (+ i 1))) (values (aget b (+ i 1)) (aget b i)))))
+            (when (and (.is d "sync") (< (conv int64 n) (.-in d))) (set! b (subslice block _ (.-in d))) (clear (subslice b n)))
+            (if (== (.-in d) (.-out d)) (when (not (give b)) (set! failed true) (break))
+              (do (set! held (append held (spread b)))
+                  (while (>= (conv int64 (len held)) (.-out d))
+                    (when (not (give (subslice held _ (.-out d)))) (set! failed true) (break))
+                    (set! held (subslice held _ (copy held (subslice held (.-out d))))))
+                  (when failed (break))))
+            (when (and odd (.is d "swab")) (.complain c (+ "can't swab " (decimal (conv int64 n)) " byte buffer")) (set! failed true) (break)))))
+      (when failed (return false))
+      (when (> (len held) 0) (when (not (give held)) (return false)))
+      (when (and (.is d "fsync") (!= (.-to d) "")) (let [err (syscall/Fsync out)] (when (!= err nil) (.complain c (+ to ": " (reason err))))))
+      true)))
+
+;; ---- sync, truncate, shred
+(go/func syncOf "syncOf is sync, and fsync, which wants files.\n" ^int [^{:tag (* Call)} c]
+  (when (and (.Has c \d) (.Has c \f)) (return (.wrong c "")))
+  (when (== (len (.-Args c)) 0)
+    (when (== (.-Name c) "fsync") (return (.wrong c "")))
+    (syscall/Sync)
+    (return 0))
+  (range [_ name (.-Args c)]
+    (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_NONBLOCK syscall/O_NOCTTY syscall/O_CLOEXEC) 0)]
+      (when (!= err nil) (.cant c (+ "open '" name "'") err) (continue))
+      (cond (.Has c \d) (set! err (syscall/Fdatasync fd))
+            (.Has c \f) (let [(values _ _ e) (syscall/Syscall 306 (conv uintptr fd) 0 0)] (when (!= e 0) (set! err e))) ; syncfs
+            :else (set! err (syscall/Fsync fd)))
+      (when (!= err nil) (.complain c (+ name ": " (reason err))))
+      (syscall/Close fd)))
+  0)
+(go/func truncate ^int [^{:tag (* Call)} c]
+  (when (or (not (.Has c \s)) (== (len (.-Args c)) 0)) (return (.wrong c "")))
+  (let [(values size why) (large (.Last c \s "") kilos)
+        how (bit-or syscall/O_WRONLY syscall/O_NONBLOCK syscall/O_CLOEXEC)]
+    (when (!= why "") (return (.fail c why)))
+    (when (not (.Has c \c)) (set! how bit-or syscall/O_CREAT))
+    (range [_ name (.-Args c)]
+      (let [(values fd err) (syscall/Open name how 0666)]
+        (when (!= err nil)
+          (when (not (and (.Has c \c) (== err syscall/ENOENT))) (.complain c (+ name ": open: " (reason err))))
+          (continue))
+        (set! err (syscall/Ftruncate fd size))
+        (when (!= err nil) (.complain c (+ name ": truncate: " (reason err))))
+        (syscall/Close fd))))
+  0)
+(go/func shred "shred writes over a file, pass by pass, each brought to the disk. On a disk that writes elsewhere what is written anew, as those with a journal of data or of flash do, the old may stay.\n" ^int [^{:tag (* Call)} c]
+  (let [(values passes ok) (.whole c (.Last c \n "3") 0 0x7fffffff)
+        size (conv int64 -1)
+        b (make (slice byte) (* 2 full))]
+    (when (not ok) (return 1))
+    (when (.Has c \s)
+      (let [(values v err) (strconv/ParseInt (.Last c \s "") 10 64)]
+        (when (or (!= err nil) (< v 0)) (return (.wrong c "")))
+        (set! size v)))
+    (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+    (range [_ name (.-Args c)]
+      (let [how (bit-or syscall/O_WRONLY syscall/O_NONBLOCK syscall/O_NOCTTY syscall/O_CLOEXEC)
+            (values fd err) (syscall/Open name how 0)
+            s (lit syscall/Stat_t)
+            whole true]
+        (when (and (== err syscall/EACCES) (.Has c \f) (== (syscall/Chmod name 0666) nil)) (set! (values fd err) (syscall/Open name how 0)))
+        (when (!= err nil) (.cant c (+ "open '" name "'") err) (continue))
+        (set! err (syscall/Fstat fd (addr s)))
+        (let [n (.-Size s)
+              times passes]
+          (when (>= size 0) (set! n size))
+          (when (.Has c \z) (inc! times))
+          (when (and (== err nil) (!= (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG) (!= (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFBLK)) (set! err syscall/EINVAL)) ; a pipe has nothing to write over
+          (for [i 0] (and (< i times) (== err nil)) (inc! i)
+            (let [(values _ why) (syscall/Seek fd 0 0)
+                  left n
+                  zeros (and (.Has c \z) (== i passes))]
+              (set! err why)
+              (when zeros (clear b))
+              (while (and (> left 0) (== err nil))
+                (let [piece (subslice b _ (min left (conv int64 (len b))))]
+                  (when (not zeros) (for [k 0] (< k (len b)) (set! k + 8) (let [v (rand/Uint64)] (set! (deref (conv (* uint64) (conv unsafe/Pointer (addr (aget b k))))) v))))
+                  (while (and (> (len piece) 0) (== err nil))
+                    (let [(values w why) (syscall/Write fd piece)]
+                      (when (== why syscall/EINTR) (continue))
+                      (set! err why)
+                      (when (== why nil) (set! piece (subslice piece w)) (set! left - (conv int64 w)))))))
+              (when (== err nil) (set! err (syscall/Fdatasync fd))))))
+        (when (!= err nil) (.complain c (+ name ": " (reason err))) (set! whole false))
+        (when (and whole (.Has c \u)) (syscall/Ftruncate fd 0)) ; its other names keep nothing
+        (syscall/Close fd)
+        (when (and whole (.Has c \u)) ; a file that couldn't be written over stays: it still holds what was to go
+          (set! err (syscall/Unlink name))
+          (when (!= err nil) (.cant c (+ "remove file '" name "'") err)))))
+    0))

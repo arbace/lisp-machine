@@ -1,0 +1,29 @@
+;; bin/user-words, which says what it is: the prompt's words and its editor tried on this host by init/words-check.ae; and its controls.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-host.ae"))
+(ns user-words (:require [arbace.string :as str] [host] [on-host]))
+
+(def init (str host/repo "/init"))
+(defn- trial "The words and the editor of the directory AT; the status." [at option]
+  (let [other (.start (ProcessBuilder. ["sleep" "600"]))] ; (a process that isn't the test's, for the words that must leave it alone)
+    (try (let [{:keys [exit said err] :as t} (on-host/tried "user-words" "words-check.ae" 300 (fn [w] (.mkdirs (host/file w "/trial-outside")) {"WORDS_INIT" at "WORDS_TRIAL" (str w "/trial") "WORDS_OTHER" (str (.pid other)) "GOMEMLIMIT" "900MiB"}))
+               end (fn [n f] (str/join "\n" (take-last n (host/lines (host/text f)))))]
+           (if (zero? exit) (on-host/held "user-words" "words-host.txt" t option)
+               (do (host/say (str "FAIL: user-words: " (end 3 err))) (when (seq (end 5 said)) (host/say (end 5 said))) 1)))
+         (finally (.destroy other)))))
+
+(def faults "[WHAT, FILE, a text of it, what stands there instead]"
+  [["what is outside the test's directory may be changed" "words.ae" "(or (= t c) (not (within? t c)))" "(= t c)"]
+   ["a name judged from the directory the program was started in" "words.ae" "(let [a (file f) nm" "(let [a (.getAbsoluteFile (File. ^String (called f))) nm"]
+   ["a key that does nothing" "editor.ae" ":ctrl-y (insert s (:cut s) nil)" ":ctrl-y s"]
+   ["text that isn't saved is not kept" "editor.ae" "(if (changed? s) #(assoc % (:path s) (:lines s))" "(if false identity"]])
+(defn- control "Whether the test refuses the fault." [[what f was now]]
+  (let [c (host/scratch "user-words-controls" (System/getenv "TMPDIR")), at (str c "/" f)]
+    (doseq [f ["look.ae" "words.ae" "editor.ae"]] (host/copy! (str init "/" f) (str c "/" f)))
+    (host/write! at (str/replace-first (host/text at) was now))
+    (let [[ok words] (if (= (host/text at) (host/text (str init "/" f))) [false "nothing was planted"]
+                         (let [{:keys [exit out]} (host/run {} (str host/repo "/bin/lib/tool") "user-words" "--at" c)] (if (and (pos? exit) (re-find #"(?m)^FAIL: user-words: " out)) [true "refused"] [false "not refused"])))]
+      (host/say (str (if ok "ok: " "FAIL: ") "control: " what ": " words))
+      ok)))
+
+(let [[option at] *command-line-args*]
+  (host/end (case option "--controls" (if (every? true? (mapv control faults)) 0 1) "--at" (trial at nil) (trial (host/said-of "WORDS_AT" init) option))))

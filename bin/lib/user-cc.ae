@@ -1,0 +1,43 @@
+;; C at the prompt of bin/boot-user's machine (init/cc.ae, plan/SELF.md): programs written, compiled, linked and run there by Arbace alone, the same programs made on this host, and a fault planted in the compiler. `doing` has the steps.
+;; Loaded by boot-user.ae.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [session "user-session"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns cc-steps (:require [arbace.string :as str] [host] [disks] [user-steps] [session] [machine] [diskfs]))
+
+(def fail session/fail)
+(def programs "The record of the programs made on the host: NAME TAB SHA-256, a line each." (str host/repo "/results/user/cc-host.tsv"))
+(defn- made-there "The disk that a session left, its C library made." [m] (str (:dir m) "/cc-made.img"))
+(defn- quietly "F, what it says of the files it makes unsaid." [f] (let [out (java.io.StringWriter.)] (binding [*out* out] (f))))
+
+(defn- cc [record?]
+  (fn [k]
+    (let [m (user-steps/machine k "cc" record?), _ (quietly #(disks/cc m)), after (session/typed! m "cc"), _ (session/times! m "cc" #" ms(;|$)")
+          same (doall (for [l (host/lines (host/text programs)) :when (not (str/starts-with? l ";;")) :let [[p sum] (str/split l #"\t"), there (diskfs/with-disk [d after] (diskfs/file-bytes d (str "/work/" p))), ok (and there (= sum (host/sha256 there)))]]
+                        (do (host/say (if ok (str "ok: cc: the program " p " made in the machine is the host's, byte for byte") (str "FAIL: cc: the program " p " isn't the host's (cc-host)"))) ok)))]
+      (when record? (session/recorded! m "cc"))
+      (apply session/all-of! (session/judged? m "cc" (session/record m "cc") (session/at m "cc.session")) (seq same) same)
+      (#'machine/move! after (made-there m)))))
+
+(defn- control "The question in mean(), whether there was a word at all, the wrong way round in what the compiler writes. Beside the library, there already, only what ./words prints may differ, and it must." [k]
+  (let [m (user-steps/machine k "cc-control"), _ (when-not (host/there? (made-there m)) (fail "boot-user cc-control: it begins on the disk that cc leaves"))
+        _ (session/dropped! (session/typed! m "cc-control")), words (StringBuilder.), passes? (binding [session/*kept-words* words] (session/judged? m "cc-control" (session/record m "cc") (session/at m "cc-control.session")))]
+    (host/write! (session/at m "cc-control.judge") (str words))
+    (when passes? (fail "FAIL: cc-control: with a fault in the compiler the session passes"))
+    (let [ls (host/lines (host/text (session/at m "cc-control.diff"))), others (filter #(and (re-find #"^[<>]" %) (not (re-find #"^[<>] (true|false|-?(nan|[0-9.]+) letters on average)$" %))) ls)]
+      (when (seq others) (doseq [l others] (host/say l)) (fail "FAIL: cc-control: something else differs"))
+      (when-not (some #(re-find #"^[<>] -?(nan|[0-9.]+) letters on average$" %) ls) (fail "FAIL: cc-control: ./words prints what it should"))
+      (host/say "ok: cc-control: the planted fault is told, by the lines of ./words alone:") (doseq [l ls] (host/say l)))))
+
+(defn- on-the-host "The same programs made here, results/user/cc-host.tsv, in a directory of its own, DIR/cc-host." [k]
+  (let [h (str (:dir k) "/cc-host"), src (str h "/src"), at #(str h %)]
+    (host/tree! h) (doseq [d ["/work" "/tmp" "/src"]] (.mkdirs (host/file h d)))
+    (quietly #(disks/cc! src))
+    (let [{:keys [exit out err]} (host/run {:in (at "/work") :env (merge (into {} (System/getenv)) {"ARBACE_PATH" src "REPR_ASM_TABLE" (str src "/asm/amd64/table.edn") "ARBACE_C_HOST" (str src "/target") "ARBACE_C_SYSROOT" (str src "/sysroot") "CC_SRC" src "CC_WORK" (at "/tmp")
+                                                                "CC_LIBC" (host/said-of "CC_LIBC" (at "/libc")) "GOMEMLIMIT" (host/said-of "GOMEMLIMIT" "1700MiB")})}
+                                           host/exe (str host/repo "/bin/lib/cc-host.ae") (str host/repo "/init/cc.session")), note? #(str/starts-with? % ";;")]
+      (host/write! (at "/said") out) (host/write! (at "/err") err)
+      (when-not (zero? exit) (fail (str/join "\n" (take-last 5 (host/lines err)))))
+      (doseq [l (filter note? (host/lines out))] (host/say l))
+      (host/write! programs (str/join (map #(str % "\n") (cons (str ";; Arbace's commit " disks/cc-rev) (remove note? (host/lines out))))))
+      (host/say (str/trim-newline (host/text programs))))))
+
+(def doing {"cc" (cc false) "cc-record" (cc true) "cc-control" control "cc-host" on-the-host})

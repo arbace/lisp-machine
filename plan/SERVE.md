@@ -83,6 +83,7 @@ nothing installed; what is sent is the request alone, `GET`, `Host` and `User-Ag
 **The run of 2026-12-31** (`results/user/internet.txt`): one name asked for, `downloads.claude.ai`; one connection, to it, 1,743 bytes out and 8,451 in; the manifest came, of the version asked for. Everything else that the session tries was refused, seven times by the monitor's count: another name,
 port 80, an address that no name led to, the gateway, a cloud's metadata. strace's record of the calls shows that one question and that one connection, and nothing that listens. `bin/net-watch` saw no socket at all: the connection was over in about a tenth of a second,
 which is the time between two of its looks. So that run rests on strace, and what net-watch says of a machine that does have a connection rests on its controls.
+The raw trace and log of that run were lost on the same day, overwritten by a trial of the command; what the judges said of them stands, above, and the session's record. The run of Claude Code's installer, later that day, has its own trace and log, which are kept, though not in this repository.
 
 ### What the list can't do
 

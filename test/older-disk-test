@@ -1,56 +1,6 @@
 #!/bin/bash
-# test/older-disk-test [--line NAME | --published]: a disk of Claude's machine made by any version that was given out is brought up to date by this one. Each file that bin/boot-claude's `ours` puts on
+# test/older-disk-test [--line NAME | --published | --rows]: a disk of Claude's machine made by any version that was given out is brought up to date by this one. Each file that `ours` of bin/lib/claude-files.ae puts on
 # such a disk, as init/claude/published says that a version had it, is this checkout's or stands in init/claude/older; else that disk would keep its older files (init/claude/update). Read, no guest. The
-# controls: each file changed in its turn without a word in `older`, the word given, a line taken out of `older`, a version's line that lacks a file.
-# --line NAME: this checkout's own line for init/claude/published. --published: fails unless the last line there is this checkout's (to be asked before a publication).
-set -euo pipefail
-export LC_ALL=C
-repo=$(cd "$(dirname "$0")/.." && pwd)
-mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/older-disk-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
-older=$repo/init/claude/older published=$repo/init/claude/published
-eval "$(sed -n '/^ours() {/,/^}/p' "$repo/bin/boot-claude")"
-ours "$t/now"
-digests() { (cd "$1" && find . -type f -printf '%P\n' | sort | xargs sha256sum | awk '{ print $2, $1 }'); } # DIR: PATH DIGEST
-digests "$t/now" > "$t/now.txt"; n=$(wc -l < "$t/now.txt")
-[ "$n" -ge 14 ] || { echo "older-disk-test: FAIL: only $n files found: this test reads bin/boot-claude wrongly"; exit 1; }
-line() { awk -v name="$1" 'BEGIN { printf "%s", name } { printf " %s=%s", $1, substr($2, 1, 16) } END { print "" }' "$2"; } # NAME DIGESTS
-# held DIGESTS OLDER PUBLISHED: what a disk of a version in PUBLISHED would be refused for, a line each
-held() {
-  awk 'FILENAME == ARGV[1] { now[$1] = substr($2, 1, 16); next } FILENAME == ARGV[2] { if (!/^#/) old[$2 " " ($1 == "-" ? "-" : substr($1, 1, 16))]; next } /^#/ || NF == 0 { next }
-    { split("", has); for (i = 2; i <= NF; i++) { split($i, a, "="); has[a[1]] = a[2] }
-      for (f in now) if (!(f in has)) print $1 ": its line says nothing of " f; else if (has[f] != now[f] && !((f " " has[f]) in old)) print $1 ": its " f " (" has[f] ") is neither the present one nor in init/claude/older" }' "$1" "$2" "$3"
-}
-case ${1:-} in
-  '') ;;
-  --line | --published) # with the key of the commands' program, by which a later version knows it on a disk
-    key=$("$repo/bin/commands" --key) && [[ $key =~ ^[0-9a-f]{16}$ ]] || { echo "older-disk-test: no key of the commands (bin/commands --key)" >&2; exit 1; } ;;&
-  --line) [[ ${2:-} =~ ^[^[:space:]#=]+$ ]] || { echo "older-disk-test --line NAME: a name without spaces" >&2; exit 2; }; echo "$(line "$2" "$t/now.txt") commands=$key"; exit ;;
-  --published) [ "$(tail -1 "$published" | cut -d' ' -f2-)" = "$(line x "$t/now.txt" | cut -d' ' -f2-) commands=$key" ] && { echo "older-disk-test: ok: the last version in init/claude/published has these files"; exit; }
-    echo "older-disk-test: init/claude/published has no line of these files at its end (--line NAME)"; exit 1 ;;
-  *) echo "older-disk-test: $1?" >&2; exit 2 ;;
-esac
-
-versions=$(grep -vc '^#' "$published")
-held "$t/now.txt" "$older" "$published" > "$t/said"
-[ ! -s "$t/said" ] || { echo "older-disk-test: FAIL: a disk of an earlier version would not be brought up to date:"; sed 's/^/  /' "$t/said"; echo "  (the digest of the version before goes into init/claude/older, all of it: git show VERSION:FILE | sha256sum)"; exit 1; }
-
-# the commands' programs: from the first version that has one each line has its key, and the update gets them all
-keyless() { awk '/^#/ || NF == 0 { next } { k = ""; for (i = 2; i <= NF; i++) if ($i ~ /^commands=/) k = substr($i, 10) } k ~ /^[0-9a-f]+$/ && length(k) == 16 { some = 1; next } some || k != "" { print $1 ": no key of its commands" } END { if (!some) print "no version has one" }' "$1"; }
-keyless "$published" > "$t/said"; [ ! -s "$t/said" ] || { echo "older-disk-test: FAIL: init/claude/published: $(cat "$t/said") (commands=KEY, bin/commands --key)"; exit 1; }
-
-told=0 planted=0
-plant() { planted=$((planted + 1)); if [ "$2" = "$(cut -d' ' -f1-3 "$t/said" | sort -u)" ]; then told=$((told + 1)); else echo "older-disk-test: FAIL: $1: $(cat "$t/said")"; fi; } # WHAT WANTED
-line now "$t/now.txt" > "$t/published"
-while read -r f d; do
-  awk -v f="$f" '$1 == f { $2 = "0123456789abcdef" } { print }' "$t/now.txt" > "$t/changed.txt"
-  grep -vxF -e "$d  $f" "$older" > "$t/older"; held "$t/changed.txt" "$t/older" "$t/published" > "$t/said"; plant "$f changed without a word" "now: its $f"
-  echo "$d  $f" >> "$t/older"; held "$t/changed.txt" "$t/older" "$t/published" > "$t/said"; plant "$f changed, and its older digest given" ""
-done < "$t/now.txt"
-gone=$(grep -v '^#\|^-' "$older" | while read -r d f; do ! grep -q " $f=${d:0:16}" "$published" || { echo "$d  $f"; break; }; done)
-grep -vxF -e "$gone" "$older" > "$t/older"; held "$t/now.txt" "$t/older" "$published" | sed 's/^[^ ]*/some:/' | sort -u > "$t/said"; plant "a digest gone from init/claude/older" "some: its ${gone##* }"
-{ line short "$t/now.txt" | sed 's/ etc\/start=[^ ]*//'; } > "$t/published"; held "$t/now.txt" "$older" "$t/published" > "$t/said"; plant "a version's line without a file" "short: its line"
-sed '$s/ commands=[0-9a-f]*//' "$published" > "$t/published"; keyless "$t/published" > "$t/said"; plant "a version's line without the key of its commands" "$(tail -1 "$published" | cut -d' ' -f1): no key"
-given=$(sed -n "s/^  \(sed -n '.*\) \"\$repo.init.claude.published\" | sort -u .*/\1/p" "$repo/bin/boot-claude"); [ -n "$given" ] || { echo "older-disk-test: FAIL: reads bin/boot-claude wrongly"; exit 1; }
-{ eval "$given \"$published\"" | sort -u; grep -v '^#' "$published" | tr ' ' '\n' | sed -n 's/^commands=//p' | sort -u | sed 's/^/=/'; } > "$t/said"; [ "$(grep -v '^=' "$t/said")" = "$(sed -n 's/^=//p' "$t/said")" ] || { echo "older-disk-test: FAIL: the update doesn't get the keys"; cat "$t/said"; exit 1; }
-[ "$told" = "$planted" ] || exit 1
-echo "older-disk-test: ok: $n files of a disk of Claude's machine as $versions versions had them, each the present one or in init/claude/older; $told of $planted controls as they must be"
+# controls (--rows lists them): each file changed in its turn without a word in `older`, the word given, a line taken out of `older`, a version's line that lacks a file, or the key of its commands.
+# --line NAME: this checkout's own line for init/claude/published. --published: fails unless the last line there is this checkout's (to be asked before a publication). (test/older-disk.ae, test/trials.ae)
+exec "${0%/*}/../bin/lib/tool" test/older-disk "$@"

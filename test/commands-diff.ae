@@ -1,0 +1,89 @@
+;; For test/commands-diff (plan/COMMANDS.md): arbace test/commands-diff.ae make DIR SEED N writes N drawn pairs, of texts longer than those of test/commands-small, or of folders, into DIR/c, and DIR/cases, for the shell;
+;; judge DIR [told] compares what busybox and ours gave. And it has its own opinion of ours: the hunks, applied to the first file, must give the second. So where both find another shortest way, it's known whether ours is one.
+(ns commands-diff (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn maybe "X one time in N." [n x] (when (zero? (n< n)) x))
+(defn raw [f] (let [g (File. (str f))] (when (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1"))))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+
+;; ---- drawn
+(defn changed "The lines LS after a few changes: some gone, some new, some elsewhere, some other ones." [ls draw n]
+  (nth (iterate (fn [ls] (let [x (n< (inc (count ls))) y (min (count ls) (+ x (n< 6))) [a m b] [(subvec ls 0 x) (subvec ls x y) (subvec ls y)]]
+                           (case (long (n< 6)) (0 1) (into a b) (2 3) (-> a (into (repeatedly (n< 5) draw)) (into m) (into b))
+                             4 (let [r (into a b) z (n< (inc (count r)))] (-> (subvec r 0 z) (into m) (into (subvec r z)))) (-> a (into (map #(str % "q") m)) (into b))))) ls) n))
+(defn joined [ls] (str (str/join "\n" ls) (when (and (seq ls) (pos? (n< 10))) "\n")))
+(defn a-pair []
+  (let [k (one [2 3 5 20 100 1000]), odd? (zero? (n< 3)), draw #(if (and odd? (zero? (n< 3))) (one ["" "" " " "  x" "x " "X" "x" "}" "a  b" "a b" "\ta b" "A B"]) (str "w" (n< k))), size (one [5 20 100 300])
+        a (vec (repeatedly (n< (inc size)) draw)), b (if (zero? (n< 7)) (vec (repeatedly (n< (inc size)) draw)) (changed a draw (inc (n< (one [3 10 30])))))]
+    {:kind :pair :files {"a" (joined a) "b" (joined b)} :words (vec (concat (remove nil? [(maybe 5 "-d") (maybe 3 (one ["-U0" "-U1" "-U2" "-U7"])) (maybe 6 (one ["-b" "-w" "-i" "-B" "-bB" "-wi" "-a"]))]) ["a" "b"]))}))
+(defn a-tree "Two folders with much in common: {PATH TEXT}; what a path stands for on one side may be a folder on the other." []
+  (let [text #(one ["" "a\n" "a\n" "b\n" "a\nb\nc\n" "a\nc" "x\u0000y\n" "x\u0000z\n"])
+        side (fn [from] (reduce (fn [t _] (let [f (str/join "/" (repeatedly (one [1 1 2 2 3]) #(one ["a" "b" "c.txt" "d" "B" "a b"])))]
+                                            (if (some #(or (= f %) (str/starts-with? % (str f "/")) (str/starts-with? f (str % "/"))) (keys t)) t (assoc t f (text))))) from (range (n< 7))))
+        both (side {}), a (side both), b (into {} (for [[f t] (side both)] [f (if (zero? (n< 4)) (text) t)]))]
+    {:kind :tree :files (into {"p/z" "" "q/z" ""} (concat (for [[f t] a] [(str "p/" f) t]) (for [[f t] b] [(str "q/" f) t])))
+     :words (vec (concat (remove nil? [(when (pos? (n< 5)) "-r") (maybe 2 "-N") (maybe 3 "-q") (maybe 3 "-s") (maybe 6 "-a") (maybe 6 "-Sb") (maybe 8 "-Lx")]) ["p" "q"]))}))
+(defn quoted [s] (str "'" s "'"))
+(defn make! [dir n]
+  (let [cases (vec (repeatedly n #(if (pos? (n< 4)) (a-pair) (a-tree))))]
+    (doseq [[i c] (map-indexed vector cases), [f t] (:files c)] (write! (str dir "/c/" i "/" f) t))
+    (write! (str dir "/cases") (str/join (map-indexed (fn [i c] (str "d " i " " (str/join " " (map quoted (:words c))) "\n")) cases)))
+    (spit (str dir "/cases.edn") (pr-str cases))))
+
+;; ---- applied
+(defn lines "The lines of S, each with its end." [s] (vec (re-seq #"[^\n]*\n|[^\n]+" s)))
+(defn hunks "The hunks of a unified text: {:from FIRST :n LINES :from2 :n2 :body [[SIGN LINE]...]}; nil when it is none." [s]
+  (let [[h1 h2 & more] (lines s)]
+    (when (and (str/starts-with? (str h1) "--- ") (str/starts-with? (str h2) "+++ "))
+      (loop [ls more out []]
+        (if (empty? ls) out
+          (let [[_ a n b m] (re-matches #"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@\n" (first ls)) number #(if % (Long/parseLong %) 1)]
+            (when a
+              (let [[n m] [(number n) (number m)]
+                    [body left] (loop [ls (next ls) body [] x n y m]
+                                  (cond (and (seq ls) (str/starts-with? (first ls) "\\")) (recur (next ls) (conj (pop body) (update (peek body) 1 #(subs % 0 (dec (count %))))) x y)
+                                        (and (zero? x) (zero? y)) [body ls] (or (empty? ls) (neg? x) (neg? y)) [nil nil]
+                                        :else (let [l (first ls) c (nth l 0)] (recur (next ls) (conj body [c (subs l 1)]) (if (= c \+) x (dec x)) (if (= c \-) y (dec y))))))]
+                (when body (recur left (conj out {:from (if (zero? n) (number a) (dec (number a))) :n n :from2 (if (zero? m) (number b) (dec (number b))) :n2 m :body body})))))))))))
+(defn applied "The lines A after the hunks HS; nil when a hunk doesn't fit there." [a hs]
+  (loop [at 0 out [] [h & more] hs]
+    (if (nil? h) (into out (subvec a at))
+      (let [old (mapv second (remove #(= \+ (first %)) (:body h))), new (mapv second (remove #(= \- (first %)) (:body h))) {:keys [from n from2]} h]
+        (when (and (<= at from (+ from n) (count a)) (= old (subvec a from (+ from n))) (= from2 (+ (count out) (- from at))))
+          (recur (+ from n) (-> out (into (subvec a at from)) (into new)) more))))))
+(defn alike "What of the lines counts with the options: blanks, capitals, empty lines." [words ls]
+  (let [has (set (mapcat #(when (re-matches #"-[bwiBa]+" %) (rest %)) words))]
+    (cond->> ls (has \B) (remove #(= "\n" %)) (or (has \b) (has \w)) (map #(str/trimr %)) (has \b) (map #(str/replace % #"[ \t]+" " ")) (has \w) (map #(str/replace % #"[ \t]+" "")) (has \i) (map str/lower-case))))
+(defn right? "Whether the hunks OUT make of A what B is." [words a b out]
+  (let [hs (if (= out "") [] (hunks out)) r (when hs (applied (lines a) hs))] (and r (= (alike words r) (alike words (lines b))))))
+(defn told "How many lines the hunks take away and put in." [out] (count (remove #(= \space (first %)) (mapcat :body (hunks out)))))
+
+(defn changes "The lines that the hunks take away and put in, each with its place; the same ones in other hunks are no other way." [out]
+  (for [h (hunks out), [at l] (map vector (reductions + (:from h) (map #(if (= \+ (first %)) 0 1) (:body h))) (:body h)) :when (not= \space (first l))] [at l]))
+
+(let [[what dir seed n] *command-line-args*]
+  (if (= what "make") (do (.setSeed chance (Long/parseLong seed)) (make! dir (Long/parseLong n)))
+    (let [cases (read-string (slurp (str dir "/cases.edn")))
+          gave (fn [who i] (mapv #(raw (str dir "/out/" who "/" i %)) [".out" ".err" ".st"]))
+          judged (doall (for [[i {:keys [kind files words]}] (map-indexed vector cases)]
+                          (let [a (gave "theirs" i) [out _ status :as b] (gave "ours" i) pair? (= kind :pair)]
+                            [i (cond (some nil? (concat a b)) :fault
+                                     (and pair? (not (and (right? words (files "a") (files "b") out) (= status (if (= out "") "0\n" "1\n"))))) :fault
+                                     (= a b) :same
+                                     pair? (if (and (<= (told out) (told (first a))) (not= (changes out) (changes (first a)))) :other :fault)
+                                     :else (let [folder? (fn [f] (some #(str/starts-with? % (str f "/")) (keys files))), file? #(contains? files %) ; busybox passes over a folder that one side alone has, and over one that is a file on the other
+                                                 ups (fn [f] (let [ps (str/split f #"/")] (map #(str/join "/" (take % ps)) (range 1 (inc (count ps)))))), odd? (fn [f] (some (fn [f] (or (and (folder? (str "p/" f)) (file? (str "q/" f))) (and (file? (str "p/" f)) (folder? (str "q/" f))))) (ups f)))
+                                                 left (fn [ls] (remove #(or (re-matches #"File .* is a .* while file .* is a .*\n" %) (when-let [[_ r f] (re-matches #"Only in ([pq]): (.*)\n" %)] (or (odd? f) (folder? (str r "/" f))))) ls))]
+                                             (if (and (= (second a) (second b)) (or (not= out (first a)) (str/includes? out " while file ") (some #{"-Sb"} words)) (= (left (lines (first a))) (left (lines out)))
+                                                      (= status (if (and (some #(or (str/starts-with? % "Only in") (str/includes? % " while file ") (str/ends-with? % " differ\n") (str/starts-with? % "@@")) (lines out))) "1\n" "0\n"))) :meant :fault)))])))
+          of (frequencies (map second judged)), pairs (filter #(= :pair (:kind %)) cases)
+          ;; the judge itself: hunks that lost a line, or say another place, must be told
+          [i c] (first (filter (fn [[i c]] (and (= (:kind c) :pair) (= (:words c) ["a" "b"]) (some #{\+} (map first (mapcat :body (hunks (or (first (gave "ours" i)) "")))))) ) (map-indexed vector cases)))
+          out (when i (first (gave "ours" i))), spoilt (when i [(str/replace-first out #"\n\+(?!\+\+ b).*" "") (str/replace-first out #"@@ -(\d+)" "@@ -1$1")])
+          deaf (or (nil? i) (some #(try (right? (:words c) (get (:files c) "a") (get (:files c) "b") %) (catch Exception _ false)) spoilt))]
+      (doseq [[i how] (take 12 (filter #(= :fault (second %)) judged))] (println "DIFFERENT: diff" (str/join " " (:words (cases i))) "case" i) (when (= :tree (:kind (cases i))) (println "  " (pr-str (sort (:files (cases i)))) "\n  theirs" (pr-str (gave "theirs" i)) "\n  ours  " (pr-str (gave "ours" i)))))
+      (println (if (or (of :fault) deaf) "FAIL:" "ok:") (count (remove #(= :fault (second %)) judged)) "of" (count cases) "drawn cases of diff:" (of :same 0) "as busybox's," (of :other 0) "by another way as short," (of :meant 0) "trees with folders that only ours tells of;"
+               (count pairs) "times the hunks were applied and gave the second file" (if deaf "; but spoilt ones weren't told" "; spoilt ones are told"))
+      (flush) (System/exit (if (or (of :fault) deaf) 1 0)))))

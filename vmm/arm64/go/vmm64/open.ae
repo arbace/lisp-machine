@@ -1,7 +1,0 @@
-;; The one file that opens the real outside (outside.ae). bin/vmm64 --outside alone compiles it.
-(in-ns 'go.vmm64)
-
-(go/file "open.go"
-  :build ["//go:build outside"])
-
-(go/func init [] (set! opens (fn [^{:tag (* policy)} p] :results [outside error] (return (newOutside p)))))

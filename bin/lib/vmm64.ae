@@ -1,0 +1,183 @@
+;; bin/vmm64: the monitor for arm64 built from its forms, tried and run (its head says how it is asked). What it builds is a Go module in a scratch folder: the monitor's forms printed by Arbace's
+;; bin/repr-go, and beside them, as the module `arbace`, what it takes from Arbace's repository at the pin's commit.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/steps.ae"))
+(ns vmm64 (:require [arbace.string :as str] [host] [steps]))
+
+(def at "The monitor for arm64." (str host/repo "/vmm/arm64"))
+(def theirs "The one for x86-64, some of whose files serve both." (str host/repo "/vmm/go/kdvmm"))
+(def names "The list of names with which the way out opens." (str host/repo "/vmm/outside.names"))
+(def arbace "Arbace's checkout." (steps/env "ARBACE"))
+(def store (steps/env "LISPM_STORE"))
+(def go "TamaGo's Go." (steps/env "LISPM_GO"))
+(def arch "This host's processor, as Go calls it." ({"aarch64" "arm64" "arm64" "arm64" "x86_64" "amd64" "amd64" "amd64"} (System/getProperty "os.arch")))
+(def exe "Arbace, which prints the forms and makes the guests." (steps/env "ARBACE_EXE" (str arbace "/target/seed/" arch "/arbace")))
+(def pin-file (str host/repo "/pin/arbace-board.edn"))
+(def pin (delay (let [p (read-string (host/text pin-file))] (if (and (:commit p) (seq (:packages p))) p (steps/fail (str pin-file " says no commit, or no packages"))))))
+(def version "The toolchain's." (delay (when-not (.canExecute (host/file go)) (steps/fail (str "no Go toolchain at " go " (LISPM_GO, ARBACE_GOROOT)"))) (str/trim (host/out-of {} go "env" "GOVERSION"))))
+(def closed "A build without a way out: none of its code, and no list." {:name "vmm64" :tags [] :list ""})
+(defn open "The one build with it, for the list alone, whose digest is linked in." []
+  {:name "vmm64-outside" :tags ["-tags" "outside"] :list (str " -X main.outsideList=" (steps/digest names))})
+(def with-its-code "The tests have the code of the way out, and no list: it is closed in them until one sets a list of its own." ["-tags" "outside"])
+
+;; ---- what the forms are as Go
+(defn- print! "The package PKG.ae as Go in DIR; :src where its other files are, :layout as repr-go has it." [pkg dir & {:keys [src layout] :or {layout ["--layout" "lines" "--line-file"]}}]
+  (steps/make-directory! dir)
+  (apply steps/must "repr-go" {:in arbace :env {"ARBACE_GOROOT" (.getParent (.getParentFile (host/file go))) "ARBACE_HOST_EXE" exe} :said (str dir ".log") :or (str pkg " could not be printed as Go")}
+         (concat ["bin/repr-go" "print"] layout (when src ["--src" src]) [pkg dir])))
+(defn- from-arbace! "PATHS of Arbace's repository at the pin's commit, in DIR." [dir & paths]
+  (let [tar (str dir "/from-arbace.tar")]
+    (apply steps/must "git archive" {} "git" "-C" arbace "archive" "-o" tar (:commit @pin) "--" paths)
+    (steps/must "tar" {} "tar" "-x" "-C" dir "-f" tar) (.delete (host/file tar))))
+(defn- there "PATH made absolute, as seen from where the tool was called." [path] (.getAbsolutePath (host/file path)))
+
+(defn- printer-digests "The digests of Arbace's printer, as sha256sum says them." [] (steps/digest-lines (str arbace "/arbace/repr") (map #(str "go/" %) (steps/names-in (str arbace "/arbace/repr/go") #"^[^.].*\.ae$"))))
+(defn- short-digest [text] (subs (host/sha256 (host/latin-bytes text)) 0 16))
+(def module "Arbace's packages as Go: one folder in the store a commit, a printer and a toolchain."
+  (delay
+    (let [packages (:packages @pin), dir (str store "/vmm64/arbace-" (short-digest (str (:commit @pin) " " (str/join " " packages) " " @version "\n" (printer-digests))))]
+      (when-not (.isDirectory (host/file dir))
+        (steps/make-directory! (str store "/vmm64"))
+        (steps/in-scratch [t "vmm64-arbace"]
+          (apply from-arbace! t (concat packages (map #(str % ".ae") packages)))
+          (steps/make-directory! (str t "/module")) (host/write! (str t "/module/go.mod") "module arbace\n\ngo 1.27\n")
+          (doseq [p packages :let [to (str t "/module/" (str/replace-first p "go/arbace/" ""))]] (print! (str t "/" p ".ae") to) (.delete (host/file to ".log")))
+          (steps/must "mv" {} "mv" (str t "/module") dir)))
+      dir)))
+
+(defn- tests-in "The names of the tests in DIR, without .ae." [dir] (map #(str/replace % #"\.ae$" "") (steps/names-in dir #"^[^.].*_test\.ae$")))
+(defn- headed "The package's head with the tests OURS, and THEIRS of kdvmm's: each is listed, and loaded behind the rest." [head ours theirs]
+  (str (str/replace-first head #"(?m)\]\)$" (str/re-quote-replacement (str "]\n  :test-files [" (str/join (map #(str "\"" % ".go\" ") (concat ours theirs))) "])")))
+       (str/join (map #(str "(load \"vmm64/" % "\")\n") ours)) (str/join (map #(str "(load \"../../go/kdvmm/" % "\")\n") theirs))))
+(defn- staged!
+  "The monitor's own module in DIR/m. WHAT: nil, the program; :tests, with its tests and kdvmm's of the cage; :network, with kdvmm's of the network instead; :sham, with the tests that a rehearsal's program is made of: none that has the real outside."
+  [dir what & layout]
+  (when-not (.canExecute (host/file exe)) (steps/fail (str "no Arbace at " exe " (ARBACE_EXE)")))
+  (let [g (str dir "/arm64/go"), head (host/text (str at "/go/vmm64.ae")), m (str dir "/m"), all (tests-in (str at "/go/vmm64"))]
+    ;; the scratch folder lies as vmm/ does: the package's head loads the files it shares with kdvmm by ../../go/kdvmm/
+    (run! steps/make-directory! [g (str dir "/go")]) (steps/link-to! (str dir "/go/kdvmm") theirs) (steps/link-to! (str g "/vmm64") (str at "/go/vmm64"))
+    (host/write! (str g "/vmm64.ae")
+                 (case what
+                   nil head
+                   :tests (headed head all ["cage_test"])
+                   :sham (headed head (remove #{"outward_test"} all) [])
+                   :network (headed head [] ["cage_test" "dhcp_test" "hello_test" "secret_test" "tcp_test" "wire_test"])))
+    (apply print! (str g "/vmm64.ae") m :src (str at "/go/vmm64") layout)
+    (steps/copy! (str at "/go.mod") m) (steps/link-to! (str m "/arbace") @module) (when what (steps/copy! names m))
+    m))
+(defn- placeless! "The Go in DIR without its lines' places, which name this machine's directories." [dir]
+  (doseq [f (steps/files-below dir) :when (str/ends-with? f ".go")]
+    (host/write! f (str/replace (str/replace (host/text f) #"(?m)^//line .*\n?" "") #"/\*line [^*]*\*/" ""))))
+
+;; ---- the builds
+(defn- whole! "It has the code of the way out just when it should." [program {:keys [tags]}]
+  (let [has (steps/has? program "newOutside")]
+    (when (and has (empty? tags)) (steps/fail "a program without the way out has its code"))
+    (when (and (not has) (seq tags)) (steps/fail "the program with the way out lacks its code"))))
+(defn- key-of "The name's end of a build's program: the digest of all that goes into it." [{:keys [list]}]
+  (let [ours (steps/names-in (str at "/go/vmm64") #"^[^.].*\.(ae|s)$"), shared (for [f (steps/names-in theirs #"^[^.].*\.ae$") :when (and (not (str/includes? f "_test")) (not (re-find #"(?m)^\(in-ns " (host/text (str theirs "/" f)))))] f)]
+    (short-digest (str (str/join (map #(host/text (str at "/go/" %)) (steps/names-in (str at "/go") #"^[^.].*\.ae$")))
+                       (steps/digest-lines at (concat ["go.mod" pin-file] (map #(str "go/vmm64/" %) (remove #(str/includes? % "_test") ours))))
+                       (steps/digest-lines theirs shared) (printer-digests) @version " " arch list "\n"))))
+(defn- built! "The program of BUILD for this host, in the store; made when it isn't there." [{:keys [name tags list] :as build}]
+  @pin @version
+  (let [program (str store "/vmm-bin/" name "-" (key-of build))]
+    (when-not (.canExecute (host/file program))
+      @module (steps/make-directory! (str store "/vmm-bin"))
+      (steps/in-scratch [t "vmm64"]
+        (let [m (staged! t nil)]
+          (steps/made! program (fn [beside]
+                                 (apply steps/must-go {:in m :os "linux" :arch arch :aside true} "build" (concat tags ["-trimpath" "-buildvcs=false" (str "-ldflags=-buildid=" list) "-o" beside "."]))
+                                 (whole! beside build))))))
+    program))
+(defn- told-built [build] (let [p (built! build)] (host/say p (steps/digest p) @version)))
+
+(defn- mac! "Vetted and built for macOS, as OUT." [{:keys [tags list] :as build} out]
+  (steps/in-scratch [t "vmm64"]
+    (let [m (staged! t nil), go! (partial steps/must-go {:in m :os "darwin" :arch "arm64" :aside true}), made (str t "/out")]
+      (.delete (host/file m "/arbace")) (steps/must "cp" {} "cp" "-r" @module (str m "/arbace")) (placeless! m)
+      (apply go! "vet" (concat tags ["."]))
+      (apply go! "build" (concat tags [(str "-ldflags=" list) "-trimpath" "-buildvcs=false" "-o" made "."]))
+      (when-not (steps/has? made "_dlopen") (steps/fail "the program binds no dlopen")) (whole! made build) (steps/place! made out)
+      (host/say out (steps/digest out) @version (str "darwin/arm64, " (if (= list "") "closed: no way out" (str "OPEN: with the way out, for the list " (subs list (inc (str/last-index-of list "="))))))))))
+(defn- sham! "The program of a rehearsal, as OUT." [out]
+  (steps/in-scratch [t "vmm64"]
+    (let [go! (partial steps/must-go {:in (staged! t :sham) :os "linux" :arch arch :aside true}), made (str t "/out")]
+      (go! "vet" "-tags" "sham" ".") (go! "test" "-tags" "sham" "-c" "-o" made ".") (whole! made closed) (steps/place! made out))))
+
+;; ---- the small guests
+(defn- guests! "DIR/guests/NAME: Arbace's small ones, and ours, which name its lib/virt.s; and MORE, sources of the caller's." [dir more]
+  (steps/make-directory! (str dir "/guests")) (from-arbace! dir "test/asm/a64m")
+  (let [sources (str dir "/test/asm/a64m"), copy-all! (fn [from re to] (doseq [n (steps/names-in from re)] (steps/copy! (str from "/" n) to)))]
+    (copy-all! (str at "/guests") #"^[^.].*\.s$" sources) (copy-all! at #"^idregs-.*\.txt$" sources) (doseq [f more] (steps/copy! f sources)) (copy-all! (str at "/guests/lib") #"^[^.].*\.s$" (str sources "/lib"))
+    (let [all (map #(str/replace % #"\.s$" "") (steps/names-in sources #"^[^.].*\.s$")), table (str dir "/list")]
+      (host/write! table (str/join (map #(str % "\t" sources "/" % ".s\n") all)))
+      (steps/must "the linker" {:in arbace :env {"REPR_ASM_ARM64_TABLE" (str arbace "/asm/arm64/table.edn") "ARBACE_PATH" arbace} :said (str dir "/link.log") :or "the guests"}
+                  exe "-m" "arbace.asm.link" "build" table (str dir "/guests") (steps/env "VMM64_MUSL" (str arbace "/.tmp/asm/src/musl-1.2.6")) "arm64")
+      (doseq [n all :when (zero? (.length (host/file dir "/guests/" n)))]
+        (steps/fail (str "no guest " n ": " (first (filter #(str/starts-with? % (str n "\t")) (host/lines (host/text (str dir "/guests/build.tsv")))))))))))
+
+;; ---- the tests, and the faults
+(def most-memory "As both texts say it; TestTreeMem holds the program to it." "4 to 64512")
+(defn- tests-staged! "All that the tests want, in DIR: how to run them, a function of step's options and Go's words." [dir]
+  (doseq [f ["vmm/arm64/go/vmm64/main.ae" "plan/MONITOR.md"]] (when-not (steps/has? (str host/repo "/" f) most-memory) (steps/fail (str f " says another -mem than " most-memory))))
+  (let [m (staged! dir :tests)]
+    (guests! dir [])
+    (when-not (steps/env "VMM64_LINUX")
+      (host/warn "vmm64: NOT RUN, for VMM64_LINUX names no Image:"
+                 (str/join " " (for [f (tests-in (str at "/go/vmm64")), [_ n] (re-seq #"go/func (Test[A-Za-z]*Linux[A-Za-z]*)" (host/text (str at "/go/vmm64/" f ".ae")))] n))))
+    (fn [opts & words] (apply steps/golang (merge {:in m :os "linux" :arch arch :env {"VMM64_GUESTS" (str dir "/guests") "VMM64_SOURCES" (str dir "/test/asm/a64m")}} opts) "test" (concat with-its-code words)))))
+(defn- test! "The tests, with the words ARGS for go test: its status." [args]
+  (steps/in-scratch [t "vmm64"]
+    (let [run (tests-staged! t), m (str t "/m")]
+      (when-let [keep (steps/env "VMM64_KEEP")] (doseq [n (steps/names-in m #"^[^.].*\.go$")] (steps/copy! (str m "/" n) keep)))
+      (apply run {} "-timeout" "40m" (concat args ["."])))))
+
+(defn- faults "The rows of faults.tsv that have WORD, an expression, in their name or file: [WHAT FILE WAS IS]." [word]
+  (for [l (host/lines (host/text (str at "/faults.tsv"))) :let [[what file was is] (str/split l #"\t+" 4)] :when (and (not (str/blank? l)) (not (str/starts-with? l "#")) (re-find (re-pattern word) (str what " " file)))] [what file was (or is "")]))
+(defn- planted "TEXT with the fault in it, whose place must be there once." [text [what _ was is]]
+  (let [at (str/index-of text was)]
+    (when (or (nil? at) (str/index-of text was (inc at))) (steps/fail "the fault's place isn't there once:" what))
+    (str (subs text 0 at) is (subs text (+ at (count was))))))
+(defn- faults! "The same tests with one fault at a time in the printed Go: each must be told, by a test's own verdict." [word args]
+  (steps/in-scratch [t "vmm64"]
+    (let [run (tests-staged! t), said (str t "/said"), from (System/nanoTime), show #(do (.write System/err (host/bytes-of said)) (.flush System/err))]
+      (when-not (zero? (apply run {:said said} "-count=1" (concat args ["."]))) (show) (steps/fail "the tests fail without a fault"))
+      (when (steps/has? said "no tests to run") (steps/fail "no test has that name"))
+      ;; a test that hangs is a verdict too; so the limit must be far from what the tests take without a fault, which on a busy host is minutes
+      (let [most (max 90 (* 3 (quot (- (System/nanoTime) from) 1000000000))), rows (faults word)]
+        (doseq [[what file :as row] rows :let [path (str t "/m/" file), right (host/text path)]]
+          (host/write! path (planted right row))
+          (when (zero? (apply run {:said said} "-failfast" "-count=1" "-timeout" (str most "s") (concat args ["."]))) (steps/fail "not told:" what))
+          (host/say (str "told: " what ": " (or (re-find #"(?m)^--- FAIL: [A-Za-z]*|^panic: test timed out|^fatal error: concurrent map [a-z ]*" (host/text said)) (do (show) (steps/fail "no test's verdict:" what)))))
+          (host/write! path right))
+        (when (empty? rows) (steps/fail "no fault has that word"))
+        (host/say (str "vmm64: ok: " (count rows) " faults put in, each told"))))))
+
+;; ---- what is asked for
+(defn modules-there? "Whether VMM64_MODULES names a directory." [] (boolean (some-> (steps/env "VMM64_MODULES") host/file .isDirectory)))
+(defn- with-linux "F of vmm64-linux.ae, which holds what has to do with a Linux, of ARGS." [f & args]
+  (when-not (find-ns 'vmm64-linux) (load-file (str host/repo "/bin/lib/vmm64-linux.ae")))
+  (apply (resolve (symbol "vmm64-linux" f)) args))
+(defn first-module! "The first program of a machine with a disk (vmm/arm64/first/) as OUT, made in DIR." [dir out]
+  (let [m (str dir "/m")]
+    (print! (str at "/first/go/first.ae") m) (host/write! (str m "/go.mod") "module first\n\ngo 1.27\n") (placeless! m)
+    (steps/must-go {:in m :os "linux" :arch "arm64" :aside true} "build" "-trimpath" "-buildvcs=false" "-ldflags=-s -w -buildid=" "-o" out ".")))
+
+(defn- asked "What the words ask for, done; the status." [how & more]
+  (let [n (count more), [a b] more, usage (fn [ok? words] (when-not ok? (steps/fail words))), pinned! (fn [] @pin @version)]
+    (case how
+      "--outside" (let [_ (when-not (or (= n 0) (= a "--mac")) (steps/end-with 2 "--outside, or --outside --mac OUT")), build (open)]
+                    (if (= n 0) (told-built build) (do (pinned!) (usage (= n 2) "--mac OUT") (mac! build b))))
+      "--build" (told-built closed)
+      "--mac" (do (pinned!) (usage (= n 1) "--mac OUT") (mac! closed a))
+      "--sham" (do (pinned!) (usage (= n 1) "--sham OUT") (sham! a))
+      "--guests" (do (pinned!) (usage (pos? n) "--guests DIR [MORE.s...]") (guests! (there (steps/make-directory! a)) (rest more)))
+      "--go" (do (pinned!) (usage (and (= n 1) (not (.exists (host/file a)))) "--go DIR: a directory that isn't there yet")
+                 (steps/in-scratch [t "vmm64"] (let [m (staged! t :network :layout ["--layout" "gofmt"])] (steps/must "mv" {} "mv" m a))))
+      "--test" (do (pinned!) (test! more))
+      "--faults" (do (pinned!) (faults! (or a ".") (rest more)))
+      "--initramfs" (do (usage (= n 2) "--initramfs EXE OUT") (with-linux "archived!" a b))
+      "--first" (do (pinned!) (usage (and (= n 1) (modules-there?)) "--first OUT, and VMM64_MODULES, the tree of a kernel's build") (with-linux "first!" a))
+      ("--prompt" "--prompt-record" "--prompt-disk") (with-linux "prompt" how (built! closed))
+      (apply steps/become! (built! closed) (when how (cons how more))))))
+(steps/tool "vmm64" (fn [& args] (if (seq args) (apply asked args) (asked nil))) *command-line-args*)

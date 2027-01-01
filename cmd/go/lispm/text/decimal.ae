@@ -1,0 +1,250 @@
+(in-ns 'go.lispm.text)
+(go/file "decimal.go" :doc "Decimal numbers as long as they need to be, for bc and dc: a whole number of Go's math/big and how many of its digits stand behind the point. What is cut off is dropped, never rounded; how many digits a result keeps is POSIX's (bc, \"Operations\").\n"
+  :imports [[big "math/big"] [bits "math/bits"] [os "os"] [strconv "strconv"] [strings "strings"]])
+
+(go/type num "A number, n / 10^s. Nobody changes an n once it is in one.\n" (struct ^{:tag (* big/Int)} n ^int s))
+(go/var ten (big/NewInt 10))
+(go/var ^{:tag (slice (* big/Int))} powers)
+(go/type fault "What a calculation can't go on after.\n" (struct ^string why))
+(go/func giveUp [^string why] (panic (addr (lit fault :why why))))
+
+(go/func integral ^num [^int k] (lit num (big/NewInt (conv int64 k)) 0))
+(go/func oneOrNone ^num [^bool b] (when b (return (integral 1))) (integral 0))
+(go/func oneOf ^int [^bool b ^int x ^int y] (when b (return x)) y)
+(go/func tens "tens is 10^K.\n" ^{:tag (* big/Int)} [^int k]
+  (when (> k 999) (return (.Exp (new big/Int) ten (big/NewInt (conv int64 k)) nil)))
+  (when (== (len powers) 0) (set! powers (append powers (big/NewInt 1))))
+  (while (<= (len powers) k) (set! powers (append powers (.Mul (new big/Int) ten (aget powers (- (len powers) 1))))))
+  (aget powers k))
+(go/method at "at is N with S digits behind the point.\n" ^{:tag (* big/Int)} [^num a ^int s]
+  (cond (== s (.-s a)) (return (.-n a))
+        (> s (.-s a)) (return (.Mul (new big/Int) (.-n a) (tens (- s (.-s a))))))
+  (.Quo (new big/Int) (.-n a) (tens (- (.-s a) s))))
+(go/method cut ^num [^num a ^int s] (when (<= (.-s a) s) (return a)) (lit num (.at a s) s))
+(go/method plus "plus keeps the digits of the one with more of them; beside a 0 the other stays as it is.\n" ^num [^num a ^num b]
+  (cond (== (.Sign (.-n a)) 0) (return b) (== (.Sign (.-n b)) 0) (return a))
+  (let [s (max (.-s a) (.-s b))] (lit num (.Add (new big/Int) (.at a s) (.at b s)) s)))
+(go/method minus ^num [^num a ^num b]
+  (cond (== (.Sign (.-n a)) 0) (return (.negative b)) (== (.Sign (.-n b)) 0) (return a))
+  (let [s (max (.-s a) (.-s b))] (lit num (.Sub (new big/Int) (.at a s) (.at b s)) s)))
+(go/method negative ^num [^num a] (lit num (.Neg (new big/Int) (.-n a)) (.-s a)))
+(go/method against ^int [^num a ^num b] (let [s (max (.-s a) (.-s b))] (.Cmp (.at a s) (.at b s))))
+(go/method times ^num [^num a ^num b ^int scale]
+  (.cut (lit num (.Mul (new big/Int) (.-n a) (.-n b)) (+ (.-s a) (.-s b))) (max scale (.-s a) (.-s b))))
+(go/method over ^num [^num a ^num b ^int scale]
+  (when (== (.Sign (.-n b)) 0) (giveUp "divide by zero"))
+  (let [up (- (+ scale (.-s b)) (.-s a))
+        n (.-n a)
+        by (.-n b)]
+    (cond (> up 0) (set! n (.Mul (new big/Int) n (tens up)))
+          (< up 0) (set! by (.Mul (new big/Int) by (tens (- 0 up)))))
+    (lit num (.Quo (new big/Int) n by) scale)))
+(go/method rest "rest is what the division to SCALE digits leaves.\n" ^num [^num a ^num b ^int scale]
+  (let [q (.over a b scale)]
+    (let [by (lit num (.Mul (new big/Int) (.-n q) (.-n b)) (+ (.-s q) (.-s b)))
+          s (max (.-s a) (.-s by))]
+      (lit num (.Sub (new big/Int) (.at a s) (.at by s)) s))))
+(go/method integer "integer is a number without anything behind the point.\n" ^{:tag (* big/Int)} [^num a]
+  (let [n (.at a 0)]
+    (when (!= (.against a (lit num n 0)) 0) (giveUp "not an integer"))
+    n))
+(go/method size "size is a number that counts something; the calculation ends with WHY when it is over the limit.\n" ^int [^num a ^int limit ^string why]
+  (let [n (.at a 0)]
+    (when (< (.Sign (.-n a)) 0) (giveUp "negative number"))
+    (when (or (not (.IsInt64 n)) (> (.Int64 n) (conv int64 limit))) (giveUp why))
+    (conv int (.Int64 n))))
+(go/method power ^num [^num a ^num b ^int scale]
+  (let [e (.integer b)
+        by (.Abs (new big/Int) e)]
+    (when (== (.Sign e) 0) (return (integral 1)))
+    (when (== (.Sign (.-n a)) 0) (return (lit num (big/NewInt 0) scale)))
+    (let [k (.size (lit num by 0) 999999999 "the exponent is too large: 999999999 at most")]
+      (when (> (* (conv float64 k) (conv float64 (.BitLen (.-n a)))) 3.2e10) (giveUp "the result is too large"))
+      (let [p (lit num (.Exp (new big/Int) (.-n a) by nil) (* (.-s a) k))]
+        (when (< (.Sign e) 0) (return (.over (integral 1) p scale)))
+        (.cut p (max scale (.-s a)))))))
+(go/method root ^num [^num a ^int scale]
+  (when (< (.Sign (.-n a)) 0) (giveUp "negative number"))
+  (let [s (max scale (.-s a))]
+    (lit num (.Sqrt (new big/Int) (.at a (* 2 s))) s)))
+(go/method length "length counts the digits from the first that isn't 0; of a 0 those behind the point.\n" ^int [^num a]
+  (oneOf (== (.Sign (.-n a)) 0) (max 1 (.-s a)) (len (.String (.Abs (new big/Int) (.-n a))))))
+
+(go/func figure ^int [^byte c] (oneOf (<= c \9) (- (conv int c) 48) (- (conv int c) 55)))
+(go/func ofDigits "ofDigits reads digits to the base: one alone counts what it is, among others no more than the base has.\n" ^num [^string s ^int base]
+  (when (== (strings/Trim s ".0") "") (return (integral 0)))
+  (let [(values before after _) (strings/Cut s ".")
+        digits (+ before after)]
+    (when (== (len digits) 1) (let [n (big/NewInt (conv int64 (figure (aget digits 0))))] (if (== after "") (return (lit num n 0)) (return (.cut (.over (lit num n 0) (integral base) 1) 1)))))
+    (let [b (make (slice byte) 0 (len digits))]
+      (range [i _ digits] (let [f (min (figure (aget digits i)) (- base 1))] (set! b (append b (aget "0123456789abcdef" f)))))
+      (let [(values n _) (.SetString (new big/Int) (conv string b) base)
+            k (len after)]
+        (when (or (== k 0) (== base 10)) (return (lit num n k)))
+        (lit num (.Quo (new big/Int) (.Mul (new big/Int) n (tens k)) (.Exp (new big/Int) (big/NewInt (conv int64 base)) (big/NewInt (conv int64 k)) nil)) k)))))
+
+(go/method shown "shown writes a number to the base; over 16 each digit is a decimal number with a space before it.\n" ^string [^num a ^int base]
+  (when (== (.Sign (.-n a)) 0) (return "0"))
+  (let [wide (oneOf (> base 16) (len (strconv/Itoa (- base 1))) 0)
+        ^{:tag (slice byte)} out (zero (slice byte))
+        digit (fn [^{:tag (* big/Int)} d ^bool apart]
+                (let [k (conv int (.Int64 d))]
+                  (when (== wide 0) (set! out (append out (aget "0123456789ABCDEF" k))) (return))
+                  (when apart (set! out (append out \space)))
+                  (let [s (strconv/Itoa k)] (set! out (append out (spread (+ (subslice "000" 0 (- wide (len s))) s)))))))
+        n (.Abs (new big/Int) (.-n a))
+        by (big/NewInt (conv int64 base))]
+    (when (< (.Sign (.-n a)) 0) (set! out (append out \-)))
+    (when (== base 10)
+      (let [s (.String n)]
+        (when (== (.-s a) 0) (return (+ (conv string out) s)))
+        (when (< (len s) (.-s a)) (set! s (+ (strings/Repeat "0" (- (.-s a) (len s))) s)))
+        (let [point (- (len s) (.-s a))]
+          (return (+ (conv string out) (subslice s 0 point) "." (subslice s point _))))))
+    (let [(values before after) (.QuoRem (new big/Int) n (tens (.-s a)) (new big/Int))]
+      (cond (and (== wide 0) (!= (.Sign before) 0)) (set! out (append out (spread (strings/ToUpper (.Text before base)))))
+            :else
+            (let [^{:tag (slice (* big/Int))} all (zero (slice (* big/Int)))]
+              (while (> (.Sign before) 0)
+                (let [(values q r) (.QuoRem (new big/Int) before by (new big/Int))] (set! all (append all r)) (set! before q)))
+              (for [i (- (len all) 1)] (>= i 0) (dec! i) (digit (aget all i) true))))
+      (when (> (.-s a) 0)
+        (set! out (append out \.))
+        (let [unit (tens (.-s a))]
+          (for [k (big/NewInt 1)] (< (.Cmp k unit) 0) (set! k (.Mul (new big/Int) k by))
+            (let [(values d r) (.QuoRem (new big/Int) (.Mul (new big/Int) after by) unit (new big/Int))]
+              (digit d (> (.Cmp k (big/NewInt 1)) 0))
+              (set! after r)))))
+      (conv string out))))
+
+(go/type ruler "What is written, and the column it has come to: a number goes on in the next line when this one is full, a text doesn't.\n" (struct ^{:tag (* Out)} out ^int at ^int wide))
+(go/func ruled "ruled asks the environment how long a line is; LESS of it is left for a number.\n" ^{:tag (* ruler)} [^{:tag (* Call)} c ^string name ^int less]
+  (let [(values n err) (strconv/Atoi (os/Getenv name))]
+    (when (or (!= err nil) (< n 0) (== n 1) (> n 65535)) (set! n 70))
+    (addr (lit ruler :out (.-Out c) :wide (- n less)))))
+(go/method text [^{:tag (* ruler)} r ^string s]
+  (.Say (.-out r) s)
+  (let [i (strings/LastIndexByte s \newline)]
+    (if (< i 0) (set! (.-at r) + (len s)) (set! (.-at r) (- (len s) i 1)))))
+(go/method number [^{:tag (* ruler)} r ^string s]
+  (while (and (> (.-wide r) 0) (<= (.-at r) (.-wide r)) (> (len s) (- (.-wide r) (.-at r))))
+    (let [k (- (.-wide r) (.-at r))]
+      (.Say (.-out r) (subslice s 0 k))
+      (.Say (.-out r) "\\\n")
+      (set! (values s (.-at r)) (values (subslice s k _) 0))))
+  (.Say (.-out r) s)
+  (set! (.-at r) + (len s)))
+
+(go/type feed "Where the lines of a calculation come from.\n" (struct ^{:tag (* In)} in ^string name ^int line))
+(go/method next "next is the next line, its end with it; lines joined by a \\ are one.\n" [^{:tag (* feed)} f] :results [string bool]
+  (let [all ""]
+    (while true
+      (let [(values b ended ok) (.Line (.-in f) \newline)]
+        (when (not ok)
+          (when (!= (.-Err (.-in f)) nil) (set! (.-name f) "") (giveUp (+ "input error: " (reason (.-Err (.-in f))))))
+          (inc! (.-line f))
+          (return all (!= all "")))
+        (inc! (.-line f))
+        (set! all + (conv string b))
+        (when (not ended) (return all true))
+        (when (not (strings/HasSuffix all "\\")) (return (+ all "\n") true))
+        (set! all (subslice all 0 (- (len all) 1)))))))
+
+;; ---- the functions of bc -l, each to S digits, the rest dropped
+;; A number here is a big whole number times 2^-P, with so many bits more than are asked for that the last digit is right. The series are the textbook's (Taylor; Machin's 16 atan 1/5 - 4 atan 1/239).
+(go/type series "Calculates with P bits behind the point.\n" (struct ^uint p))
+(go/func seriesFor "seriesFor has room for S digits behind the point and MORE bits.\n" ^{:tag (* series)} [^int s ^int more]
+  (addr (lit series :p (conv uint (+ (/ (* s 3322) 1000) 64 (* 2 (bits/Len (conv uint s))) more)))))
+(go/method from ^{:tag (* big/Int)} [^{:tag (* series)} g ^num a] (.Quo (new big/Int) (.Lsh (new big/Int) (.-n a) (.-p g)) (tens (.-s a))))
+(go/method to ^num [^{:tag (* series)} g ^{:tag (* big/Int)} x ^int s] (lit num (.Quo (new big/Int) (.Mul (new big/Int) x (tens s)) (.Lsh (new big/Int) (big/NewInt 1) (.-p g))) s))
+(go/method mul ^{:tag (* big/Int)} [^{:tag (* series)} g ^{:tag (* big/Int)} a ^{:tag (* big/Int)} b] (let [x (.Mul (new big/Int) a b)] (.Rsh x x (.-p g))))
+(go/method div ^{:tag (* big/Int)} [^{:tag (* series)} g ^{:tag (* big/Int)} a ^{:tag (* big/Int)} b] (let [x (.Lsh (new big/Int) a (.-p g))] (.Quo x x b)))
+(go/method one ^{:tag (* big/Int)} [^{:tag (* series)} g] (.Lsh (new big/Int) (big/NewInt 1) (.-p g)))
+(go/method arc "arc is the sum of x^(2k+1) / (2k+1), the signs changing with SIGN -1.\n" ^{:tag (* big/Int)} [^{:tag (* series)} g ^{:tag (* big/Int)} x ^int64 sign]
+  (let [square (.mul g x x)
+        term (.Set (new big/Int) x)
+        sum (.Set (new big/Int) x)
+        part (new big/Int)]
+    (for [k (conv int64 3)] (> (.CmpAbs term (big/NewInt 1)) 0) (set! k + 2)
+      (set! term (.mul g term square))
+      (when (< sign 0) (.Neg term term))
+      (.Add sum sum (.Quo part term (big/NewInt k))))
+    sum))
+(go/method pi ^{:tag (* big/Int)} [^{:tag (* series)} g]
+  (let [a (.arc g (.Quo (new big/Int) (.one g) (big/NewInt 5)) -1)
+        b (.arc g (.Quo (new big/Int) (.one g) (big/NewInt 239)) -1)]
+    (.Sub (new big/Int) (.Mul a a (big/NewInt 16)) (.Mul b b (big/NewInt 4)))))
+(go/method atan "atan halves the angle until it is small.\n" ^{:tag (* big/Int)} [^{:tag (* series)} g ^{:tag (* big/Int)} x]
+  (let [n (conv uint 0)]
+    (while (and (< n 200) (> (.BitLen x) (- (conv int (.-p g)) 6)))
+      (let [r (.Add (new big/Int) (.one g) (.mul g x x))]
+        (.Sqrt r (.Lsh r r (.-p g)))
+        (set! x (.div g x (.Add r r (.one g))))
+        (inc! n)))
+    (let [a (.arc g x -1)] (.Lsh a a n))))
+(go/method exp "exp is e^x for x of at least 0.\n" ^{:tag (* big/Int)} [^{:tag (* series)} g ^{:tag (* big/Int)} x]
+  (let [halves (conv uint (max 0 (- (+ (.BitLen x) 8) (conv int (.-p g)))))
+        small (.Rsh (new big/Int) x halves)
+        sum (.one g)
+        term (.one g)]
+    (for [k (conv int64 1)] (!= (.Sign term) 0) (inc! k)
+      (set! term (.mul g term small))
+      (.Quo term term (big/NewInt k))
+      (.Add sum sum term))
+    (for [i halves] (> i 0) (dec! i) (set! sum (.mul g sum sum)))
+    sum))
+(go/func exponential ^num [^num x ^int s]
+  (let [size (.at (.cut x 0) 0)]
+    (when (or (not (.IsInt64 size)) (> (.CmpAbs size (big/NewInt 100000000)) 0))
+      (when (< (.Sign (.-n x)) 0) (return (lit num (big/NewInt 0) s)))
+      (giveUp "the result is too large"))
+    (let [bits (conv int (+ (* 3 (.Int64 (.Abs (new big/Int) size))) 64))
+          g (seriesFor s (* 2 bits))
+          y (.exp g (.Abs (new big/Int) (.from g x)))]
+      (when (< (.Sign (.-n x)) 0) (set! y (.div g (.one g) y)))
+      (.to g y s))))
+(go/func logarithm ^num [^num x ^int s]
+  (when (<= (.Sign (.-n x)) 0) (return (.over (.minus (integral 1) (lit num (tens s) 0)) (integral 1) s)))
+  (let [far (+ (.BitLen (.-n x)) (* 4 (.-s x)))
+        g (seriesFor s (+ 64 (* 2 far)))
+        y (.from g x)
+        k (- (.BitLen y) (conv int (.-p g)))
+        half (fn ^{:tag (* big/Int)} [^{:tag (* big/Int)} y] ; twice the sum for (y - 1) / (y + 1)
+               (let [a (.arc g (.div g (.Sub (new big/Int) y (.one g)) (.Add (new big/Int) y (.one g))) 1)] (.Lsh a a 1)))]
+    (if (> k 0) (set! y (.Rsh (new big/Int) y (conv uint k))) (set! y (.Lsh (new big/Int) y (conv uint (- 0 k)))))
+    (let [sum (half y)]
+      (.Add sum sum (.Mul (new big/Int) (half (.Lsh (new big/Int) (big/NewInt 1) (+ (.-p g) 1))) (big/NewInt (conv int64 k))))
+      (.to g sum s))))
+(go/func sine ^num [^num x ^int s ^bool co]
+  (let [g (seriesFor s (+ 32 (* 2 (.BitLen (.-n x)))))
+        circle (.pi g)
+        y (.from g x)]
+    (when co (.Add y y (.Rsh (new big/Int) circle 1)))
+    (.Lsh circle circle 1)
+    (.Rem y y circle)
+    (let [square (.mul g y y)
+          term (.Set (new big/Int) y)
+          sum (.Set (new big/Int) y)]
+      (for [k (conv int64 2)] (> (.CmpAbs term (big/NewInt 1)) 0) (set! k + 2)
+        (set! term (.mul g term square))
+        (.Quo term term (big/NewInt (- 0 (* k (+ k 1)))))
+        (.Add sum sum term))
+      (.to g sum s))))
+(go/func arctangent ^num [^num x ^int s] (let [g (seriesFor s (+ 64 (* 2 (.BitLen (.-n x)))))] (.to g (.atan g (.from g x)) s)))
+(go/func bessel "bessel is J of a whole order N.\n" ^num [^num order ^num x ^int s]
+  (let [n (.Int64 (.at order 0))
+        odd (and (< n 0) (!= (bit-and n 1) 0))]
+    (when (< n 0) (set! n (- 0 n)))
+    (when (or (not (.IsInt64 (.at order 0))) (> n 1000000) (> (.CmpAbs (.at x 0) (big/NewInt 1000000)) 0)) (giveUp "the argument is too large"))
+    (let [g (seriesFor s (+ 64 (* 6 (conv int (.Int64 (.Abs (new big/Int) (.at x 0)))))))
+          half (.Rsh (new big/Int) (.from g x) 1)
+          term (.one g)]
+      (for [k (conv int64 1)] (<= k n) (inc! k) (set! term (.mul g term half)) (.Quo term term (big/NewInt k)))
+      (let [square (.mul g half half)
+            sum (.Set (new big/Int) term)]
+        (for [k (conv int64 1)] (> (.CmpAbs term (big/NewInt 1)) 0) (inc! k)
+          (set! term (.mul g term square))
+          (.Quo term term (.Mul (new big/Int) (big/NewInt (- 0 k)) (big/NewInt (+ n k))))
+          (.Add sum sum term))
+        (when odd (.Neg sum sum))
+        (.to g sum s)))))

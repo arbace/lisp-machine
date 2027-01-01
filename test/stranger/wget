@@ -1,0 +1,9 @@
+#!/bin/sh
+# The judge's road (bin/stranger) in the place of wget, which reads no files by itself: the words that we give it, as both wgets take them, said to the road's curl.
+export ROAD_AS=wget
+case "$*" in
+  "-T 60 -O - https://"*) exec "$HOME/../road/curl" -fsSL "$5" ;;
+  "-q -c -T 60 -O "*) exec "$HOME/../road/curl" -fsSL -C - -o "$6" "$7" ;;
+  https://*) exec "$HOME/../road/curl" -fsSLO "$1" ;;
+  *) echo "the road: wget's words aren't known: $*" >&2; exit 2 ;;
+esac

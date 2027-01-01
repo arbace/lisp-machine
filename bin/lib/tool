@@ -1,9 +1,14 @@
 #!/bin/bash
 # bin/lib/tool NAME ARGUMENT...: a tool or judge of this directory that is Arbace's forms, NAME.ae, run by Arbace's stage 0 (ARBACE_EXE names another executable).
-# test/NAME: one of the tests'.
-repo=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
-LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash" || exit 1
-exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
+# test/NAME: one of the tests'. bin/lib/tool --makes NAME ...: one that writes in the store: the store and a directory for what is temporary are made first.
+# No other program is started here but mkdir, where a place is missing.
+export LC_ALL=C
+makes=; [ "$1" != --makes ] || { makes=1; shift; }
+repo=$(cd "${0%/*}/../.." && pwd) || exit 1
+if [ -n "$makes" ]; then . "$repo/bin/lib/store.bash" || exit 1; else LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash" || exit 1; fi
+case $HOSTTYPE in aarch64 | arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+exe=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace}
 [ -x "$exe" ] || { echo "$1: no Arbace at $exe (ARBACE_EXE names another; in Arbace's directory bin/seed --build makes it)" >&2; exit 1; }
 case $1 in test/*) file=$repo/$1.ae ;; *) file=$repo/bin/lib/$1.ae ;; esac
-exec env -u ARBACE_PATH "$exe" "$file" "${@:2}"
+unset ARBACE_PATH
+exec "$exe" "$file" "${@:2}"

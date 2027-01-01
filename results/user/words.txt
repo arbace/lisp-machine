@@ -78,7 +78,7 @@ user=> (edit "/kept.ae")
 [?2004l[?1049linit: it does not stop; it goes on behind this new prompt
 init: not saved, and kept: /kept.ae; (edit) opens it
 user=> (ls "/kept.ae")
-Execution error (ExceptionInfo) at words/need (words.ae:81).
+Execution error (ExceptionInfo) at words/need (words.ae:66).
 there is no /kept.ae
 user=> (edit)
 [999;999H[6n[?1049h[?2004h[0m[2J[1;1H[7m([0mlet [e (+ 4000 (System/currentTimeMillis))] (.print System/out (str "BE" "GUN")) (.flush System/out) (while (< (System/currentTimeMillis) e))[7m)[0m[K[2;1H~[K[3;1H~[K[4;1H~[K[5;1H~[K[6;1H~[K[7;1H~[K[8;1H~[K[9;1H~[K[10;1H~[K[11;1H~[K[12;1H~[K[13;1H~[K[14;1H~[K[15;1H~[K[16;1H~[K[17;1H~[K[18;1H~[K[19;1H~[K[20;1H~[K[21;1H~[K[22;1H~[K[23;1H[7m /kept.ae *                                                                                                                                                 1:1 [0m[K[24;1Htext not saved before; Ctrl-S saves it, Ctrl-Z has the file's[K[1;1H[23;1H[7m /kept.ae *                                                                                                                                               1:144 [0m[K[24;1H[K[1;144H[1;1H(let [e (+ 4000 (System/currentTimeMillis))] (.print System/out (str "BE" "GUN")) (.flush System/out) (while (< (System/currentTimeMillis) e)))[K[2;1H[K[23;1H[7m /kept.ae *                                                                                                                                                 2:1 [0m[K[2;1H[2;1H[7m([0m[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:2 [0m[K[2;2H[2;1H[7m([0mT[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:3 [0m[K[2;3H[2;1H[7m([0mTh[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:4 [0m[K[2;4H[2;1H[7m([0mThr[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:5 [0m[K[2;5H[2;1H[7m([0mThre[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:6 [0m[K[2;6H[2;1H[7m([0mThrea[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:7 [0m[K[2;7H[2;1H[7m([0mThread[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:8 [0m[K[2;8H[2;1H[7m([0mThread/[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                 2:9 [0m[K[2;9H[2;1H[7m([0mThread/s[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:10 [0m[K[2;10H[2;1H[7m([0mThread/sl[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:11 [0m[K[2;11H[2;1H[7m([0mThread/sle[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:12 [0m[K[2;12H[2;1H[7m([0mThread/slee[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:13 [0m[K[2;13H[2;1H[7m([0mThread/sleep[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:14 [0m[K[2;14H[2;1H[7m([0mThread/sleep [7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:15 [0m[K[2;15H[2;1H[7m([0mThread/sleep 5[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:16 [0m[K[2;16H[2;1H[7m([0mThread/sleep 50[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:17 [0m[K[2;17H[2;1H[7m([0mThread/sleep 500[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:18 [0m[K[2;18H[2;1H[7m([0mThread/sleep 5000[7m)[0m[K[23;1H[7m /kept.ae *                                                                                                                                                2:19 [0m[K[2;19H[23;1H[7m /kept.ae *                                                                                                                                                2:20 [0m[K[2;20H[0m[2J[1;1H(let [e (+ 4000 (System/currentTimeMillis))] (.print System/out (str "BE" "GUN")) (.flush System/out) (while (< (System/currentTimeMillis) e)))[K[2;1H[7m([0mThread/sleep 5000[7m)[0m[K[3;1H~[K[4;1H~[K[5;1H~[K[6;1H~[K[7;1H~[K[8;1H~[K[9;1H~[K[10;1H~[K[11;1H~[K[12;1H~[K[13;1H~[K[14;1H~[K[15;1H~[K[16;1H~[K[17;1H~[K[18;1H~[K[19;1H~[K[20;1H~[K[21;1H~[K[22;1H~[K[23;1H[7m /kept.ae *                                                                                                                                                2:20 [0m[K[24;1H=> nil[K[2;20H[23;1H[7m /kept.ae                                                                                                                                                  2:20 [0m[K[24;1Hsaved: /kept.ae, 2 lines[K[2;20H[?2004l[?1049l"/kept.ae"
@@ -87,7 +87,7 @@ user=> (show "/kept.ae")
 (Thread/sleep 5000)
 nil
 user=> (edit)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 no text is left unsaved: say which file
 user=> (show "/twice.ae")
 (defn twice [n]
@@ -106,56 +106,56 @@ user=> @child
 user=> (count (ps))
 1
 user=> (rm "a")
-Execution error (ExceptionInfo) at words/rm (words.ae:136).
+Execution error (ExceptionInfo) at words/rm (words.ae:121).
 a isn't empty; (rm "a" :all) removes everything in it
 user=> (rm "/")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 that is the whole disk
 user=> (rm "/" :all)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 that is the whole disk
 user=> (rm "/tmp/.." :all)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 that is the whole disk
 user=> (rm "/tmp" :all)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 . is a place where something is mounted, or holds one
 user=> (rm "/arbace")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 /arbace is a place where something is mounted, or holds one
 user=> (rm "/proc/version")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 /proc/version is the kernel's own
 user=> (cd "/proc")
 "/proc"
 user=> (rm "version")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 version is the kernel's own
 user=> (cd "/tmp")
 "/tmp"
 user=> (mv "/dev" "/x")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 /dev is the kernel's own
 user=> (cp "/init.ae" "/proc/x")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 /proc/x is the kernel's own
 user=> (cp "a" "a/b")
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 a/b/a is a itself or within it
 user=> (stop 1)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 process 1 is this machine itself: (halt) ends it
 user=> (stop 0)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 0 is not one other process
 user=> (stop -1)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 -1 is not one other process
 user=> (stop 2)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 2 is a thread of the kernel's
 user=> (stop 99999)
-Execution error (ExceptionInfo) at words/refuse (words.ae:58).
+Execution error (ExceptionInfo) at words/refuse (words.ae:43).
 there is no process 99999
 user=> (map :name (ls "/"))
 (".cache" "arbace" "commands" "dev" "editor.ae" "exe" "first" "init.ae" "kept.ae" "look.ae" "lost+found" "net.ae" "proc" "prompt.ae" "serve.ae" "sys" "tmp" "twice.ae" "web.ae" "words.ae")
@@ -166,16 +166,36 @@ nil
 user=> (commands)
   text           basename cat cut dirname echo false head printf seq sort tail
                  tee tr true uniq wc
-  searching      egrep fgrep find grep sed
+  searching      awk egrep fgrep find grep sed xargs
   lines          cmp comm diff expand fold nl paste rev shuf split tac unexpand
   bytes          hd hexdump od strings xxd
   sums           base64 cksum md5sum sha1sum sha256sum sha384sum sha3sum
                  sha512sum sum uudecode uuencode
   what is there  df du ls ps stat
-  files          chmod chown cp ln mkdir mktemp mv readlink realpath rm rmdir
-                 touch
+  files          blkdiscard blockdev chattr chgrp chmod chown cp dos2unix
+                 fallocate fatattr findfs install link ln lsattr mkdir mkfifo
+                 mknod mktemp mv pwdx readahead readlink realpath rm rmdir touch
+                 tree unix2dos unlink uuidgen volname
+  archives       bunzip2 bzcat bzip2 cpio gunzip gzip lzcat lzma tar unlzma unxz
+                 unzip xzcat zcat
+  disks          dd fsync shred sync truncate
   the system     arch cal date env free groups hostname id nproc printenv pwd
                  tty uname uptime which whoami
+  the machine    blkid dmesg iostat last lsblk lsmod mountpoint mpstat sysctl
+                 vmstat who
+  what runs, net arp fuser ifconfig ip ipaddr iplink ipneigh iproute iprule lsof
+                 netstat pgrep pidof pmap pstree route
+  screen, steer  chrt clear flock ionice kill killall less more nice nohup pkill
+                 renice reset resize setsid stty taskset timeout top ttysize
+                 watch
+  people         addgroup adduser chpasswd cryptpw delgroup deluser login
+                 mkpasswd passwd su
+  its keeping    add-shell dnsdomainname hostid ipcrm ipcs killall5 linux32
+                 linux64 logger nologin pipe_progress remove-shell run-parts
+                 time
+  letters        getopt ipcalc makemime reformime
+  calculators    bc dc
+  the editor     vi
   small          [ [[ expr factor sleep test usleep yes
 (commands/head "-n" "2" "/proc/meminfo") gives the text; the first of a kind
 takes some seconds. (help 'commands/head) tells the use.

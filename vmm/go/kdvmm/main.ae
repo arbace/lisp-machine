@@ -49,7 +49,7 @@
 (in-ns 'go.kdvmm)
 
 (go/file "main.go"
-  :imports [[bytes "bytes"] [binary "encoding/binary"] [flag "flag"] [fmt "fmt"] [os "os"] [signal "os/signal"] [strconv "strconv"] [sync "sync"]
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [flag "flag"] [fmt "fmt"] [os "os"] [signal "os/signal"] [strconv "strconv"] [sync "sync"] [atomic "sync/atomic"]
             [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
 
 (go/const
@@ -63,6 +63,8 @@
   [kvmSetIdentityMapAddr 0x4008AE48]
   [kvmCreateIRQChip 0xAE60]
   [kvmIRQLine 0x4008AE61]
+  [kvmRegisterCoalesced 0x4010AE67]
+  [(values capCoalescedMMIO capCoalescedPIO) (values 15 162)]
   [kvmCreatePIT2 0x4040AE77]
   [kvmRun 0xAE80]
   [kvmGetRegs 0x8090AE81]
@@ -138,7 +140,8 @@
     ^{:tag (slice rune)} in ; not read yet; brk is a break
     ^bool thri ; the transmitter's empty interrupt, pending
     ^bool level ; the line, as KVM has it
-    ^{:tag (func [^bool level])} line))
+    ^{:tag (func [^bool level])} line
+    ^{:tag (slice byte)} ring)) ; what KVM keeps of the bytes sent (gather), or nil
 
 (go/const brk \␇)
 
@@ -240,6 +243,25 @@
       (case [7]
         (set! (.-scr u) v)))))
 
+(go/method gathered
+  "gathered takes what KVM kept: struct kvm_coalesced_mmio_ring, the first and the last of its entries, then 170 of 24 bytes: place, length, kind, 8 bytes written. Whether there was any.
+A session is asked behind each byte, as if each had come by itself.\n"
+  ^bool [^{:tag (* uart)} u]
+  (when (== (.-ring u) nil)
+    (return false))
+  (let [most (conv uint32 (/ (- 4096 8) 24))
+        first (conv (* uint32) (conv unsafe/Pointer (addr (aget (.-ring u) 0))))
+        last (conv (* uint32) (conv unsafe/Pointer (addr (aget (.-ring u) 4))))
+        any false]
+    (while (!= @first (atomic/LoadUint32 last))
+      (let [at (+ 8 (* 24 (% @first most)))]
+        (.write u 0 (aget (.-ring u) (+ at 16))))
+      (when (!= typing nil) ; a session waits for what the transcript ends with, which may be in the middle of these
+        (set! (.-in u) (append (.-in u) (spread (.next typing (.Bytes (.-out u)))))))
+      (atomic/StoreUint32 first (% (+ @first 1) most))
+      (set! any true))
+    any))
+
 (go/var
   "The transcript is written once, by whichever of the exit loop and the timeout stops first.\n"
   [^sync/Mutex stopMu]
@@ -262,6 +284,7 @@
   [^{:tag (* uart)} u ^int code ^string why ^{:tag (map uint32 int)} exits]
   (when (!= trace nil)
     (.close trace))
+  (.gathered u)
   (show u)
   (let [(values elapsed about) (values (.Nanoseconds (time/Since started)) "")]
     (when (!= drive nil)
@@ -303,55 +326,12 @@
 (go/func newNet
   "newNet is -net's card and all that is behind it, and closes the cage. It is the last thing made before the guest runs.\n"
   ^{:tag (* nic)} [^string mode ^string names ^string log ^mmio m ^{:tag (func [error])} end]
-  (let [^outside o (zero outside)
-      ^{:tag (* policy)} p (zero (* policy))]
-    (if (== mode "inside")
-      (set! (values o p) (newInside))
-      (let [(values list err) (outsideNames names)]
-        (when (!= err nil)
-          (fail "-net-names: %v" err))
-        (when [(set! (values p err) (newPolicy list))] (!= err nil)
-          (fail "-net-names %s: %v" names err))
-        (when [(set! (values o err) (newOutside p))] (!= err nil)
-          (fail "-net outside: %v" err))))
-    (when (!= log "") ; one machine at a time has it
-      (let [(values f err) (os/OpenFile log (bit-or os/O_CREATE os/O_APPEND os/O_WRONLY) 8r600)]
-        (when (!= err nil)
-          (fail "-net-log: %v" err))
-        (when [err (.Chmod f 8r600)] (!= err nil) ; an older file keeps its rights else
-          (fail "-net-log: %v" err))
-        (when [err (syscall/Flock (conv int (.Fd f)) (bit-or syscall/LOCK_EX syscall/LOCK_NB))] (!= err nil)
-          (fail "-net-log %s: another machine has a network with this log: %v" log err))
-        (set! (.-say p) (fn ^error [^string l]
-              (let [(values _ err) (fmt/Fprintln f l)]
-                err)))))
-    (let [n (addr (lit nic :mmio m))]
-      (set! (.-wire n) (newWire (addr stopMu) n o p end))
-      (when [err (cage (!= mode "inside"))] (!= err nil)
-        (fail "-net: %v" err))
-      n)))
-
-(go/func netRefusal
-  "netRefusal says why -net can't be had as asked, \"\" when it can.\n"
-  ^string [^string mode ^string names ^string log ^bool keep ^bool clock]
-  (switch
-    (case [(and (== mode "") (or (!= names "") (!= log "")))]
-      (return "-net-names and -net-log are -net's"))
-    (case [(== mode "")]
-      (return ""))
-    (case [(and (!= mode "inside") (!= mode "outside"))]
-      (return (fmt/Sprintf "-net %s: inside or outside" mode)))
-    (case [keep]
-      (return "-disk-keep with -net: it starts a program, which a machine with a network may not"))
-    (case [(and (== mode "inside") (!= names ""))]
-      (return "-net-names with -net inside: the invented outside has names of its own"))
-    (case [(and (== mode "outside") (== outsideList ""))]
-      (return "-net outside: closed in this monitor; -net inside has an invented one"))
-    (case [(and (== mode "outside") clock)]
-      (return "-net outside with a clock that is set by hand: an old certificate would be taken"))
-    (case [(and (== mode "outside") (or (== names "") (== log "")))]
-      (return "-net outside without -net-names and -net-log")))
-  "")
+  (let [(values o p) (newWay opens mode names log)
+      n (addr (lit nic :mmio m))]
+    (set! (.-wire n) (newWire (addr stopMu) n o p end))
+    (when [err (cage (!= mode "inside"))] (!= err nil)
+      (fail "-net: %v" err))
+    n))
 
 (go/func readImage
   "readImage is the kernel's file; what is no bzImage is refused.\n"
@@ -516,6 +496,19 @@ the package.\n"
     (set! (.-processors m) (append (.-processors m) p))
     p))
 
+(go/method gather
+  "gather has KVM keep the bytes that the guest sends on the serial line and hand them over with its next exit, for an exit costs more than all else of a byte (60 us
+where this host is itself a guest). Nothing is left behind: Linux's driver writes sixteen at the most, then asks a register for more to do or sets one. For a line that raises
+its interrupts alone; where KVM can't, each byte comes by itself. What is still kept when the machine ends, from within or from outside, is taken then (stopped).\n"
+  [^{:tag (* machine)} m]
+  (let [(values page e1) (ioctl (.-kvm m) kvmCheckExtension capCoalescedMMIO)
+        (values can e2) (ioctl (.-kvm m) kvmCheckExtension capCoalescedPIO)
+        zone (lit (array 2 uint64) uartBase (bit-or 1 (<< 1 32)))] ; struct kvm_coalesced_mmio_zone: the place, one byte of it, a port's
+    (when (or (!= e1 nil) (!= e2 nil) (== page 0) (== can 0))
+      (return))
+    (when [(values _ err) (ioctl (.-vm m) kvmRegisterCoalesced (conv uintptr (conv unsafe/Pointer (addr zone))))] (== err nil)
+      (set! (.-ring (.-u m)) (subslice (.-page (aget (.-processors m) 0)) (* page 4096) (* (+ page 1) 4096))))))
+
 (go/method end
   "end stops the program from within an exit.\n"
   [^{:tag (* machine)} m ^int code ^string why]
@@ -558,6 +551,8 @@ A processor that the guest has not started yet waits for that in KVM_RUN, which 
     (let [reason (.Uint32 binary/LittleEndian (subslice (.-page m) 8))]
       (.Lock stopMu)
       (inc! (aget (.-exits m) reason))
+      (when (.gathered (.-u m)) ; what the guest sent before this exit
+        (.sent m))
       (switch reason
         (case [exitIO]
           (.ports m))
@@ -771,7 +766,9 @@ that reads as all ones, and a write is ignored.\n"
               (fail "-session: %v" err)))
           (when (or @irq (!= (.-keys m) nil) (!= typing nil) @live)
             (set! (.-irqs u) true)
-            (set! (.-line u) (irqLine vm 4)))
+            (set! (.-line u) (irqLine vm 4))
+            (when (== trace nil) ; (-trace counts on the exits as they come)
+              (.gather m)))
 
           ;; the devices
           (when (!= @diskFile "")

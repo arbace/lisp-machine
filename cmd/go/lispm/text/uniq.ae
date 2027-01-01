@@ -35,7 +35,7 @@
     (when (and (== (len names) 2) (!= (aget names 1) "-"))
       (let [(values fd err) (create (aget names 1))]
         (when (!= err nil) (.closed c (aget names 1) err) (return (.-Bad c)))
-        (set! (.-fd out) fd)))
+        (.turn out fd)))
     (let [w (lit compared (aget numbers 0) (aget numbers 1) (aget numbers 2))
           same bytes/Equal
           ^{:tag (slice byte)} held (zero (slice byte)) ; the first line of those that are alike

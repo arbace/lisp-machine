@@ -1,0 +1,11 @@
+;; Where the commands that show a running machine differ from busybox on purpose, each as what ours do, for test/commands-machine.ae. :when sees what a case asked (:words), what the two gave, and the :root of its invented system.
+(let [rows (fn [s] (mapv #(re-seq #"\S+" %) (arbace.string/split-lines s)))
+      same (fn [{:keys [theirs ours]} f] (and (= (:err theirs) (:err ours)) (= (:status theirs) (:status ours)) (= (f (:out theirs)) (f (:out ours)))))]
+  [{:name "vmstat: the first line counts since the machine's start, as its manual has it, not since a moment ago"
+    :when (fn [{:keys [words theirs ours] :as c}]
+            (let [a (rows (:out theirs)) b (rows (:out ours))]
+              (and (= (first words) "vmstat") (= (count a) (count b)) (> (count a) 2) (same c (fn [s] (let [r (rows s)] (assoc r 2 (take 6 (r 2)))))))))}
+   {:name "lsblk: a place whose name has a blank is shown as it is called"
+    :when (fn [{:keys [words] :as c}] (and (= (first words) "lsblk") (same c #(arbace.string/replace % "\\040" " "))))}
+   {:name "pstree: processes of one name stand in the order of /proc"
+    :when (fn [{:keys [words] :as c}] (and (= (first words) "pstree") (same c #(sort (re-seq #"[^-+| \n`][^\n-]*\(\d+\)" %)))))}])

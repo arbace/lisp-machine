@@ -1,0 +1,157 @@
+(in-ns 'go.lispm.regex)
+(go/file "wild.go" :imports [[strings "strings"] [utf8 "unicode/utf8"]])
+
+;; The patterns of the shell, which find has too: * ? [a-z] [!a-z] and \ before a character that is meant itself. Each step but a * is for one character, so a pattern can be tried from behind as well.
+(go/type Signs "Signs says how they are read: letters of either case are the same, a character is a byte, a \\ has its meaning within [ ] too, as in the shell.\n" (struct ^bool Fold ^bool Bytes ^bool Within))
+(go/type item (struct ^rune from ^rune to ^byte class))
+(go/type step (struct ^byte kind ^rune c ^{:tag (slice item)} items ^bool not_)) ; kind: c, ?, [ or *
+(go/type Wild (struct ^Signs how ^{:tag (slice step)} steps ^{:tag (slice step)} back ^bool none ^bool plain ^string text ^bool starred)) ; none: it fits nothing; plain: it is the text and no more; back: the steps from behind
+
+(go/func ParseWild ^{:tag (* Wild)} [^string p ^Signs how]
+  (let [w (addr (lit Wild :how how :plain (not (.-Fold how))))
+        b (make (slice byte) 0 (len p))
+        i 0]
+    (while (< i (len p))
+      (let [(values c n) (char p i (not (.-Bytes how)))]
+        (when (and (== c \\) (< (+ i 1) (len p))) (inc! i) (set! (values c n) (char p i (not (.-Bytes how)))) (set! b (append b (spread (subslice p i (+ i n))))) (set! i + n) (set! (.-steps w) (append (.-steps w) (lit step :kind \c :c c))) (continue))
+        (set! i + n)
+        (when (== c \[)
+          (when [end (.bracket w p i)] (> end 0) (set! (.-plain w) false) (set! i end) (continue)))
+        (switch c
+          (case [\*] (set! (values (.-plain w) (.-starred w)) (values false true))
+                     (when (or (== (len (.-steps w)) 0) (!= (.-kind (aget (.-steps w) (- (len (.-steps w)) 1))) \*)) (set! (.-steps w) (append (.-steps w) (lit step :kind \*)))))
+          (case [\?] (set! (.-plain w) false) (set! (.-steps w) (append (.-steps w) (lit step :kind \?))))
+          (default (set! b (append b (spread (subslice p (- i n) i)))) (set! (.-steps w) (append (.-steps w) (lit step :kind \c :c c)))))))
+    (set! (.-text w) (conv string b))
+    w))
+(go/method Empty ^bool [^{:tag (* Wild)} w] (== (len (.-steps w)) 0))
+(go/method bracket "bracket reads what stands behind a [ at I, and adds its step; where it ends, behind its ]; 0 when it doesn't, and is a [ like any other. Where that is, is the rule of musl's fnmatch (src/regex/fnmatch.c, the MIT license: LICENSE.md), in words of our own.\n"
+  ^int [^{:tag (* Wild)} w ^string p ^int i]
+  (let [s (lit step :kind \[)
+        wide (not (.-Bytes (.-how w)))
+        first true]
+    (when (and (< i (len p)) (or (== (aget p i) \!) (== (aget p i) \^))) (set! (.-not_ s) true) (inc! i))
+    (while (< i (len p))
+      (when (and (== (aget p i) \]) (not first)) (set! (.-steps w) (append (.-steps w) s)) (return (+ i 1)))
+      (set! first false)
+      (when (and (== (aget p i) \[) (< (+ i 1) (len p)) (== (aget p (+ i 1)) \:))
+        (let [n (strings/Index (subslice p (+ i 2)) ":]")]
+          (when (< n 0) (return 0))
+          (let [class (classOf (subslice p (+ i 2) (+ i 2 n)))]
+            (when (== class 0) (set! (.-none w) true))
+            (set! (.-items s) (append (.-items s) (lit item :class class)))
+            (set! i + (+ n 4))
+            (continue))))
+      (let [(values from n) (.one w p i wide)]
+        (when (== n 0) (return 0))
+        (set! i + n)
+        (let [to from]
+          (when (and (< (+ i 1) (len p)) (== (aget p i) \-) (!= (aget p (+ i 1)) \]))
+            (let [(values c n) (.one w p (+ i 1) wide)]
+              (when (== n 0) (return 0))
+              (set! to c)
+              (set! i + (+ n 1))))
+          (set! (.-items s) (append (.-items s) (lit item :from from :to to))))))
+    (return 0)))
+(go/method one "one is the character that stands for itself at I within [ ], and how many bytes that took; 0 when it isn't ended.\n" [^{:tag (* Wild)} w ^string p ^int i ^bool wide] :results [rune int]
+  (when (and (== (aget p i) \[) (< (+ i 1) (len p)) (or (== (aget p (+ i 1)) \.) (== (aget p (+ i 1)) \=)))
+    (let [n (strings/Index (subslice p (+ i 2)) (+ (subslice p (+ i 1) (+ i 2)) "]"))]
+      (when (< n 0) (return 0 0))
+      (when (== n 0) (set! (.-none w) true) (return 0 4))
+      (let [(values c m) (char p (+ i 2) wide)]
+        (when (!= m n) (set! (.-none w) true))
+        (return c (+ n 4)))))
+  (when (and (.-Within (.-how w)) (== (aget p i) \\) (< (+ i 1) (len p)))
+    (let [(values c n) (char p (+ i 1) wide)] (return c (+ n 1))))
+  (char p i wide))
+
+(go/method fits_ "fits_ says whether the step fits a character.\n" ^bool [^{:tag (* step)} s ^rune c ^bool fold]
+  (switch (.-kind s)
+    (case [\?] (return true))
+    (case [\c] (return (or (== (.-c s) c) (and fold (or (== (toLower c) (toLower (.-c s))) (== (toUpper c) (toUpper (.-c s))))))))
+    (case [\[]
+      (range [_ i (.-items s)]
+        (when (or (.has i c) (and fold (or (.has i (toLower c)) (.has i (toUpper c))))) (return (not (.-not_ s)))))
+      (return (.-not_ s))))
+  false)
+(go/method has ^bool [^item i ^rune c] (if (!= (.-class i) 0) (return (in c (.-class i))) (return (and (<= (.-from i) c) (<= c (.-to i))))))
+
+(go/method Fits "Fits says whether the whole of S is what the pattern means.\n" ^bool [^{:tag (* Wild)} w ^string s]
+  (cond (.-none w) (return false)
+        (.-plain w) (return (== s (.-text w))))
+  (let [(values i k) (values 0 0)
+        (values star again) (values -1 0)
+        wide (not (.-Bytes (.-how w)))]
+    (while true
+      (when (and (< k (len (.-steps w))) (== (.-kind (aget (.-steps w) k)) \*))
+        (inc! k)
+        (when (== k (len (.-steps w))) (return true))
+        (set! (values star again) (values k i))
+        (continue))
+      (when (and (== i (len s)) (== k (len (.-steps w)))) (return true))
+      (when (and (< i (len s)) (< k (len (.-steps w))))
+        (let [(values c n) (char s i wide)]
+          (when (.fits_ (addr (aget (.-steps w) k)) c (.-Fold (.-how w)))
+            (set! i + n)
+            (inc! k)
+            (continue))))
+      (when (or (< star 0) (>= again (len s))) (return false)) ; the last * takes one more
+      (let [(values _ n) (char s again wide)]
+        (set! again + n)
+        (set! (values i k) (values again star))))
+    (return false)))
+
+(go/method Part "Part is how many bytes of S, at its beginning or its END, the pattern fits: the most, or the fewest; -1 when it fits none.\n" ^int [^{:tag (* Wild)} w ^string s ^bool end ^bool most]
+  (when (.-none w) (return -1))
+  (when (.-plain w)
+    (when (or (and end (strings/HasSuffix s (.-text w))) (and (not end) (strings/HasPrefix s (.-text w)))) (return (len (.-text w))))
+    (return -1))
+  (let [steps (.-steps w)
+        wide (not (.-Bytes (.-how w)))
+        found -1
+        at 0]
+    (when end
+      (when (== (.-back w) nil)
+        (set! (.-back w) (make (slice step) (len steps)))
+        (range [i one steps] (set! (aget (.-back w) (- (len steps) i 1)) one)))
+      (set! steps (.-back w)))
+    (let [now (make (slice bool) (+ (len steps) 1))
+          then (make (slice bool) (+ (len steps) 1))]
+      (set! (aget now 0) true)
+      (while true
+        (range [k one steps] (when (and (aget now k) (== (.-kind one) \*)) (set! (aget now (+ k 1)) true)))
+        (when (aget now (len steps))
+          (when (not most) (return at))
+          (set! found at))
+        (when (== at (len s)) (return found))
+        (let [(values c n) (char s at wide)
+              some false]
+          (when end (set! (values c n) (last s (- (len s) at) wide)))
+          (range [k then] (set! (aget then k) false))
+          (range [k steps]
+            (when (aget now k)
+              (let [one (addr (aget steps k))]
+                (cond (== (.-kind one) \*) (set! (values (aget then k) some) (values true true))
+                      (.fits_ one c (.-Fold (.-how w))) (set! (values (aget then (+ k 1)) some) (values true true))))))
+          (when (not some) (return found))
+          (set! at + n)
+          (set! (values now then) (values then now)))))
+    (return found)))
+(go/func last "last is the character that ends at I, and how many bytes it has.\n" [^string s ^int i ^bool wide] :results [rune int]
+  (when (and wide (>= (aget s (- i 1)) utf8/RuneSelf))
+    (let [(values c n) (utf8/DecodeLastRuneInString (subslice s _ i))]
+      (when (> n 1) (return c n))))
+  (char s (- i 1) false))
+
+(go/method Next "Next is where in S, at FROM or behind, something begins that the pattern fits, and where the longest such ends; -1 when nothing does.\n" [^{:tag (* Wild)} w ^string s ^int from] :results [int int]
+  (when (.-none w) (return -1 -1))
+  (when (.-plain w)
+    (let [n (strings/Index (subslice s from) (.-text w))]
+      (when (< n 0) (return -1 -1))
+      (return (+ from n) (+ from n (len (.-text w))))))
+  (while (<= from (len s))
+    (let [n (.Part w (subslice s from) false true)]
+      (when (>= n 0) (return from (+ from n)))
+      (when (== from (len s)) (break))
+      (let [(values _ m) (char s from (not (.-Bytes (.-how w))))] (set! from + m))))
+  (return -1 -1))

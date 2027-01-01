@@ -1,0 +1,26 @@
+;; user-tty.ae STEP KEPT OUT: what bin/boot-user, a shell, needs to give a terminal to the machine of STEP, one word a line ended by a 0 in the file OUT: the names of the machine's own files and behind them, a line each,
+;; the images that all this follows from, the prompt's or the step's disk first; the directory of the kernel's files; the monitor and its words, the terminal's size as cols=@ rows=@. KEPT, when it isn't "": the user's disk,
+;; whose lock the shell holds; it is made ready here. Somebody waits for this: no file is loaded that isn't needed.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["host" "user-kernels" "user-disks" "user-steps" "user-session"]] (load-file (str lib "/" f ".ae"))))
+(ns user-tty (:require [arbace.string :as str] [host] [kernels] [disks] [user-steps] [session] [machine]))
+
+(let [[step kept-at out] *command-line-args*, k (kernels/kernel (host/said-of "KERNEL"))]
+  (when-let [why (kernels/refusal k step)] (host/warn (str "boot-user: KERNEL=" (:asked k) ": no step " step ": " why)) (host/end 2))
+  (try
+    (let [m (user-steps/machine k step), user (not= "" kept-at), made-c (session/at m "cc-made.img"), m (if (and (= "cc" (:disk m)) (host/there? made-c)) (assoc m :disk "cc-made") m)
+          disk (case (:disk m) "prompt" (disks/prompt m) "cc" (disks/cc m) "cc-made" made-c (disks/image m (:disk m)))
+          still (str/join " " (remove nil? [(:still m) (when (and (= "own" (:name k)) (= step "tty")) "own")]))]
+      (when user
+        (when-not (= kept-at (:kept k)) (disks/fail "boot-user tty: the disk to be kept is " (:kept k) ", not " kept-at))
+        (disks/kept k #(machine/kept-ready false disk true)))
+      (let [;; Go's executable of the monitor's forms, where it is there or can be built: who waits here has the prompt some 9 s sooner
+            go (when (and (= step "tty") (nil? (host/said-of "MONITOR")))
+                 (let [{:keys [exit out err]} (host/run {} (str host/repo "/bin/kdvmm") "--build")] (when (seq err) (host/warn (str/trim-newline err)))
+                   (if (zero? exit) (first (host/words out)) (do (host/warn "boot-user: so Arbace runs the monitor from its forms, some seconds more") nil))))
+            m (cond-> m go (assoc :monitor [go]) (= step "tty") (update :environ #(str/trim (str % " quiet"))))
+            m (cond-> (assoc m :words "" :size (str "cols=@ rows=@" (when user " kept")) :still (not-empty still)) user (assoc :disk-file kept-at))
+            command (session/command m (concat ["-timeout" "24h" "-tty"] (when user ["-disk-out" (str kept-at ".after") "-disk-keep" (host/said-of "KEEP_BY")])))
+            made (concat [disk (disks/exe-disk) (disks/first-exe) (:image m) made-c (or go (str host/repo "/bin/kdvmm"))] (when (:alpine-first m) [(disks/initramfs m "first")]))]
+        (host/write! out (str/join (map #(str % "\u0000") (list* (str/join "\n" (cons (str/join " " (concat (map first machine/kept-files) (map first (machine/repo-commands host/repo)))) made)) (:dir k) command))))))
+    (host/end 0)
+    (catch arbace.lang.ExceptionInfo e (if (:step-failed (ex-data e)) (do (host/warn (ex-message e)) (host/end 1)) (throw e)))))

@@ -1,0 +1,10 @@
+#!/bin/bash
+# bin/stranger faults [WORD]: what can go wrong on the way to the machine, on a small stand-in of it (test/stranger), each with the sentence that a person sees; WORD: those whose names have it. No guest.
+# bin/stranger control: the same judge with faults planted in the program (test/stranger/controls); each must be told.
+# bin/stranger OUT [RATE]: the download in OUT, made by bin/pack, as a stranger has it: from the page's line to the prompt that answers (+ 1 2), in seconds, at RATE bytes a second (1500000, 12 Mbit/s);
+#   then started again, the plug pulled, the terminal closed, removed. It wants HEAVY_MEM_GIB=3 and 2.5 GB of disk. TOOLS=busybox or gnu: with these alone. ONLY_TIME=1: the seconds and no more.
+# bin/stranger claude PARTS: the word claude on the parts of the one machine (bin/pack parts one PARTS), packed once more with the invented network in place of the real one and the stand-in
+#   of the installer that it has (vmm/go/kdvmm/inside.ae). HEAVY_MEM_GIB=5, 2.5 GB of disk.
+# The stranger is a user without a name (54321) and without a way to this host's folders, with an empty home and the tools that lisp-machine.sh names and no other, busybox's or GNU's, in a network
+# namespace that has no network; curl and wget are the judge's own road (test/stranger/curl), which reads a file at the speed asked for. Nothing listens and nothing goes out. It takes root, and where such a namespace can't be made it ends, and tries nothing. KEEP=1 leaves the folder of a trial that failed. (bin/lib/strangers.ae; the judge, stranger.ae)
+exec "${0%/*}/lib/tool" --makes strangers "$@"

@@ -1,0 +1,294 @@
+(in-ns 'go.lispm.text)
+(go/file "archive.go" :doc "What tar, cpio and unzip share: an entry of an archive, and the placer, the one way by which it becomes a file. An archive is somebody else's word. Whatever names and links it has, the kernel is asked to open no folder but those below the one that was told (openat2 with RESOLVE_BENEATH), and the last name is only used within a folder that is open.\n"
+  :imports [[errors "errors"] [look "lispm/look"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/type member "One entry. kind is a letter as ls has it, - d l p c b, or h: another name of the file that link names.\n"
+  (struct ^string name ^string link ^byte kind ^int64 mode ^int64 user ^int64 group ^string owner ^string owners ^int64 size ^int64 time ^int64 device))
+
+;; ---- names
+(go/method inner "inner is NAME without what would lead out of a folder: the slashes at its beginning, and all up to the last ../. That is told, once.\n" ^string [^{:tag (* placer)} p ^string name]
+  (let [from 0]
+    (for [i 0] (<= i (len name)) (inc! i) ; each part of it; .. as the last stays and is told when it is to be made
+      (when (and (strings/HasPrefix (subslice name i) "../") (or (== i 0) (== (aget name (- i 1)) \/))) (set! from (+ i 3))))
+    (when (strings/HasSuffix name "/..") (set! from (len name)))
+    (while (and (< from (len name)) (== (aget name from) \/)) (inc! from))
+    (when (and (> from 0) (not (strings/HasSuffix name "/..")) (not (.-told p)) (not (.-quiet p)))
+      (set! (.-told p) true)
+      (let [status (.-status p)]
+        (.complain p (+ "removing leading '" (subslice name _ from) "' from member names"))
+        (set! (.-status p) status)))
+    (subslice name from)))
+(go/func wanders "wanders says whether a link could lead out of the folder: it begins with a slash, or has a .. in it.\n" ^bool [^string link]
+  (or (strings/HasPrefix link "/") (strings/Contains (+ "/" link "/") "/../")))
+(go/type fitting "Whether a path's part fits a pattern's.\n" (func [string] [bool]))
+(go/type chooser "Which entries are meant: those that one of the patterns fits, itself or a folder it is in, part by part: a * ends at a slash. Or, if WHOLE, by its whole path, in which * is any part.\n" (struct ^{:tag (slice string)} patterns ^bool whole ^{:tag (slice (slice fitting))} tests ^{:tag (slice bool)} met))
+(go/func choose ^chooser [^{:tag (slice string)} patterns ^bool whole]
+  (let [c (lit chooser :patterns patterns :whole whole :met (make (slice bool) (len patterns)))]
+    (range [_ p patterns]
+      (let [^{:tag (slice fitting)} parts (zero (slice fitting))]
+        (if whole (set! parts (append parts (glob p false)))
+          (range [_ part (strings/Split p "/")] (set! parts (append parts (glob part false)))))
+        (set! (.-tests c) (append (.-tests c) parts))))
+    c))
+(go/method fits ^bool [^chooser c ^string name]
+  (let [found false
+        parts (strings/Split name "/")]
+    (when (.-whole c) (set! parts (lit (slice string) name)))
+    (range [i tests (.-tests c)]
+      (let [all (<= (len tests) (len parts))]
+        (range [k test tests] (when (and all (not (test (aget parts k)))) (set! all false)))
+        (when (or all (== name (aget (.-patterns c) i))) (set! found true) (set! (aget (.-met c) i) true))))
+    found))
+
+;; ---- places
+(go/type placer "One run that makes files below a folder.\n"
+  (struct (* Call) ^int top ^uint64 how ^string at ^int fd      ; the folder, and how the kernel looks for what is below it; the folder opened last, as at and fd
+          ^bool told ^bool quiet                                ; inner has told, or is not to
+          ^bool keep ^bool over ^bool untimed ^bool unowned ^bool numeric ^bool unmoded ^bool moded ^bool dates ^bool own ; of tar's options; dates: folders get their times; bare: the folders a file is in aren't made for it; own: these are copies of files that we can run as their owner already
+          ^bool bare ^{:tag (* zonal)} zone ^bool root ^int64 mask ^{:tag (slice byte)} buf ^{:tag (slice byte)} lent ^int parts
+          ^{:tag (slice member)} later ^{:tag (slice member)} folders))
+(go/var leadsOut (errors/New "it leads out of the folder"))
+(go/func placing "placing is a placer for the folder TO.\n" [^{:tag (* Call)} c ^string to] :results [(* placer) error]
+  (ignore syscall/SIGXFSZ) ; as beside has it
+  (let [(values fd err) (syscall/Open to (bit-or syscall/O_RDONLY syscall/O_DIRECTORY syscall/O_CLOEXEC) 0)
+        p (addr (lit placer :Call c :top fd :fd -1 :how 10 :root (== (syscall/Geteuid) 0) :mask (heldBack) :buf (make (slice byte) 0 full)))]
+    (when (!= err nil) (return nil err))
+    (let [(values here err) (look/File to true)
+          (values root _) (look/File "/" true)]
+      (when (and (== err nil) (is here root)) (set! (.-how p) 18))) ; nothing leads out of the root: links that begin with a slash are as good as others
+    (return p nil)))
+(go/method enter "enter opens the folder at PATH, below the top one; HOW as open has it.\n" [^{:tag (* placer)} p ^string path ^int how] :results [int error]
+  (let [(values name err) (syscall/BytePtrFromString path)
+        want (lit (array 3 uint64) (conv uint64 (bit-or how syscall/O_DIRECTORY syscall/O_CLOEXEC)) 0 (.-how p))] ; 2 no links of /proc's kind, 8 nothing above, 16 the folder as root
+    (when (!= err nil) (return -1 err))
+    (while true
+      (let [(values fd _ e) (syscall/Syscall6 437 (conv uintptr (.-top p)) (conv uintptr (conv unsafe/Pointer name)) (conv uintptr (conv unsafe/Pointer (addr want))) 24 0 0)] ; openat2
+        (cond (or (== e syscall/EINTR) (== e syscall/EAGAIN)) (continue)
+              (== e syscall/EXDEV) (return -1 leadsOut)
+              (!= e 0) (return -1 e))
+        (return (conv int fd) nil)))))
+(go/method below "below finds the folder that NAME is to be in, which stays open until the next is asked for, and makes what lacks of it when MAKES; and the last name. That is empty when NAME is the top folder's own.\n"
+  [^{:tag (* placer)} p ^string name ^bool makes] :results [int string error]
+  (let [parts (strings/FieldsFunc name (fn ^bool [^rune r] (== r \/)))
+        kept (subslice parts _ 0)]
+    (range [_ part parts] (when (!= part ".") (set! kept (append kept part))))
+    (when (== (len kept) 0) (return (.-top p) "" nil))
+    (range [_ part kept] (when (== part "..") (return -1 "" leadsOut))) ; Alpine's takes them out beforehand, and ours does; this is the lock behind it
+    (let [n (- (len kept) 1)
+          last (aget kept n)
+          path (strings/Join (subslice kept _ n) "/")]
+      (when (== n 0) (return (.-top p) last nil))
+      (when (and (>= (.-fd p) 0) (== path (.-at p))) (return (.-fd p) last nil))
+      (when (>= (.-fd p) 0) (syscall/Close (.-fd p)) (set! (.-fd p) -1))
+      (let [(values fd err) (.enter p path syscall/O_RDONLY)]
+        (when (and makes (== err syscall/ENOENT))
+          (for [i 1] (<= i n) (inc! i)
+            (let [(values up why) (.enter p (strings/Join (append (lit (slice string) ".") (spread (subslice kept _ (- i 1)))) "/") syscall/O_RDONLY)]
+              (when (!= why nil) (return -1 "" why))
+              (set! why (syscall/Mkdirat up (aget kept (- i 1)) (conv uint32 (bit-or 0700 (bit-and-not 0777 (.-mask p))))))
+              (syscall/Close up)
+              (when (and (!= why nil) (!= why syscall/EEXIST)) (return -1 "" why))))
+          (set! (values fd err) (.enter p path syscall/O_RDONLY)))
+        (when (!= err nil) (return -1 "" err))
+        (set! (values (.-at p) (.-fd p)) (values path fd))
+        (return fd last nil)))))
+(go/method make "make does one entry; what a file holds comes from IN. False when the command can't go on, which it has told.\n" ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^{:tag (* In)} in]
+  (let [(values fd last err) (.below p (.-name e) (not (.-bare p)))]
+    (when (!= err nil)
+      (if (or (== err syscall/ENOTDIR) (== err syscall/EEXIST))
+        (.complain p (+ "can't create directory '" (masked (trimmed (aget (split2 (.-name e)) 0))) "': File exists"))
+        (.complain p (+ "can't open '" (masked (.-name e)) "': " (reason err))))
+      (if (== err leadsOut) (return (or (!= (.-kind e) \-) (.pass p in (.-size e)))) (return false)))
+    (cond (and (== last "") (!= (.-kind e) \d)) (do (.complain p (+ "can't create '" (masked (.-name e)) "': Is a directory")) (return false))
+          (== (.-kind e) \d) (return (.folder p e fd last))
+          (== (.-kind e) \-) (return (.file p e fd last in)))
+    (when (and (== (.-kind e) \h) (.same p e fd last)) (return true)) ; the file it is another name of may be this very one: then it is there
+    (when (== (.-kind e) \h) (let [(values again _ _) (.below p (.-name e) false)] (set! fd again)))
+    (when (and (or (== (.-kind e) \l) (== (.-kind e) \h)) (not (.-keep p)))
+      (let [err (syscall/Unlinkat fd last)] (when (and (!= err nil) (!= err syscall/ENOENT)) (return (.stays p e err)))))
+    (when (or (== (.-kind e) \h) (and (== (.-kind e) \l) (wanders (.-link e)))) ; when all files are there: none comes through such a link, here or with other programs
+      (set! (.-later p) (append (.-later p) (deref e)))
+      (return true))
+    (when (== (.-kind e) \l) (return (or (.link p e fd last) (.-keep p))))
+    (when (not (.-keep p)) (syscall/Unlinkat fd last))
+    (let [bits (conv int64 0010000)]
+      (switch (.-kind e) (case [\c] (set! bits 0020000)) (case [\b] (set! bits 0060000)))
+      (let [err (syscall/Mknodat fd last (conv uint32 (bit-or bits 0600)) (conv int (.-device e)))]
+        (when (!= err nil)
+          (when (not (and (.-keep p) (== err syscall/EEXIST))) (.complain p (+ "can't create node " (masked (.-name e)) ": " (reason err))))
+          (return true))
+        (.finished p e fd last)))
+    true))
+(go/method same "same says whether what an entry names as the file it is another name of is there, under the name LAST in the folder FD.\n" ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd ^string last]
+  (let [(values one err) (statAt fd last)]
+    (when (!= err nil) (return false))
+    (let [(values from of why) (.below p (.-link e) false)]
+      (when (or (!= why nil) (== of "")) (return false))
+      (let [(values other err) (statAt from of)]
+        (return (and (== err nil) (== (.-Ino one) (.-Ino other)) (== (.-Dev one) (.-Dev other))))))))
+(go/func split2 "split2 is a path's folder and its last name.\n" ^{:tag (array 2 string)} [^string path]
+  (let [(values at name) (room_ path)] (lit (array 2 string) at name)))
+(go/method stays ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^error err]
+  (.complain p (+ "can't remove old file " (masked (.-name e)) ": " (reason err)))
+  false)
+(go/method link "link makes a link.\n" ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd ^string last]
+  (let [err (symlinkAt (.-link e) fd last)]
+    (when (!= err nil)
+      (when (not (and (.-keep p) (== err syscall/EEXIST))) (.complain p (+ "can't create symlink '" (masked (.-name e)) "' to '" (masked (.-link e)) "'")))
+      (return false))
+    (when (and (.-root p) (not (.-unowned p)))
+      (let [(values user group) (.owner p e)] (syscall/Fchownat fd last user group 0x100)))
+    (when (not (.-untimed p)) (timedAt fd last (.-time e) 0x100))
+    true))
+(go/func symlinkAt ^error [^string to ^int fd ^string name]
+  (let [(values a err) (syscall/BytePtrFromString to)
+        (values b why) (syscall/BytePtrFromString name)]
+    (cond (!= err nil) (return err) (!= why nil) (return why))
+    (let [(values _ _ e) (syscall/Syscall syscall/SYS_SYMLINKAT (conv uintptr (conv unsafe/Pointer a)) (conv uintptr fd) (conv uintptr (conv unsafe/Pointer b)))]
+      (when (!= e 0) (return e)))
+    nil))
+(go/func timedAt "timedAt gives NAME in the folder FD its time of writing, or what FD itself is when NAME is empty.\n" ^error [^int fd ^string name ^int64 second ^int how]
+  (let [times (lit (array 2 syscall/Timespec) (lit _ :Sec second) (lit _ :Sec second))
+        (values p err) (syscall/BytePtrFromString name)
+        at (conv uintptr (conv unsafe/Pointer p))]
+    (when (!= err nil) (return err))
+    (when (== name "") (set! at 0))
+    (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr fd) at (conv uintptr (conv unsafe/Pointer (addr times))) (conv uintptr how) 0 0)]
+      (when (!= e 0) (return e))
+      nil)))
+(go/method owner "owner is whose an entry's file shall be: by the names it has, unless those aren't known here.\n" [^{:tag (* placer)} p ^{:tag (* member)} e] :results [int int]
+  (let [(values user group) (values (.-user e) (.-group e))]
+    (when (not (.-numeric p))
+      (when (!= (.-owner e) "") (let [(values id _ ok) (numbered (.-owner e) "/etc/passwd")] (when ok (set! user id))))
+      (when (!= (.-owners e) "") (let [(values id _ ok) (numbered (.-owners e) "/etc/group")] (when ok (set! group id)))))
+    (return (conv int user) (conv int group))))
+(go/method granted "granted is the mode a file gets. Who can't give it to its owner makes no program that runs as somebody else.\n" ^uint32 [^{:tag (* placer)} p ^{:tag (* member)} e]
+  (let [mode (bit-and (.-mode e) 07777)]
+    (when (and (or (not (.-root p)) (.-unowned p)) (not (and (.-own p) (== (.-user e) (conv int64 (syscall/Geteuid)))))) (set! mode bit-and 01777))
+    (when (or (.-unmoded p) (and (not (.-root p)) (not (.-moded p)))) (set! mode (bit-and-not mode (.-mask p))))
+    (conv uint32 mode)))
+(go/method settle "settle gives what is open as FD its owner, mode and time.\n" ^error [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd]
+  (when (and (.-root p) (not (.-unowned p)))
+    (let [(values user group) (.owner p e)
+          err (syscall/Fchown fd user group)]
+      (when (!= err nil) (return err))))
+  (let [err (syscall/Fchmod fd (.granted p e))] (when (!= err nil) (return err)))
+  (when (not (.-untimed p)) (timedAt fd "" (.-time e) 0))
+  nil)
+(go/method finished "finished settles a pipe or a device, which isn't opened.\n" [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd ^string last]
+  (when (and (.-root p) (not (.-unowned p)))
+    (let [(values user group) (.owner p e)] (syscall/Fchownat fd last user group 0x100)))
+  (syscall/Fchmodat fd last (.granted p e) 0)
+  (when (not (.-untimed p)) (timedAt fd last (.-time e) 0x100)))
+(go/method folder "folder makes a folder, or takes the one that is there. Until all is in it we may go on in it; its mode and time come last.\n" ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd ^string last]
+  (when (!= last "")
+    (let [err (syscall/Mkdirat fd last 0700)]
+      (when (== err syscall/EEXIST)
+        (let [(values there why) (.enter p (+ "./" (.-name e)) 010000000)]
+          (if (== why nil) (do (syscall/Close there) (when (.-keep p) (return true)))
+            (do (.complain p (+ "can't make dir " (masked (.-name e)) ": " (reason (if2 (== why leadsOut) leadsOut err)))) (return false))))
+        (set! err nil))
+      (when (!= err nil) (.complain p (+ "can't make dir " (masked (.-name e)) ": " (reason err))) (return false))))
+  (set! (.-folders p) (append (.-folders p) (deref e)))
+  true)
+(go/func if2 ^error [^bool b ^error x ^error y] (when b (return x)) y)
+(go/method file "file makes a file. What was there stays until the new one is whole, unless it is to be written over; one that doesn't become whole goes.\n" ^bool [^{:tag (* placer)} p ^{:tag (* member)} e ^int fd ^string last ^{:tag (* In)} in]
+  (let [how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_EXCL syscall/O_NOFOLLOW syscall/O_CLOEXEC)
+        name last
+        (values to err) (syscall/Openat fd name how 0600)]
+    (when (and (== err syscall/EEXIST) (.-keep p)) (return (.pass p in (.-size e))))
+    (when (and (== err syscall/EEXIST) (.-over p) (plainAt fd name))
+      (set! (values to err) (syscall/Openat fd name (bit-or syscall/O_WRONLY syscall/O_TRUNC syscall/O_NOFOLLOW syscall/O_CLOEXEC syscall/O_NONBLOCK) 0)))
+    (when (== err syscall/EEXIST)
+      (let [(values kind _) (kindAt fd last)] (when (== kind \d) (return (.stays p e syscall/EISDIR))))
+      (while (== err syscall/EEXIST)
+        (inc! (.-parts p))
+        (set! name (+ "." (decimal (conv int64 (syscall/Getpid))) "-" (decimal (conv int64 (.-parts p))) ".part"))
+        (set! (values to err) (syscall/Openat fd name how 0600))))
+    (when (!= err nil) (.complain p (+ "can't open '" (masked (.-name e)) "': " (reason err))) (return false))
+    (let [out (addr (lit Out :fd to :buf (.-buf p)))
+          why (given in (.-size e) out)]
+      (flush out)
+      (set! (.-buf p) (subslice (.-buf out) _ 0))
+      (cond (!= why nil) (.complain p (reason why))
+            (!= (.-Err out) nil) (do (set! why (.-Err out)) (.complain p (+ "write error: " (reason why))))
+            :else (do (set! why (.settle p e to)) (when (!= why nil) (.complain p (+ "can't create '" (masked (.-name e)) "': " (reason why))))))
+      (let [err (syscall/Close to)] (when (and (== why nil) (!= err nil)) (set! why err) (.complain p (+ "write error: " (reason why)))))
+      (when (and (== why nil) (!= name last))
+        (set! why (syscall/Renameat fd name fd last))
+        (when (!= why nil) (.complain p (+ "can't create '" (masked (.-name e)) "': " (reason why)))))
+      (when (!= why nil) (syscall/Unlinkat fd name) (return false))
+      true)))
+(go/func plainAt "plainAt says whether NAME in the folder FD is a file that holds something, no pipe, device or link.\n" ^bool [^int fd ^string name] (let [(values kind _) (kindAt fd name)] (== kind \-)))
+(go/func given "given hands the next N bytes of IN to TO; what is wrong with IN, if anything is.\n" ^error [^{:tag (* In)} in ^int64 n ^{:tag (* Out)} to]
+  (when (and (== to nil) (== (.-from in) nil) (>= (.-fd in) 0) (> n full) (not (.-over in))) ; what nobody wants isn't read, if it is there and the place can be moved
+    (let [rest (- n (conv int64 (- (.-end in) (.-at in))))
+          ^syscall/Stat_t st (zero syscall/Stat_t)
+          (values now err) (syscall/Seek (.-fd in) 0 1)]
+      (when (and (== err nil) (> rest 0) (== (syscall/Fstat (.-fd in) (addr st)) nil) (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (<= rest (- (.-Size st) now)))
+        (let [(values _ err) (syscall/Seek (.-fd in) rest 1)]
+          (when (== err nil) (set! (values (.-at in) (.-end in)) (values 0 0)) (return nil))))))
+  (while (> n 0)
+    (let [b (.Peek in 1)]
+      (when (== (len b) 0) (when (!= (.-Err in) nil) (return (.-Err in))) (return shortRead))
+      (when (> (conv int64 (len b)) n) (set! b (subslice b _ n)))
+      (when (!= to nil)
+        (.Write to b)
+        (when (!= (.-Err to) nil) (return nil)))
+      (.Skip in (len b))
+      (set! n - (conv int64 (len b)))))
+  nil)
+(go/var shortRead (errors/New "short read"))
+(go/method pass "pass passes N bytes over.\n" ^bool [^{:tag (* placer)} p ^{:tag (* In)} in ^int64 n]
+  (when (== in nil) (return true))
+  (let [why (given in n nil)]
+    (when (!= why nil) (.complain p (reason why)))
+    (== why nil)))
+(go/method end "end makes the links that had to wait, if WHOLE, and gives the folders their modes and times, the inner ones first.\n" [^{:tag (* placer)} p ^bool whole]
+  (when whole
+    (range [i (.-later p)]
+      (let [e (addr (aget (.-later p) i))
+            (values fd last err) (.below p (.-name e) true)]
+        (when (== (.-kind e) \l)
+          (if (!= err nil) (.complain p (+ "can't create symlink '" (masked (.-name e)) "' to '" (masked (.-link e)) "'")) (.link p e fd last))
+          (continue))
+        (.join p e))))
+  (for [i (- (len (.-folders p)) 1)] (>= i 0) (dec! i)
+    (let [e (addr (aget (.-folders p) i))
+          (values fd err) (.enter p (+ "./" (.-name e)) syscall/O_RDONLY)]
+      (when (== err nil)
+        (when (not (.-dates p)) (set! (.-untimed p) true))
+        (.settle p e fd)
+        (syscall/Close fd))))
+  (when (>= (.-fd p) 0) (syscall/Close (.-fd p)))
+  (syscall/Close (.-top p)))
+(go/method join "join makes an entry another name of the file that it names.\n" [^{:tag (* placer)} p ^{:tag (* member)} e]
+  (let [(values fd last err) (.below p (.-name e) true)]
+    (when (== err nil)
+      (let [(values to err2) (syscall/Dup fd) ; below keeps one folder open
+            (values from of err3) (.below p (.-link e) false)]
+        (set! err err2)
+        (when (== err nil) (set! err err3))
+        (when (and (== err nil) (== of "")) (set! err syscall/EISDIR))
+        (when (== err nil) (set! err (linkAt from of to last)))
+        (syscall/Close to)))
+    (when (and (!= err nil) (not (and (.-keep p) (== err syscall/EEXIST))))
+      (.complain p (+ "can't create hardlink '" (masked (.-name e)) "' to '" (masked (.-link e)) "'")))))
+(go/func linkAt ^error [^int from ^string name ^int to ^string as]
+  (let [(values a err) (syscall/BytePtrFromString name)
+        (values b why) (syscall/BytePtrFromString as)]
+    (cond (!= err nil) (return err) (!= why nil) (return why))
+    (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_LINKAT (conv uintptr from) (conv uintptr (conv unsafe/Pointer a)) (conv uintptr to) (conv uintptr (conv unsafe/Pointer b)) 0 0)]
+      (when (!= e 0) (return e)))
+    nil))
+
+(go/method shown "shown writes an entry as tar's and cpio's -tv have it.\n" [^{:tag (* placer)} p ^{:tag (* Out)} to ^{:tag (* member)} e]
+  (let [b (conv (slice byte) (rights (bit-or 0100000 (bit-and (.-mode e) 07777))))
+        (values owner owners) (values (.-owner e) (.-owners e))]
+    (set! (aget b 0) (.-kind e))
+    (when (== (.-kind e) \h) (set! (aget b 0) \-))
+    (when (== owner "") (set! owner (decimal (.-user e))))
+    (when (== owners "") (set! owners (decimal (.-group e))))
+    (.Say to (+ (conv string b) " " (masked owner) "/" (masked owners) " " (padded (decimal (.-size e)) 9) " " (stamp "%Y-%m-%d %H:%M:%S" (.at (.-zone p) (.-time e)) 0) " " (masked (.-name e))))
+    (when (or (== (.-kind e) \h) (== (.-kind e) \l)) (.Say to (+ " -> " (masked (.-link e)))))
+    (.Byte to \newline)))

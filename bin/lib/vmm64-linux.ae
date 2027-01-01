@@ -1,0 +1,57 @@
+;; What bin/vmm64 does with a Linux for arm64 (loaded by vmm64.ae): the two archives that one starts from, and the recorded session at the prompt of Arbace as its process 1.
+(doseq [f ["disk" "cpio" "diskfs"]] (when-not (find-ns (symbol f)) (load-file (str host/repo "/init/" f ".ae"))))
+(ns vmm64-linux (:require [arbace.string :as str] [cpio] [disk] [diskfs] [host] [steps] [vmm64]))
+
+(def init "What Arbace reads as process 1: a small prompt." (str vmm64/at "/prompt/init.ae"))
+(def empty-dir (disk/dir {}))
+(defn- archive! "The initramfs of ENTRIES, as OUT." [entries out] (steps/made! out #(cpio/tree (disk/dir entries) %)) 0)
+(defn archived! "The initramfs of Arbace's executable for arm64 as /init, and init.ae." [exe out]
+  (when-not (.isFile (host/file exe)) (steps/fail (str "no file " exe)))
+  (archive! {"init" (disk/host-file exe :mode 0755) "init.ae" (disk/host-file init) "proc" empty-dir "dev" empty-dir} out))
+
+(def modules "What the kernel needs for the disk and the card, in the order they are loaded."
+  ["lib/crc/crc16" "fs/mbcache" "fs/jbd2/jbd2" "fs/ext4/ext4" "drivers/virtio/virtio_mmio" "drivers/block/virtio_blk" "net/core/failover" "drivers/net/net_failover" "drivers/net/virtio_net"])
+(defn first! "The initramfs that starts from a disk: vmm/arm64/first/, and the modules without what a debugger wants of them." [out]
+  (steps/in-scratch [t "vmm64-first"]
+    (let [program (str t "/init"), tree (steps/env "VMM64_MODULES")]
+      (vmm64/first-module! t program)
+      (archive! {"init" (disk/host-file program :mode 0755) "dev" empty-dir "root" empty-dir
+                 "m" (disk/dir (into {} (map-indexed (fn [i m] (let [from (str tree "/" m ".ko"), to (str t "/" (inc i) ".ko")]
+                                                                (when-not (.isFile (host/file from)) (steps/fail (str "no module " from)))
+                                                                (steps/must "strip" {} "strip" "-g" "-o" to from) [(str (inc i) ".ko") (disk/host-file to)])) modules)))} out))))
+
+;; ---- the session
+(defn- same-words "What the machine said from Arbace's first line on, without the kernel's own lines and with Arbace's version and the evaluator's number left out." [text]
+  (let [[begin & more] (drop-while #(not (re-find #"^Arbace .* is process 1$" %)) (host/lines (str/replace text "\r" "")))
+        ls (remove #(re-find #"^\[ *[0-9]*\.[0-9]*\] " %) (cons (some-> begin (str/replace #"^Arbace .* is" "Arbace VERSION is")) more))]
+    (if begin (str/join (map #(str (str/replace % #"user/eval[0-9]*" "user/evalN") "\n") ls)) "")))
+(def mib 1048576)
+(defn- disk! "Arbace EXE and init.ae on a disk, as IMAGE." [exe image]
+  (let [{:keys [] :as made} (disk/make image (disk/dir {"init" (disk/host-file exe :mode 0755) "init.ae" (disk/host-file init) "dev" empty-dir "proc" empty-dir "tmp" empty-dir})
+                                       {:size (* mib (+ 64 (quot (.length (host/file exe)) mib))) :block-size 4096 :inodes 1024 :label "arbace" :time 0})]
+    (host/warn (pr-str made))))
+(defn- whole-disk! "The disk has no fault, and the file that the session wrote." [image]
+  (let [faults (diskfs/check image), d (diskfs/open-disk image), note (some-> (diskfs/file-bytes d "/note") host/latin str/trim-newline)]
+    (when-not (and (empty? faults) (= note "a line of my own")) (run! host/warn faults) (steps/fail (str "the disk has faults, or the session's file isn't on it: " image)))
+    (host/say "vmm64: ok: the disk is whole, and the session's file on it")))
+(defn prompt "Arbace as process 1, prompt.session typed at its prompt, held to prompt.txt, or written there (--prompt-record). MONITOR is the program." [how monitor]
+  (let [image (or (steps/env "VMM64_LINUX") ""), exe (steps/env "VMM64_ARBACE" (str vmm64/arbace "/target/seed/arm64/arbace")), record (str vmm64/at "/prompt/prompt.txt")
+        out (str vmm64/store "/vmm64/prompt"), on-disk (str out "/disk.img"), [whole errors said] (map #(str out "/" %) ["whole.txt" "err.txt" "said.txt"])
+        disk? (= how "--prompt-disk")]
+    (when-not (.isFile (host/file image)) (steps/fail "VMM64_LINUX names no Image"))
+    (when-not (.canExecute (host/file exe)) (steps/fail (str "no Arbace for arm64 at " exe " (VMM64_ARBACE)")))
+    (when (and disk? (not (vmm64/modules-there?))) (steps/fail "VMM64_MODULES names no tree of a kernel's build"))
+    (steps/make-directory! out)
+    (let [archive (if disk? (str out "/first.cpio") (str out "/" (subs (host/sha256 (host/latin-bytes (str (.length (host/file exe)) "-" (quot (.lastModified (host/file exe)) 1000) "\n" (host/text init)))) 0 16) ".cpio"))]
+      (if disk? (do (first! archive) (.delete (host/file on-disk)) (disk! exe on-disk)) (when-not (.isFile (host/file archive)) (archived! exe archive)))
+      (let [status (apply steps/step {:to whole :errors errors}
+                          (concat [monitor] (when disk? ["-disk-file" on-disk])
+                                  ["-mem" (steps/env "VMM64_MEM" "768") "-idregs" (steps/env "VMM64_IDS" (str vmm64/at "/idregs-apple-m2max.txt")) "-initrd" archive
+                                   "-session" (str vmm64/at "/prompt/prompt.session") "-timeout" (steps/env "VMM64_TIMEOUT" "10m")
+                                   "-cmdline" (str "console=ttyAMA0 panic=-1 GOMEMLIMIT=" (steps/env "VMM64_GOMEM" "300MiB") " -- /init.ae") image]))]
+        (run! host/warn (take-last 2 (host/lines (host/text errors)))) (host/write! said (same-words (host/text whole)))
+        (when-not (zero? status) (steps/fail (str "the machine ended with status " status ": " whole " (an Arbace of 170 MB wants VMM64_MEM=576 or more, a larger one more)"))))
+      (if (= how "--prompt-record") (steps/copy! said record)
+        (do (steps/must "diff" {:or "the session isn't the recorded one"} "diff" record said)
+            (when disk? (whole-disk! on-disk))
+            (host/say (str "vmm64: ok: Arbace as process 1, the session as recorded (" (count (host/lines (host/text said))) " lines)")))))))

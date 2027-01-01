@@ -1,0 +1,127 @@
+;; The disk of Claude's machine (bin/boot-claude disk, pack, check): made of the packages' files and of ours (claude-files.ae) by the host's mke2fs, read back and held to both by claude-disk.ae; what makes it fit to be
+;; carried; and the trials of that judge. Loaded by boot-claude.ae.
+(ns claude-make (:require [arbace.string :as str] [host] [toolchain] [claude-files :as files :refer [fail]]) (:import (java.io RandomAccessFile)))
+
+(def packages ["alpine-baselayout" "alpine-baselayout-data" "busybox" "busybox-binsh" "musl" "musl-utils" "bash" "ca-certificates-bundle" "curl" "git" "ncurses-terminfo-base"])
+(defn- tool "A tool of bin/lib; whether it ended well. What it says is said here, or goes into the file LOG." [log & words] (zero? (apply host/pass (if log {:log log} {}) (str host/repo "/bin/lib/tool") words)))
+(defn- tools! [] (when-let [lost (seq (toolchain/missing "disktools.edn"))] (fail (str/join "\n" (map #(str % " (pin/disktools.edn) is not installed") lost)))))
+
+(defn- lay! "The ext4 of the files in TREE as IMAGE, its owner's alone from the first byte on. No time on it is later than AT, seconds since 1970, and its own numbers are the same each time: the same files and the same time make the same disk, to the byte."
+  [tree image at & [mib]]
+  (.delete (host/file image)) (host/write! image "") (files/mode! image 0600)
+  (zero? (host/pass {:with {"SOURCE_DATE_EPOCH" (str at)}} "mke2fs" "-q" "-t" "ext4" "-b" "4096" "-L" "claude" "-m" "1" "-U" "6c697370-6d00-4000-8000-000000000001" "-E" "hash_seed=6c697370-6d00-4000-8000-000000000002"
+                    "-d" tree image (str (or mib (host/said-of "DISK_MIB" "8192")) "M"))))
+(defn- of-this-host "What this host is called and where its things lie: no byte of ours on the disk may say it." []
+  (let [said (fn [& words] (let [{:keys [exit out]} (apply host/run {} words)] (when (zero? exit) (host/lines out)))), lines #(let [f (host/file %)] (when (.exists f) (host/lines (host/text f)))), name (str/trim (host/out-of {} "hostname"))]
+    (sort (distinct (filter #(< 3 (count %))
+      (concat (when-not (= name "localhost") [name])
+              (mapcat (fn [l] (let [[who _ id _ _ home] (str/split l #":")] (when (< 999 (or (parse-long (str id)) 0) 65534) [who home]))) (lines "/etc/passwd"))
+              (map #(str % "/") [(System/getenv "HOME") host/repo (System/getenv "ARBACE") (System/getenv "LISPM_STORE")])
+              (said "git" "-C" host/repo "config" "user.name") (said "git" "-C" host/repo "config" "user.email")
+              (let [ls (lines "/proc/net/fib_trie")] (for [[a b] (partition 2 1 ls) :let [[_ at] (re-find #"^\s*\|-- (\S+)" a)] :when (and at (str/includes? b "host LOCAL") (not (str/starts-with? at "127.")))] at))
+              (for [f (.listFiles (host/file "/sys/class/net")), l (lines (str f "/address")) :when (not= l "00:00:00:00:00:00")] l)
+              (lines "/etc/machine-id")))))))
+(defn- trees "What a disk is made of, and beside it, in a folder of the store's that goes at the end, what it is judged by: TREE.tsv and the like, TREE.own, TREE.words." [& [program quiet?]]
+  (let [tree (str (host/scratch "claude-disk" (str (System/getenv "LISPM_STORE") "/tmp")) "/root")]
+    (when-not (apply tool (when quiet? (str tree ".said")) "alpine-root" tree packages) (fail "the packages' files can't be had"))
+    (let [own (files/own tree program)]
+      (files/lay-out! own (str tree ".own")) (host/write! (str tree ".words") (str/join (map #(str % "\n") (of-this-host)))) (files/lay-out! own tree) (.delete (host/file tree "/etc/motd")))
+    tree))
+(defn- held? "Whether claude-disk.ae passes IMAGE." [image tree & [log]] (tool log "claude-disk" image tree (str tree ".own") (str tree ".words")))
+(defn- u32 "The number at AT of the image IMAGE." [image at] (with-open [r (RandomAccessFile. (str image) "r")] (.seek r (long at)) (bit-and 0xffffffff (long (Integer/reverseBytes (.readInt r))))))
+(def otherwise "made again from the same files, the disk is another")
+(defn- again? "Whether these files make this very disk, at the time that it gives as its own." [image tree]
+  (let [new (str tree ".again")]
+    (try (and (lay! tree new (u32 image (+ 1024 264)) (quot (.length (host/file image)) 1048576)) (neg? (java.nio.file.Files/mismatch (.toPath (host/file image)) (.toPath (host/file new)))))
+         (finally (.delete (host/file new))))))
+(defn- looked-at? "Whether the packages of the list AT, name, version and checksum, are the ones that somebody has looked at." [at]
+  (let [list (str host/repo "/init/claude/packages-" (str/trim (host/out-of {} "uname" "-m")))]
+    (if-not (host/there? list) (do (host/say (str "boot-claude: there is no " list ": nobody has looked at the packages for this processor yet")) false)
+      (let [theirs (remove #(str/starts-with? % "#") (host/lines (host/text list))), ours (for [l (host/lines (host/text at)) :let [c (str/split l #"\t")]] (str/join "\t" [(c 0) (c 1) (c 3)])), lost (remove (set ours) theirs), more (remove (set theirs) ours)]
+        (doseq [l lost] (host/say (str "< " l))) (doseq [l more] (host/say (str "> " l)))
+        (or (and (empty? lost) (empty? more)) (do (host/say (str "boot-claude: (<: " list ", >: this disk) look at the new ones, then write them there")) false))))))
+
+(defn disk "The tree, then the ext4 of it, then that read back." [disk & [program]]
+  (let [at (quot (System/currentTimeMillis) 1000), time (parse-long (host/said-of "DISK_TIME" "0"))]
+    (tools!)
+    (when (java.nio.file.Files/exists (.toPath (host/file disk)) (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS])) (fail disk " is there already"))
+    (when (> time at) (fail "DISK_TIME=" time " is yet to come"))
+    (let [tree (trees program), gone! #(.delete (host/file disk))]
+      (when-not (lay! tree disk (if (zero? time) at time)) (gone!) (fail "the disk could not be made"))
+      (when-not (held? disk tree) (gone!) (fail "the disk is not what it should be, and is deleted"))
+      (when-not (looked-at? (str tree ".packages")) (host/say "boot-claude: so this disk can't be packed for others"))
+      (host/copy! (str tree ".packages") (str disk ".packages")) (host/pass {} "ls" "-ls" disk))))
+(defn pack "OUT.gz and OUT.list, for their owner's eyes alone; whoever calls this holds the disk." [disk out]
+  (tools!)
+  (let [tree (trees), parts [(str out ".gz") (str out ".list")]]
+    (when-not (and (held? disk tree) (or (again? disk tree) (host/say (str "boot-claude: " otherwise))) (looked-at? (str tree ".packages"))) (fail disk " isn't packed: only a new disk, as it was made, is for others"))
+    (doseq [p parts] (.delete (host/file p)) (host/write! p "") (files/mode! p 0600))
+    (when-not (tool nil "disk-pieces" disk out) (fail disk " isn't packed"))
+    (apply host/pass {} "ls" "-l" parts)))
+
+;; ---- the judge tried: a disk as it should be, then one thing planted at a time. Each must be told by its words, or `-`, by the disk made again alone, which must tell them all
+(defn- sh! [dir line] (when-not (zero? (host/pass {:in dir} "sh" "-c" line)) (fail "FAIL: not planted: " line)))
+(defn- put! "The bytes B at the place AT of an image." [image at b] (with-open [r (RandomAccessFile. (str image) "rw")] (.seek r (long at)) (.write r (if (string? b) (host/latin-bytes b) ^bytes b))))
+(defn- inode "Where the inode N is; one of the first group." [image n] (+ (* 4096 (u32 image (+ 4096 8))) (* 256 (dec n))))
+(defn- in-the-image "Where the bytes TEXT stand first in it." [image text] (let [^String all (host/text image)] (.indexOf all ^String text)))
+(def a-sentence "a sentence")
+(def nobodys "A block that no file has." (* 65000 4096))
+(def planted "[WHAT WORDS HOW]: HOW a line for a shell in the tree, or a function of the image and the tree."
+  [["a foreign file" "/etc/ssh/ssh_host_key: a foreign file" "mkdir etc/ssh; echo x > etc/ssh/ssh_host_key"]
+   ["a foreign directory" "/etc/ssh: a directory" "mkdir etc/ssh"]
+   ["a package's file changed, its length kept" "/usr/bin/curl: not the content" "printf x | dd of=usr/bin/curl bs=1 seek=5000 conv=notrunc status=none"]
+   ["one of ours changed" "/etc/hosts: not what our scripts write" "echo '10.1.2.3 other' >> etc/hosts"]
+   ["a file that may raise rights" "/bin/busybox: mode 4755" "chmod 4755 bin/busybox"]
+   ["a file of another owner" "/etc/profile: of 1000:0" "chown 1000 etc/profile"]
+   ["a package's file that is missing" "/usr/bin/git: missing" "rm usr/bin/git"]
+   ["a link that leads elsewhere" "/bin/ls: not what our scripts write" "ln -sfn /home/lisp/ls bin/ls"]
+   ["a device" "/dev/mem: neither a file" "mknod dev/mem c 1 1"]
+   ["a mail address in a file's name" "the bytes from block .*somebody@mail.example.org" "touch home/lisp/somebody@mail.example.org"]
+   ["this host's directory in one of ours" "the bytes from block .*a word of this host's" (str "echo '# " host/repo "/' >> etc/hosts")]
+   ["the same in a block that no file has" "the bytes from block .*a word of this host's" (fn [i _] (put! i nobodys (str host/repo "/")))]
+   ["a key there" "the bytes from block .*PRIVATE KEY" (fn [i _] (put! i nobodys "-----BEGIN OPENSSH PRIVATE KEY-----\n"))]
+   ["a sentence there" "the block 65000 is nobody's" (fn [i _] (put! i nobodys a-sentence))]
+   ["a key there in binary, as random as any" "the block 65000 is nobody's" (fn [i _] (let [b (byte-array 1190)] (.nextBytes (java.security.SecureRandom.) b) (put! i nobodys b)))]
+   ["a sentence in the journal" "the journal isn't empty" (fn [i _] (put! i (* 4096 (+ 9 (u32 i (+ (inode i 8) 60)))) a-sentence))]
+   ["an inode that no name leads to" "the inode 2000 isn't empty" (fn [i _] (put! i (+ (inode i 2000) 40) a-sentence))]
+   ["the file system's label" "the file system's label" (fn [i _] (put! i 1144 "other"))]
+   ["its number" "the file system's numbers" (fn [i _] (put! i 1128 "alice-was-here!!"))]
+   ["where it was mounted" "the file system names a place" (fn [i _] (put! i 1160 "/home/x"))]
+   ["that it was mounted at all" "the file system was mounted" (fn [i _] (put! i 1076 "\u0001"))]
+   ["a word in a copy of the file system's description" "a copy of the file system's description" (fn [i _] (put! i (+ (* 32768 4096) 136) a-sentence))]
+   ["a time" "-" (fn [i _] (put! i (+ (inode i 2) 16) "alic"))]
+   ["something at an inode's end" "-" (fn [i _] (put! i (+ (inode i 2) 200) a-sentence))]
+   ["something behind a directory's last name" "-" (fn [i _] (put! i (+ 3000 (* 4096 (u32 i (+ (inode i 2) 60)))) a-sentence))]
+   ["something behind a short link" "-" (fn [i _] (put! i (+ 30 (in-the-image i "/bin/busybox")) a-sentence))]
+   ["something behind a file's end" "/etc/profile: something stands behind its end" (fn [i tree] (let [p (host/text (str tree "/etc/profile"))] (put! i (+ (in-the-image i p) (count p)) "secret")))]])
+(def modes "A mode that is wrong in the tree and in the one it is compared with alike, as by the umask of who made both: [MODE FILE WHAT IT IS TOLD FOR]."
+  [[0666 "etc/passwd" "others may write"] [0777 "usr/lib/lispm" "others may write"] [0600 "etc/group" "the user can't read"] [0700 "exe" "the user can't read"] [0644 "etc/shadow" "others may read"] [0755 "home/lisp" "others may read"]])
+
+(defn check "A small disk is held whole, and each of the things planted in others is told." []
+  (tools!)
+  (let [at (quot (System/currentTimeMillis) 1000), mib (host/said-of "DISK_MIB" "256"), bad (fn [said & words] (host/say (host/text said)) (apply fail "FAIL: " words))
+        told (fn [said want] (first (filter #(re-find (re-pattern (str "^" want)) %) (host/lines (host/text said)))))
+        stand-in (str (host/scratch "claude-stand-in" (str (System/getenv "LISPM_STORE") "/tmp")) "/0.0.0")]
+    ;; the program first, which has addresses of its makers' in it: a stand-in with such a one is held to the file that it was copied from, and is no word of ours
+    (host/write! stand-in "#!/bin/sh\n# somebody@mail.example.org ssh-rsa\necho 0.0.0\n") (files/mode! stand-in 0755)
+    (let [tree (trees stand-in true), image (str tree ".img"), said (str tree ".said"), program "home/lisp/.local/share/claude/versions/0.0.0"]
+      (when-not (and (lay! tree image at mib) (held? image tree)) (fail "FAIL: a disk with the program is refused"))
+      (sh! tree (str "echo x >> " program)) (lay! tree image at mib)
+      (when (or (held? image tree said) (not (told said ".*/0\\.0\\.0: not what our scripts write"))) (bad said "not told: the program changed"))
+      (host/say "boot-claude: ok: a disk with the program passes, and with the program changed doesn't") (host/tree! (str (.getParent (host/file tree)))))
+    (let [tree (trees nil true), image (str tree ".img"), other (str tree ".with"), said (str tree ".said"), say-told (fn [what l] (host/say (str "told: " what (let [l (str/replace l #"^[a-z-]*: " "")] (subs l 0 (min 140 (count l)))))))
+          fresh! (fn [] (host/tree! other) (.delete (host/file image)) (host/out-of {} "cp" "-a" tree other)), lay-other! #(when-not (lay! other image at mib) (fail "FAIL: no disk with a planted thing"))]
+      (when-not (and (lay! tree image at mib) (held? image tree) (again? image tree)) (fail "FAIL: a disk as it should be is refused"))
+      (doseq [[what want how] planted]
+        (fresh!) (when (string? how) (sh! other how)) (lay-other!) (when (fn? how) (how image tree))
+        (when (again? image tree) (fail "FAIL: the disk made again is no other: " what))
+        (when (and (not= want "-") (held? image tree said)) (fail "FAIL: not told: " what))
+        (if-let [l (if (= want "-") otherwise (told said (str "claude-disk: " want)))] (say-told (str what ": ") l) (bad said "not told: " what)))
+      (doseq [[mode f want] modes :let [own (str tree ".own/" f), was (str/trim (host/out-of {} "stat" "-c" "%a" own)), m (format "%o" mode)]]
+        (fresh!) (doseq [p [own (str other "/" f)]] (files/mode! p mode)) (lay-other!)
+        (let [passes? (held? image tree said), l (told said (str "claude-disk: /" f ": mode " m ": " want))]
+          (when (or passes? (not l)) (bad said "not told: /" f " of the mode " m)) (host/out-of {} "chmod" was own) (say-told "" l)))
+      (let [n (+ (count planted) (count modes)), list (host/text (str tree ".packages")), lists {"another version" (str/replace list #"(?m)^curl\t[^\t]*" "curl\t0.0.1") "one package more" (str list "another\t1.0\tMIT\tQ1x=\t-\n")}]
+        (host/say (str "boot-claude: ok: the disk's judge: " n " of " n " planted things told"))
+        (doseq [[what text] lists] (host/write! said text) (when (looked-at? said) (fail "FAIL: not told: " what)))
+        (host/say (str "boot-claude: ok: another version of a package, and one more, told. This host's own: " (if (looked-at? (str tree ".packages")) "as they were looked at" "not as they were looked at")))))))

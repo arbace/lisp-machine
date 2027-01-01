@@ -1,0 +1,41 @@
+;; init/machine.ae with its rules for a person's kept disk, loaded for a trial: what follows is said in its own namespace, the trials' words behind t/. A fault planted in it, or in init/disk.ae or diskfs.ae, is the one form that has the text, read anew
+;; for that trial and put back; nothing else is loaded twice.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(binding [*command-line-args* nil, *out* (java.io.StringWriter.)] (load-file (trials/here "init/machine.ae")))
+(in-ns 'machine)
+(require '[trials :as t] '[host])
+
+(defn taken "FILE does its work as it is loaded: the functions NAMES alone are taken out of its TEXT, into the new namespace NS, where GIVEN, {SYMBOL VALUE}, is what else they use." [text ns names given]
+  (remove-ns ns)
+  (binding [*ns* (create-ns ns)]
+    (refer 'arbace.core) (require '[arbace.string :as str] '[host]) (import '(java.nio.file CopyOption Files StandardCopyOption)) (doseq [[n v] given] (intern *ns* n v))
+    (doseq [n names] (load-string (t/form-at text (inc (long (or (str/index-of text (str "\n(defn- " n " ")) (t/is (str "there is no function " n) false)))))))
+    (fn [n & args] (apply @(ns-resolve (the-ns ns) n) args))))
+(swap! t/planters assoc "init/machine.ae" (t/planter 'machine) "init/diskfs.ae" (t/planter 'diskfs) "init/disk.ae" (t/planter 'disk))
+
+;; ---- small disks
+(def prompt (t/at "prompt.img"))
+(def kept (t/at "kept.img"))
+(def after (str kept ".after"))
+(def part (str after ".part"))
+(def whole-disk "The machine's, as `image` makes it; its first program is no program." (delay (let [out (str t/place "/prompt.img"), first (str t/place "/first")] (spit first "the machine's first") (write-disk out (user-tree (of-repo (t/here "") first) {}) user-disk) out)))
+(defn disk! "The person's own, whole, by the name F in the trial's folder." [f] (let [to (t/at f)] (copy! @whole-disk to) (relabel! to kept-label) to))
+(defn disks! "The machine's disk and the person's." [] (copy! @whole-disk prompt) (disk! "kept.img"))
+(defmacro on [f d & body] "BODY on the disk in the file F, open to be written." `(diskfs/with-disk [~d ~f true] ~@body))
+(defn patch! "The inode of PATH on the disk F: each of PS is [PLACE SIZE NUMBER]." [f path & ps] (on f d (apply @#'diskfs/patch-inode! d (:ino (diskfs/lookup d path)) ps)))
+(defn bytes! "Of the file F those at AT." [f at & bs] (with-open [o (RandomAccessFile. ^String f "rw")] (.seek o (long at)) (.write o (byte-array bs))))
+(defn cut! "The file F cut off at SIZE." [f size] (with-open [o (RandomAccessFile. ^String f "rw")] (.setLength o (long size))))
+(defn unclosed! "As if the plug had been pulled." [f] (bytes! f 1082 0 0))
+(defn begun! "As a start leaves it: a machine of this computer's present start, by the name N." [n] (spit (str kept ".boot") (boot-id)) (spit (str kept ".start") (str n "\n")))
+(defmacro with-kept "BODY where the kept disk is the trial's, and judged by our own check, not by the host's e2fsck." [& body] `(binding [*kept* nil, *e2fsck* false] (with-redefs [places (atom {:dir (t/at) :kept kept :repo (t/here "")})] ~@body)))
+(defn heard "What F says, on either stream, the kept disk's path as KEPT." [f] (let [w (java.io.StringWriter.)] (binding [*out* w *err* w] (f)) (str/replace (str w) kept "KEPT")))
+(defn left "The names of what is put aside, without what all begin with." [] (mapv #(subs % (count "kept.img.left-")) (filter #(str/starts-with? % "kept.img.left-") (t/names (t/at)))))
+(defn aside "What the one by the name N holds." [n] (slurp (str kept ".left-" n)))
+(defn full "copy! on a host whose disk is full for what ends in NAME: the first of it is written, and it fails." [name]
+  (let [whole copy!] (fn [from to] (if (str/ends-with? to name) (do (whole from to) (cut! to 3000) (throw (java.io.IOException. "No space left on device"))) (whole from to)))))
+(defn no-lost-and-found! "The open disk D without /lost+found, whole for all that: e2fsck only mentions it." [d]
+  (let [l (diskfs/lookup d "/lost+found"), i (:ino l), {:keys [data indirect]} (diskfs/blocks-of d l), root (diskfs/lookup d "/")]
+    (#'diskfs/remove-entry! d 2 "lost+found") (doseq [b (concat (remove zero? (seq data)) indirect)] (#'diskfs/free-block! d b))
+    (#'diskfs/write-inode! d i (byte-array (:inode-size (:super d)))) (#'diskfs/mark! d (:inode-bitmap (first (:groups d))) (dec i) false) (#'diskfs/counted! d 0 1 :inodes)
+    (#'diskfs/patch-inode! d 2 [26 2 (dec (:links root))])
+    (#'diskfs/bump! (:file d) (+ 4096 16) 2 -1))) ; (the group's count of directories)

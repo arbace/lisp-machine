@@ -1,0 +1,22 @@
+;; A machine for the download (bin/pack): the one of `bin/boot-user tty` on the kernel with sockets, Arbace alone. Its disk is held in memory and kept whole at (halt), at (keep) and when the editor saves.
+;; {machine} is the folder of the parts on the stranger's computer, {disk} the person's own disk, {taken} the command that gives a kept one its place, {cols} and {rows} the window's (pack/go/start/run.ae).
+{:from "https://github.com/arbace/lisp-machine/releases/download/first/lisp-machine-x86_64"
+ :memory 2200 ; MB free: 1.5 GiB for the machine, and what is read of Arbace
+ :disk "first-disk"
+ :parts {"monitor" "monitor", "kernel" "kernel", "first-disk" "first-disk", "arbace.img" "arbace.img", "LICENSES.txt" "LICENSES.txt", "arbace-LICENSE.md" "arbace-LICENSE.md"}
+ :ways [{:name "start" :run "monitor"
+ :args ["-mem" "1536" "-disk" "{disk}" "-disk-out" "{disk}.after" "-disk-keep" "{taken}" "-disk2" "{machine}/arbace.img"
+        "-cmdline" "console=ttyS0 root=/dev/vda rootfstype=ext2 rw init=/first quiet -- /init.ae cols={cols} rows={rows} kept"
+        "-timeout" "8760h" "-tty" "{machine}/kernel"]
+ :say ["The Lisp machine: a Linux kernel, and on it one program, Arbace, a Lisp. No shell and no other program; what you type is an expression, and its value comes back."
+       "It runs in a window of its own on this computer and sees nothing of it: no files, no network. What you make in it is kept when you end it by (halt)."
+       ""
+       "  (+ 1 2)                  a value"
+       "  (ls \"/\")                 files; (map :name (ls \"/\")) goes on with them"
+       "  (defn twice [n] (* 2 n)) a function of yours; then (twice 21)"
+       "  (edit \"/my.ae\")          editor: Ctrl-T evaluates, Ctrl-S saves, Ctrl-Q quits"
+       "  (help)                   every word there is; (help \"ls\") tells all of one"
+       ""
+       "  (halt) ends it. When nothing answers any more, Ctrl-] pulls the plug."
+       ""
+       "It starts now; in 5 to 20 seconds the prompt is there."]}]}

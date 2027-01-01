@@ -1,0 +1,98 @@
+#!/bin/busybox sh
+# test/commands-machine-guest PROGRAM: what the commands that show and steer a machine say and do in a real one: signals by name, threads, disks with file systems, mounts, sockets, the network's own side. FOR A MACHINE OF ITS OWN ALONE, never a
+# host: it goes on only where the kernel was started with the word commands-machine-guest and /init.ae is there. test/commands-machine-real makes two such machines, one with busybox as PROGRAM, and compares them.
+b=/bin/busybox p=$1
+[ "$($b id -u)" = 0 ] && [ -f /init.ae ] && $b grep -qw commands-machine-guest /proc/cmdline && [ -x "$p" ] ||
+  { echo 'commands-machine-guest: this is no machine of its own that was started for it: nothing is done' >&2; exit 3; }
+for n in 1 2 3 4 5 6; do $b insmod /m/$n.ko; done
+n=0
+# what differs from one start to the next: numbers of processes that the script knows, clocks, sizes that grow
+plain() { $b sed -e "$known" -e 's/[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/<clock>/g' -e '/^BusyBox v/,$d' -e '/^Usage: /,$d' "$@"; }
+known='' ; name() { known="$known;s/\\b$2\\b/<$1>/g"; }
+try() { n=$((n + 1)); echo "=== $n: $*" | plain; $b timeout -s KILL 20 $b env "$p" "$@" > /tmp/out 2> /tmp/err < /dev/null; echo "status $?"; plain /tmp/out; plain /tmp/err | $b sed 's/^/! /'; }
+# the same, of an answer whose lines have no order, or of which only some may be compared
+some() { how=$1; shift; n=$((n + 1)); echo "=== $n ($how): $*" | plain; $b timeout -s KILL 20 $b env "$p" "$@" > /tmp/out 2> /tmp/err < /dev/null; echo "status $?"; plain /tmp/out | $b sh -c "$how"; plain /tmp/err | $b sed 's/^/! /'; }
+
+# the same, of a list whose order the kernel draws anew at each start: both programs are asked here, and that they agree is what is told
+both() { how=$1; shift; n=$((n + 1)); echo "=== $n (both): $*"; for q in $b "$p"; do $b env "$q" "$@" 2>&1 < /dev/null | $b sh -c "$how" > "/tmp/${q##*/}"; done
+  if $b cmp -s /tmp/busybox "/tmp/${p##*/}" && [ -s /tmp/busybox ]; then echo agree; else $b diff /tmp/busybox "/tmp/${p##*/}"; $b cat /proc/net/if_inet6; fi; }
+
+# ---- disks: the two that the monitor gives are empty but for what is written here
+echo "### disks"
+[ -b /dev/vda ] || echo "no disk"
+$b mkfs.ext2 -L first /dev/vda > /dev/null 2>&1; $b tune2fs -U 01020304-0506-0708-090a-0b0c0d0e0f10 /dev/vda > /dev/null 2>&1
+try blkid; try blkid /dev/vda; $b mkdir -p "/a b" /mnt; $b mount -t ext2 /dev/vda /mnt && $b mount -o bind /mnt /tmp/bound 2> /dev/null
+try lsblk; try lsblk /dev/vda; try lsblk /dev/null; try lsblk /none
+for d in / /mnt /proc /dev /tmp /mnt/lost+found /none /init; do for o in '' -q -d -n -x; do try mountpoint $o $d; done; done
+try mountpoint -x /dev/vda; try mountpoint -x /dev/null
+some '/bin/busybox sed "s/  */ /g"' lsmod
+# ---- processes that are known from their start
+echo "### processes"
+$b sleep 1000 & s1=$!; name s1 $s1; $b sh -c "$b sleep 1001 & $b sleep 1002 & wait" & s2=$!; name s2 $s2; $b sleep 0.3
+i=0; for k in $($b pgrep -P $s2); do i=$((i + 1)); name k$i $k; done
+$b su -s $b nobody sleep 1003 & s3=$!; name s3 $s3; $b nc -l -p 7001 > /dev/null & s4=$!; name s4 $s4; name me $$; $b sleep 0.3
+try pgrep sleep; try pgrep -l sleep; try pgrep -o sleep; try pgrep -n sleep; try pgrep -f 'sleep 100[12]'; some "/bin/busybox grep -v timeout" pgrep -af 1001; try pgrep -P $s2; try pgrep -lu nobody; try pgrep -s $$ sleep; try pgrep -s 0 sleep; try pgrep -x slee; try pgrep -lP $$ sleep
+try pidof sleep; try pidof -s sleep; try pidof -o $s1 sleep; try pidof none;
+try pstree $s2; try pstree -p $s2; try pstree nobody; try pstree -p nobody
+some '/bin/busybox wc -l' pmap $s1; some '/bin/busybox sed "1q"' pmap -x $s1; try pmap 99999
+some "/bin/busybox grep '^<s1>'" lsof
+cd /mnt; $b sleep 1004 3< /mnt/lost+found & s5=$!; name s5 $s5; cd /; $b sleep 0.3
+try fuser /mnt; some "/bin/busybox grep -o '<s5>'" fuser -m /mnt; try fuser /mnt/lost+found; try fuser -s /mnt; try fuser /dev/vda; try fuser 7001/tcp; try fuser -4 7001/tcp; try fuser 7002/tcp; try fuser 7001/udp; try fuser /init
+# ---- the network, here inside this machine alone
+echo "### network"
+try ip addr; try ifconfig; try ifconfig -a; try ip link; try ip route; try route -n; try netstat -ltn
+$b ip link set lo up; $b ip addr add 127.0.0.2/8 dev lo label lo:2; $b ip addr add 2001:db8::5/64 dev lo; $b ip link set eth0 mtu 1400 up; $b ip addr add 10.0.2.15/24 brd + dev eth0; $b ip addr add 10.0.2.16/24 dev eth0 label eth0:x
+$b ip addr add 10.9.0.1 peer 10.9.0.2/30 dev eth0; $b ip addr add 2001:db8:1::5/64 dev eth0; $b ip addr add 10.5.0.1/16 scope link dev eth0; i=0; while $b ip addr | $b grep -q tentative && [ $i -lt 50 ]; do $b sleep 0.2; i=$((i + 1)); done
+$b ip route add default via 10.0.2.2 metric 7; $b ip route add 192.168.0.0/16 via 10.0.2.3 dev eth0 src 10.0.2.16; $b ip route add 172.16.0.0/12 dev eth0 scope link mtu 1300; $b ip route add unreachable 203.0.113.0/24
+$b ip route add blackhole 198.51.100.0/24 metric 9; $b ip route add 10.77.0.0/24 dev eth0 table 77; $b ip -6 route add 2001:db8:9::/48 via 2001:db8:1::1 metric 5; $b ip rule add from 10.0.2.16 table 77 priority 1000; $b ip rule add to 10.1.0.0/16 iif eth0 fwmark 5 table 77
+$b ip neigh add 10.0.2.9 lladdr 02:00:00:00:00:09 dev eth0 nud permanent; $b ip neigh add 2001:db8:1::9 lladdr 02:00:00:00:00:0a dev eth0 nud reachable; $b arp -s 10.0.2.8 02:00:00:00:00:08; $b ping -c 1 -W 2 10.0.2.2 > /dev/null
+valid='/bin/busybox sed "s/valid_lft [0-9]*sec/valid_lft N/; s/preferred_lft [0-9]*sec/preferred_lft N/"'
+used='/bin/busybox sed "s/used [0-9/]*/used N/"'
+counted='/bin/busybox sed "s/[RT]X packets:[0-9]*/X packets:N/; s/[RT]X bytes:.*/bytes/"'
+for o in '' -o -4 -6 -s '-o -4' '-o -6' '-f inet' '-f inet6' '-f link' -0; do for w in addr link; do some "$valid" ip $o $w; done; done
+for w in 'addr show dev eth0' 'addr show eth0' 'addr list lo' 'addr show up' 'addr show scope global' 'addr show scope link' 'addr show scope host' 'addr show dev none' 'addr show to 10.0.2.0/24' 'addr show label eth0:x' 'addr show secondary' 'a' 'a s' 'a l dev lo' \
+  'link show dev lo' 'link show eth0' 'link show up' 'link list' 'link show none' 'l' 'addr nonsense' 'link nonsense' 'nonsense' 'addr show scope nonsense'; do some "$valid" ip $w; done
+for w in 'route' 'route show' 'route list table 77' 'route show table all' 'route show table local' 'route show table main' 'route show dev eth0' 'route show dev lo' 'route show 192.168.0.0/16' 'route show exact 192.168.0.0/16' 'route show root 192.168.0.0/16' 'route show match 192.168.1.1' \
+  'route get 10.0.2.77' 'route get 8.8.8.8' 'route get 192.168.5.5' 'route get 127.0.0.1' 'route get 203.0.113.5' 'route get 198.51.100.7' 'route get 10.0.2.15' 'route get 10.77.0.5 from 10.0.2.16' 'route get nonsense' 'route get' 'r' 'r g 172.16.3.3' 'route nonsense' 'route show dev none' 'route show table nonsense'; do try ip $w; done
+for w in 'route' 'route show dev eth0' 'route get 2001:db8:9::1' 'route get 2001:db8:1::77' 'route get ::1' 'rule' 'neigh'; do some "/bin/busybox sed 's/expires -*[0-9]*sec/expires N/'" ip -6 $w; done
+for w in 'rule' 'rule show' 'rule list' 'rule nonsense'; do try ip $w; done
+for w in 'neigh' 'neigh show' 'neigh show dev eth0' 'neigh show dev lo' 'neigh show 10.0.2.9' 'neigh show nud permanent' 'neigh show nud reachable' 'neigh show nud nonsense' 'neigh nonsense'; do try ip $w; done
+some "$used" ip -s neigh show nud permanent; try ip -4 neigh; try ip -6 neigh; try ip; try ip -x; try ip -4
+try ipaddr show dev eth0; some "$valid" ipaddr; some "$valid" iplink; try iproute; try ipneigh; try iprule
+for w in ifconfig 'ifconfig -a' 'ifconfig eth0' 'ifconfig lo'; do both "$counted" $w; done; some "$counted" ifconfig eth0:x; some "$counted" ifconfig none
+try route; try route -n; try route -e; try route -ne; try route -n -A inet6; for w in 'arp -n' 'arp -an' 'arp -n -i eth0'; do both /bin/busybox\ cat $w; done; try arp -n 10.0.2.9; try arp -n 10.0.2.77; try arp -H x -n
+$b nc -l -p 7002 > /dev/null & s6=$!; name s6 $s6; $b sleep 0.3; $b sleep 1005 | $b nc 127.0.0.1 7002 & $b sleep 0.5
+name c1 "$($b netstat -tn | $b sed -n 's/.*127.0.0.1:\([0-9]*\) *127.0.0.1:7002 .*/\1/p')"
+try netstat -tn; try netstat -tln; try netstat -tlnp; try netstat -tan; try netstat -wan; try netstat -uan; try netstat -rn; try netstat -rne; try fuser 7002/tcp; try netstat -xan
+# with names: all of them stand in /etc/hosts and /etc/services, and there is no name server
+try netstat -t; try netstat -ta; try netstat -tl; try netstat -u; try netstat -W -t; both /bin/busybox\ cat arp; both /bin/busybox\ cat arp -a; try arp gate; try arp me; try netstat -r
+# ---- the kernel
+echo "### kernel"
+stamps='/bin/busybox sed "s/\[[^]]*\]/[T]/; /guest.program/d; s/<[a-z0-9]*>/N/g; s/[0-9][0-9]*/N/g"'
+some "$stamps | /bin/busybox sed -n 1,40p" dmesg; some "$stamps | /bin/busybox sed -n 1,3p" dmesg -r; try sysctl kernel.ostype net.ipv4.ip_forward; try sysctl -n kernel.ostype; some '/bin/busybox wc -l' sysctl -a; some '/bin/busybox grep conf.eth0.forwarding' sysctl -a
+some '/bin/busybox sed "s/[0-9.]* *//g"' iostat; some '/bin/busybox sed "s/[0-9.]* *//g"' mpstat; some '/bin/busybox sed -n "1,2p"' vmstat
+try last; try who -H
+for k in $s1 $s2 $s3 $s4 $s5 $s6; do $b kill "$k" 2> /dev/null; done
+# ---- signals by name: only here, where every process is this script's own. Each case begins with the same processes, and tells how each has ended
+echo "### steering"
+$b mkdir -p /t; $b ln -s $b /t/sleep; for f in worker a_very_long_process_name; do printf '#!/bin/busybox sh\ntrap "exit 9" USR1\nwhile :; do /bin/busybox sleep 0.1; done\n' > /t/$f; $b chmod 755 /t/$f; done
+begin() {
+  known=; name me $$; i=0; all=
+  /t/sleep 2001 & all="$all $!"; /t/sleep 2002 & all="$all $!"; $b su -s /t/sleep nobody 2003 & all="$all $!"; /t/worker & all="$all $!"; /t/a_very_long_process_name & all="$all $!"
+  $b sh -c 'trap "" TERM; exec /t/sleep 2004' & all="$all $!"; $b setsid /t/sleep 2005 & all="$all $!"; $b sleep 0.25
+  for k in $all; do i=$((i + 1)); name p$i $k; eval "p$i=$k"; done
+}
+ended() { # which of them go on, and the nice value they have; of the others, the status
+  $b sleep 0.25; i=0; said=
+  for k in $all; do i=$((i + 1)); if $b kill -0 $k 2> /dev/null; then said="$said p$i:on,$($b cut -d' ' -f19 /proc/$k/stat)"; $b kill -KILL $k; wait $k 2> /dev/null; else st=0; wait $k 2> /dev/null || st=$?; said="$said p$i:$st"; fi; done; echo "left:$said"
+}
+steer() { begin; eval "set -- $1"; n=$((n + 1)); echo "=== $n: $*" | plain; st=0; $b env "$p" "$@" > /tmp/out 2> /tmp/err < /dev/null || st=$?; echo "status $st"; plain /tmp/out; plain /tmp/err | $b sed 's/^/! /'; ended; }
+for w in 'kill $p1' 'kill -9 $p1 $p3' 'kill -0 $p2' 'kill -TERM -$p7' 'kill -- -$p7' 'kill 99999 $p1' 'kill -USR1 $p4' 'kill $p6' 'kill -s KILL $p6' \
+  'killall sleep' 'killall -9 sleep' 'killall -KILL sleep' 'killall -s INT sleep' 'killall -USR1 worker' 'killall none' 'killall -q none' 'killall none sleep' 'killall -q none worker' 'killall -0 sleep' 'killall /t/sleep' 'killall a_very_long_process_name' \
+  'killall a_very_long_pro' 'killall -FOO sleep' 'killall -q -9 sleep' 'killall -9 -q sleep' 'killall -l' 'killall' 'killall 99999' 'killall -9' 'killall sleep worker' 'killall -o 1h sleep' 'killall slee' \
+  'pkill sleep' 'pkill -9 sleep' 'pkill -KILL sleep' 'pkill -f "200[12]"' 'pkill -x slee' 'pkill -x sleep' 'pkill -n sleep' 'pkill -o sleep' 'pkill -u nobody' 'pkill -u nobody worker' 'pkill none' 'pkill -l' 'pkill -P $$ sleep' 'pkill -s $p7 sleep' 'pkill -USR1 worker' 'pkill -HUP -f 2001' \
+  'pkill' 'pkill -FOO sleep' 'pkill "^wor"' 'pkill a_very_long_process_name' 'pkill -f a_very_long_process_name' 'pkill -0 sleep' 'pkill -e sleep' 'pkill -e "^work"' 'pkill -e -f 2001' 'pkill "("' 'pkill -9 -n sleep' 'pkill -n -9 sleep' \
+  'renice 5 -u nobody' 'renice -n 3 $p1 $p3' 'renice -5 $p1' 'renice 4 -g $p7' 'renice -n -2 -p $p2 -u nobody' 'renice 7 99999 $p1' 'renice 7 -u nosuch $p1' 'renice 7 -u 65534'; do steer "$w"; done
+try nice -n -5 $b nice; try nice -n -100 $b nice
+for s in TERM INT HUP USR2; do n=$((n + 1)); "$p" timeout 30 /t/sleep 2006 2> /dev/null & k=$!; $b sleep 0.3; $b kill -$s $k; st=0; wait $k 2> /dev/null || st=$?; echo "=== $n: timeout itself gets $s"; echo "status $st, left: $($b pgrep -f 'sleep 2006$' | $b wc -l)"; $b pkill -KILL -f 'sleep 2006$'; $b sleep 0.1; done
+exit 0

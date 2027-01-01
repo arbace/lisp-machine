@@ -1,0 +1,172 @@
+(in-ns 'go.lispm.shell)
+(go/file "print.go" :imports [[strings "strings"]])
+
+(go/type printer "What is written, and what the line's end must bring: a comment ends with it, here-documents begin behind it.\n"
+  (struct strings/Builder ^int deep ^bool fresh ^bool must ^int inner ^{:tag (slice (* Form))} heres))
+
+(go/method Script "Script is the form as a script's text.\n" ^string [^{:tag (* Form)} f]
+  (let [p (addr (lit printer))]
+    (if (== (.-Kind f) List) (.items p f) (.any p f))
+    (when (> (.Len p) 0) (.line p))
+    (.String p)))
+(go/method say [^{:tag (* printer)} p ^string s]
+  (when (== s "") (return))
+  (when (.-fresh p) (.WriteString p (strings/Repeat "\t" (.-deep p))) (set! (.-fresh p) false))
+  (.WriteString p s))
+(go/method line [^{:tag (* printer)} p]
+  (.WriteString p "\n")
+  (let [all (.-heres p)]
+    (set! (values (.-heres p) (.-must p) (.-fresh p)) (values nil false false))
+    (range [_ h all]
+      (let [from (.Len p)]
+        (.pieces p (.-Parts h))
+        (let [body (subslice (.String p) from)]
+          (when (and (!= body "") (not (strings/HasSuffix body "\n"))) ; the script ended in it
+            (when (== (.-inner p) 0) (break))
+            (.WriteString p "\n"))
+          (when (strings/Contains (.-Text h) "\n") (break)))) ; an end no line can be
+      (.WriteString p (+ (.-Text h) "\n"))))
+  (set! (.-fresh p) true))
+(go/method block "block writes a list on lines of its own.\n" [^{:tag (* printer)} p ^{:tag (* Form)} list]
+  (inc! (.-deep p))
+  (.line p)
+  (.items p list)
+  (dec! (.-deep p))
+  (.line p))
+(go/method items [^{:tag (* printer)} p ^{:tag (* Form)} list]
+  (range [i f (.-Parts list)]
+    (when (and (> i 0) (!= (.-Kind f) Aside)) (.line p))
+    (.any p f)))
+(go/method flat "flat writes a list on this line, when it is one command, and WORD behind what ends it.\n" [^{:tag (* printer)} p ^{:tag (* Form)} list ^string word]
+  (when (!= (len (.-Parts list)) 1) (.block p list) (.say p word) (return))
+  (let [f (aget (.-Parts list) 0)]
+    (.any p f)
+    (cond (or (.-must p) (> (len (.-heres p)) 0)) (.line p)
+          (== word ")") (do)
+          (== (.-Kind f) Later) (.say p " ")
+          :else (.say p "; "))
+    (.say p word)))
+(go/method list "list writes what stands in $( ) or <( ), with its end.\n" [^{:tag (* printer)} p ^string begin ^{:tag (* Form)} f]
+  (let [(values heres must) (values (.-heres p) (.-must p))]
+    (set! (values (.-heres p) (.-must p)) (values nil false))
+    (inc! (.-inner p))
+    (defer ((fn [] (dec! (.-inner p)))))
+    (.say p begin)
+    (when (== (len (.-Parts f)) 1)
+      (let [q (addr (lit printer))] ; $( (a) ) and not $((a))
+        (.any q (aget (.-Parts f) 0))
+        (when (strings/HasPrefix (.String q) "(") (.say p " "))))
+    (if (== (len (.-Parts f)) 0) (.say p ")") (.flat p f ")"))
+    (set! (values (.-heres p) (.-must p)) (values heres must))))
+(go/method between [^{:tag (* printer)} p ^{:tag (slice (* Form))} all ^string sign]
+  (range [i f all] (when (> i 0) (.say p sign)) (.any p f)))
+
+(go/method any "any writes a command, a comment or a word.\n" [^{:tag (* printer)} p ^{:tag (* Form)} f]
+  (let [parts (.-Parts f)]
+    (switch (.-Kind f)
+      (case [Note] (.say p (.-Text f)) (set! (.-must p) (!= (.-Text f) "")))
+      (case [Aside] (.say p (+ " " (.-Text f))) (set! (.-must p) true))
+      (case [Cmd] (.between p parts " "))
+      (case [Pipe] (.between p parts " | "))
+      (case [And] (.between p parts " && "))
+      (case [Or] (.between p parts " || "))
+      (case [Not] (.say p "! ") (.between p parts ""))
+      (case [Later] (.between p parts "") (.say p " &"))
+      (case [List] (.items p f))
+      (case [Sub] (.say p "(") (.block p (aget parts 0)) (.say p ")"))
+      (case [Group] (.say p "{") (.block p (aget parts 0)) (.say p "}"))
+      (case [If]
+        (.say p "if ")
+        (.flat p (aget parts 0) "then")
+        (.block p (aget parts 1))
+        (range [_ g (subslice parts 2)]
+          (if (== (.-Kind g) Elif)
+            (do (.say p "elif ") (.flat p (aget (.-Parts g) 0) "then") (.block p (aget (.-Parts g) 1)))
+            (do (.say p "else") (.block p (aget (.-Parts g) 0)))))
+        (.say p "fi"))
+      (case [While Until]
+        (if (== (.-Kind f) While) (.say p "while ") (.say p "until "))
+        (.flat p (aget parts 0) "do")
+        (.block p (aget parts 1))
+        (.say p "done"))
+      (case [For]
+        (.say p (+ "for " (.-Text f)))
+        (when (== (.-Kind (aget parts 0)) In)
+          (.say p " in")
+          (range [_ w (.-Parts (aget parts 0))] (.say p " ") (.any p w))
+          (.say p ";"))
+        (.say p " do")
+        (.block p (aget parts (- (len parts) 1)))
+        (.say p "done"))
+      (case [Case]
+        (.say p "case ")
+        (.any p (aget parts 0))
+        (.say p " in")
+        (.line p)
+        (range [_ g (subslice parts 1)]
+          (if (!= (.-Kind g) On) (.any p g)
+            (let [pats (aget (.-Parts g) 0)]
+              (when [first (aget (.-Parts pats) 0)] (and (== (.-Kind first) Lit) (== (.-Text first) "esac")) (.say p "("))
+              (.between p (.-Parts pats) " | ")
+              (.say p ")")
+              (if (== (len (.-Parts (aget (.-Parts g) 1))) 0) (.say p " ") (.block p (aget (.-Parts g) 1)))
+              (.say p ";;")))
+          (.line p))
+        (.say p "esac"))
+      (case [Fn] (.say p (+ (.-Text f) "() ")) (.between p parts ""))
+      (case [With] (.between p parts " "))
+      (case [Set] (.say p (+ (.-Text f) "=")) (.between p parts ""))
+      (case [To]
+        (.say p (.-Text f))
+        (let [w (aget parts 0)]
+          (cond (== (.-Kind w) Here) (do (.say p (.-Text w)) (set! (.-heres p) (append (.-heres p) w)))
+                (== (.-Kind w) HereRaw) (do (.end p (.-Text w)) (set! (.-heres p) (append (.-heres p) w)))
+                :else (do (when (not (strings/HasSuffix (.-Text f) "&")) (.say p " "))
+                          (.any p w)))))
+      (default (.pieces p (lit (slice (* Form)) f))))))
+(go/method end "end writes the quoted word that ends a here-document.\n" [^{:tag (* printer)} p ^string s]
+  (when (not (strings/Contains s "'")) (.say p (+ "'" s "'")) (return))
+  (for [i 0] (< i (len s)) (inc! i) (.say p (+ "\\" (subslice s i (+ i 1))))))
+(go/method pieces [^{:tag (* printer)} p ^{:tag (slice (* Form))} all]
+  (range [i f all]
+    (let [parts (.-Parts f)]
+      (switch (.-Kind f)
+        (case [Lit] (.say p (.-Text f)))
+        (case [Word] (.pieces p parts))
+        (case [Raw] (.say p (+ "'" (.-Text f) "'")))
+        (case [Quote] (.say p "\"") (.pieces p parts) (.say p "\""))
+        (case [Esc] (.say p (+ "\\" (.-Text f))))
+        (case [Ansi] (.say p (+ "$'" (.-Text f) "'")))
+        (case [Var]
+          (let [name (.-Text f)
+                braces (and (> (len name) 1) (digit (conv int (aget name 0))))]
+            (when (and (nameStart (conv int (aget name 0))) (< (+ i 1) (len all)))
+              (let [next (aget all (+ i 1))]
+                (when (and (== (.-Kind next) Lit) (!= (.-Text next) "") (nameByte (conv int (aget (.-Text next) 0)))) (set! braces true))))
+            (if braces (.say p (+ "${" name "}")) (.say p (+ "$" name)))))
+        (case [Bad] (.say p (+ "${" (.-Text f) "}")))
+        (case [Param]
+          (let [sign (.-Text (aget parts 0))]
+            (if (== (len parts) 1) (.say p (+ "${#" (.-Text f)))
+              (do (.say p (+ "${" (.-Text f) sign))
+                  (if (== sign ":") (.pieces p (.-Parts (aget parts 1))) (.pieces p (subslice parts 1 2)))
+                  (when (> (len parts) 2)
+                    (if (== sign ":") (do (.say p ":") (.pieces p (.-Parts (aget parts 2)))) (do (.say p "/") (.pieces p (subslice parts 2)))))))
+            (.say p "}")))
+        (case [Out] (.list p "$(" (aget parts 0)))
+        (case [From] (.list p "<(" (aget parts 0)))
+        (case [Into] (.list p ">(" (aget parts 0)))
+        (case [Math] (.say p "$((") (.pieces p parts) (.say p "))"))))))
+(go/method short_ "short_ is the form as a script's text in one line, as a list of jobs shows it.\n" ^string [^{:tag (* Form)} f]
+  (when (== (.-Kind f) Group) (when (== (len (.-Parts f)) 1) (set! f (aget (.-Parts f) 0))))
+  (when (or (holds f Here) (holds f HereRaw)) (let [(values first _ _) (strings/Cut (.Script f) "\n")] (return first)))
+  (let [(values all out) (values (strings/Split (strings/TrimSuffix (.Script f) "\n") "\n") "")]
+    (range [i l all]
+      (set! l (strings/TrimLeft l "\t "))
+      (set! out + l)
+      (when (== i (- (len all) 1)) (break))
+      (cond (or (strings/HasSuffix l "(") (strings/HasPrefix (strings/TrimLeft (aget all (+ i 1)) "\t ") ")")) (do)
+            (or (strings/HasSuffix l "{") (strings/HasSuffix l ";;") (strings/HasSuffix l " in") (< (strings/Count l "(") (- (strings/Count l ")") (pick_ (strings/HasPrefix l ")") 1 0))) (== l "do") (== l "then") (== l "else") (strings/HasSuffix l " do") (strings/HasSuffix l " then"))
+            (set! out + " ")
+            :else (set! out + "; ")))
+    out))

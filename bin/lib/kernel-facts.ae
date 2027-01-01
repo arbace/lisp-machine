@@ -1,0 +1,11 @@
+;; What a boot of a kernel is judged by (bin/judge-boot): the addresses in its image, its banner, the host it ran on. For the records that bin/own-kernel, bin/gcc-kernel and bin/boot-user write.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [elf "elf"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns kernel-facts (:require [arbace.string :as str] [host] [elf]))
+(def names "What bin/judge-boot holds the numbers of a boot against."
+  ["_text" "_stext" "_etext" "_sinittext" "_einittext" "__start_rodata" "__end_rodata" "__end_rodata_hpage_align" "_sdata" "_edata" "__init_begin" "__init_end" "__bss_start" "__bss_stop"
+   "_brk_end" "kvm_guest_apic_eoi_write"])
+(defn facts "{:banner :symbols} of the vmlinux B: its first line, and {NAME ADDRESS}, 16 digits, of those `names` that it has." [^bytes b]
+  {:banner (second (re-find #"(?:^|[^\x20-\x7e\t])(Linux version [\x20-\x7e\t]*)" (host/latin b)))
+   :symbols (let [address (into {} (map (juxt :name :value)) (elf/symbols b (elf/sections b)))] (into {} (for [n names :when (address n)] [n (format "%016x" (address n))])))})
+(defn this-host "What a record says of the host, as it stands there." []
+  (str "{:cpu " (host/quoted (str/trim (second (re-find #"(?m)^model name[^:]*:(.*)$" (slurp "/proc/cpuinfo"))))) " :kernel " (host/quoted (str/trim (slurp "/proc/sys/kernel/osrelease"))) "}"))

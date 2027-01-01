@@ -2,6 +2,7 @@
 ;; even to make one. The network in front of it, the policy among it, is the same as before a real outside. The names end in .test, which RFC 2606 keeps for this.
 ;;
 ;;	web.test 80      a server by HTTP/1.0: / a page, /64m 64 MiB, /short a body that ends before its length, /endless one without an end, /root.pem
+;;	                 and by HTTP/1.1 too /install.sh, which stands in for the installer of Claude Code's page (plan/PACK.md)
 ;;	web.test 443     the same by TLS, and echo.test 443 with a certificate that isn't its own (secret.ae)
 ;;	echo.test 7      sends back what comes, and ends when the other side has
 ;;	echo.test 8      a line, then its own end; what comes after that is counted, but nobody is told
@@ -129,6 +130,10 @@ home.test 80\n"
           (let [root (.rootPEM invented)]
             (head "200 OK" (len root))
             (io/WriteString s root)))
+        (case ["GET /install.sh HTTP/1.0" "GET /install.sh HTTP/1.1"]
+          (let [script (+ "mkdir -p ~/.local/bin && printf '#!/bin/sh\\necho this stands in for Claude Code, and nothing went out\\n' > ~/.local/bin/claude && chmod 755 ~/.local/bin/claude"
+                          " && echo its installer was here as $(id -un)\n")]
+            (fmt/Fprintf s "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" (len script) script)))
         (case ["GET /64m HTTP/1.0"]
           (let [b (make (slice byte) (<< 64 10))]
             (head "200 OK" (* manyBlocks (len b)))

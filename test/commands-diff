@@ -1,0 +1,41 @@
+#!/bin/bash
+# test/commands-diff [--random N [SEED]] [--controls] [--time]: diff of cmd/ beside the busybox installed here over N drawn pairs of texts and folders, longer ones than those of test/commands-small, of which this is a part (default 300), and its hunks applied:
+# they must make the second file of the first (test/commands-diff.ae, plan/COMMANDS.md). Each runs as an ordinary user, 65534, in a folder of the test's own that is the root of both and holds busybox, its C library and ours, with limits; so it takes root.
+# --controls: with each of the faults of test/commands-faults.ae planted by itself, which must be told. --time: how long both take over 20 MB.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n= seed=1 want=default only=
+while [ $# -gt 0 ]; do case $1 in
+  --random) n=${2:?--random N}; shift 2; case ${1:-} in [0-9]*) seed=$1; shift ;; esac ;;
+  --controls) want=faults; shift; only=${1:-}; [ $# = 0 ] || shift ;;
+  --time) want=time; shift ;;
+  *) echo "commands-diff: $1: no such word" >&2; exit 2 ;;
+esac; done
+[ -x /bin/busybox ] || { echo "commands-diff: no /bin/busybox here to compare with" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "commands-diff: only root can enter the jail" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-diff.XXXXXX"); trap 'chmod -R u+rwX "${w:?}"; rm -rf "${w:?}"' EXIT
+if [ "$want" = faults ]; then # each by itself: built, and the drawn pairs must tell
+  bad=0 all=0
+  while IFS= read -r name; do [ -z "$only" ] || [ "$only" = "$name" ] || continue; all=$((all + 1)); rm -rf "$w/faulty"; mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+    "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" diff "$name"
+    made=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build); said=$(COMMANDS_DIFF=$made "$0" 2>&1 || true)
+    if grep -aq "^DIFFERENT: diff " <<< "$said" && grep -aq "^FAIL" <<< "$said"; then echo "ok: told: $name"; else bad=1; echo "FAIL: not told: $name"; head -c 600 <<< "$said"; fi
+    rm -rf "$w/store"; done < <("$exe" "$repo/test/commands-faults.ae" --names diff | tr -d '[]' | grep -oE '"[^"]*"' | tr -d '"')
+  [ $bad = 0 ] && [ $all -gt 0 ] && echo "ok: control: $all of $all planted faults of diff told" || { echo "FAIL: control: $all faults, not all told"; exit 1; }
+  exit 0
+fi
+ours=${COMMANDS_DIFF:-$("$repo/bin/commands" --build)} # COMMANDS_DIFF: one with a fault planted, for --controls
+j=$w/jail; mkdir -p "$j"/{bin,dev,lib,t}; : > "$j/dev/null"; cp /bin/busybox "$j/bin/"; cp "$ours" "$j/bin/commands"; cp /lib/ld-musl-*.so.1 "$j/lib/"; chmod -R go+rX "$w"; chown 65534:65534 "$j/t"
+in_jail() { (ulimit -f 200000; ulimit -t 300; exec timeout -s KILL 600 env -i PATH=/bin LC_ALL=C.UTF-8 TZ=UTC0 /usr/sbin/chroot --userspec=65534:65534 --groups= "$j" /bin/busybox "$@"); } # the limits of a whole run; each case has its own
+if [ "$want" = time ]; then # the best of three, and the most memory, over two files of 20 MB; busybox's and ours
+  t=$j/t; "$exe" "$repo/test/commands.ae" text "$t/a" 20000000
+  awk 'NR % 20000 == 7 {next} NR % 17777 == 3 {print "new"} {print}' "$t/a" > "$t/few"; awk 'NR % 10 == 7 {next} NR % 7 == 3 {print "new " NR} {print}' "$t/a" > "$t/many"; awk '{print NR, $0}' "$t/a" > "$t/all"; chown 65534:65534 "$t"/*
+  for b in few many all; do said=; for p in busybox commands; do in_jail sh -c 'for i in 1 2 3; do busybox time -f "%e %M" '$p' diff /t/a /t/'$b' 2>> /t/'$p.$b' > /t/out; done; busybox md5sum < /t/out > /t/'$p'.sum' || true; read -r s k < <(grep -v Command "$t/$p.$b" | sort -n); said+=" $s $k"; done
+    awk -v b="$b changes" -v same="$(cmp -s "$t/busybox.sum" "$t/commands.sum" && echo alike || echo "not alike")" '{printf "%-13s busybox %5.2f s %4d MB   ours %5.2f s %4d MB   %.2f times, %s\n", b, $1, $2 / 1024, $3, $4 / 1024, $3 / $1, same}' <<< "$said"; done
+  exit 0
+fi
+d=$j/t/diff; mkdir "$d"; "$exe" "$repo/test/commands-diff.ae" make "$d" "$seed" "${n:-300}"; mkdir -p "$d/out"/{theirs,ours}; chown -R 65534:65534 "$d"
+for who in "theirs /bin/busybox" "ours /bin/commands"; do in_jail sh -c 'cd /t/diff; d() { n=$1; shift; cd c/$n; /bin/busybox timeout -s KILL 10 '"${who#* }"' diff "$@" > ../../out/'"${who% *}"'/$n.out 2> ../../out/'"${who% *}"'/$n.err; echo $? > ../../out/'"${who% *}"'/$n.st; cd ../..; }; . ./cases'; done
+"$exe" "$repo/test/commands-diff.ae" judge "$d"

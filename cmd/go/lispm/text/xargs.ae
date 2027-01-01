@@ -1,0 +1,164 @@
+(in-ns 'go.lispm.text)
+(go/file "xargs.go" :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+;; xargs starts a program for what it reads. A reading is a small machine that keeps its state between two bytes, for a program may start in the middle of a word: the one that no longer fits waits for the next.
+
+(go/type feeding "What is read and not handed on yet, and what runs.\n"
+  (struct ^{:tag (* Call)} c ^{:tag (* In)} in
+          ^{:tag (slice string)} begins ^{:tag (slice string)} words ^int room ^int used ; the program's words that stand always, those read for it, how many bytes of them it may get, and has
+          ^{:tag (slice byte)} word ^bool begun ^bool whole ^byte quote          ; the word that is being read; whether one is, whether it is at its end, the quote that is open
+          ^bool zeros ^bool lines ^string mark ^string last                      ; -0, -I and the MARK that a line is put for, -E
+          ^bool told ^bool asks ^int most ^int beside                            ; -t, -p, -n, -P
+          ^{:tag (slice int)} running ^int status ^bool stops ^bool ran))
+
+(go/const atEnd 0) (go/const aWord 1) (go/const noRoom 2) (go/const openQuote 3)
+(go/const atOnce 100) ; -P 0
+(go/const usual 30720) ; the bytes of a program's words when -s doesn't say: POSIX's 2048 less than 32 KiB
+
+(go/func blankAt ^bool [^byte b] (or (== b \space) (and (>= b 9) (<= b 13))))
+
+(go/method next "next reads on until there is a word, or none any more, or one that doesn't fit beside the others, which is then the first of the next ones.\n" ^int [^{:tag (* feeding)} f]
+  (while true
+    (when (and (> (len (.-word f)) 0) (>= (+ (.-used f) (len (.-word f))) (.-room f))) (return noRoom)) ; the zero behind it counts too
+    (when (and (.-whole f) (>= (.-used f) (.-room f))) (return noRoom))
+    (when (.-whole f)
+      (let [s (conv string (.-word f))]
+        (when [i (strings/IndexByte s 0)] (>= i 0) (set! s (subslice s _ i))) ; what stands behind a zero, no program could see
+        (set! (values (.-word f) (.-begun f) (.-whole f)) (values (subslice (.-word f) _ 0) false false))
+        (when (and (not (.-zeros f)) (not (.-lines f)))
+          (when (and (!= (.-last f) "") (== s (.-last f))) (return atEnd)))
+        (set! (.-words f) (append (.-words f) s))
+        (set! (.-used f) + (+ (len s) 1))
+        (return aWord)))
+    (let [(values b err) (.Byte (.-in f))]
+      (cond (!= err nil)
+            (cond (and (!= (.-quote f) 0) (!= (.-quote f) \\) (> (len (.-word f)) 0)) (return openQuote)
+                  (or (> (len (.-word f)) 0) (and (.-zeros f) (.-begun f))) (set! (.-whole f) true)
+                  :else (return atEnd))
+            (.-lines f)
+            (cond (or (== b 0) (and (== b \newline) (.-begun f) (not (.-zeros f)))) (set! (.-whole f) (or (.-begun f) (not (.-zeros f))))
+                  (or (.-begun f) (not (blankAt b))) (set! (values (.-word f) (.-begun f)) (values (append (.-word f) b) true)))
+            (.-zeros f) (if (== b 0) (set! (.-whole f) true) (set! (values (.-word f) (.-begun f)) (values (append (.-word f) b) true)))
+            (== (.-quote f) \\) (set! (values (.-word f) (.-quote f)) (values (append (.-word f) b) 0))
+            (!= (.-quote f) 0) (if (== b (.-quote f)) (set! (.-quote f) 0) (set! (.-word f) (append (.-word f) b)))
+            (or (== b \\) (== b \') (== b \")) (set! (.-quote f) b)
+            (blankAt b) (set! (.-whole f) (> (len (.-word f)) 0))
+            :else (set! (.-word f) (append (.-word f) b)))))
+  atEnd)
+
+(go/method judge "judge takes note of how a program ended; after one that says 255, or that a signal ended, no other one begins.\n" [^{:tag (* feeding)} f ^syscall/WaitStatus how]
+  (let [name (aget (.-begins f) 0)]
+    (cond (.Signaled how) (do (.complain (.-c f) (+ "'" name "' terminated by signal " (strconv/Itoa (conv int (.Signal how)))))
+                              (set! (values (.-status f) (.-stops f)) (values 125 true)))
+          (== (.ExitStatus how) 255) (do (.complain (.-c f) (+ name ": exited with status 255; aborting")) (set! (values (.-status f) (.-stops f)) (values 124 true)))
+          (!= (.ExitStatus how) 0) (when (not (.-stops f)) (set! (.-status f) 123)))))
+(go/method ended "ended takes one that has ended out of those that run, or waits for it; false when there is none.\n" [^{:tag (* feeding)} f ^bool waits] :results [syscall/WaitStatus bool]
+  (let [(values i how) (endedOf (.-running f) waits)]
+    (when (< i 0) (return how false))
+    (set! (.-running f) (append (subslice (.-running f) _ i) (spread (subslice (.-running f) (+ i 1)))))
+    (return how true)))
+(go/method reap "reap waits until no more than LEFT programs run, and judges all that have ended by then; once none may begin, it waits for the others too, and says nothing of them.\n" [^{:tag (* feeding)} f ^int left]
+  (while (and (> (len (.-running f)) 0) (not (.-stops f)))
+    (let [(values how ok) (.ended f (> (len (.-running f)) left))]
+      (when (not ok) (return))
+      (.judge f how)))
+  (when (.-stops f)
+    (while true (let [(values how ok) (.ended f false)] (when (not ok) (break)) (.judge f how)))
+    (while (> (len (.-running f)) 0)
+      (let [(values _ ok) (.ended f true)] (when (not ok) (return))))))
+
+(go/func agreed "agreed asks the person at the terminal; why not, when there is none.\n" [^{:tag (* Out)} to] :results [bool error]
+  (let [(values fd err) (syscall/Open "/dev/tty" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (return false err))
+    (defer (syscall/Close fd))
+    (.Say to " ?...")
+    (flush to)
+    (let [(values line _ _) (.Line (addr (lit In :fd fd :buf (make (slice byte) 1024))) \newline)
+          said (strings/TrimLeft (conv string line) " \t")]
+      (return (and (!= said "") (or (== (aget said 0) \y) (== (aget said 0) \Y))) nil))))
+
+(go/method hand "hand starts the program with the words read; false when nothing may come behind it.\n" ^bool [^{:tag (* feeding)} f]
+  (let [c (.-c f)
+        words (append (conv (slice string) nil) (spread (.-begins f)))]
+    (if (and (.-lines f) (> (len (.-words f)) 0))
+      (when (!= (.-mark f) "") (range [i w words] (aset words i (strings/ReplaceAll w (.-mark f) (aget (.-words f) 0)))))
+      (set! words (append words (spread (.-words f)))))
+    (set! (values (.-words f) (.-used f) (.-ran f)) (values (subslice (.-words f) _ 0) 0 true))
+    (.reap f (- (.-beside f) 1))
+    (when (.-stops f) (return false))
+    (when (.-told f)
+      (.Say (.-Err c) (strings/Join words " "))
+      (when (not (.-asks f)) (.Say (.-Err c) "\n"))
+      (flush (.-Err c)))
+    (when (.-asks f)
+      (let [(values yes err) (agreed (.-Err c))]
+        (when (!= err nil) (.fail c (+ "can't open '/dev/tty': " (reason err))) (set! (values (.-status f) (.-stops f)) (values 1 true)) (return false))
+        (when (not yes) (return true))))
+    (let [^error err nil]
+      (if (< (.-fd (.-Out c)) 0) ; at the prompt: one behind the other
+        (let [(values status bad) (.launch c words)] (set! err bad) (when (== bad nil) (.judge f (conv syscall/WaitStatus (<< status 8)))))
+        (let [(values at bad) (placed (aget words 0))]
+          (set! err bad)
+          (when (== err nil)
+            (let [(values pid bad) (spawn at words (lit (slice uintptr) 0 1 2))]
+              (set! err bad)
+              (when (== err nil) (set! (.-running f) (append (.-running f) pid)) (when (== (.-beside f) 1) (.reap f 0)))))))
+      (when (!= err nil)
+        (.complain c (+ (aget words 0) ": " (reason err)))
+        (set! (values (.-status f) (.-stops f)) (values 126 true))
+        (when (== err syscall/ENOENT) (set! (.-status f) 127))))
+    (not (.-stops f))))
+
+(go/method amountOf "amountOf is the value of an option that is a number from LEAST on; false when it is none, which it has told.\n" [^{:tag (* Call)} c ^byte letter ^int least ^int instead] :results [int bool]
+  (when (not (.Has c letter)) (return instead true))
+  (let [s (.Last c letter "")
+        (values n err) (strconv/ParseUint s 10 32)]
+    (when (!= err nil) (.fail c (+ "invalid number '" s "'")) (return 0 false))
+    (when (or (< n (conv uint64 least)) (> n 0x7fffffff)) (.fail c (+ "number " s " is not in " (strconv/Itoa least) "..2147483647 range")) (return 0 false))
+    (return (conv int n) true)))
+
+(go/func handed ^int [^{:tag (* Call)} c]
+  (let [f (addr (lit feeding :c c :in (.-In c) :begins (.-Args c) :zeros (.Has c \0) :told (or (.Has c \t) (.Has c \p)) :asks (.Has c \p)))
+        memory (< (.-fd (.-Out c)) 0)]
+    (when (== (len (.-begins f)) 0) (set! (.-begins f) (lit (slice string) "echo")))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\I] (set! (values (.-lines f) (.-mark f)) (values true (.-value o))))
+        (case [\i] (do (set! (.-lines f) true) (cond (!= (.-value o) "") (set! (.-mark f) (.-value o)) (== (.-mark f) "") (set! (.-mark f) "{}"))))
+        (case [\E] (set! (.-last f) (.-value o)))
+        (case [\e] (when (!= (.-value o) "") (set! (.-last f) (.-value o))))))
+    (when (.Has c \a)
+      (let [name (.Last c \a "")
+            (values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (if memory (set! (.-in f) (addr (lit In :fd fd))) (do (syscall/Dup3 fd 0 0) (syscall/Close fd) (set! (.-In c) (From 0)) (set! (.-in f) (.-In c))))))
+    (let [(values beside ok) (.amountOf c \P 0 1)
+          size 0]
+      (when (not ok) (return (.-Bad c)))
+      (when (== beside 0) (set! beside atOnce))
+      (set! (.-beside f) beside)
+      (set! (values size ok) (.amountOf c \s 1 usual))
+      (when (not ok) (return (.-Bad c)))
+      (range [_ w (.-begins f)] (set! size - (+ (len w) 1)))
+      (set! (.-room f) size)
+      (when (< size 1) (return (.fail c "can't fit single argument within argument list size limit")))
+      (set! (values (.-most f) ok) (.amountOf c \n 1 0x7fffffff))
+      (when (not ok) (return (.-Bad c))))
+    (when (.-lines f) (set! (.-most f) 1))
+    (when (and (.Has c \o) (not memory)) ; the program's standard input is the terminal; what is read stays what it was
+      (let [(values old _ bad) (syscall/Syscall syscall/SYS_FCNTL 0 syscall/F_DUPFD_CLOEXEC 3)
+            (values fd err) (syscall/Open "/dev/tty" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+        (when (!= err nil) (return (.fail c (+ "can't open '/dev/tty': " (reason err)))))
+        (when (== bad 0) (set! (.-in f) (From (conv int old))))
+        (syscall/Dup3 fd 0 0)
+        (syscall/Close fd)))
+    (when (not memory) (set! (.-buf (.-in f)) (make (slice byte) 1024))) ; no more at once than Alpine's: the program may read what comes behind it
+    (let [more true]
+      (while more
+        (switch (.next f)
+          (case [aWord] (when (== (len (.-words f)) (.-most f)) (set! more (.hand f))))
+          (case [noRoom] (do (when (== (len (.-words f)) 0) (return (.fail c "argument line too long"))) (set! more (.hand f))))
+          (case [openQuote] (if (== (.-quote f) \') (return (.fail c "unmatched single quote")) (return (.fail c "unmatched double quote"))))
+          (case [atEnd] (do (when (or (> (len (.-words f)) 0) (not (or (.-ran f) (.-lines f) (.Has c \r)))) (.hand f)) (set! more false))))))
+    (.reap f 0)
+    (.-status f)))

@@ -1,0 +1,37 @@
+;; test/disk-modes-test's program: a new disk's files by any umask of who makes it, Claude's (bin/lib/claude-files.ae, claude-make.ae) and the prompt's (init/machine.ae, `image`).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-machine.ae"))
+(doseq [f ["toolchain" "claude-files" "claude-make"]] (load-file (trials/here (str "bin/lib/" f ".ae"))))
+(in-ns 'machine)
+(swap! t/planters assoc "bin/lib/claude-files.ae" (t/planter 'claude-files) "bin/lib/claude-make.ae" (t/planter 'claude-make))
+(defn- ours-alone "Of the tree TREE what others may write, or, but for the two that are to be so, can't read." [tree]
+  (let [below (fn below [at] (mapcat #(let [p (str at "/" %)] (cons p (when-not (or (t/file? (str tree p)) (t/link? (str tree p)) (= p "/home/lisp")) (below p)))) (t/names (str tree at))))]
+    (for [p (below ""), :when (not (t/link? (str tree p))), :let [m (t/mode (str tree p))] :when (or (pos? (bit-and m 022)) (and (not (#{"/etc/shadow" "/home/lisp"} p)) (zero? (bit-and m 4))))] (format "%s %o" p m))))
+(defn- by-umask "F with the umask M; the starter's is given back." [m f] (let [before ((term 'Umask) m)] (try (f) (finally ((term 'Umask) before)))))
+(defn claudes-disk "The packages' tree is two files here, the owner's part (chown) and mke2fs are played." []
+  (doseq [umask [000 002 022 077] :let [by (format "umask %03o: " umask)]]
+    (t/gone! (t/at)) (t/folder! (t/at "packages/bin") (t/at "packages/lib") (t/at "packages/etc") (t/at "packages/usr/lib") (t/at "packages/home")) (t/must {} "chmod" "-R" "755" (t/at "packages"))
+    (t/put! (t/at "packages/lib/" (:libc claude-files/here)) "#!/bin/sh\n" 0755) (t/put! (t/at "packages/bin/busybox") "x" 0755)
+    (let [out-of host/out-of, seen (atom nil), image (t/at "disk")]
+      (with-redefs [host/out-of (fn [o & ws] (if (= "chown" (first ws)) "" (apply out-of o ws))), host/pass (fn [_ & ws] (reset! seen [(first ws) (t/modes image)]) 0), claude-files/commands (constantly {"usr/lib/lispm/bin/commands-1" (disk/bytes-file (.getBytes "x") :mode 0755)})]
+        (by-umask umask #(do (claude-files/lay-out! (claude-files/own (t/at "packages") nil) (t/at "packages")) (#'claude-make/lay! (t/at "packages") image 0))))
+      (let [found (ours-alone (t/at "packages"))]
+        (t/is (str by "our files aren't there") (t/there? (t/at "packages/etc/inittab")))
+        (t/is (str by "others may write, or can't read: " (first found)) (empty? found)))
+      (t/is (str by "the disk's file is anybody's while it is made") (= ["mke2fs" ["600"]] @seen)))))
+(defn prompts-disk "From files that were made here by another umask, and the umask is the starter's again for what is theirs." []
+  (t/folder! (t/at "user")) (t/must {} "cp" "-r" (t/here "init") (t/here "cmd") (t/at)) (with-redefs [places (atom {:repo (t/at) :shared (t/at "user")})] (t/put! (first-exe) "x"))
+  (doseq [[umask given after] [[000 0666 0666] [077 0600 0600]]]
+    (t/must {} "chmod" "-R" "a-x,a-w,a+X,u+w" (t/at "init") (t/at "cmd")) (apply t/chmod! given (map #(t/at "init/" (second %)) root-files))
+    (let [before ((term 'Umask) umask)]
+      (try (with-redefs [places (atom {:repo (t/at) :dir (t/at "user") :shared (t/at "user")})] (heard image)) (spit (t/at "theirs") "x") (finally ((term 'Umask) before))))
+    (let [wrong (diskfs/with-disk [d (t/at "user/prompt.img")] (vec (for [[p n] (diskfs/walk d) :when (and (not= p "/lost+found") (not (#{[:dir 0755] [:file (if (= p "/first") 0755 0644)]} [(:type n) (bit-and 07777 (:mode n))])))] (format "%s %o" p (:mode n)))))]
+      (t/is (str "the umask decides: " (first wrong)) (empty? wrong)))
+    (t/is "the umask isn't theirs again" (= after (t/mode (t/at "theirs"))))
+    (t/gone! (t/at "theirs"))))
+(def faults '[
+  [claudes-disk "the umask of who makes the disk decides who may write in /etc" "bin/lib/claude-files.ae" "whatever umask the one who starts this has.\" [path mode]" "whatever umask the one who starts this has.\" [path mode] #_" "others may write, or can't read"]
+  [claudes-disk "the disk's file is anybody's to read while it is made" "bin/lib/claude-make.ae" "(host/write! image \"\") (files/mode! image 0600)" "(host/write! image \"\")" "the disk's file is anybody's while it is made"]
+  [prompts-disk "the umask of who makes the prompt's disk decides" "init/disk.ae" "(merge {:type :file :mode 0644 :uid 0 :gid 0 :mtime 0 :size n" "(merge {:type :file :mode (bit-and 0777 (long (get (attrs path) \"mode\"))) :uid 0 :gid 0 :mtime 0 :size n" "the umask decides"]
+  [prompts-disk "the umask isn't theirs again afterwards" "init/machine.ae" "(write-disk (str dir \"/prompt.img\")" "((term 'Umask) 022) (write-disk (str dir \"/prompt.img\")" "the umask isn't theirs again"]])
+(t/judge "disk-modes-test" '{claudes-disk "the files of a new disk of Claude's machine, by any umask", prompts-disk "the files of the prompt's disk, by any umask"} faults
+  "a new disk's files are root's alone to write and the user's to read, by any umask, and the umask is the starter's again for what is theirs")

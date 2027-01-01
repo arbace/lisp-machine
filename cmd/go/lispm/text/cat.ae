@@ -40,7 +40,7 @@
   (while true
     (let [piece (.Piece in)]
       (when (== (len piece) 0) (return))
-      (range [_ o to] (.Write o piece) (.Flush o)))))
+      (range [_ o to] (.Write o piece) (flush o)))))
 
 (go/func tee ^int [^{:tag (* Call)} c]
   (let [to (lit (slice (* Out)) (.-Out c))
@@ -55,7 +55,8 @@
           (do (set! to (append to (To fd))) (set! names (append names name))))))
     (pass (.-In c) (spread to))
     (range [i o to]
-      (when (and (> i 0) (!= (.-Err o) nil) (!= o (.-Out c))) (.complain c (+ (aget names i) ": " (reason (.-Err o))))))
+      (when (and (> i 0) (!= (.-Err o) nil) (!= o (.-Out c))) (.complain c (+ (aget names i) ": " (reason (.-Err o)))))
+      (when (and (> i 0) (!= o (.-Out c))) (syscall/Close (.-fd o))))
     0))
 
 (go/func ignore "ignore has the kernel drop the signal S.\n" [^syscall/Signal s]

@@ -1,0 +1,266 @@
+(in-ns 'go.lispm.text)
+(go/file "network.go" :doc "The network as it is: ip, ifconfig, route, netstat, arp, from what the kernel tells (lispm/net). None of them sets anything.\n"
+  :imports [[binary "encoding/binary"] [netip "net/netip"] [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [look "lispm/look"] [net "lispm/net"]])
+
+(go/const [shownOnly "the network is only shown here, never set"])
+(go/func tableOf "tableOf are the lines of a file with a head of N lines, each as its words.\n" [^string at ^int n] :results [(slice (slice string)) error]
+  (let [(values text err) (look/Text at)
+        ^{:tag (slice (slice string))} all (zero (slice (slice string)))]
+    (range [i line (strings/Split text "\n")]
+      (let [f (strings/Fields line)] (when (and (>= i n) (> (len f) 0)) (set! all (append all f)))))
+    (return all err)))
+
+;; ---- names: /etc/hosts and /etc/services, then the name servers of /etc/resolv.conf
+(go/var hosts (lit (map string string)))
+(go/var ^{:tag (slice (slice string))} services)
+(go/func nameOf "nameOf is the name of an address, \"\" when nobody knows one.\n" ^string [^netip/Addr a]
+  (set! a (.Unmap a)) ; an old address written as a new one has the old one's name
+  (let [(values name known) (aget hosts (.String a))]
+    (when known (return name))
+    (let [(values all _) (tableOf "/etc/hosts" 0)]
+      (range [_ f all]
+        (when (strings/HasPrefix (aget f 0) "#") (continue))
+        (let [(values b err) (netip/ParseAddr (aget f 0))]
+          (when (and (== err nil) (== (.Unmap b) a) (> (len f) 1) (not (strings/HasPrefix (aget f 1) "#"))) (set! name (aget f 1)) (break)))))
+    (when (== name "") (set! name (askName a)))
+    (set! (aget hosts (.String a)) name)
+    name))
+(go/func askName "askName asks the name servers; each has two seconds.\n" ^string [^netip/Addr a]
+  (let [b (.AsSlice a)
+        question (lit (slice byte) 0x4c 0x49 1 0 0 1 0 0 0 0 0 0)
+        piece (fn [^string s] (set! question (append (append question (conv byte (len s))) (spread s))))
+        (values all _) (tableOf "/etc/resolv.conf" 0)]
+    (for [i (- (len b) 1)] (>= i 0) (dec! i)
+      (if (== (len b) 4) (piece (strconv/Itoa (conv int (aget b i))))
+        (do (piece (strconv/FormatInt (conv int64 (bit-and (aget b i) 15)) 16)) (piece (strconv/FormatInt (conv int64 (>> (aget b i) 4)) 16)))))
+    (if (== (len b) 4) (do (piece "in-addr") (piece "arpa")) (do (piece "ip6") (piece "arpa")))
+    (set! question (append question 0 0 12 0 1)) ; PTR
+    (range [_ f all]
+      (when (or (< (len f) 2) (!= (aget f 0) "nameserver")) (continue))
+      (let [(values server err) (netip/ParseAddr (aget f 1))]
+        (when (or (!= err nil) (not (.Is4 server))) (continue))
+        (let [(values fd err) (syscall/Socket syscall/AF_INET (bit-or syscall/SOCK_DGRAM syscall/SOCK_CLOEXEC) 0)
+              answer (make (slice byte) 1500)
+              wait (syscall/NsecToTimeval 2000000000)]
+          (when (!= err nil) (return ""))
+          (syscall/SetsockoptTimeval fd syscall/SOL_SOCKET syscall/SO_RCVTIMEO (addr wait))
+          (when (== (syscall/Connect fd (addr (lit syscall/SockaddrInet4 :Port 53 :Addr (.As4 server)))) nil)
+            (syscall/Write fd question)
+            (let [(values n _) (syscall/Read fd answer)]
+              (when (and (> n (len question)) (== (aget answer 0) 0x4c) (== (aget answer 1) 0x49))
+                (syscall/Close fd)
+                (return (answered (subslice answer _ n) (len question))))))
+          (syscall/Close fd))))
+    ""))
+(go/func answered "answered is the name that an answer holds behind its question, which ends at AT.\n" ^string [^{:tag (slice byte)} b ^int at]
+  (let [left (conv int (.Uint16 binary/BigEndian (subslice b 6)))]
+    (for [] (> left 0) (dec! left)
+      (let [(values _ next) (domain b at)]
+        (when (or (< next 0) (> (+ next 10) (len b))) (return ""))
+        (when (== (.Uint16 binary/BigEndian (subslice b next)) 12) (let [(values name _) (domain b (+ next 10))] (return name)))
+        (set! at (+ next 10 (conv int (.Uint16 binary/BigEndian (subslice b (+ next 8))))))))
+    ""))
+(go/func domain "domain reads a name of an answer, and where it ends; -1 when it is none. Parts of it may stand further up.\n" [^{:tag (slice byte)} b ^int at] :results [string int]
+  (let [^{:tag (slice string)} all (zero (slice string))
+        next -1]
+    (for [turn 0] (< turn 128) (inc! turn)
+      (when (>= at (len b)) (return "" -1))
+      (let [n (conv int (aget b at))]
+        (cond (== n 0) (do (when (< next 0) (set! next (+ at 1))) (return (strings/Join all ".") next))
+              (>= n 192) (do (when (>= (+ at 1) (len b)) (return "" -1))
+                             (when (< next 0) (set! next (+ at 2)))
+                             (set! at (+ (* (bit-and n 63) 256) (conv int (aget b (+ at 1))))))
+              (> (+ at 1 n) (len b)) (return "" -1)
+              :else (do (set! all (append all (conv string (subslice b (+ at 1) (+ at 1 n))))) (set! at + (+ n 1))))))
+    (return "" -1)))
+(go/func serviceOf "serviceOf is the name of a port, or its number.\n" ^string [^int64 port ^string kind]
+  (when (== services nil) (set! (values services _) (tableOf "/etc/services" 0)))
+  (range [_ f services] (when (and (> (len f) 1) (== (aget f 1) (+ (decimal port) "/" kind))) (return (aget f 0))))
+  (decimal port))
+
+;; ---- netstat, route, arp
+(go/var tcpStates (lit (slice string) "" "ESTABLISHED" "SYN_SENT" "SYN_RECV" "FIN_WAIT1" "FIN_WAIT2" "TIME_WAIT" "CLOSE" "CLOSE_WAIT" "LAST_ACK" "LISTEN" "CLOSING"))
+(go/func holders "holders are the processes that hold sockets, NUMBER/NAME by the socket's own number.\n" ^{:tag (map int64 string)} []
+  (let [all (make (map int64 string))]
+    (range [_ p (everyone)]
+      (let [(values names _) (look/Names (+ (.-at p) "/fd"))
+            word ""]
+        (range [_ n names]
+          (let [(values to _) (look/Target (+ (.-at p) "/fd/" n))
+                (values inode is) (strings/CutPrefix to "socket:[")]
+            (when is
+              (let [(values v _) (strconv/ParseInt (strings/TrimSuffix inode "]") 10 64)]
+                (when (== word "")
+                  (set! word (+ (decimal (.-number p)) "/" (base (firstWord (addr p)))))
+                  (set! word (subslice word _ (min 19 (len word)))))
+                (let [(values _ held) (aget all v)] (when (not held) (set! (aget all v) word)))))))))
+    all))
+(go/func netstat ^int [^{:tag (* Call)} c]
+  (when (.Has c \r) (return (.routes c (.Has c \n) (not (.Has c \e)))))
+  (let [any (or (.Has c \t) (.Has c \u) (.Has c \w) (.Has c \x))
+        both (.Has c \a)
+        listening (and (.Has c \l) (not (.Has c \a)))
+        which "(w/o servers)"
+        width 23
+        ^{:tag (map int64 string)} who nil
+        holder (fn ^string [^int64 inode] (let [(values name ok) (aget who inode)] (if (and ok (!= inode 0)) (return name) (return "-"))))]
+    (when both (set! which "(servers and established)"))
+    (when listening (set! which "(only servers)"))
+    (when (.Has c \W) (set! width 51))
+    (when (.Has c \p) (set! who (holders)))
+    (when (or (not any) (.Has c \t) (.Has c \u) (.Has c \w))
+      (.Say (.-Out c) (+ "Active Internet connections " which "\nProto Recv-Q Send-Q " (behind "Local Address" width) " " (behind "Foreign Address" width) " State       "))
+      (when (.Has c \p) (.Say (.-Out c) "PID/Program name    "))
+      (.Byte (.-Out c) \newline)
+      (range [_ kind (lit (slice string) "tcp" "udp" "raw")]
+        (when (and any (not (.Has c (aget (lit (map string byte) ["tcp" \t] ["udp" \u] ["raw" \w]) kind)))) (continue))
+        (range [_ version (lit (slice string) "" "6")]
+          (let [(values all err) (net/Sockets (+ kind version))]
+            (when (!= err nil)
+              (when (not (and (== version "6") (== err syscall/ENOENT))) (.complain c (+ "/proc/net/" kind version ": " (reason err))) (set! (.-status c) 0)) ; a kernel may be without the new kind
+              (continue))
+            (range [_ s all]
+              (let [row (.-Row s)
+                    state ""
+                    far (or (!= (aget row net/TheirPort) 0) (and (not (.IsUnspecified (.-Theirs s))) (!= kind "tcp")))
+                    place (fn ^string [^netip/Addr a ^int64 port ^bool any]
+                            (let [name (.String a)
+                                  at (decimal port)]
+                              (when (and (not (.Has c \n)) (not (.IsUnspecified a))) (let [n (nameOf a)] (when (!= n "") (set! name n))))
+                              (when (and (not (.Has c \n)) (!= port 0)) (set! at (serviceOf port kind)))
+                              (when (== port 0) (set! at "*"))
+                              (+ name ":" at)))]
+                (switch kind
+                  (case ["tcp"] (set! far (!= (aget row net/State) 10))
+                                (when (< (aget row net/State) (conv int64 (len tcpStates))) (set! state (aget tcpStates (aget row net/State)))))
+                  (case ["udp"] (when (== (aget row net/State) 1) (set! state "ESTABLISHED")))
+                  (case ["raw"] (set! state (decimal (aget row net/OurPort)))))
+                (when (and (not both) (== far listening)) (continue))
+                (.Say (.-Out c) (+ kind "   " (padded (decimal (aget row net/ToRead)) 6) " " (padded (decimal (aget row net/ToSend)) 6) " "
+                                   (behind (place (.-Ours s) (aget row net/OurPort) false) width) " " (behind (place (.-Theirs s) (aget row net/TheirPort) true) width) " " (behind state 11) " "))
+                (when (.Has c \p) (.Say (.-Out c) (holder (aget row net/Inode))))
+                (.Byte (.-Out c) \newline)))))))
+    (when (or (not any) (.Has c \x))
+      (let [(values all err) (look/Text "/proc/net/unix")]
+        (.Say (.-Out c) (+ "Active UNIX domain sockets " which "\nProto RefCnt Flags       Type       State         I-Node "))
+        (when (.Has c \p) (.Say (.-Out c) "PID/Program name    "))
+        (.Say (.-Out c) "Path\n")
+        (when (!= err nil) (.complain c (+ "/proc/net/unix: " (reason err))) (set! (.-status c) 0))
+        (range [i line (strings/Split all "\n")]
+          (let [f (strings/Fields line)]
+            (when (or (== i 0) (< (len f) 7)) (continue))
+            (let [n (fn ^int64 [^int at] (let [(values v _) (strconv/ParseInt (aget f at) 16 64)] v))
+                  (values flags kind state) (values (n 3) "UNKNOWN" "")
+                  (values inode _) (strconv/ParseInt (aget f 6) 10 64)
+                  open (!= (bit-and flags 0x10000) 0)
+                  mark "["
+                  path ""]
+              (when (and (not both) (!= open listening)) (continue))
+              (when (and (> (n 4) 0) (< (n 4) 6)) (set! kind (aget (lit (slice string) "" "STREAM" "DGRAM" "RAW" "RDM" "SEQPACKET") (n 4))))
+              (switch (n 5)
+                (case [0] (set! state "FREE"))
+                (case [1] (when open (set! state "LISTENING")))
+                (case [2] (set! state "CONNECTING"))
+                (case [3] (set! state "CONNECTED"))
+                (case [4] (set! state "DISCONNECTING"))
+                (default (set! state "UNKNOWN")))
+              (when open (set! mark + " ACC"))
+              (when (!= (bit-and flags 0x20000) 0) (set! mark + " W"))
+              (when (!= (bit-and flags 0x40000) 0) (set! mark + " N"))
+              (when (> (len f) 7) (let [(values _ rest _) (strings/Cut line (+ " " (aget f 6) " "))] (set! path rest)))
+              (.Say (.-Out c) (+ "unix  " (behind (decimal (n 1)) 6) " " (behind (+ mark " ]") 11) " " (behind kind 10) " " (behind state 13) " " (padded (decimal inode) 6) " "))
+              (when (.Has c \p) (.Say (.-Out c) (+ (behind (holder inode) 19) " ")))
+              (.Say (.-Out c) (+ path "\n")))))))
+    0))
+(go/func marked "marked are those whose bit is set.\n" ^string [^int64 flags ^{:tag (slice int64)} bits ^string names]
+  (let [out ""]
+    (range [i b bits] (when (!= (bit-and flags b) 0) (set! out + (subslice names i (+ i 1)))))
+    out))
+(go/func route ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)]
+    (when (> (len words) 0)
+      (when (or (== (aget words 0) "add") (== (aget words 0) "del") (== (aget words 0) "delete")) (return (.fail c shownOnly)))
+      (return (.wrong c "")))
+    (switch (.Last c \A "inet")
+      (case ["inet"] (return (.routes c (.Has c \n) (.Has c \e))))
+      (case ["inet6"])
+      (default (return (.wrong c ""))))
+    (let [(values all err) (tableOf "/proc/net/ipv6_route" 0)]
+      (when (!= err nil) (return (.fail c (+ "/proc/net/ipv6_route: " (reason err)))))
+      (.Say (.-Out c) "Kernel IPv6 routing table\nDestination                                 Next Hop                                Flags Metric Ref    Use Iface\n")
+      (range [_ f all]
+        (when (< (len f) 10) (continue))
+        (let [six (fn ^string [^string s]
+                    (let [(values v err) (strconv/ParseUint (subslice s _ 16) 16 64)
+                          (values w _) (strconv/ParseUint (subslice s 16) 16 64)]
+                      (when (!= err nil) (return s))
+                      (net/Plain (conv string (.AppendUint64 binary/BigEndian (.AppendUint64 binary/BigEndian nil v) w)))))
+              n (fn ^int64 [^int at] (let [(values v _) (strconv/ParseUint (aget f at) 16 64)] (conv int64 (conv int32 (conv uint32 v)))))
+              flags (conv int64 (conv uint32 (n 8)))]
+          (.Say (.-Out c) (+ (behind (+ (six (aget f 0)) "/" (decimal (n 1))) 43) " " (behind (six (aget f 4)) 39) " "
+                             (behind (marked flags (lit (slice int64) 1 2 4 8 0x10 0x20 0x10000 0x40000 0x1000000 0x200 0x200000) "UGHRDMDAC!n") 5) " "
+                             (behind (decimal (n 5)) 6) " " (behind (decimal (n 6)) 2) (padded (decimal (n 7)) 8) " " (behind (aget f 9) 8) "\n"))))
+      0)))
+(go/method routes "routes shows the kernel's table of routes, with sizes or with what each costs.\n" ^int [^{:tag (* Call)} c ^bool numbers ^bool sizes]
+  (let [(values all err) (tableOf "/proc/net/route" 1)
+        plain (fn ^string [^string s] (.String (net/AddressOf s)))]
+    (when (!= err nil) (return (.fail c (+ "/proc/net/route: " (reason err)))))
+    (.Say (.-Out c) "Kernel IP routing table\nDestination     Gateway         Genmask         Flags ")
+    (if sizes (.Say (.-Out c) "  MSS Window  irtt Iface\n") (.Say (.-Out c) "Metric Ref    Use Iface\n"))
+    (range [_ f all]
+      (when (< (len f) 11) (continue))
+      (let [(values flags _) (strconv/ParseInt (aget f 3) 16 64)
+            (values to via mask) (values (plain (aget f 1)) (plain (aget f 2)) (plain (aget f 7)))
+            (values cost _) (strconv/ParseInt (aget f 6) 10 64)
+            sign (marked flags (lit (slice int64) 1 2 4 8 0x10 0x20) "UGHRDM")]
+        (when (== (bit-and flags 1) 0) (continue)) ; not in use
+        (when (!= (bit-and flags 0x200) 0) (set! sign "!")) ; a route that refuses
+        (when (not numbers)
+          (when (and (== to "0.0.0.0") (== mask "0.0.0.0")) (set! to "default"))
+          (if (== via "0.0.0.0") (set! via "*")
+            (let [name (nameOf (net/AddressOf (aget f 2)))] (when (!= name "") (set! via name)))))
+        (.Say (.-Out c) (+ (behind to 15) " " (behind via 15) " " (behind mask 15) " " (behind sign 6)))
+        (if sizes (.Say (.-Out c) (+ (padded (aget f 8) 5) " " (behind (aget f 9) 5) " " (padded (aget f 10) 6)))
+          (.Say (.-Out c) (+ (behind (decimal (conv int64 (conv int32 cost))) 6) " " (behind (aget f 4) 2) " " (padded (aget f 5) 7))))
+        (.Say (.-Out c) (+ " " (aget f 0) "\n"))))
+    0))
+(go/var hardware (lit (map int64 string) [1 "ether"] [0 "netrom"] [772 "loop"] [768 "tunnel"] [776 "sit"] [512 "ppp"] [32 "infiniband"]))
+(go/func arp ^int [^{:tag (* Call)} c]
+  (let [(values all err) (tableOf "/proc/net/arp" 1)
+        ^netip/Addr one (zero netip/Addr)
+        shown 0
+        sort (.Last c \H "")]
+    (when (or (.Has c \d) (.Has c \s) (.Has c \D)) (return (.fail c shownOnly)))
+    (when (and (!= sort "") (not (strings/Contains " ether loop tunnel sit ppp infiniband netrom " (+ " " sort " ")))) (return (.fail c (+ sort ": unknown hardware type"))))
+    (range [_ o (.-given c)]
+      (when (and (or (== (.-letter o) \A) (== (.-letter o) \p)) (!= (.-value o) "inet")) (return (.fail c (+ (.-value o) ": unknown address family")))))
+    (when (!= err nil) (return (.fail c (+ "/proc/net/arp: " (reason err)))))
+    (when (> (len (.-Args c)) 0)
+      (let [name (aget (.-Args c) 0)
+            (values a err) (netip/ParseAddr name)]
+        (when (!= err nil)
+          (let [(values hosts _) (tableOf "/etc/hosts" 0)]
+            (range [_ f hosts]
+              (let [(values b bad) (netip/ParseAddr (aget f 0))] (when (and (== bad nil) (.Is4 b) (slices/Contains (subslice f 1) name)) (set! (values a err) (values b nil)) (break))))))
+        (when (!= err nil) (return (.fail c (+ name ": Host not found"))))
+        (set! one a)))
+    (range [_ f all]
+      (when (< (len f) 6) (continue))
+      (let [(values a err) (netip/ParseAddr (aget f 0))
+            (values kind _) (strconv/ParseInt (aget f 1) 0 64)
+            (values flags _) (strconv/ParseInt (aget f 2) 0 64)
+            name ""
+            state "<incomplete>"
+            ^{:tag (slice string)} more (zero (slice string))]
+        (when (or (!= err nil) (and (.IsValid one) (!= one a)) (and (.Has c \i) (!= (.Last c \i "") (aget f 5))) (and (!= sort "") (!= (aget hardware kind) sort))) (continue))
+        (inc! shown)
+        (when (not (.Has c \n)) (set! name (nameOf a)))
+        (when (== name "") (set! name "?"))
+        (cond (!= (bit-and flags 2) 0) (set! state (+ (aget f 3) " [" (aget hardware kind) "]"))
+              (!= (bit-and flags 8) 0) (set! state "*"))
+        (when (!= (bit-and flags 4) 0) (set! more (append more "PERM")))
+        (when (!= (bit-and flags 8) 0) (set! more (append more "PUP")))
+        (when (!= (bit-and flags 16) 0) (set! more (append more "TRAIL")))
+        (.Say (.-Out c) (+ name " (" (aget f 0) ") at " state " " (strings/Join more " ") " on " (aget f 5) "\n"))))
+    (when (and (== shown 0) (or (.IsValid one) (.Has c \i) (!= sort ""))) (.Say (.-Out c) (+ "No match found in " (strconv/Itoa (len all)) " entries\n")))
+    0))

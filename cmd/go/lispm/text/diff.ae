@@ -2,18 +2,19 @@
 (go/file "diff.go" :doc "What differs between two files or two folders, in the unified form. The method is that of J. W. Hunt and M. D. McIlroy (An Algorithm for Differential File Comparison, 1976). Two choices in rows, the order in which better ends take the places of others and the bound on how many are tried, follow BSD's diffreg.c, known from memory; nothing is copied.\n"
   :imports [[bytes "bytes"] [look "lispm/look"] [math "math"] [slices "slices"] [strconv "strconv"] [strings "strings"]])
 
-(go/type side "One of the two files, by lines; a line has its end with it.\n" (struct ^string name ^{:tag (slice byte)} all ^{:tag (slice (slice byte))} lines))
+(go/type side "One of the two files; ends: 0, and where each line ends: a line has its end with it.\n" (struct ^string name ^{:tag (slice byte)} all ^{:tag (slice int)} ends))
+(go/method at "at is line I, the first is 0.\n" ^{:tag (slice byte)} [^{:tag (* side)} s ^int i] (subslice (.-all s) (aget (.-ends s) i) (aget (.-ends s) (+ i 1))))
+(go/method count ^int [^{:tag (* side)} s] (- (len (.-ends s)) 1))
+(go/method part "part finds the lines.\n" [^{:tag (* side)} s]
+  (let [ends (make (slice int) 1 (+ 2 (bytes/Count (.-all s) (lit (slice byte) \newline))))
+        from 0]
+    (while (< from (len (.-all s)))
+      (let [n (bytes/IndexByte (subslice (.-all s) from) \newline)]
+        (if (< n 0) (set! from (len (.-all s))) (set! from + (+ n 1)))
+        (set! ends (append ends from))))
+    (set! (.-ends s) ends)))
 (go/type change "Lines FROM to TO of the first stand where the second has FROM2 to TO2; the first line is 0, TO is behind the last.\n" (struct ^int from ^int to ^int from2 ^int to2))
 (go/type differ (struct (* Call) ^int context ^{:tag (slice string)} given ^{:tag (array 2 string)} labels ^bool within)) ; labels: what stands above the hunks, given or the names; within: folders are compared
-
-(go/func linesOf ^{:tag (slice (slice byte))} [^{:tag (slice byte)} b]
-  (let [lines (make (slice (slice byte)) 0 (+ 1 (bytes/Count b (lit (slice byte) \newline))))]
-    (while (> (len b) 0)
-      (let [n (+ 1 (bytes/IndexByte b \newline))]
-        (when (== n 0) (set! n (len b)))
-        (set! lines (append lines (subslice b _ n)))
-        (set! b (subslice b n))))
-    lines))
 
 (go/method bare "bare is a line as it counts in the comparison: with -b blanks are one blank and none at the end, with -w there are none, with -i no capitals.\n"
   ^{:tag (slice byte)} [^{:tag (* differ)} d ^{:tag (slice byte)} line ^{:tag (slice byte)} into]
@@ -64,46 +65,58 @@
       (set! (aget stay (.-one s)) (.-two s)))
     stay))
 
+(go/type numbering "Lines that count as alike have one number, from 1 on, in the order in which they came: of each number one of its lines, and a table of them by their hash, never more than half full.\n"
+  (struct ^{:tag (* differ)} d ^bool plain ^{:tag (slice int32)} table ^{:tag (slice int32)} lines ^{:tag (* side)} of ^{:tag (array 2 (slice byte))} hold))
+(go/method number "number is the line's; a line not met before gets one when NEW (then it is line I of the first file), else 0.\n" ^int32 [^{:tag (* numbering)} t ^{:tag (slice byte)} line ^int i ^bool new]
+  (when (not (.-plain t)) (set! (aget (.-hold t) 0) (.bare (.-d t) line (aget (.-hold t) 0))) (set! line (aget (.-hold t) 0)))
+  (let [h (conv uint64 14695981039346656037)
+        mask (conv uint64 (- (len (.-table t)) 1))]
+    (range [_ c line] (set! h (* (bit-xor h (conv uint64 c)) 1099511628211)))
+    (for [k (bit-and (bit-xor h (>> h 32)) mask)] true (set! k (bit-and (+ k 1) mask))
+      (let [n (aget (.-table t) k)]
+        (when (== n 0)
+          (when (not new) (return 0))
+          (set! (.-lines t) (append (.-lines t) (conv int32 i)))
+          (set! (aget (.-table t) k) (conv int32 (len (.-lines t))))
+          (return (conv int32 (len (.-lines t)))))
+        (let [other (.at (.-of t) (conv int (aget (.-lines t) (- n 1))))]
+          (when (not (.-plain t)) (set! (aget (.-hold t) 1) (.bare (.-d t) other (aget (.-hold t) 1))) (set! other (aget (.-hold t) 1)))
+          (when (bytes/Equal line other) (return n)))))
+    0))
+
 (go/method changes "changes compares the lines; none when the files are alike.\n" ^{:tag (slice change)} [^{:tag (* differ)} d ^{:tag (* side)} a ^{:tag (* side)} b]
   (let [^{:tag (array 2 (slice byte))} hold (zero (array 2 (slice byte)))
         plain (not (or (.Has d \b) (.Has d \w) (.Has d \i)))
-        alike (fn ^bool [^{:tag (slice byte)} x ^{:tag (slice byte)} y]
-                (when plain (return (bytes/Equal x y)))
-                (set! (aget hold 0) (.bare d x (aget hold 0)))
-                (set! (aget hold 1) (.bare d y (aget hold 1)))
-                (bytes/Equal (aget hold 0) (aget hold 1)))
-        (values x y before) (values (.-lines a) (.-lines b) 0)
+        alike (fn ^bool [^int i ^int j]
+                (let [(values x y) (values (.at a i) (.at b j))]
+                  (when plain (return (bytes/Equal x y)))
+                  (set! (aget hold 0) (.bare d x (aget hold 0)))
+                  (set! (aget hold 1) (.bare d y (aget hold 1)))
+                  (bytes/Equal (aget hold 0) (aget hold 1))))
+        (values n m before) (values (.count a) (.count b) 0) ; what is alike at the front and at the end isn't looked at again
         ^{:tag (slice change)} all (zero (slice change))]
-    (while (and (< before (len x)) (< before (len y)) (alike (aget x before) (aget y before))) (inc! before))
-    (set! (values x y) (values (subslice x before) (subslice y before)))
-    (while (and (> (len x) 0) (> (len y) 0) (alike (aget x (- (len x) 1)) (aget y (- (len y) 1))))
-      (set! (values x y) (values (subslice x _ (- (len x) 1)) (subslice y _ (- (len y) 1)))))
-    (when (and (== (len x) 0) (== (len y) 0)) (return nil))
-    (when (or (== (len x) 0) (== (len y) 0)) (return (append all (lit change before (+ before (len x)) before (+ before (len y))))))
-    (let [classes (make (map string int32) (len x))
-          number (fn ^{:tag (slice int32)} [^{:tag (slice (slice byte))} lines ^bool all]
-                   (let [numbers (make (slice int32) (len lines))
-                         ^{:tag (slice byte)} into (zero (slice byte))]
-                     (range [i line lines]
-                       (when (not plain) (set! into (.bare d line into)) (set! line into))
-                       (let [(values class there) (aget classes (conv string line))]
-                         (when (and all (not there))
-                           (set! class (conv int32 (+ (len classes) 1)))
-                           (set! (aget classes (conv string line)) class))
-                         (set! (aget numbers i) class)))
-                     numbers))
-          one (number x true)
-          two (number y false) ; class 0: what the first doesn't have
-          most (max 256 (conv int (math/Sqrt (conv float64 (len x)))))]
-      (when (.Has d \d) (set! most math/MaxInt))
-      (let [stay (rows one two (len classes) most)
-            (values from from2) (values 0 0)]
-        (for [i 1] (<= i (+ (len x) 1)) (inc! i)
-          (let [j (+ (len y) 1)]
-            (when (<= i (len x)) (set! j (conv int (aget stay i))) (when (== j 0) (continue)))
-            (when (or (> (- i 1) from) (> (- j 1) from2))
-              (set! all (append all (lit change (+ before from) (+ before (- i 1)) (+ before from2) (+ before (- j 1))))))
-            (set! (values from from2) (values i j))))))
+    (while (and (< before n) (< before m) (alike before before)) (inc! before))
+    (while (and (> n before) (> m before) (alike (- n 1) (- m 1))) (dec! n) (dec! m))
+    (when (and (== n before) (== m before)) (return nil))
+    (when (or (== n before) (== m before)) (return (append all (lit change before n before m))))
+    (set! (values n m) (values (- n before) (- m before)))
+    (let [size 16]
+      (while (< size (* 2 n)) (set! size * 2))
+      (let [t (addr (lit numbering :d d :plain plain :of a :table (make (slice int32) size)))
+            (values one two) (values (make (slice int32) n) (make (slice int32) m))
+            most (max 256 (conv int (math/Sqrt (conv float64 n))))]
+        (range [i one] (set! (aget one i) (.number t (.at a (+ before i)) (+ before i) true)))
+        (range [i two] (set! (aget two i) (.number t (.at b (+ before i)) 0 false))) ; 0: what the first doesn't have
+        (set! (.-table t) nil)
+        (when (.Has d \d) (set! most math/MaxInt))
+        (let [stay (rows one two (len (.-lines t)) most)
+              (values from from2) (values 0 0)]
+          (for [i 1] (<= i (+ n 1)) (inc! i)
+            (let [j (+ m 1)]
+              (when (<= i n) (set! j (conv int (aget stay i))) (when (== j 0) (continue)))
+              (when (or (> (- i 1) from) (> (- j 1) from2))
+                (set! all (append all (lit change (+ before from) (+ before (- i 1)) (+ before from2) (+ before (- j 1))))))
+              (set! (values from from2) (values i j)))))))
     all))
 
 (go/method line "line writes a line behind its sign.\n" [^{:tag (* differ)} d ^byte sign ^{:tag (slice byte)} line]
@@ -123,20 +136,21 @@
         span (fn ^string [^int from ^int n]
                (cond (== n 0) (return (+ (strconv/Itoa from) ",0")) (== n 1) (return (strconv/Itoa (+ from 1))))
                (+ (strconv/Itoa (+ from 1)) "," (strconv/Itoa n)))
-        empty (fn ^bool [^{:tag (slice (slice byte))} lines]
-                (range [_ line lines] (when (!= (aget line 0) \newline) (return false)))
-                true)]
+        empty (fn ^bool [^{:tag (* side)} s ^int from ^int to]
+                (for [i from] (< i to) (inc! i) (when (!= (aget (.at s i) 0) \newline) (return false)))
+                true)
+        lines (fn [^byte sign ^{:tag (* side)} s ^int from ^int to] (for [i from] (< i to) (inc! i) (.line d sign (.at s i))))]
     (while (> (len all) 0)
       (let [n 1]
         (while (and (< n (len all)) (<= (- (.-from (aget all n)) (.-to (aget all (- n 1)))) (* 2 (.-context d)))) (inc! n))
         (let [group (subslice all _ n)
               (values first last) (values (aget group 0) (aget group (- n 1)))
               from (max 0 (- (.-from first) (.-context d)))
-              to (min (len (.-lines a)) (+ (.-to last) (.-context d)))
+              to (min (.count a) (+ (.-to last) (.-context d)))
               (values from2 to2) (values (- (.-from2 first) (- (.-from first) from)) (+ (.-to2 last) (- to (.-to last))))]
           (set! all (subslice all n))
           (when (and (.Has d \B)
-                     (not (slices/ContainsFunc group (fn ^bool [^change x] (return (not (and (empty (subslice (.-lines a) (.-from x) (.-to x))) (empty (subslice (.-lines b) (.-from2 x) (.-to2 x))))))))))
+                     (not (slices/ContainsFunc group (fn ^bool [^change x] (return (not (and (empty a (.-from x) (.-to x)) (empty b (.-from2 x) (.-to2 x)))))))))
             (continue))
           (when (.Has d \q) (return true))
           (when (not some)
@@ -144,11 +158,11 @@
           (set! some true)
           (.Say (.-Out d) (+ "@@ -" (span from (- to from)) " +" (span from2 (- to2 from2)) " @@\n"))
           (range [_ x group]
-            (range [_ line (subslice (.-lines a) from (.-from x))] (.line d \space line))
-            (range [_ line (subslice (.-lines a) (.-from x) (.-to x))] (.line d \- line))
-            (range [_ line (subslice (.-lines b) (.-from2 x) (.-to2 x))] (.line d \+ line))
+            (lines \space a from (.-from x))
+            (lines \- a (.-from x) (.-to x))
+            (lines \+ b (.-from2 x) (.-to2 x))
             (set! from (.-to x)))
-          (range [_ line (subslice (.-lines a) from to)] (.line d \space line)))))
+          (lines \space a from to))))
     some))
 
 (go/method files "files compares two files; an empty path is one that isn't there, which counts as empty. NAMES are told.\n" [^{:tag (* differ)} d ^{:tag (array 2 string)} paths ^{:tag (array 2 string)} names]
@@ -163,12 +177,13 @@
       (let [(values in err) (.open d path)]
         (when (!= err nil) (.complain d (+ "can't open '" path "': " (reason err))) (return))
         (set! (.-all (aget sides i)) (.Rest in))
-        (.Close in)
+        (shut in)
         (when (!= (.-Err in) nil) (.complain d (+ path ": " (reason (.-Err in)))) (return))))
     (let [n (min (len (.-all a)) (len (.-all b))) ; as on Alpine: a zero byte counts as far as both files go
           (values alike binary) (values (bytes/Equal (.-all a) (.-all b)) (and (not (.Has d \a)) (>= (max (bytes/IndexByte (subslice (.-all a) _ n) 0) (bytes/IndexByte (subslice (.-all b) _ n) 0)) 0)))]
       (when (and (not alike) (not binary))
-        (set! (values (.-lines a) (.-lines b)) (values (linesOf (.-all a)) (linesOf (.-all b))))
+        (.part a)
+        (.part b)
         (set! alike (not (.hunks d a b (.changes d a b)))))
       (when (not alike) (set! (.-status d) (max (.-status d) 1)))
       (cond (and (not alike) (or binary (.Has d \q))) (tell "differ")

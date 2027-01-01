@@ -20,14 +20,14 @@
   (.Reset h)
   (let [(values in err) (.open c name)]
     (when (!= err nil) (.complain c (+ "can't open '" name "': " (reason err))) (return ""))
-    (when (== name "-") (.again in))
+    (when (== name "-") (reopen in))
     (while true (let [piece (.Piece in)] (when (== (len piece) 0) (break)) (.Write h piece)))
-    (when (!= name "-") (.Close in))
+    (when (!= name "-") (shut in))
     (when (!= (.-Err in) nil) (.complain c (+ "can't read '" name "': " (reason (.-Err in)))) (return "")))
   (let [^{:tag (slice byte)} said (zero (slice byte))]
     (range [_ b (.Sum h nil)] (set! said (append said (aget hexes (>> b 4)) (aget hexes (bit-and b 15)))))
     (conv string said)))
-(go/method again "again lets a stream that came to its end be read on, as a terminal can.\n" [^{:tag (* In)} in] (when (>= (.-fd in) 0) (set! (.-over in) false)))
+(go/func reopen "reopen lets a stream that came to its end be read on, as a terminal can.\n" [^{:tag (* In)} in] (when (>= (.-fd in) 0) (set! (.-over in) false)))
 
 (go/func sums ^int [^{:tag (* Call)} c]
   (let [bits 224 names (.-Args c)]
@@ -65,7 +65,7 @@
                 said ": OK\n"]
             (when (or (== sum "") (not (strings/EqualFold sum want))) (inc! failed) (set! (.-status c) 1) (set! said ": FAILED\n"))
             (when (not silent) (.Say (.-Out c) (+ name said)))))))
-    (.Close in)
+    (shut in)
     (cond (== all 0) (.complain c (+ list ": no checksum lines found"))
           (and (> failed 0) (not silent)) (.complain c (+ "WARNING: " (strconv/Itoa failed) " of " (strconv/Itoa all) " computed checksums did NOT match")))
     true))
@@ -316,7 +316,7 @@
                       (for [k 16] (and (> n 0) (>= k 0)) (set! k - 8)
                         (.Byte o (conv byte (>> v (conv uint k))))
                         (dec! n)))))))))
-      (.Flush o)
+      (flush o)
       (when (!= o (.-Out c))
         (when (!= (.-Err o) nil) (return (.fail c (+ "write error: " (reason (.-Err o))))))
         (syscall/Close (.-fd o)))

@@ -1,0 +1,427 @@
+;; The tests of Alpine's commands in Arbace's forms, each by its name (trials.ae): the head of test/commands-NAME says what it does. Both programs, the busybox installed here and ours, run as an ordinary user (65534 when
+;; root starts this) in a folder of the test's own; the cases and their judges are commands.ae, commands-look.ae, commands-small.ae, commands-search.ae, commands-files.ae and regex.ae, each started as a program of its own; the questions to the prompt's commands are commands-load.ae.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(ns commands-drive (:require [arbace.string :as str] [host] [trials :refer :all]) (:import (java.io RandomAccessFile) (java.nio.file Files) (java.util.concurrent TimeUnit)))
+
+;; ---- the commands as an ordinary user, and the programs that judge them
+(def busybox "/bin/busybox")
+(def root? (= "0" (str/trim (host/out-of {} "id" "-u"))))
+(def utf "LC_ALL=C.UTF-8") (def path "PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+(def as "The words that make a program an ordinary user's." (if root? ["chroot" "--userspec=65534:65534" "--groups=" "--skip-chdir" "/"] []))
+(def clean (concat ["env" "-i" path utf] as))
+(defn- asked "One of the tests' programs, FILE of test/: whether it ends well." [opts file & words] (zero? (apply ran opts host/exe (here "test/" file) (map str words))))
+(defn- made "The same, and it must." [file & words] (when-not (apply asked {} file words) (no 1 file " " (first words))))
+(defn- theirs! "PATH and all in it the ordinary user's." [& paths] (when root? (apply must {} "chown" "-R" "65534:65534" paths)))
+(defn- unlike "Whether two files differ; then the first N lines of how, after the words WHAT." [n what a b]
+  (when-not (= -1 (Files/mismatch (.toPath (host/file a)) (.toPath (host/file b)))) (host/say what) (doseq [l (take n (host/lines (:out (host/run {} "diff" a b))))] (host/say l)) true))
+(defn- go-built! "The Go forms of DIR, built by Arbace's bin/build-go with its OPTIONS into the program OUT." [out dir & options]
+  (let [arch (if (= "aarch64" (str/trim (host/out-of {} "uname" "-m"))) "arm64" "amd64")]
+    (when-not (zero? (apply ran {:out (at "log") :both true :with {"ARBACE_GOROOT" (str (.getParentFile (.getParentFile (host/file (System/getenv "LISPM_GO"))))) "ARBACE_HOST_EXE" host/exe}}
+                            (str (System/getenv "ARBACE") "/bin/build-go") "--arch" arch (concat options ["-o" out dir])))
+      (host/warn (host/text (at "log"))) (no 1 dir " is not built")) out))
+(defn- all-fine? "Whether each of these parts went well; every one is asked." [& parts] (every? true? (doall (map #(% ) parts))))
+
+(when-not (.canExecute (host/file busybox)) (no 1 "no /bin/busybox here to compare with"))
+(defn- ours! "Our program, built; or one with the faults of PLANT planted, a command line of test/ for the directory of its forms." [& [plant]]
+  (if-not plant (str/trim (host/out-of {} (here "bin/commands") "--build"))
+    (let [f (at "faulty")]
+      (folder! (str f "/bin/lib") (str f "/pin")) (must {} "cp" "-r" (here "cmd") (here "bin/commands") f) (must {} "mv" (str f "/commands") (str f "/bin/")) (must {} "cp" (here "bin/lib/store.bash") (str f "/bin/lib/"))
+      (must {} "cp" (here "pin/linux.edn") (here "pin/alpine.edn") (str f "/pin/")) (apply made (first plant) (str f "/cmd/go/lispm/text") (rest plant))
+      (str/trim (host/out-of {} "env" (str "LISPM_STORE=" (at "store")) (str f "/bin/commands") "--build")))))
+(defn- options "{:want :n :seed :word} of the command line; WANTS are the words it may begin with." [n wants]
+  (let [[a b c] args]
+    (cond (nil? a) {:want "default" :n n :seed "1"}
+          (= a "--random") (do (when-not b (no 2 "--random N")) {:want "some" :n b :seed (or c "1")})
+          (wants a) {:want (wants a) :n n :seed "1" :word b}
+          :else (no 2 a ": no such word"))))
+;; ---- how long they take
+(defn- took "Milliseconds." [f] (let [t (System/nanoTime)] (f) (/ (- (System/nanoTime) t) 1e6)))
+(defn- best [n f] (apply min (repeatedly n #(took f))))
+(defn- middle [xs] (nth (sort xs) (quot (count xs) 2)))
+(defn- beside [width what a b] (host/say (format (str "%-" width "s busybox %9.2f ms   ours %9.2f ms   %5.2f times") what (double a) (double b) (double (/ b a)))))
+(defn- timed "How long WORDS take with @ their program and with OURS, the best of N; whether both wrote the same is said." [{:keys [n width ours over what in]} words]
+  (let [run (fn [who out] (let [ws (replace {"@" who} words)] (best n #(apply ran (merge {:out out :err (at "err")} (when in {:in in})) ws)))), a (run "busybox" (at "out.theirs")), b (run ours (at "out.ours"))]
+    (beside width (str (or what (str/join " " (remove #{"@"} words))) (when-not (= -1 (Files/mismatch (.toPath (host/file (at "out.theirs"))) (.toPath (host/file (at "out.ours"))))) " (not alike)")) (/ a (or over 1)) (/ b (or over 1)))))
+(defn- commands-of "The words of each line." [text] (map host/words (remove str/blank? (str/split-lines text))))
+(defn- starts "WORDS, N times one after the other, by a shell that does nothing else." [n words] (concat [busybox "sh" "-c" (str "i=0; while [ $i -lt " n " ]; do \"$@\"; i=$((i+1)); done") "x"] words))
+
+;; ---- test/commands-test
+(def text-times "cat\ncat -n\ncat -v\nhead -n -5\ntail -n 1000\ntail -n +5\nwc\nwc -l\nsort\nsort -k2\nuniq -c\ncut -f1 -d:\ncut -c2-9\nod -x")
+(defn- text-time [ours]
+  (let [t (at "text"), o {:n 5 :width 24 :ours ours}]
+    (made "commands.ae" "text" t 20000000) (put! (at "some") (str/join (for [i (range 1 100001)] (str (mod (* i 7919) 100003) ":" i "\n"))))
+    (timed (assoc o :over 300 :what "one start (echo)") (starts 300 ["@" "echo" "x"]))
+    (doseq [ws (commands-of text-times)] (timed (assoc o :what (str/join " " ws)) (concat ["@"] ws [t])))
+    (timed (assoc o :what "sort -n (100000 lines)") ["@" "sort" "-n" (at "some")])
+    (doseq [ws (commands-of "tr a-z A-Z\ntr -d a-m\ntee")] (timed (assoc o :in t) (cons "@" ws)))
+    (timed o ["@" "seq" "1000000"])))
+(defn- texts [ours want set n seed]
+  (let [t (at "trial")]
+    (folder! t) (made "commands.ae" "make" t seed n) (must {} "cp" ours (str t "/commands")) (theirs! t)
+    (doseq [[name who files script] [["theirs" busybox "files" "script"] ["twins" busybox "zeros" "script-twins"] ["ours" "../commands" "files" "script"]]]
+      (must {} "cp" "-r" (str t "/" files) (str t "/at-" name)) (folder! (str t "/" name)) (theirs! (str t "/at-" name) (str t "/" name))
+      (apply must {:dir (str t "/at-" name)} (concat ["env" "-i" path utf (str "WHOSE=" who) (str "TO=../" name)] as [busybox "sh" (str "../" script)])))
+    (all-fine? #(apply asked {} "commands.ae" "judge" t (concat (when-not (= want "some") [want]) (when set [set]))) #(or (not= want "default") (asked {} "commands.ae" "prompt" t)))))
+(defn- looks "ls, stat, du, df and ps: both programs look at one tree, and at one invented system, which only root can enter." [ours want n seed]
+  (let [l (at "look"), tree (str l "/tree"), plain (fn [opts more & words] (apply ran opts (concat ["env" "-i" path utf] more words)))]
+    (folder! tree) (made "commands-look.ae" "make" l seed n)
+    (must {} "cp" busybox ours (str l "/root/bin/")) (must {} "sh" "-c" "cp /lib/ld-musl-*.so.1 \"$1\"" "x" (str l "/root/lib/")) (must {} "cp" ours (str l "/commands"))
+    (when root? (must {:dir l} "sh" "-e" "owners") (must {} "chown" "65534:65534" l tree))
+    (when-not (zero? (plain {:dir tree} (cons (str "NOW=" (quot (System/currentTimeMillis) 1000)) as) busybox "sh" "../plant")) (no 1 "the tree is not whole (look/plant; it takes files of 1 TiB, sparse): nothing is judged on a part of it"))
+    (apply plain {:dir tree :out "/dev/null" :both true} as [busybox "ls" "-LR"]) ; looked at once: the first look changes the time of the last
+    ;; (all three before the first look: a case asks for `..`, whose links they count in)
+    (doseq [name ["theirs" "ours" "again"] :let [to (str l "/look-" name)]] (folder! to) (when root? (must {} "chown" "65534:65534" to)))
+    (doseq [[name who in-root whole] [["theirs" busybox "busybox" busybox] ["ours" "../commands" "commands" (str l "/commands")] ["again" busybox "busybox" busybox]] :let [to (str "look-" name)]]
+      (when-not (zero? (plain {:dir tree} (concat [(str "WHOSE=" who) (str "TO=../" to)] as) busybox "sh" "../look.tree")) (no 1 "look.tree"))
+      (made "commands-look.ae" "terminals" l to whole (if root? 65534 -1))
+      (when root? (when-not (zero? (plain {:dir l} [(str "WHOSE=" in-root) (str "TO=" to)] busybox "sh" "look.root")) (no 1 "look.root"))))
+    (let [fine (all-fine? #(apply asked {} "commands-look.ae" "judge" l (when-not (= want "some") [want])) #(or (not= want "default") (asked {:dir tree} "commands-look.ae" "prompt" l)))] (must {} "chmod" "700" (str tree "/shut")) fine)))
+(defn- manner "test/commands-manner, a program of its own." [ours & more] (zero? (apply ran {} (here "test/commands-manner") ours more)))
+(defn- commands-test []
+  (let [{:keys [want n seed word]} (options 100 {"--controls" "faults" "--time" "time"}), set (when (= want "faults") (or word "each")), ours (ours! (when set ["commands-faults.ae" set])), only-look (host/said-of "ONLY_LOOK")]
+    (if (= want "time") (text-time ours)
+        (all-fine? #(or only-look (texts ours want set n seed))
+                   #(or (= set "narrow") (looks ours want n seed))
+                   #(or only-look (= set "narrow") (case want "default" (manner ours) "faults" (manner ours "--deaf") true))))))
+
+;; ---- test/commands-search
+(def search-times ["grep foobar\ngrep -c foo\ngrep -v foo\ngrep -n abc\ngrep -i FOO\ngrep -F v1.10\ngrep -w foo\ngrep -x [0-9]*\ngrep -o [0-9][0-9]*$\ngrep [0-9]:[a-z]*\ngrep -E (foo|bar).*[0-9]{4}$\ngrep -E ^(a|b)+$\ngrep \\(o\\)\\1\ngrep -A1 v1.10"
+                   "sed s/foo/bar/\nsed s/o/0/g\nsed -n /foo/p\nsed /foo/d\nsed -n $p\nsed 5q\nsed -E s/([a-z]+)[^a-z]+([a-z]+)/\\2_\\1/\nsed s/[0-9][0-9]*/<&>/g\nsed y/abc/xyz/\nsed -n $!{h;d};H;x;p\nsed $!N;P;D\nsed /foo/,/bar/s/^/#/\nsed G"
+                   "-print\n-name 1*.txt\n-type f -size +4\n-type d\n-mtime -1 -newer /etc/passwd\n-regex .*/1[0-9]/.*\n-type f -exec cat {} +\n-name 7.txt -exec true {} ;"])
+(defn- search-time [ours]
+  (let [t (at "text"), tree (at "tree"), one (str tree "/1/1.txt"), o {:n 3 :width 34 :ours ours}, [greps seds finds] (map commands-of search-times), say (fn [what & words] (timed (assoc o :what what) (cons "@" words)))]
+    (made "commands.ae" "text" t 2000000)
+    (let [ls (host/lines (host/text t))] (doseq [i (range 1 61)] (folder! (str tree "/" i)) (doseq [k (range 1 51)] (put! (str tree "/" i "/" k ".txt") (str/join (map #(str % "\n") (take (* 3 k) ls)))))))
+    (doseq [ws greps] (apply say (str/join " " ws) (concat ws [t]))) (say "grep foo (one line)" "grep" "foo" one) (say "grep -r foo (3000 files)" "grep" "-r" "foo" tree)
+    (doseq [ws seds] (apply say (str/join " " ws) (concat ws [t]))) (say "sed s/a/b/ (one line)" "sed" "s/a/b/" one)
+    (doseq [ws finds] (apply say (str "find " (str/join " " ws) " (3000 files)") "find" tree ws)) (say "find (50 files)" "find" (str tree "/1"))))
+(defn- commands-search []
+  (let [{:keys [want n seed]} (options 400 {"--controls" "faults" "--time" "time"}), ours (ours! (when (= want "faults") ["commands-faults.ae" "search"])), t (at "trial"), f #(str t "/files/" %)]
+    (if (= want "time") (search-time ours)
+      (do (folder! t) (made "commands-search.ae" "make" t seed n) (must {} "cp" ours (str t "/commands"))
+          (link! "../one" (f "d/link")) (folder! (f "l") (f "round") (f "shut")) (link! "../d" (f "l/to")) (link! "nowhere" (f "l/lost")) (link! "." (f "round/round")) (folder! (f "half")) (doseq [z ["round/z" "unread" "l/z" "half/a" "half/b"]] (put! (f z) "foo\n"))
+          (when root? (must {} "chown" "-hR" "65534:65534" t)) (must {} "chmod" "0" (f "shut") (f "unread") (f "half/b"))
+          (doseq [[name who] [["theirs" busybox] ["ours" "commands"]]]
+            (folder! (str t "/" name)) (theirs! (str t "/" name)) (apply must {:dir (str t "/files")} (concat ["env" "-i" path utf (str "WHOSE=" who) (str "TO=" name)] as [busybox "sh" "../script"])))
+          (let [fine (all-fine? #(apply asked {} "commands-search.ae" "judge" t (when-not (= want "some") [want])) #(or (not= want "default") (asked {} "commands-search.ae" "prompt" t)))] (must {} "chmod" "-R" "u+rwX" t) fine)))))
+
+;; ---- test/commands-small
+(def small-times "true\nexpr 1 + 2\ntest a = a\nfactor 12\ncmp /etc/passwd /etc/passwd\ndiff /etc/passwd /etc/group\nxxd /etc/hostname\nid\nuname -a\nenv\ndate\ncal\nfree\nuptime\nwhich ls\nmd5sum /etc/hostname\nsha3sum /etc/hostname\nbase64 /etc/hostname")
+(defn- small-time [ours]
+  (let [t (at "text"), t2 (at "text2"), other (at "other"), only (some-> (host/said-of "ONLY") host/words set), o {:n 3 :width 34 :ours ours}
+        say (fn [what & words] (when (or (nil? only) (only (first words))) (timed (assoc o :what what) (cons "@" words)))), lined #(str/join (map (fn [l] (str l "\n")) %)), bb (fn [to & words] (apply must {:out to} busybox words))]
+    (made "commands.ae" "text" t 20000000)
+    (let [ls (host/lines (host/text t))]
+      (put! t2 (lined (mapcat (fn [i l] (cond (= 7 (mod i 1000)) nil (= 3 (mod i 777)) ["new" l] :else [l])) (iterate inc 1) ls)))
+      (must {} "cp" t other) (say "cmp" "cmp" t other) (put! other (lined (map (fn [i l] (if (= 3 (mod i 10)) (str/upper-case l) l)) (iterate inc 1) ls))) (say "cmp -l" "cmp" "-l" t other))
+    (must {:with {"LC_ALL" "C"}} busybox "sort" "-o" other t) (must {:with {"LC_ALL" "C"}} busybox "sort" "-o" (at "sorted2") t2) (say "comm" "comm" other (at "sorted2")) (.delete (host/file (at "sorted2")))
+    (say "diff" "diff" t t2) (say "diff -b" "diff" "-b" t t2)
+    (doseq [c ["expand" "unexpand -a" "fold" "fold -s" "nl" "paste -s" "rev" "tac" "shuf" "strings" "xxd" "xxd -p" "hexdump" "hexdump -C" "hexdump -c" "md5sum" "sha1sum" "sha256sum" "sha512sum" "sha3sum" "cksum" "sum" "sum -s" "base64"]] (apply say c (concat (host/words c) [t])))
+    (say "paste of two" "paste" t t2) (folder! (at "split")) (say "split -l" "split" "-l" "1000" "-a" "4" t (at "split/x")) (host/tree! (at "split"))
+    (bb other "xxd" t) (say "xxd -r" "xxd" "-r" other) (bb other "base64" t) (say "base64 -d" "base64" "-d" other) (say "uuencode" "uuencode" t "x") (bb other "uuencode" t "x") (say "uudecode" "uudecode" "-o" "-" other)
+    (apply say "factor of 30000 numbers" "factor" (map #(str (* % 7000021)) (range 1 30001)))
+    ;; 20 times 20 starts of each, in turn
+    (doseq [ws (commands-of small-times) :when (or (nil? only) (only (first ws))) :let [runs (doall (for [_ (range 20)] (doall (for [who ["busybox" ours]] (/ (took #(apply ran {:out "/dev/null"} (starts 20 (cons who ws)))) 20)))))]]
+      (beside 34 (str "one start: " (str/join " " ws)) (middle (map first runs)) (middle (map second runs))))))
+(def people "root:x:0:0:root:/root:/bin/sh\nann:x:1000:1000:Ann:/:/bin/sh\nbob:x:1001:1000::/:\nbob2:x:1001:1000::/:\neve:x:1002:77::/:\nbad line\nzed:x:zz:1::/:\n0:x:5:5::/:\n1000:x:7:7::/:\n")
+(def groups "root:x:0:root\nstaff:x:1000:ann,bob\nwheel:x:10:ann,ann\ndup:x:10:bob\nbig:x:4294967294:ann\nx:x:33:eve,bobby\nstaff2:x:1000:ann\n")
+(defn- who-and-where "By files of /etc that are made up, in a folder that is the root of both." [ours]
+  (let [r (at "root"), name (str/trim (host/text "/proc/sys/kernel/hostname")), asked (atom 0), missed (atom 0)
+        one (fn [who in p words] (let [{:keys [exit out err]} (apply host/run {} "chroot" (str "--userspec=" who) (str "--groups=" in) r (str "/bin/" p) words)] (str out (when-not (zero? exit) (str "status " exit "\n")) err)))
+        both (fn [who in & words] (swap! asked inc)
+               (let [[a b] (for [p ["busybox" "commands"]] (one who in p words))]
+                 (when-not (= a b) (swap! missed inc) (host/say (str "DIFFERENT as " who " with the groups " in ": " (str/join " " words))) (host/say (str "< " a)) (host/say (str "> " b)))))]
+    (folder! (str r "/bin") (str r "/lib") (str r "/etc")) (must {} "cp" busybox (str r "/bin/")) (must {} "cp" ours (str r "/bin/commands")) (must {} "sh" "-c" "cp /lib/ld-musl-*.so.1 \"$1\"" "x" (str r "/lib/"))
+    (put! (str r "/etc/passwd") people) (put! (str r "/etc/group") groups)
+    (doseq [c (commands-of "id\nid -G\nid -Gn\nid -u\nid -un\nid -gn\ngroups\nwhoami"), who ["1000:1000" "1001:1000" "1002:77" "4444:4445"], in ["" "0,10,33,33,1000" "10,99"]] (apply both who in c))
+    (doseq [c (commands-of "id\nid -G\nid -Gn\nid -u\nid -un\nid -gn\nid -g\ngroups"), n ["ann" "bob" "bob2" "eve" "zed" "0" "1000" "7" "bad"]] (apply both "0:0" "" (concat c [n])))
+    (.delete (host/file r "/etc/passwd")) (.delete (host/file r "/etc/group")) (doseq [c (commands-of "id\nid -un\nid -Gn\nwhoami\ngroups\nid ann\nid 1000")] (apply both "1000:1000" "5" c))
+    (doseq [hosts ["127.0.0.1 localhost\n10.0.0.1 NAME.example.org NAME\n10.0.0.2 NAME other\n" "10.0.0.1 other.x NAME # foo\n::1 NAME\n10.0.0.3 NAME\n" "10.0.0.1\tNAME.a.b\tNAME\n" "10.0.0.1 NAME\n"]]
+      (put! (str r "/etc/hosts") (str/replace hosts "NAME" name)) (doseq [c [nil "-s" "-f" "-d" "-i" "-sf" "-sd" "-si" "-fi" "-di" "-fd" "-ids"]] (apply both "65534:65534" "" (remove nil? ["hostname" c]))))
+    (host/say (if (zero? @missed) (str "ok: " @asked " questions of who and where, with files of /etc made up, answered as Alpine's") (str "FAIL: " @missed " of " @asked " questions of who and where")))
+    (zero? @missed)))
+(defn- commands-small []
+  (let [{:keys [want n seed]} (options 60 {"--controls" "faults" "--time" "time"}), faults? (= want "faults"), ours (ours! (when faults? ["commands-faults.ae" "small"])), t (at "trial"), files (str t "/files"), clean (concat ["env" "-i" path utf "HOME=/"] as)
+        planted (if faults? (str/trim-newline (host/out-of {} host/exe (here "test/commands-faults.ae") "--names" "small")) "")]
+    (if (= want "time") (small-time ours)
+      (do (folder! t) (made "commands-small.ae" "make" t seed n) (must {} "cp" ours (str t "/commands")) (theirs! t) (apply must {:dir files} (concat clean [busybox "sh" "-e" "../plant"]))
+          (doseq [[name who boxed third] [["theirs" busybox busybox ""] ["ours" "../commands" "../../commands" busybox]]]
+            (folder! (str t "/" name)) (theirs! (str t "/" name))
+            (apply must {:dir files} (concat clean [busybox "env" (str "WHOSE=" who) (str "BOXED=" boxed) (str "THIRD=" third) (str "TO=../" name) busybox "sh" "../script"])))
+          (let [fine (all-fine? #(or (not root?) faults? (who-and-where ours)) #(asked {} "commands-small.ae" "judge" t (if (= want "some") "" want) planted)
+                                #(or (not= want "default") (all-fine? (fn [] (or (not root?) (zero? (ran {} (here "test/commands-diff"))))) ; longer texts and folders for diff
+                                                                 (fn [] (manner ours "--small")) (fn [] (manner ours "--small" "--deaf")) (fn [] (asked {:dir files} "commands-small.ae" "prompt" t)))))]
+            (must {} "chmod" "-R" "u+rwX" (at)) fine)))))
+
+;; ---- test/commands-manner
+(def manners {:all "cat lines\nhead lines\ntail lines\nwc lines\nsort lines\nuniq lines\ncut -c1 lines\ntr 0 1\ntee\nseq 3\nbasename a/b\ndirname a/b\nprintf x\necho x\nod lines\nls\nstat lines\ndf\ndu\nps\ngrep 1 lines\nsed s/1/2/ lines\nfind\nawk 1 lines"
+              :readers "cat\nhead\ntail\nwc\nsort\nuniq\ncut -c1\ntr 0 1\ntee\nod\ngrep 1\nsed s/1/2/\nawk 1"
+              :slow "cat\nhead -n 30000\ntail -n 30000\nwc\nsort\nuniq\ncut -c1-3\ntr 0 1\ntee\nod -c\nawk 1"})
+(def small-manners {:all "yes\nfactor 12\nexpr 1 + 2\ncmp lines uu\ncomm lines lines\ndiff lines uu\nexpand lines\nunexpand lines\nfold lines\nnl lines\npaste lines\nrev lines\ntac lines\nshuf lines\nstrings lines\nxxd lines\nhexdump lines\nid\ngroups\nwhoami\nenv\nenv echo a\nprintenv\nuname\narch\nnproc\nuptime\nfree\nwhich ls\npwd\ntty\ndate\ncal\nhostname\nmd5sum lines\nsha1sum lines\nsha256sum lines\nsha512sum lines\nsha3sum lines\ncksum lines\nsum lines\nbase64 lines\nuuencode lines x\nuudecode -o - uu"
+                    :readers "sleep 9\nusleep 9000000\nenv sleep 9\nenv cat\nfactor\ncmp - lines\ncomm - lines\ndiff - lines\nexpand\nunexpand\nfold\nnl\npaste\nrev\ntac\nshuf\nstrings\nxxd\nhexdump\nmd5sum\nsha1sum\nsha256sum\nsha512sum\nsha3sum\ncksum\nsum\nbase64\nuuencode x\nuudecode"
+                    :slow "factor\ncomm - lines\ndiff - lines\nexpand\nunexpand\nfold -w 3\nnl\npaste -s\nrev\ntac\nstrings\nxxd\nhexdump\nmd5sum\nsha256sum\ncksum\nsum\nbase64\nuuencode x"})
+(def archive-manners {:all "gzip -c lines\ngunzip -c gz\nzcat gz\nbzip2 -c lines\nbunzip2 -c bz2\nbzcat bz2\ntar c lines\ntar tf tar\ntar xOf tar\ndd if=lines status=none\ntree\nuuidgen\ngetopt ab -a\nipcalc -n 1.2.3.4\nmakemime lines\nbc\ndc -e 1p\ndos2unix\nunix2dos"
+                      :readers "gzip\ngzip -d\nzcat\nbzip2\nbzcat\nxzcat\nlzcat\ntar t\ntar x\ncpio -t\ncpio -oH newc\ndd\ndos2unix\nunix2dos\nmakemime -\nreformime -x p\nbc\ndc"
+                      :slow "dd status=none\ndd status=none bs=7\nbc\ndos2unix\nunix2dos"})
+(def rest-manners {:all "hostid\nvolname lines\ncryptpw -m md5 a bb\nmkpasswd -m md5 a bb\nrun-parts --list .\nipcs\npipe_progress" :readers "pipe_progress\ncryptpw -m md5 -S bb\nlinux32 cat" :slow "pipe_progress\nlinux32 cat"})
+(defn- lines-from [a b] (str/join (map #(str % "\n") (range a (inc b)))))
+(defn- kill! [sig & pids] (apply host/run {} busybox "kill" (str "-" sig) (map str pids)))
+(defn- manner-test []
+  (let [[program & more] args, _ (when-not (and program (.canExecute (host/file program))) (no 2 "which program? test/commands-manner PROGRAM, as bin/commands --build names it")), _ (doseq [o more] (when-not (#{"--deaf" "--small" "--archive" "--rest"} o) (no 2 o ": no such word"))), [deaf small archive others] (map (set more) ["--deaf" "--small" "--archive" "--rest"]), d (at "d"), ours "../ours" ; an ordinary user may not go by the whole name of a place below /root
+        {:keys [all readers slow]} (update-vals (cond others rest-manners archive archive-manners small small-manners :else manners) commands-of), bad (atom 0), n (atom 0), missed (atom #{})
+        as-begun (fn [who words] (concat (when (and deaf (= who ours)) ["sh" "-c" "trap '' INT TERM PIPE; exec \"$@\"" "x"]) as [who] words))
+        judge (fn [c what want got] (swap! n inc) ; what the control tells must be ours alone
+                (when-not (or (and deaf (not= (str want) (first got))) (= got [(str want) (str want)]))
+                  (swap! bad inc) (swap! missed conj c) (when-not deaf (host/say (str "DIFFERENT: " (str/join " " c) ", " what ": wanted " want ", Alpine's and ours: " (str/join " " got))))))]
+    (folder! d) (must {} "cp" program (at "ours")) (put! (str d "/lines") (lines-from 1 20000)) (chmod! 0755 place (at)) (when small (must {:dir d :out (str d "/uu")} busybox "uuencode" "lines" "x"))
+    (when archive (doseq [[to & words] [["gz" "gzip" "-c" "lines"] ["bz2" "bzip2" "-c" "lines"] ["tar" "tar" "c" "lines"]]] (apply must {:dir d :out (str d "/" to)} busybox words)))
+    (doseq [[sig status] [["INT" 130] ["TERM" 143]], how ["write" "read"] :let [cases (if (= how "write") all readers)]]
+      (let [jobs (doall (for [[i [c who]] (map-indexed vector (for [c cases, who [busybox ours]] [c who])) :let [p (at "p" i), e (at "e" i)]]
+                          (do (must {} "mkfifo" p)
+                              (let [hold (RandomAccessFile. ^String p "rw")] ; full: nothing more goes in; empty: nothing comes
+                                (when (= how "write") (.write hold (byte-array 65536)))
+                                {:p p :e e :hold hold :job (launch (if (= how "write") {:dir d :in (str d "/lines") :out p :err e} {:dir d :in p :out (at "o") :err e}) (as-begun who c))}))))]
+        (Thread/sleep 1500) (apply kill! sig (map #(.pid ^Process (:job %)) jobs)) (Thread/sleep 500)
+        (let [got (doall (for [{:keys [^Process job e]} jobs :let [st (if (.isAlive job) (do (.waitFor (.destroyForcibly job)) "runs") (str (.waitFor job)))]] (str st (when (pos? (.length (host/file e))) ":said"))))]
+          (doseq [{:keys [p ^RandomAccessFile hold]} jobs] (.close hold) (.delete (host/file p)))
+          (doseq [[c pair] (map vector cases (partition 2 got))] (judge c (str "SIG" sig " while it waits to " how) status (vec pair))))))
+    (doseq [c all]
+      (judge c "its reader has gone" 141
+             (vec (for [who [busybox ours]] (do (apply ran {:dir d :in (str d "/lines")} "sh" "-c" "e=$1 s=$2; shift 2; { sleep 0.05; \"$@\" 2> \"$e\"; echo $? > \"$s\"; } | :" "x" (at "e") (at "st") (as-begun who c))
+                                                (str (str/trim (host/text (at "st"))) (when (pos? (.length (host/file (at "e")))) ":said")))))))
+    (if deaf
+      (let [k (count (filter @missed all))] (host/say (if (= k (count all)) (str "ok: control: a command deaf to signals: told of each of " k) (str "FAIL: control: a command deaf to signals: told of " k " of " (count all)))) (= k (count all)))
+      (let [pieces (for [i (range 1 9)] (host/latin-bytes (lines-from (* i 3000) (+ 4000 (* i 3000))))), _ (put! (at "all") (str/join (for [i (range 1 9)] (lines-from (* i 3000) (+ 4000 (* i 3000))))))
+            through (fn [c] (let [p (launch {:dir d :open true :err nil} (concat ["timeout" "-s" "KILL" "30" program] c)), got (java.io.ByteArrayOutputStream.)
+                                  feed (future (try (with-open [o (.getOutputStream p)] (doseq [^bytes b pieces] (.write o b) (.flush o) (Thread/sleep 50))) (catch java.io.IOException _ nil))), noise (future (slurp (.getErrorStream p))), in (.getInputStream p)]
+                              (loop [] (let [b (.readNBytes in 20000)] (when (pos? (alength b)) (.write got b) (Thread/sleep 20) (recur)))) @feed @noise
+                              (let [st (.waitFor p), st (if (and (= st 1) (= c ["diff" "-" "lines"])) 0 st), p2 (launch {:dir d :in (at "all") :open true} (concat [busybox] c)), want (.readAllBytes (.getInputStream p2))] [c st (java.util.Arrays/equals want (.toByteArray got))])))]
+        (doseq [[c st same] (host/at-once (count slow) through slow)] (swap! n inc) (when-not (and (zero? st) same) (swap! bad inc) (host/say (str "DIFFERENT: " (str/join " " c) " between a slow writer and a slow reader: " st (when-not same ":other")))))
+        (when-not (or small archive others)
+          (put! (at "big") (str/join (for [i (range 1 1000001)] (str (mod (* i 7919) 1000003) "\n")))) (swap! n inc)
+          (let [st (ran {:out (at "got") :with {"GOMEMLIMIT" "12MiB"}} "timeout" "-s" "KILL" "60" program "sort" (at "big"))]
+            (must {:out (at "want")} busybox "sort" (at "big"))
+            (when-not (and (zero? st) (= -1 (Files/mismatch (.toPath (host/file (at "got"))) (.toPath (host/file (at "want")))))) (swap! bad inc) (host/say (str "DIFFERENT: sort of " (.length (host/file (at "big"))) " bytes with a memory limit of 12 MiB: status " st)))))
+        (host/say (if (zero? @bad) (str "ok: " @n " of " @n " ways to end and to wait as Alpine's") (str "FAIL: " (- @n @bad) " of " @n " ways to end and to wait as Alpine's"))) (zero? @bad)))))
+
+;; ---- test/commands-start
+(defn- usual! "Ours with Go's own runtime." [] (str/trim (host/out-of {} (here "bin/commands") "--usual" "--build")))
+(defn- sh "One file, and a shell's words for it." [line & more] (concat ["many" "-maxdepth" "0" "-exec" "sh" "-c" line] more [";"]))
+(def begun "[WHAT WORDS]: find's words; both must write and end alike. :gogc: with the collector at work all the time."
+  (let [one ["many" "-maxdepth" "0" "-exec"]]
+    [["the signals a started program has blocked, ignored and caught" (concat one ["grep" "^Sig[BIC]" "/proc/self/status" ";"])]
+     ["its open files" (sh "for f in /proc/$$/fd/*; do echo \"${f##*/}\"; done")]
+     ["its limits" (concat one ["cat" "/proc/self/limits" ";"])]
+     ["its environment and folder" (sh "env | sort; [ -d many ] && echo here")]
+     ["statuses of 300 programs" ["many" "-type" "f" "-exec" "sh" "-c" "case $1 in *7) exit 3 ;; *8) kill -KILL $$ ;; esac" "x" "{}" ";" "-print"]]
+     ["that every one is waited for before the next begins, and no zombie stays" ["many" "-name" "1?" "-exec" "sh" "-c" "for p in /proc/[0-9]*/stat; do l=; read -r l < $p; set -- ${l##*) }; [ \"$2\" != \"$PPID\" ] || echo \"$1\"; done 2> /dev/null" ";"]]
+     ["the same while the collector works all the time" ["many" "many" "many" "many" "-exec" "sh" "-c" "exit $((${#1} % 2))" "x" "{}" ";" "-print" "-exec" "echo" "{}" "+"] :gogc]
+     ["every name of 5,000 files comes to a program once, with +" ["lots" "-type" "f" "-exec" "sh" "-c" "for f; do echo \"$f\"; done" "x" "{}" "+"]]
+     ["a program that fills a pipe many times over" (concat (sh "seq 200000") ["-print"])]
+     ["programs that run for a while" ["many" "-name" "1?" "-exec" "sh" "-c" "sleep 0.05; echo \"$1\"" "x" "{}" ";"]]
+     ["a program that leaves another one behind: the next begins at once" ["many" "-name" "2?" "-exec" "sh" "-c" "(sleep 1; :) > /dev/null 2>&1 & echo \"$1\"" "x" "{}" ";"]]
+     ["after 1,000 starts no descriptor and no process is left" ["many" "many" "many" "many" "-name" "*[1-9]" "-exec" "true" "{}" ";" "-name" "299" "-exec" "sh" "-c" "[ \"$(ls /proc/$PPID/fd | wc -l)\" -le 4 ] && echo few; cat /proc/$PPID/task/*/children | wc -w" ";"]]
+     ["one start for all, and its status" ["many" "-type" "f" "-exec" "sh" "-c" "echo $#; exit 5" "x" "{}" "+"]]]))
+(def looks-about "What a program finds of signals, limits, open files and its environment." "grep \"^Sig[BIC]\" /proc/self/status; cat /proc/self/limits; for f in /proc/$$/fd/*; do echo \"${f##*/}\"; done; env | sort; exit 3")
+(def begun-by "[PROGRAM WHAT WORDS]: the same of the other commands that start programs."
+  [["timeout" "timeout: the signals, limits, open files and environment its program has" ["20" "sh" "-c" looks-about]]
+   ["flock" "flock: the signals, limits, open files and environment its program has" ["many" "sh" "-c" looks-about]]
+   ["setsid" "setsid: the signals, limits, open files and environment its program has" ["-c" "sh" "-c" looks-about]]
+   ["nohup" "nohup: the signals, limits, open files and environment its program has" ["sh" "-c" looks-about]]
+   ["nice" "nice: the signals, limits, open files and environment its program has" ["sh" "-c" looks-about]]
+   ["time" "time: the signals, limits, open files and environment its program has" ["-f" "" "sh" "-c" looks-about]]
+   ["linux32" "linux32: the signals, limits, open files and environment its program has" ["sh" "-c" looks-about]]
+   ["run-parts" "run-parts: the signals, limits, open files and environment its programs have, one after another" ["-u" "027" "parts"]]
+   ["time" "time while the collector works all the time" ["-f" "%x" "sh" "-c" "seq 20000; exit 4"] :gogc]
+   ["timeout" "timeout while the collector works all the time" ["1" "sh" "-c" "seq 20000; sleep 5"] :gogc]
+   ["xargs" "xargs: the signals, limits, open files and environment its program has" ["-a" "word" "sh" "-c" looks-about]]
+   ["xargs" "xargs: 1,000 programs, and then no descriptor, no process and no zombie is left, while the collector works all the time" ["-a" "numbers" "-n" "1" "sh" "-c" "[ \"$1\" != 1000 ] || { ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w; }; exit $(($1 % 3))" "x"] :gogc]
+   ["xargs" "xargs: ten at a time, and every number comes to one" ["-a" "numbers" "-P" "10" "-n" "7" "sh" "-c" "for i; do [ $((i % 250)) != 0 ] || { sleep 0.$((i / 250 * 2)); echo \"$i\"; }; done" "x"] :gogc]
+   ["xargs" "xargs: a program that leaves another one behind: the next begins at once" ["-a" "word" "-I" "{}" "sh" "-c" "(sleep 1; :) > /dev/null 2>&1 & echo {}"]]
+   ["awk" "awk, system(): signals, limits, environment and folder" ["BEGIN{c=\"cat > /dev/null; grep \\\"^Sig[BIC]\\\" /proc/self/status; cat /proc/self/limits; env | grep -v \\\"^SHLVL\\\" | sort; [ -d many ] && echo here\";system(c)}"]]
+   ["awk" "awk, system(): open files" ["BEGIN{c=\"cat > /dev/null; for f in /proc/$$/fd/*; do echo ${f##*/}; done\";system(c)}"]]
+   ["awk" "awk, system(): what it ends with" ["BEGIN{c=\"cat > /dev/null; exit 5\";system(c)}"]]
+   ["awk" "awk, system(): 300 of them, with what each ends with, and then no descriptor, no process and no zombie is left, while the collector works all the time" ["BEGIN{for(i=0;i<300;i++){c=\"cat > /dev/null; exit \" i%7;system(c);close(c)};c=\"[ $(ls /proc/$PPID/fd | wc -l) -le 6 ] && echo few; cat /proc/$PPID/task/*/children | wc -w\";system(c)}"] :gogc]
+   ["awk" "awk, a program read from: signals, limits, environment and folder" ["BEGIN{c=\"cat > /dev/null; grep \\\"^Sig[BIC]\\\" /proc/self/status; cat /proc/self/limits; env | grep -v \\\"^SHLVL\\\" | sort; [ -d many ] && echo here\";while((c|getline l)>0)print l;print close(c)}"]]
+   ["awk" "awk, a program read from: open files" ["BEGIN{c=\"cat > /dev/null; for f in /proc/$$/fd/*; do echo ${f##*/}; done\";while((c|getline l)>0)print l;print close(c)}"]]
+   ["awk" "awk, a program read from: what it ends with" ["BEGIN{c=\"cat > /dev/null; exit 5\";while((c|getline l)>0)print l;print close(c)}"]]
+   ["awk" "awk, a program read from: 300 of them, with what each ends with, and then no descriptor, no process and no zombie is left, while the collector works all the time" ["BEGIN{for(i=0;i<300;i++){c=\"cat > /dev/null; exit \" i%7;while((c|getline l)>0)print l;print close(c);close(c)};c=\"[ $(ls /proc/$PPID/fd | wc -l) -le 6 ] && echo few; cat /proc/$PPID/task/*/children | wc -w\";system(c)}"] :gogc]
+   ["awk" "awk, a program written to: signals, limits, environment and folder" ["BEGIN{c=\"cat > /dev/null; grep \\\"^Sig[BIC]\\\" /proc/self/status; cat /proc/self/limits; env | grep -v \\\"^SHLVL\\\" | sort; [ -d many ] && echo here\";print \"line\"|c;print close(c)}"]]
+   ["awk" "awk, a program written to: open files" ["BEGIN{c=\"cat > /dev/null; for f in /proc/$$/fd/*; do echo ${f##*/}; done\";print \"line\"|c;print close(c)}"]]
+   ["awk" "awk, a program written to: what it ends with" ["BEGIN{c=\"cat > /dev/null; exit 5\";print \"line\"|c;print close(c)}"]]
+   ["awk" "awk, a program written to: 300 of them, with what each ends with, and then no descriptor, no process and no zombie is left, while the collector works all the time" ["BEGIN{for(i=0;i<300;i++){c=\"cat > /dev/null; exit \" i%7;print \"line\"|c;print close(c);close(c)};c=\"[ $(ls /proc/$PPID/fd | wc -l) -le 6 ] && echo few; cat /proc/$PPID/task/*/children | wc -w\";system(c)}"] :gogc]
+   ["awk" "awk: much from a program, and much to one" ["BEGIN{while((\"seq 200000\"|getline l)>0){n++;s+=l};print n,s;for(i=0;i<200000;i++)print i|\"cat | md5sum\";print close(\"cat | md5sum\")}"]]
+   ["awk" "awk: twenty programs at once, in both directions" ["BEGIN{for(i=0;i<10;i++){r[i]=\"sleep 0.1; echo r\" i;w[i]=\"sed s/^/w/; : \" i;r[i]|getline x[i];print \"a\"|w[i]};for(i=0;i<10;i++)close(w[i]);for(i=0;i<10;i++)print x[i],close(r[i])}"]]
+   ["awk" "awk: what isn't closed is waited for at the end" ["BEGIN{print \"late\"|\"sleep 0.2; cat\";print \"first\"}"]]
+   ["awk" "awk: a program that can't be started" ["BEGIN{print system(\"/nowhere/to/be found\");\"nowhere-to-be\"|getline x;print close(\"nowhere-to-be\")}"]]])
+(def asleep "NAME: a command whose program sleeps for a minute."
+  {"find" ["find" "many" "-maxdepth" "0" "-exec" "sleep" "60" ";"] "each" ["xargs" "-a" "word" "sh" "-c" "exec sleep 60"] "together" ["xargs" "-P" "3" "-a" "word" "sh" "-c" "exec sleep 60"]
+   "system" ["awk" "BEGIN{r=system(\"exec sleep 60\");print r}"] "read" ["awk" "BEGIN{\"exec sleep 60\"|getline;print \"on\"}"] "write" ["awk" "BEGIN{print \"x\"|\"exec sleep 60\";print close(\"exec sleep 60\")}"]})
+(defn- ended "How WHO's command NAME of asleep ends when SIG comes to it, or to both, while its program sleeps, and whether that sleeps on." [d who name sig whom]
+  (let [p (launch {:dir d :out "/dev/null" :err "/dev/null"} (concat [busybox "setsid"] as [who] (asleep name))), pid (.pid p), of (fn [& f] (try (host/text (apply str "/proc/" f)) (catch java.io.IOException _ "")))
+        child (loop [i 0] (let [s (first (host/words (of pid "/task/" pid "/children")))] (cond (and s (= "sleep\n" (of s "/comm"))) s (< i 100) (do (Thread/sleep 100) (recur (inc i))))))]
+    (if-not child (do (.waitFor (.destroyForcibly p)) "no program began")
+      (do (kill! sig (if (= whom "both") (str "-" pid) pid)) (let [st (.waitFor p)] (Thread/sleep 200) (if (str/starts-with? (of child "/cmdline") "sleep") (do (kill! "KILL" child) (str st ", the program goes on")) (str st ", the program too")))))))
+(defn- commands-start []
+  (let [[word] args, _ (when-not (contains? #{nil "--control" "--usual" "--time"} word) (no 2 word ": no such word")), ours (case word "--control" (ours! ["commands-faults.ae" "start"]) "--usual" (usual!) (ours!)), d (at "d")]
+    (if (= word "--time")
+      (let [u (usual!), t (at "t")] (folder! t) (doseq [i (range 1000)] (put! (str t "/" i) ""))
+        (doseq [[name who] [["busybox" busybox] ["ours, the changed runtime" ours] ["ours, Go's own runtime" u]], _ (range 3)] (host/say (format "%.0f ms %s" (took #(ran {} who "find" t "-type" "f" "-exec" "/bin/true" "{}" ";")) name))))
+      (let [bad (atom 0), n (atom 0), told (fn [ok what & more] (swap! n inc) (when-not ok (swap! bad inc)) (host/say (str (if ok "ok: " "DIFFERENT: ") what (apply str more)))), both [busybox "../ours"]]
+        (folder! (str d "/many") (str d "/lots")) (must {} "cp" ours (at "ours")) (chmod! 0755 place (at))
+        (doseq [i (range 1 301)] (put! (str d "/many/" i) "")) (doseq [i (range 1 5001)] (put! (str d "/lots/" i "-a-name-that-is-long-enough-for-several-starts") "")) 
+        (put! (str d "/word") "word\n") (put! (str d "/numbers") (lines-from 1 1000)) (folder! (str d "/parts"))
+        (doseq [n ["a" "b"] :let [f (str d "/parts/" n)]] (put! f (str "#!/bin/sh\n" (str/replace looks-about "exit 3" "umask; exit 3") "\n")) (chmod! 0755 f)) (theirs! d)
+        (doseq [[with what words gogc] (concat (map #(cons "find" %) begun) begun-by) :let [[a b] (for [[who out] (map vector both ["a" "b"])]
+                                                       (let [st (apply ran {:dir d :in "/dev/null" :out (at out) :both true} (concat ["sh" "-c" "ulimit -Sn 512; exec \"$@\"" "x" "timeout" "60" "env" "ONE=two" (str "GOGC=" (if gogc 1 100))] as [who with] words))]
+                                                         (put! (at out) (str (str/join (map #(str % "\n") (remove #(re-find #"^(GOGC|_)=" %) (host/lines (host/text (at out)))))) "status " st "\n")) (at out)))]]
+          (told (not (unlike 8 (str "  " what ":") a b)) what))
+        (doseq [name ["find" "each" "together" "read" "write" "system"], [sig whom want] [["INT" "both" "130"] ["TERM" "both" "143"] ["TERM" "one" "143"]] :when (not= [name sig] ["system" "INT"]) :let [[a b] (for [who both] (ended d who name sig whom))]]
+          (told (and (= a b) (str/starts-with? a (str want ","))) (str (first (asleep name)) " (" name "), SIG" sig " to " whom ": ") (if (= a b) b (str "Alpine's " a "; ours " b))))
+        (let [[a b] (for [who both] (ended d who "system" "INT" "both"))] ; the C library's system() leaves Ctrl-C to the program, so Alpine's awk goes on behind it; ours ends as with a program it reads from
+          (told (and (str/starts-with? a "0,") (= b "130, the program too")) "awk (system), SIGINT to both: " (if (str/starts-with? a "0,") (str b "; Alpine's awk goes on, as known") (str "Alpine's " a "; ours " b))))
+        (let [[a b] (for [who both] (do (apply ran {:dir d :out (at "line")} "sh" "-c" "s=$1; shift; { \"$@\" awk 'BEGIN{while(1)print \"y\"|\"true\"}' 2> /dev/null; echo $?; \"$@\" awk 'BEGIN{while((\"yes\"|getline)>0)print}' 2> /dev/null || echo $? >&3; } 3> \"$s\" | head -n 2" "x" (at "st") (concat as ["timeout" "20" who]))
+                                        (str (str/replace (host/text (at "line")) "\n" " ") (str/trim (host/text (at "st"))))))] (told (= a b) "awk, the reader of what it writes has gone: " (if (= a b) b (str a "; ours " b))))
+        (let [[a b] (for [who both] (do (apply ran {:dir d :out (at "line")} "sh" "-c" "s=$1; shift; { \"$@\" 2> /dev/null; echo $? > \"$s\"; } | head -n 1" "x" (at "st") (concat as ["timeout" "20" who "find" "many" "-exec" "yes" "{}" "+"]))
+                                        (let [s (str (str/trim (host/text (at "line"))) " ")] (str (subs s 0 (min 40 (count s))) (host/text (at "st"))))))] (told (= a b) "its program's reader has gone" (when-not (= a b) (str ": " a b))))
+        (if (= word "--control") (do (host/say (if (pos? @bad) "ok: control: a program that isn't waited for is told" "FAIL: control: not told")) (pos? @bad))
+            (do (host/say (if (zero? @bad) (str "ok: " @n " of " @n " as Alpine's: a program may be started and waited for in the small commands") "FAIL: starting and waiting differ from Alpine's")) (zero? @bad)))))))
+
+;; ---- test/commands-files-test
+(defn- jail! "A root of its own for one SIDE, with its mark." [side ours]
+  (let [j (at side)]
+    (apply folder! (for [f ["bin" "lib" "etc" "t" "i" "o"]] (str j "/" f))) (must {} "cp" busybox ours (str j "/bin/")) (must {} "sh" "-c" "cp /lib/ld-musl-*.so.1 \"$1\"" "x" (str j "/lib/")) (put! (str j "/this-is-the-jail") (str (at) "\n"))
+    (put! (str j "/etc/passwd") "root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\nann:x:1000:1001:Ann:/:/bin/sh\n") (put! (str j "/etc/group") "root:x:0:\nnobody:x:65534:\nstaff:x:65533:\nann:x:1001:\n")
+    (must {} "chown" "65534:65534" (str j "/o")) (apply must {} "chmod" "755" j (for [f ["bin" "lib" "etc" "t" "i"]] (str j "/" f)))))
+(defn- jailed "The words that start SCRIPT in that SIDE's jail as an ordinary user, WHOSE the program it is to ask." [side whose script]
+  ["env" "-i" "PATH=/none" utf "TMPDIR=/none" (str "JAIL=" (at)) (str "WHOSE=" whose) "/usr/sbin/chroot" "--userspec=65534:65534" "--groups=65533" (at side) busybox "sh" script])
+(defn- files-time [whose]
+  (let [took (into {} (for [side ["theirs" "ours"] :let [t (at side "/t/0")]]
+                        (do (must {} "cp" (here "test/commands-files-time") (at side "/time")) (folder! t) (must {:out (str t "/big")} "head" "-c" "67108864" "/dev/urandom") (must {} "chown" "65534:65534" t)
+                            (with-open [r (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream (launch {:open true :err (at "err")} (jailed side (whose side) "/time")))))]
+                              (loop [begun 0, all [], order []] ; (+ WHAT when it begins, - WHAT when it is done)
+                                (if-let [l (.readLine r)] (let [now (System/nanoTime), what (subs l 1)] (if (str/starts-with? l "+") (recur now all order) (recur begun (conj all [what (/ (- now begun) 1e6)]) (if (some #{what} order) order (conj order what)))))
+                                  [side {:order order :ms (update-vals (group-by first all) #(middle (map second %)))}]))))))]
+    (doseq [what (:order (took "theirs"))] (beside 40 what (get-in took ["theirs" :ms what]) (get-in took ["ours" :ms what])))))
+(defn- at-a-terminal "A file that may not be written is asked about only there: both answer the same lines typed at a terminal of their own (test/commands-files-term)." [whose]
+  (let [[theirs ours] (for [side ["theirs" "ours"] :let [t (at side "/t/terminal"), script (at side "/term"), out (at side ".said")]]
+                        (do (folder! t) (must {} "chown" "65534:65534" t) (must {} "cp" (here "test/commands-files-term") script)
+                            (let [p (launch {:open true :out out} ["script" "-q" "-E" "never" "-c" (str "exec " (str/join " " (map #(str "'" % "'") (jailed side (whose side) "/term")))) (at "typed")])]
+                              (with-open [o (.getOutputStream p)] (.write o (host/latin-bytes (str/join (repeat 10 "y\nn\ny\nyes\n\nNo\n")))) (.flush o) (.waitFor p 4 TimeUnit/SECONDS)) (.waitFor p))
+                            (host/tree! t) (.delete (host/file script)) out))
+        said (host/lines (host/text theirs)), asked (count (filter #(str/includes? % "? ") said)), ended? (some #(str/starts-with? % "--- ln -f a ro") (host/lines (host/text ours)))
+        fine (and (> asked 8) ended? (not (unlike 40 "not as Alpine's:" theirs ours)))]
+    (host/say (if fine (str "ok: at a terminal, " (count (filter #(str/starts-with? % "---") said)) " commands ask as Alpine's do and do the same after the answer; " asked " questions") (str "FAIL: at a terminal ours don't ask or do as Alpine's; " asked " questions"))) fine))
+(defn- commands-files-test []
+  (let [{:keys [want n seed]} (options 100 {"--controls" "faults" "--time" "time" "--show" "show" "--terminal" "terminal" "--outside" "outside"}), want (if (and (= want "default") (host/said-of "COMMAND")) "some" want), n (if (= want "show") 0 n)]
+    (if (= want "outside") (asked {} "commands-files.ae" "outside")
+      (let [_ (when-not root? (host/not-run me "it takes root to enter the jail, where the commands run as nobody"))
+            {:keys [exit out]} (host/run {} host/exe (here "test/commands-files.ae") "outside"), _ (when-not (zero? exit) (host/say out) (host/end 1)), _ (host/say (last (host/lines out)))
+            ;; no time of reading is kept in it, but for one that a command sets: where this disk keeps them (relatime), busybox's following a link that ours doesn't is no difference that is meant here
+            _ (host/run {} busybox "chattr" "+A" (at)), ours (ours! (when (= want "faults") ["commands-files-faults.ae"])), whose #(if (= % "ours") (if (= want "show") "/bin/busybox true" "/bin/commands") busybox)]
+        (host/say (str "the jails stand in " (at))) (when-not (and (str/starts-with? (host/real (at)) (str (host/real (System/getenv "TMPDIR")) "/")) (not (host/there? (at) "/theirs")) (not (host/there? (at) "/ours"))) (no 1 "that is not this test's own folder"))
+        (doseq [side ["theirs" "ours"]] (jail! side ours))
+        (if (= want "time") (files-time whose)
+          (let [asks (or (not (#{"terminal" "default"} want)) (at-a-terminal whose))]
+            (if (= want "terminal") asks
+              (do (made "commands-files.ae" "make" (at) seed n) (doseq [side ["theirs" "ours"]] (apply must {} (jailed side (whose side) "/script")))
+                  (and (asked {} "commands-files.ae" "judge" (at) want) asks)))))))))
+
+;; ---- test/commands-files-machine
+(defn- commands-files-machine []
+  (let [kernel (str (System/getenv "LISPM_WORK") "/alp/a/out/arch/x86/boot/bzImage"), _ (when-not (host/there? kernel) (no 1 "no kernel at " kernel " (bin/gcc-kernel alp config build)")), _ (load-file (here "init/disk.ae")), _ (load-file (here "init/cpio.ae"))
+        dir (resolve 'disk/dir), file (fn [f & [mode]] ((resolve 'disk/host-file) f :mode (or mode 0755))), text (fn [s & [mode]] ((resolve 'disk/bytes-file) (host/latin-bytes s) :mode (or mode 0644))), lib (first (filter #(re-matches #"ld-musl-.*\.so\.1" %) (map #(.getName ^java.io.File %) (.listFiles (host/file "/lib")))))
+        _ ((resolve 'cpio/tree)
+            (dir {"bin" (dir {"busybox" (file busybox) "commands" (file (ours!))}) "lib" (dir {lib (file (str "/lib/" lib))}) "proc" (dir {}) "dev" (dir {}) "guest" (file (here "test/commands-files-guest")) "init.ae" (text "")
+                  "etc" (dir {"passwd" (text "root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\nann:x:1000:1001:Ann:/:/bin/sh\n") "group" (text "root:x:0:\nnobody:x:65534:\nstaff:x:65533:\nann:x:1001:\n")})
+                  "init" (text "#!/bin/busybox sh\nb=/bin/busybox; $b mount -t proc proc /proc; $b mount -t devtmpfs dev /dev\n$b sh /guest \"/bin/$($b sed -n 's/.*guest\\.program=\\([a-z]*\\).*/\\1/p' /proc/cmdline)\"; echo \"guest: ended $?\"; $b poweroff -f\n" 0755)})
+            (at "root.cpio"))
+        said (into {} (for [p ["busybox" "commands"]]
+                        (do (ran {:out (at p ".raw") :err (at p ".err")} (here "bin/kdvmm") "-mem" "1024" "-acpi" "full" "-irq" "-timeout" "300s" "-initrd" (at "root.cpio") "-cmdline" (str "console=ttyS0 quiet commands-files-guest guest.program=" p) kernel)
+                            (let [ls (host/lines (str/replace (host/text (at p ".raw")) "\r" ""))]
+                              (when-not (some #{"guest: ended 0"} ls) (host/say (str "FAIL: the machine with " p " did not come to its end")) (doseq [l (concat (take-last 3 (host/lines (host/text (at p ".err")))) (take-last 3 ls))] (host/say l)) (host/end 1))
+                              [p ls]))))
+        cases (fn [p] (rest (reduce (fn [all l] (if (str/starts-with? l "=== ") (conj all [l]) (conj (pop all) (conj (peek all) l)))) [[]] (said p)))), case-of first
+        same (fn [p] (vec (mapcat identity (remove #(re-find #"mv [ad] /same/t| cases$| rm -rf? /" (case-of %)) (cases p))))), kept (fn [p] (count (for [c (cases p) :when (str/includes? (case-of c) "mv a /same/t/") l c :when (str/includes? l " /work/t/a")] l)))
+        _ (doseq [p ["busybox" "commands"]] (put! (at p ".same") (str/join (map #(str % "\n") (same p))))), n (count (filter #(str/starts-with? % "=== ") (same "commands"))), tell (fn [ok good bad] (host/say (if ok (str "ok: " good) (str "FAIL: " bad))) (boolean ok)), refused (first (filter #(str/starts-with? % "ok: the whole disk was refused") (said "commands")))]
+    (all-fine? #(tell (not (unlike 60 "not as Alpine's:" (at "busybox.same") (at "commands.same"))) (str n " cases by root and by nobody, over two file systems and on a full one: the same as Alpine's") "not as Alpine's")
+               #(tell (= [2 0] [(kept "commands") (kept "busybox")]) "a file moved onto itself, through a second mount of its place, stays; busybox loses it" "a file moved onto itself through a second mount")
+               #(tell refused (subs (str refused "    ") 4) "the whole disk wasn't refused"))))
+
+;; ---- test/commands-load-test
+(defn- instead! "In FILE the text OLD, which must be there once, is NEW." [file old new]
+  (let [s (host/text file)] (when-not (= 2 (count (str/split s (re-pattern (java.util.regex.Pattern/quote old)) -1))) (no 1 "the text to change is not there once: " old)) (host/write! file (str/replace s old new))))
+(def loads "[CHECK WHAT FAULTS]: what test/commands-load.ae asks, and [WHAT OLD NEW] of each fault in init/commands.ae that it must tell."
+  [["start" "at the start the names and their docs are there, and nothing is loaded"
+    [["a part is loaded at the start" "(fn [& ws] (said n ws)))))" "(fn [& ws] (said n ws))))) (run \"wc\" [] \"\")"] ["a part that (commands) doesn't tell of" "[\"bytes\" \"bytes\"] " ""] ["the words have no doc" "{:doc doc ::word" "{::word"]]]
+   ["once" "many at once, in futures and in bare threads: each part is loaded once, and each has its answer"
+    [["who waited loads it again" "(locking one\n        (or (@there ps)" "(locking one\n        (or nil"] ["nobody waits" "(locking one\n" "(do\n"]]]
+   ["real" "from the first call on the word is the real one, in another prompt too" [["the word stays what it was" "(real! (first ps) f)" "nil"]]]
+   ["fails" "a load that fails names its file, and the word tries again"
+    [["the file isn't named" "(throw (ex-info (str (if (fn? file) (file e) file)" "(throw (ex-info (str \"a file\""]
+     ["a load that failed counts as done" "(catch Throwable e (throw (ex-info (str name \" can" "(catch Throwable e (swap! there assoc ps (fn [& _] [\"\" \"\" 0])) (throw (ex-info (str name \" can"]]]
+   ["line" "a line on the console when a load takes longer than a second, one alone, and none when it doesn't" [["a line each time" "done 1000 " "done 0 "] ["no line ever" "(Thread. #(when (= ::late" "(Thread. #(when (= ::never"]]]
+   ["person" "an ordinary user's program can" [["something is written beside the forms" "(let [f (try (load-part! ps)" "(let [_ (spit (str at \"/loaded\") \"\") f (try (load-part! ps)"]]]
+   ["all" "every name finds all that it needs, with all parts loaded" [["a file is missing in a part" "[\"show\" \"alter\" \"place\"]" "[\"alter\" \"place\"]"]]]])
+(defn- commands-load-test []
+  (let [words (at "init/commands.ae"), said (at "said"), tail #(doseq [l (take-last % (host/lines (host/text said)))] (host/say l)),
+        ask (fn [check] ; with the copy of init/commands.ae as it stands, and fresh forms. An ordinary user may not go by the whole name of a place below /root, so Arbace is what this shell holds open
+              (when (host/there? (at "cmd")) (host/tree! (at "cmd"))) (folder! (at "cmd/go")) (must {} "cp" "-r" (here "cmd/go/lispm") (at "cmd/go/"))
+              (when (= check "person") (must {} "chmod" "-R" "a-w" (at "cmd"))) ; (closed to whoever started this, too, when that is nobody but the person themselves)
+              (let [status (apply ran {:dir (at) :out said :both true} "sh" "-c" "exec 9< \"$1\"; shift; exec \"$@\"" "x" host/exe "env" "LISPM_COMMANDS=cmd/go/lispm" "TMPDIR=/none"
+                                  (concat (when (= check "person") as) ["/proc/self/fd/9" "commands-load.ae" check "init/commands.ae" "cmd/go/lispm"]))]
+                (must {} "chmod" "-R" "u+w" (at "cmd")) (zero? status)))
+        fresh! #(must {} "cp" (here "init/commands.ae") words), says? #(some (fn [l] (str/includes? l %)) (host/lines (host/text said)))]
+    (folder! (at "init")) (must {} "cp" (here "test/commands-load.ae") (at "commands-load.ae")) (chmod! 0755 place (at))
+    (let [answers (doall (for [[check what faults] loads, [fault old new] (cons nil faults)]
+                           (do (fresh!) (if fault (do (instead! words old new) (let [told (and (not (ask check)) (says? "  not so: "))] (host/say (str (if told "ok" "FAIL") ": planted: " fault ": " (if told "told" "not told"))) (when-not told (tail 5)) [:told (boolean told)]))
+                                            (let [fine (and (ask check) (not (says? "no stub left")))] (host/say (str (if fine "ok: " "FAIL: ") what)) (when-not fine (tail 20)) [:fine fine])))))
+          told (count (filter #(= [:told true] %) answers))]
+      (host/say (str told " of 12 planted faults told; " (count answers) " questions")) (and (= told 12) (every? second answers)))))
+
+;; ---- test/commands-runtime-test
+(def allowed #"(bin/commands|cmd/overlay\.ae|cmd/overlay/.*|test/commands-(runtime-test|start|drive\.ae)|plan/.*|README\.md|results/.*)")
+(defn- runtime-told "What is wrong in the tree DIR, a line each." [dir]
+  (let [files (sort (remove #(re-find #"^(\.git|\.tmp|\.store)(/|$)" %) (host/files-under dir))), lines (fn [fs re] (for [f fs, [n l] (map-indexed vector (host/lines (host/text (str dir "/" f)))) :when (re-find re l)] (str f ":" (inc n) ":" l))), cmd (filter #(str/starts-with? % "cmd/go/") files)]
+    (concat (map #(str "names an overlay of the runtime: " %) (lines (remove #(re-matches allowed %) files) #"cmd/overlay|overlay\.json|-overlay[ =\"']"))
+            (map #(str "a command that starts, watches or waits for another: " %) (remove #(re-find #"^cmd/go/lispm/text/start\.ae:[0-9]+:.*syscall/(ForkExec at words |Wait4 pid |Wait4 -1 \(addr how\) options |Kill pid )|^cmd/go/lispm/text/screen\.ae:[0-9]+:.*\(syscall/Kill \(syscall/Getpid\) s\)|^cmd/go/lispm/text/steer\.ae:[0-9]+:.*\(syscall/Kill \(?(syscall/Getpid|conv int )|^cmd/go/lispm/text/tell\.ae:[0-9]+:.*\(syscall/Exec \(?\+? ?(at )?name\)? words all\)|^cmd/go/lispm/text/tell\.ae:[0-9]+:.*\(syscall/Exec at words all\)|^cmd/go/lispm/text/little\.ae:[0-9]+:.*\(syscall/Kill (-1 syscall/SIG(STOP|CONT)|pid s)\)|^cmd/go/lispm/shell/(start\.ae:[0-9]+:.*syscall/(ForkExec path words |Wait4 pid \(addr w\) 0 |Exec (at args env|\(\.self s\)))|builtin\.ae:[0-9]+:.*syscall/Kill pid |job\.ae:[0-9]+:.*syscall/(Wait4 (pid \(addr w\) how |whom \(addr w\) )|Kill (\(- \(\.-group j\)\)|0) )|signal\.ae:[0-9]+:.*(\"os/signal\"|syscall/(Kill|Tgkill) \(syscall/Getpid\) ))" %) (lines cmd #"\"os/exec\"|\"os/signal\"|\"net\"|\"net/[^n]|ForkExec|StartProcess|SYS_(FORK|VFORK|CLONE)|syscall/(Exec|Kill|Tgkill|Wait4)|\(go ")))
+            (map #(str "a command that starts another, but test/commands-start doesn't know it: " %) (remove #(re-find #"^cmd/go/lispm/text/((find|viline)\.ae:[0-9]+:.*\(\.launch |(awk|steer|xargs)\.ae:|little\.ae:[0-9]+:.*(\.runAt c path words|\.launch c words|spawn at words|await pid)|start\.ae:)|^cmd/go/lispm/shell/(start|walk|builtin|job)\.ae:.*\(\.launch " %) (lines cmd #"\(\.(launch|runAt|beside) |\((spawn|await|endedOf) ")))
+            (map #(str "something within Go's packages that they give nobody: " %) (remove #(re-find #"^cmd/go/lispm/shell/signal\.ae:[0-9]+:.*\"(noted runtime\.handlingSig|takeFaults runtime\.takeFaults)\"" %) (lines cmd #"linkname"))))))
+(def runtime-plants
+  [["the monitor built with the overlay" "bin/kdvmm" "\"$ARBACE/bin/build-go\" --overlay \"$t/overlay.json\" vmm"]
+   ["the overlay made for another program" "bin/user-words" "\"$exe\" \"$repo/cmd/overlay.ae\" \"$goroot\" \"$t\""]
+   ["a command that starts a program" "cmd/go/lispm/text/ls.ae" "(syscall/ForkExec \"/bin/sh\" nil nil)"]
+   ["another start beside the one that is tried" "cmd/go/lispm/text/start.ae" "(syscall/ForkExec \"/bin/sh\" nil nil)"]
+   ["another command that starts programs" "cmd/go/lispm/text/sed.ae" "(.launch (.-Call e) words)"]
+   ["another command with a program beside it" "cmd/go/lispm/text/find.ae" "(.beside c \"true\" true)"]
+   ["a command besides env that another program replaces" "cmd/go/lispm/text/show.ae" "(syscall/Exec name words all)"]
+   ["another start in the shell" "cmd/go/lispm/shell/walk.ae" "(syscall/ForkExec \"/bin/sh\" nil nil)"]
+   ["another thing of the runtime taken by its name" "cmd/go/lispm/text/show.ae" "(go/var ^{:tag (array 65 uint32) :go/linkname \"noted runtime.handlingSig\"} noted)"]
+   ["another command that sends signals" "cmd/go/lispm/text/ls.ae" "(syscall/Kill 1 9)"]
+   ["another start in the file of time and run-parts" "cmd/go/lispm/text/little.ae" "(.launch c (.-Args c))"]])
+(defn- commands-runtime-test []
+  (let [said (runtime-told host/repo), other (must {:err (at "other")} (here "bin/commands") "--other" "--build"), fine (empty? said)]
+    (doseq [l said] (host/say l)) (host/say (if fine "ok: Go's runtime is another one in Alpine's commands alone" "FAIL: more than the small commands is built with the other runtime"))
+    (let [told (count (filter true? (doall (for [[what file line] runtime-plants :let [t (at "t")]]
+                 (do (folder! t) (must {} "cp" "-r" (here "bin") (here "cmd") t) (when-not (host/there? t "/" file) (no 1 "planted: no " file)) (host/write! (str t "/" file) (str (host/text (str t "/" file)) line "\n"))
+                     (let [ok (boolean (some #(str/includes? % file) (runtime-told t)))] (host/tree! t) (host/say (str (if ok "ok" "FAIL") ": planted: " what ": " (if ok "told" "not told"))) ok))))))]
+      (host/say (str told " of " (count runtime-plants) " planted cases told")) (and fine (= told (count runtime-plants))))))
+
+;; ---- test/regex-test
+(def regex-faults
+  [["behind a choice the smaller tag is the better one" "tre.ae" "(set! (.-larger t) true)))))" "(set! (.-larger t) false)))))"]
+   ["the automaton overlooks a match that a condition ends" "automaton.ae" "(when (!= (bit-and to hit) 0) (set! end i))\n            " ""]
+   ["a later match never takes the place of the first" "pattern.ae" "from (not (.-late p)) within)" "from true within)"]])
+(defn- regex-test []
+  (let [controls? (some #{"--controls"} args), [seed n] (remove #{"--controls"} args), _ (load-file (here "bin/lib/toolchain.ae")), theirs (at "theirs"), ours (at "ours"), cases (at "cases"), a (at "a"), b (at "b"), build #(go-built! ours (here "test/regex") "--root" %)
+        answers #(zero? (ran {:out b} "timeout" "300" ours cases a)), judged (fn [& more] (apply asked {} "regex.ae" "judge" cases a b more))]
+    (must {} ((resolve 'toolchain/gcc)) "-O2" "-static" "-o" theirs (here "test/regex-oracle.c")) (made "regex.ae" "make" cases (or seed 1) (or n 20000)) (must {:out a} "sh" "-c" "ulimit -v 300000; exec \"$@\"" "x" theirs cases)
+    (if controls?
+      (every? true? (doall (for [[what file old new] regex-faults :let [c (at "cmd")]]
+        (do (when (host/there? c) (host/tree! c)) (must {} "cp" "-r" (here "cmd") c) (instead! (str c "/go/lispm/regex/" file) old new) (build c) (answers) (host/say (str "planted: " what))
+            (let [l (last (host/lines (:out (host/run {} host/exe (here "test/regex.ae") "judge" cases a b "faults"))))] (host/say (str l)) (str/starts-with? (str l) "ok"))))))
+      (do (build (here "cmd")) (doseq [[who to] [[theirs "a.classes"] [ours "b.classes"]]] (must {:out (at to)} who "-" "classes"))
+          (all-fine? #(let [ok (not (unlike 20 "the classes of a character:" (at "a.classes") (at "b.classes")))] (host/say (if ok "ok: the classes and cases of every character" "FAIL: the classes or cases of a character differ")) ok) answers judged)))))
+
+(end! ((case me "commands-test" commands-test "commands-search" commands-search "commands-small" commands-small "commands-manner" manner-test "commands-start" commands-start "commands-files-test" commands-files-test "commands-files-machine" commands-files-machine
+                  "commands-load-test" commands-load-test "commands-runtime-test" commands-runtime-test "regex-test" regex-test)))

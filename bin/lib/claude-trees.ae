@@ -1,0 +1,13 @@
+;; bin/lib/tool --makes claude-trees STEP: what Claude's machine is made of (claude-files.ae), for who wants to look at it: the tests, and a person.
+;;   ours DIR            this repository's files of such a disk, all but the person's own, laid out in DIR
+;;   own PACKAGES DIR    all that is not the packages' on a new disk, in DIR; PACKAGES is a tree that has theirs
+;;   given PUBLISHED     the keys of the commands' programs that a file like init/claude/published names
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/claude-files.ae"))
+(ns claude-trees (:require [host] [claude-files :as files]))
+(let [[step a b] *command-line-args*]
+  (case [step (count *command-line-args*)]
+    ["ours" 2] (files/lay-out! (files/ours) (host/file a))
+    ["own" 3] (files/lay-out! (files/own a nil) (host/file b))
+    ["given" 2] (do (print (files/given a)) (flush))
+    (do (host/warn "claude-trees: ours DIR | own PACKAGES DIR | given PUBLISHED") (host/end 2)))
+  (host/end 0))

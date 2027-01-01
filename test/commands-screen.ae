@@ -1,0 +1,151 @@
+;; The cases of the commands that take a terminal, for test/commands-screen (plan/COMMANDS.md); vi's are in test/commands-screen-vi.ae. arbace test/commands-screen.ae make DIR SEED N MADE [NAME...] writes them into DIR/cases, as test/pictures
+;; reads them: a size, files, the words by which the other program (less's own, or busybox's) and ours are called, and the keys, after each of which the two pictures are compared. N are drawn for each name that has drawn ones; where MADE is made,
+;; for top alone. A case of top has an invented system, a /proc of its own: each is a folder of its own, DIR/worlds/I, with its case in DIR/worlds/I.cases.
+(ns commands-screen (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn maybe [n x] (if (zero? (n< n)) x []))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn write! [f s] (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+
+;; ---- a system for top: a /proc of files, and how it was some time later
+(defn write-world! [jail files] (doseq [[f s] files :let [to (File. (str jail "/" f))]] (.mkdirs (.getParentFile to)) (write! to s)))
+(defn a-process [pid others]
+  (let [kernel (zero? (n< 5)) pages (if kernel 0 (+ 1 (n< (one [300 3000 30000 900000]))))]
+    {:pid pid :parent (if (zero? (n< 3)) 1 (one others)) :name (one ["sh" "a name" "x) y" "long-name-of-15" "init" "kworker/0:1"]) :state (one ["S" "S" "S" "R" "D" "I" "Z" "T"]) :pages pages :nice (one [0 0 0 -5 19]) :cpu (n< 2)
+     :user (n< 5000) :system (n< 3000) :words (if kernel [] (one [["sh"] ["/bin/sh" "-c" "a  b"] ["-sh"] ["/usr/bin/prog" (str/join (repeat (n< 90) "w"))] ["long-name-of-15-and-more" "x"]]))
+     :memory (repeatedly (inc (n< 4)) (fn [] {:pages (inc (n< (one [30 300 90000]))) :rights (one ["r-xp" "rw-p" "r--p"]) :name (one ["/lib/x.so" "[heap]" "" "[stack]"]) :kinds (repeatedly 4 #(n< (one [10 1000 300000])))}))}))
+(defn later [p] (if (zero? (n< 3)) (-> p (update :user + (n< 40)) (update :system + (n< 20))) p))
+(defn world-files [{:keys [processes cpus memory load]}]
+  (into {"proc/loadavg" load "etc/passwd" "root:x:0:0:root:/:/bin/sh\n" "proc/uptime" "1000.00 800.00\n"
+         "proc/meminfo" (str/join (map (fn [[k v]] (str k ":" (format "%15d" (long v)) " kB\n")) memory))
+         "proc/stat" (str (str/join (map (fn [nm row] (str nm " " (str/join " " row) " 0 0 0\n")) (cons "cpu " (map #(str "cpu" %) (range))) (cons (apply mapv + cpus) cpus))) "ctxt 1\nbtime 1700000000\n")}
+        (mapcat (fn [{:keys [pid parent name state pages nice cpu user system words memory]}]
+                  (let [stat (str pid " (" name ") " state " " parent " " pid " " pid " 0 -1 4194560 1 2 3 4 " user " " system " 5 6 20 " nice " 1 0 500 " (* 12288 pages) " " pages " 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 " cpu " 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+                        at (str "proc/" pid "/"), cmd (str/join (map #(str % "\u0000") words))]
+                    (merge {(str at "stat") stat (str at "cmdline") cmd (str at "task/" pid "/stat") stat (str at "task/" pid "/cmdline") cmd}
+                           (when (pos? pages)
+                             {(str at "smaps") (str/join (map-indexed (fn [i {:keys [pages rights name kinds]}]
+                                                                        (str (format "%08x-%08x" (* 0x10000000 (inc i)) (+ (* 0x10000000 (inc i)) (* 4096 pages))) " " rights " 00000000 00:00 0    " name "\nSize: " (* 4 pages) " kB\n"
+                                                                             (str/join (map (fn [k v] (str k ": " v " kB\n")) ["Shared_Clean" "Shared_Dirty" "Private_Clean" "Private_Dirty"] kinds)) "VmFlags: rd wr\n")) memory))}))))
+                processes)))
+(defn a-world []
+  (let [pids (distinct (cons 1 (repeatedly (inc (n< 14)) #(+ 2 (n< (one [90 30000]))))))]
+    {:processes (mapv #(a-process % pids) pids) :cpus (vec (repeatedly 2 (fn [] (vec (repeatedly 7 #(n< 9000)))))) :load (str (n< 9) ".50 1.25 0.00 1/123 4567\n")
+     :memory (let [total (+ 900000 (n< 9000000))] (into [["MemTotal" total] ["MemFree" (n< total)]] (map (fn [k] [k (n< 500000)]) ["MemAvailable" "Buffers" "Cached" "SwapCached" "Dirty" "Writeback" "AnonPages" "Mapped" "Shmem" "Slab" "SwapTotal" "SwapFree"])))}))
+(defn world-later [w] (-> w (update :processes #(mapv later %)) (update :cpus (fn [cs] (mapv (fn [c] (mapv #(+ % (n< 90)) c)) cs)))))
+
+;; ---- the texts
+(def texts "What the cases name, by its name." (atom {}))
+(defn a-line [] (one [(str "line " (n< 200)) "" (str/join (repeat (n< 150) (one ["x" "ab " "1234567 "]))) (str "\t" (one ["tab" "a\tb\tc"]) (one ["" "\t\tend"])) "if (a[0]) { b(c); }" "}" "{" (utf "h\u00e9llo w\u00f6rld \u4f60\u597d") (str (str/join (repeat (n< 60) "z")) (utf "\u597d\u597d") "end")
+                      "odd \u0001\u0002 and \u007f" (utf "\u0085 \ue000x") "bad \u00ff\u00fe\u00c3( end" "over b\bbo\bol\bld and _\bu_\bn_\bd" "\u001b[31mred\u001b[m plain \u001b[1;32mgreen\u001b[0m" "The End" "the end" (str "a" (utf "e\u0301") "b") "cr\rin it" "dos\r"]))
+(defn text! [n s] (swap! texts assoc n s))
+(defn make! []
+  (text! "hundred" (str/join (map #(str "line " % "\n") (range 1 101))))
+  (text! "three" "a\nb\nc\n") (text! "empty" "") (text! "grows" "1\n2\n") (text! "open" "one\ntwo")
+  (text! "wide" (str/join (map #(str % " " (str/join (repeat 52 "x")) " end\n") (range 1 31))))
+  (text! "blanks" (str/join (map #(str % (str/join (repeat (inc (mod % 4)) "\n"))) (range 1 40))))
+  (text! "code" (str/join (repeat 6 "f(a) {\n  if (b[1]) {\n    c;\n  }\n}\n")))
+  (doseq [i (range 12)] (text! (str "t" i) (str (str/join "\n" (repeatedly (n< (one [8 40 200])) a-line)) (one ["\n" "\n" ""])))))
+
+;; ---- the cases: [OTHER'S-WORDS OUR-WORDS SIZE KEYS]
+(def sizes "What is told under the screen fits into one row." [[6 80] [10 80] [24 80] [7 90] [12 70] [5 77] [2 80] [9 95] [40 132]])
+(def narrow [[7 30] [12 33] [5 20] [6 40] [9 57]])
+(def files (concat ["hundred" "hundred" "three" "wide" "blanks" "code" "open"] (map #(str "t" %) (range 12))))
+(defn less-key []
+  (one [" " " " "j" "j" "k" "k" "b" "G" "g" "d" "u" "f" "\r" "e" "y" "\u0005" "\u0019" "\u0006" "\u0002" "\u0004" "\u0015" "r" "\f" "=" "q" "n" "N" "n"
+        (str (n< 30) (one ["j" "k" " " "b" "g" "G" "d" "u" "%" "p" "\r" "z" "w"])) (str "/" (one ["line" "end" "line 5" "zzz" "End" "x+" "^$" "b" "^l.*1$" "[0-9]" "tab" "red"]) "\r") (str "?" (one ["line" "end" "1" "b"]) "\r")
+        (str "m" (one ["a" "b"])) (str "'" (one ["a" "b" "'" "^" "$"])) (str "-" (one ["S" "N" "i" "s" "M" "m" "I"]) "\r") "\u001b)" "\u001b(" "\u001b)" "\u001bu" ":n" ":p" ":f" ":x" "\u0007"]))
+(defn plain-key "Those that tell nothing long." [] (one [" " " " "j" "j" "k" "b" "G" "g" "d" "u" "\r" "y" "r" "\f" "\u001b)" "\u001b(" (str (n< 30) (one ["j" "k" "b" "g" "%" "p" "d" "z"])) (str "-" (one ["M" "m" "N"]) "\r")]))
+(defn less-case []
+  (let [args (vec (concat (maybe 3 [(one ["-N" "-S" "-M" "-m" "-R" "-s" "-i" "-I" "-e" "-F" "-X" "-E" "-NS" "-~"])]) (maybe 6 [(one ["-R" "-N" "-S" "-M"])]) (maybe 12 [(one ["+G" "+5" "+10g" "-p."])]) (repeatedly (one [1 1 1 2 3]) #(one files))))
+        args (cond (some #{"+G" "+5" "+10g" "-p." "-X"} args) ["-X" (first args) "hundred"] :else (vec (distinct args))), size (if (zero? (n< 3)) (one narrow) (one sizes)), piped (if (and (= 1 (count args)) (some (set files) args) (zero? (n< 6))) (fn [ws] ["sh" "-c" (str "cat " (last ws) " | " (str/join " " (butlast ws)))]) identity), a-key (if (or (< (size 1) 60) (some #{"-R"} args)) plain-key less-key)]
+    {:name "less" :other (piped (into ["less" "-f"] args)) :ours (piped (into ["less"] args)) :size size :keys (vec (mapcat #(if (#{"-S\r" "-N\r"} %) ["g" %] [%]) (repeatedly (inc (n< 10)) a-key)))}))
+(def less-made
+  (for [[args size keys] [[["hundred"] [6 40] [" " "j" "k" "b" "G" "g" "/line 5\r" "n" "=" "\f" "q"]] [["three"] [6 40] ["\f" "j" "G" "q"]] [["hundred" "three"] [6 40] [":f" ":n" ":n" ":p" " " "&5\r" "j" " " "b" "&\r" "q"]]
+                          [["-N" "wide"] [6 30] ["j" "j" "g" "-S\r" "q"]] [["-S" "wide"] [6 30] ["\u001b)" "\u001b(" "q"]] [["-F" "three"] [6 40] []] [["-e" "three"] [6 40] [" "]] [["code"] [12 70] ["{" "(" "3j" "[" "}" "G" "}" ")" "]" "q"]] [["empty"] [6 40] [" " "q"]] [["none"] [6 40] []]
+                          [["hundred"] [6 40] ["j" [10 50] "j" [4 20] "k" "q"]]]]
+    {:name "less" :other (into ["less" "-f"] args) :ours (into ["less"] args) :size size :keys keys}))
+(def shell ["env" "-u" "LESSSECURE" "sh" "-i"])
+(def manners "Whoever started it finds the terminal as it was: after a key that stops it, after a signal that ends it; a file that grows; a slow pipe; an interrupt."
+  [{:name "less" :other shell :ours shell :size [8 60] :files ["hundred"] :keys ["less hundred\r" {:wait 300} " " "\u001a" {:wait 300} "fg\r" {:wait 300} "j" "q" "less hundred\r" {:wait 300} "\u0003" "q" "exit\r"]}
+   {:name "less" :other ["less" "grows"] :ours ["less" "grows"] :size [8 60] :keys ["F" {:append "3\n" :to "grows"} {:append "4\n5\n6\n7\n8\n9\n" :to "grows"} "\u0003" "g" {:append "10\n" :to "grows"} "G" "q"]}
+   {:name "less" :other ["less" "hundred"] :ours ["less" "hundred"] :size [8 60] :keys [" " {:signal 15}] :ends 143}
+   {:name "less" :other ["less" "hundred"] :ours ["less" "hundred"] :size [8 60] :keys [" " {:signal 1}] :ends 129}])
+
+;; ---- the others, beside busybox
+(defn both "A case of a command as both are called." [nm args size ks] {:name nm :other (into [nm] args) :ours (into [nm] args) :size size :keys ks})
+(defn line "A case of a shell's line, in which NAME is theirs or ours." [nm text size] {:name nm :same true :other ["sh" "-c" text] :ours ["sh" "-c" text] :size size :keys []})
+(defn more-case "open, whose last line has no end, stands last: a tab behind it goes to the terminal's next stop here." []
+  (let [size (one sizes), args (vec (sort-by #(= % "open") (repeatedly (one [1 1 2]) #(one files))))] (both "more" args size (vec (repeatedly (inc (n< 8)) #(one [" " " " " " "\r" "\r" "x" "r" "q"]))))))
+(def settings ["parenb" "parodd" "cs7" "cs8" "hupcl" "hup" "cstopb" "cread" "clocal" "crtscts" "ignbrk" "brkint" "ignpar" "parmrk" "inpck" "istrip" "inlcr" "igncr" "icrnl" "ixon" "ixoff" "tandem" "iuclc" "ixany" "imaxbel" "iutf8" "opost" "olcuc" "ocrnl" "onlcr" "onocr" "onlret"
+               "ofill" "ofdel" "isig" "icanon" "iexten" "echo" "echoe" "crterase" "echok" "echonl" "noflsh" "xcase" "tostop" "echoprt" "prterase" "echoctl" "ctlecho" "echoke" "crtkill" "flusho" "extproc" "raw" "cooked" "cbreak" "evenp" "parity" "oddp" "nl" "lcase" "LCASE" "litout" "pass8" "decctlq" "tabs"])
+(defn setting []
+  (case (long (n< 8)) (0 1 2) (one settings) (3 4) (str "-" (one settings))
+    5 (one ["sane" "ek" "crt" "dec" "nl0" "nl1" "cr0" "cr2" "cr3" "tab0" "tab1" "tab3" "bs0" "bs1" "vt1" "ff0" "ff1" "9600" "115200" "50" "0" "speed" "size" "4000000"])
+    6 (str (one ["intr" "quit" "erase" "kill" "eof" "eol" "eol2" "swtch" "start" "stop" "susp" "rprnt" "werase" "lnext" "flush"]) " " (one ["^C" "^h" "x" "undef" "^-" "^?" "65" "200" "0" "''" "9" "^A"]))
+    7 (one ["min 5" "time 7" "min 0" "line 3" "rows 10" "cols 33" "columns 70" "ispeed 9600" "ospeed 1200" "min 300" "rows x" "foo" "-foo" "min" "intr ab" "77" "-rows 3" "-9600" "1:2" "-cs8" "-nl0" "echo bogus" "size echo" "-sane" "-crt" "-dec"])))
+(defn stty-case [] (line "stty" (str "stty " (str/join " " (repeatedly (one [1 1 2 3]) setting)) "; stty " (one ["" "-a" "-a" "-g"]) "; stty size") (one [[30 80] [40 60] [20 150] [60 24]])))
+(defn top-case "The order by another column of memory comes at the next look only, there; here at once: so each is looked at on the way from the other view." []
+  (let [w (a-world) ks (repeatedly (inc (n< 7)) #(one ["n" "M" "p" "T" "N" "1" "h" "x" :memory :memory :later :later]))
+        ks (mapcat (fn [k] (case k :memory ["n" (one ["s" "S"]) (one ["n" "t" "p"])] :later [:later "x"] (if (= k "r") ["n" k] [k]))) ks)]
+    (loop [w w [k & more :as ks] ks out [] now (world-files w)]
+      (if (seq ks) (let [w2 (if (= k :later) (world-later w) w)] (recur w2 more (conj out (if (= k :later) {:world (world-files w2)} k)) now))
+        (assoc (both "top" (into ["-d" "100"] (one [[] [] [] ["-H"] ["-m"]])) (one [[24 80] [10 100] [12 70] [30 132] [8 80]]) (conj out (one ["q" "q" "\u0003"]))) :same true :world now)))))
+(def small-made
+  (vec (concat (for [nm ["clear" "reset" "resize" "ttysize"]] (line nm (str "echo before; " nm "; echo after") [10 60]))
+               (for [l ["stty -echo -icanon min 3; reset; stty -a" "stty -echo -icanon min 3; reset | od -c; stty -a" "reset </dev/null; echo $?" "stty xcase; stty -a" "ttysize w" "ttysize h w" "ttysize x" "ttysize </dev/null" "stty </dev/null" "stty -a | cat" "stty -g | cat" "stty -F /dev/null" "stty -F /none" "stty -a -g" "stty -a echo" "stty -F" "stty $(stty -g); stty -g" "stty -F none -a" "clear | od -c" "echo a | ttysize | cat"]]
+                 (line (first (str/split l #" ")) l [40 80])))))
+(def more-made
+  [(both "more" ["hundred"] [6 80] [" " "\r" "x" "x" "q"]) (both "more" ["three" "three"] [6 40] []) (both "more" ["none"] [6 40] []) (both "more" ["hundred"] [6 40] [" " "\u0003"]) (both "more" ["wide"] [6 30] [" " " " "r"])
+   (assoc (line "more" "cat hundred | more" [6 40]) :same false :keys [" " "\r" "q"]) (line "more" "more three | cat" [6 40])])
+(def top-made
+  [(line "top" "top -x 2>&1 | grep option" [20 80]) (line "top" "top -d x; echo $?; top -n x; echo $?; top word > /dev/null 2>&1; echo $?" [40 80])])
+(def watch-made
+  [(both "watch" ["-n" "100" "echo $((1+1)); cd /; pwd"] [8 50] []) (both "watch" ["-n" "100" "-t" "/bin/busybox" "echo" "a" "b  c"] [8 50] ["\u0003"]) (both "watch" ["-xn" "100" "/bin/busybox" "echo" "a" "b  c"] [8 50] []) (both "watch" ["-n" "1m" "/bin/busybox" "seq" "20"] [8 80] [])
+   (line "watch" "watch > /dev/null 2>&1; echo $?" [20 80]) (line "watch" "watch -n x true; echo $?" [20 80])])
+(def xargs-made "-p, which asks at the terminal, and -o; what else xargs does, test/shell-test --xargs judges."
+  (for [[l & ks] [["echo a b c | xargs -n1 -p echo x; echo $?" "y\r" "n\r" "Y\r"] ["echo a b c | xargs -n1 -p echo x; echo $?" "\r" "yes\r" " y\r"] ["echo a b c | xargs -n1 -p sh -c 'echo $0; exit 3'; echo $?" "yn\r" "ny\r" "\u0004"] ["echo a b | xargs -I {} -t -p echo {} x; echo $?" "y" "\r"] ["echo a b | xargs -p echo; echo $?" "y" "\u0003"]
+                  ["echo a b | xargs -n1 -P2 -p true; echo $?" "y\r" "y\r"] ["echo a b | xargs -o sh -c 'read l; echo \"$l $*\"' x; echo $?" "hi\r"] ["echo a b | xargs -n1 -o sh -c 'read l; echo \"$l $*\"' x; echo $?" "hi\r" "ho\r"] ["echo a b | setsid xargs -p echo; echo $?"]]]
+    (assoc (line "xargs" l [20 60]) :keys (vec ks))))
+(def steer-made "Lines of the shell about programs that they start themselves, by their numbers; each in a folder of its own."
+  (vec (for [l ["nice" "nice nice" "nice -n 5 nice -n 3 nice" "nice -7 nice" "nice -n 99 nice" "nice -n x nice; echo $?" "nice -n 5 > /dev/null 2>&1; echo $?" "nice none; echo $?" "nice /tmp; echo $?" "nice -n -3 nice; echo $?" "nice sh -c 'exit 7'; echo $?" "nice -n5 nice" "nice -n 5 sh -c 'echo $PPID $$' | grep -c ."
+                "sleep 2 & renice 5 $!; echo $?; renice -n 3 $!; echo $?; " "nice -n 0 sh -c 'renice -n 3 $$; nice; renice 2 $$; renice -n 30 $$; nice'" "sh -c 'renice -n 3 $$; renice -n 3 $$; nice'" "renice > /dev/null 2>&1; echo $?" "renice 5 x; echo $?" "renice 5; echo $?" "renice x 1; echo $?" "renice 5 -u nosuchuser; echo $?" "renice -n > /dev/null 2>&1; echo $?" "sleep 1 & renice 5 $!; renice 2 $!; echo $?" "sleep 1 & renice -n 4 -p $! x; echo $?"
+                "ionice" "ionice -c 3 ionice" "ionice -c 2 -n 3 ionice" "ionice -c 1 ionice; echo $?" "ionice -t -c 1 ionice; echo $?" "ionice -n 5 ionice; echo $?" "ionice -c 4 ionice; echo $?" "ionice -c x ionice; echo $?" "sleep 1 & ionice -c 2 -n 6 -p $!; ionice -p $!; ionice $!; ionice -c 3 -p $!; ionice -p $!; echo $?" "ionice none; echo $?" "ionice -c 3 none; echo $?" "ionice -c 2 -n 3; echo $?" "ionice -p x; echo $?" "ionice -c 2>&1 | grep option"
+                "timeout > /dev/null 2>&1; echo $?" "timeout 1 > /dev/null 2>&1; echo $?" "timeout 0.2 sleep 3; echo $?" "timeout -s KILL 0.2 sleep 3; echo $?" "timeout -s INT 0.2 sleep 3; echo $?" "timeout 5 sh -c 'exit 7'; echo $?" "timeout 1 none; echo $?" "timeout 1 /tmp; echo $?" "timeout x true; echo $?" "timeout 1m true; echo $?" "timeout -s FOO 1 true; echo $?" "timeout -k 0.3 0.2 sh -c 'trap : TERM; sleep 2; sleep 2; echo z'; echo $?" "timeout 0 sleep 1; echo $?" "timeout 5 sh -c 'kill -9 $$'; echo $?" "timeout -s 0 0.1 sleep 0.3; echo $?" "timeout -s RTMIN 0.1 sleep 1; echo $?"
+                "echo in | timeout 5 cat" "timeout -5 true 2>&1 | grep option" "timeout -k x 1 true; echo $?"
+                "nohup > /dev/null 2>&1; echo $?" "nohup echo hi; echo $?; cat nohup.out; ls -l nohup.out | cut -c1-10" "nohup echo hi > o; echo $?; cat o; ls" "nohup sh -c 'echo er >&2' 2>o; echo $?; cat o nohup.out; ls" "nohup sh -c 'echo er >&2; exit 3'; echo $?; cat nohup.out" "cd /proc; HOME=/none nohup echo a; echo $?" "nohup none > none; echo $?"
+                "nohup sh -c 'kill -HUP $$; echo still' > still; cat still" "nohup sh -c 'test -t 0; echo $?' | cat"
+                "setsid > /dev/null 2>&1; echo $?" "setsid sh -c 'echo a; exit 4'; echo $?" "set -m; setsid sh -c 'sleep 0.3; echo later'; echo $?; sleep 1" "setsid none; echo $?" "setsid -c tty; echo $?" "setsid -c none; echo $?" "setsid -c sh -c 'echo a > /dev/tty'; echo $?" "setsid sh -c 'echo $PPID $$' | grep -c ." "setsid -w true 2>&1 | grep option"
+                "flock > /dev/null 2>&1; echo $?" "flock a echo a; echo $?" "flock b -c 'echo b; exit 3'; echo $?" "flock -n c flock -n c echo a; echo $?" "flock -s d flock -n -s d echo a; echo $?" "flock 9 9>e; echo $?" "flock x; echo $?" "flock /none/x true; echo $?" "flock /tmp echo d; echo $?" "flock f none; echo $?" "flock -u g echo u; echo $?" "flock h -c; echo $?" "flock h -c a b; echo $?" "flock i sh -c 'kill -9 $$'; echo $?" "flock j sh -c 'sleep 0.5; echo first' & sleep 0.1; flock j echo second; wait"
+                "flock -n 9 9>k; echo $?" "flock 77; echo $?"
+                "taskset 3 taskset -p 0" "taskset -c 0,2-3 sh -c 'taskset -p $$; taskset -pc $$; taskset -p 1 $$; taskset -pc 0-3:3 $$; taskset -pc 1023 $$; echo $?'" "taskset 0 true; echo $?" "taskset xyz true; echo $?" "taskset -c xyz true; echo $?" "taskset -c 5-2 true; echo $?" "taskset -c 1- true; echo $?" "taskset -c 1-3:0 true; echo $?" "taskset -c 0-3, true; echo $?"
+                "taskset 3 > /dev/null 2>&1; echo $?" "taskset > /dev/null 2>&1; echo $?" "taskset -p abc; echo $?" "taskset -p 4194300; echo $?" "taskset -p 3 4194300; echo $?" "taskset 3 none; echo $?" "taskset 3 /tmp; echo $?" "taskset -p 1 2 3 > /dev/null 2>&1; echo $?" "taskset ffffffffffffffffffff sh -c 'taskset -p $$'" "taskset 1,2 sh -c 'taskset -p $$; exit 4'; echo $?"
+                "for l in 0,1 0,2,4 0,2,4,6,9,12,15 0-20:5 1,3,4,5 0-62:2; do taskset -c $l sh -c 'taskset -pc $$; taskset -p $$'; done" "taskset -c 0-3 sh -c 'taskset -p 0x6 $$; taskset -pc 2-1 $$; taskset -p zz $$; taskset -p 0 $$'"
+                "chrt -m" "chrt > /dev/null 2>&1; echo $?" "sleep 1 & chrt -p $!" "chrt -p abc; echo $?" "chrt -p 4194300; echo $?" "chrt 5 true; echo $?" "chrt -b 0 sh -c 'chrt -p $$; exit 5'; echo $?" "chrt -i 0 sh -c 'chrt -p $$; chrt -v -p $$; chrt -o -p 0 $$; echo $?; chrt -p $$'" "chrt -o 5 true; echo $?" "chrt -f 0 true; echo $?" "chrt -r 100 true; echo $?" "chrt -v -b 0 true" "chrt -R -b 0 sh -c 'chrt -p $$'"
+                "chrt -b sh -c 'chrt -p $$'" "chrt x true; echo $?" "chrt -b 0 none; echo $?" "chrt -b 0 /none/x; echo $?" "chrt -d 0 true; echo $?" "chrt -p -b 0 4194300; echo $?" "chrt -p x 0; echo $?" "chrt -b 0 sh -c 'chrt -v -p -b 0 $$; chrt -v -p -i 0 $$; chrt -p $$'" "chrt -T 1000000 -b 0 sh -c 'chrt -p $$'" "chrt -T x -b 0 true; echo $?" "nice -n 5 chrt -b 0 nice"]]
+         (line (first (re-find #"(nice|renice|ionice|timeout|nohup|setsid|flock|taskset|chrt)" l)) (str "mkdir /tmp/$$; cd /tmp/$$; " (if (re-find #"taskset|chrt" l) (str "{ " l "; } 2>&1 | sed 's/pid [0-9]*/pid N/'") l)) [30 100]))))
+(def kill-made "kill by number, at a program that the line has started." (vec (concat (for [l ["-l" "-l 9 TERM sigint 137 64 35 0" "-l x" "" "-9" "-l RTMIN rtmax IO SIGIOT" "-l 300 128 33"]] (line "kill" (str "env kill " l "; echo $?") [40 60]))
+  (for [l ["$P" "-9 $P" "-KILL $P" "-s KILL $P" "-sigusr1 $P" "-s hup $P" "-0 $P" "-FOO $P" "-99 $P" "-s FOO $P" "-n 2 $P" "$P x" "x $P" "-- $P" "-KILL -- $P" "-s 15 $P" "-RTMIN+1 $P" "-IO $P" "-s" "-EXIT $P" "${P}x" "-32 $P" "-IOT $P" "-STOP $P; env kill -CONT $P; env kill $P"]] (line "kill" (str "exec 2>/dev/null; sleep 1 & P=$!; env kill " l " 2>&1 | sed \"s/$P/<P>/\"; wait $P; echo $?") [20 60])))))
+(def drawn-cases {"less" less-case "more" more-case "stty" stty-case "top" top-case})
+(def made-cases {"top" top-made "watch" watch-made "xargs" xargs-made "steer" steer-made "kill" kill-made "less" (concat less-made manners) "more" more-made "stty" small-made})
+
+;; ---- as test/pictures reads them
+(defn steps "The steps of the key K: text that is typed, [ROWS COLS] another size, {:world FILES} another state of the system, {:append TEXT :to FILE} a file that grows, {:signal N}, {:wait MS} for what a shell starts." [k]
+  (cond (string? k) [k] (vector? k) [(str "\u0000size " (k 0) " " (k 1))] (:wait k) [(str "\u0000wait " (:wait k))] (:signal k) [(str "\u0000signal " (:signal k))] (:append k) [(str "\u0000append\u001c" (:to k) "\u001c" (:append k)) "\u0000wait 1500"]
+        :else (for [[f t] (sort (:world k))] (str "\u0000file\u001c/" f "\u001c" t))))
+(defn manner "How the two are compared, in test/pictures' words: less's own rings seldomer than it is asked to." [{:keys [name same ends]}]
+  (str/join " " (concat (when (= name "less") ["deaf"]) (when (#{"more" "watch"} name) ["plain"]) (when (= name "more") ["free"]) (when (= name "top") ["near"]) (when-not same ["kept"]) (when ends [ends]))))
+(defn record [i {:keys [name other ours size keys same files] :as c}]
+  (let [named (filter (fn [f] (some #(some #{f} (str/split % #"[ |<;]+")) (concat files ours))) (arbace.core/keys @texts))]
+    (str (str/join "\u001f" [(str name " " i) (str (size 0) " " (size 1) " 0") (str/join "\u001d" (mapcat (fn [f] [f "644" (@texts f)]) (sort named))) (str/join "\u001d" ["LESSSECURE=1" "LESSHISTFILE=-" "TZ=UTC0"]) (str/join "\u001d" ours)
+                             (str/join "\u001d" (concat (mapcat steps keys) (when (and same (not= name "top")) ["\u0000end"]))) (manner c) (if (= other ours) "" (str/join "\u001d" other))]) "\u001e")))
+(let [[what dir seed n made & names] *command-line-args*]
+  (if (= what "names") (println (str/join " " (sort (map first made-cases))))
+    (do (.setSeed chance (Long/parseLong seed))
+        (make!)
+        (let [cases (vec (mapcat (fn [nm] (concat (made-cases nm) (when-let [f (when (or (not= made "made") (= nm "top")) (drawn-cases nm))] (doall (repeatedly (Long/parseLong n) f))))) (or (seq names) (sort (map first made-cases)))))
+              all (map-indexed vector cases)]
+          (write! (str dir "/cases") (str/join (for [[i c] all :when (not (:world c))] (record i c))))
+          (doseq [[i {:keys [world] :as c}] all :when world] (write-world! (str dir "/worlds/" i) world) (write! (str dir "/worlds/" i ".cases") (record i c)))))))

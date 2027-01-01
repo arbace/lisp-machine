@@ -1,0 +1,249 @@
+(in-ns 'go.lispm.text)
+(go/file "attrs.go" :doc "What a file system or a disk keeps beside names and contents: lsattr, chattr, fatattr, blockdev, blkdiscard, findfs.\n"
+  :imports [[look "lispm/look"] [math "math"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+;; ---- lsattr, chattr: the marks of ext2 and its like, as the kernel's linux/fs.h numbers them
+(go/type fileMark (struct ^byte letter ^uint32 bit ^string name))
+;; in the order in which lsattr shows them
+(go/var ^{:tag (slice fileMark)} fileMarks
+  (lit (slice fileMark) (lit _ \s 0x1 "Secure_Deletion") (lit _ \u 0x2 "Undelete") (lit _ \S 0x8 "Synchronous_Updates") (lit _ \D 0x10000 "Synchronous_Directory_Updates")
+       (lit _ \i 0x10 "Immutable") (lit _ \a 0x20 "Append_Only") (lit _ \d 0x40 "No_Dump") (lit _ \A 0x80 "No_Atime") (lit _ \c 0x4 "Compression_Requested") (lit _ \E 0x800 "Encrypted")
+       (lit _ \j 0x4000 "Journaled_Data") (lit _ \I 0x1000 "Indexed_directory") (lit _ \t 0x8000 "No_Tailmerging") (lit _ \T 0x20000 "Top_of_Directory_Hierarchies") (lit _ \e 0x80000 "Extents")
+       (lit _ \C 0x800000 "No_COW") (lit _ \F 0x40000000 "Casefold") (lit _ \N 0x10000000 "Inline_Data") (lit _ \P 0x20000000 "Project_Hierarchy") (lit _ \V 0x100000 "Verity")))
+(go/const getMarks 0x80086601) ; FS_IOC_GETFLAGS and its like
+(go/const setMarks 0x40086602)
+(go/const getVersion 0x80087601)
+(go/const setVersion 0x40087602)
+(go/const getMore 0x801c581f)  ; FS_IOC_FSGETXATTR: seven numbers, the fourth the project's
+(go/const setMore 0x401c5820)
+(go/func askMany ^error [^int fd ^uintptr what ^{:tag (* (array 7 uint32))} v]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) what (conv uintptr (conv unsafe/Pointer v)))]
+    (when (!= e 0) (return e))
+    nil))
+(go/method peek "peek opens a file to ask about it, itself and not what a link leads to; that it can't be is told.\n" ^int [^{:tag (* Call)} c ^string name]
+  (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_NONBLOCK syscall/O_NOFOLLOW syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (.closed c name err) (return -1))
+    fd))
+
+(go/func lsattr "lsattr shows the marks of files, and of those in a directory. What can't be read is told, and is no failure.\n" ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)]
+    (when (== (len names) 0) (set! names (lit (slice string) ".")))
+    (range [_ name names]
+      (let [(values f err) (look/File name false)]
+        (cond (!= err nil) (.cant c (+ "stat '" name "'") err)
+              (and (== (look/Kind (aget f look/Mode)) \d) (not (.Has c \d))) (.marksIn c name)
+              :else (.marksOf c name)))))
+  (set! (.-status c) 0)
+  0)
+(go/method marksIn [^{:tag (* Call)} c ^string at]
+  (let [(values names err) (look/Names at)]
+    (when (!= err nil) (.closed c at err))
+    (when (.Has c \a) (set! names (append (lit (slice string) "." "..") (spread names))))
+    (range [_ name names]
+      (when (and (== (aget name 0) \.) (not (.Has c \a))) (continue))
+      (let [path (within at name)
+            (values f err) (look/File path false)]
+        (when (!= err nil) (.cant c (+ "stat '" path "'") err) (continue))
+        (let [kind (look/Kind (aget f look/Mode))]
+          (when (or (== kind \-) (== kind \d) (== kind \l)) (.marksOf c path))
+          (when (and (== kind \d) (.Has c \R) (!= name ".") (!= name ".."))
+            (.Say (.-Out c) (+ "\n" path ":\n"))
+            (.marksIn c path)
+            (.Byte (.-Out c) \newline)))))))
+(go/method marksOf [^{:tag (* Call)} c ^string name]
+  (let [fd (.peek c name)
+        ^int64 v 0
+        ^{:tag (array 7 uint32)} more (zero (array 7 uint32))
+        ^error err nil
+        said ""]
+    (when (< fd 0) (return))
+    (defer (syscall/Close fd))
+    (when (.Has c \p) (set! err (askMany fd getMore (addr more))) (set! said + (+ (padded (decimal (conv int64 (aget more 3))) 5) " ")))
+    (when (and (== err nil) (.Has c \v)) (set! err (ask64 fd getVersion (addr v))) (set! said + (+ (padded (decimal (bit-and v 0xffffffff)) 5) " ")))
+    (when (== err nil) (set! v 0) (set! err (ask64 fd getMarks (addr v))))
+    (when (!= err nil) (.complain c (+ "reading " name ": " (reason err))) (return))
+    (let [^{:tag (slice string)} long (zero (slice string))
+          short ""]
+      (range [_ m fileMarks]
+        (if (== (bit-and (conv uint32 v) (.-bit m)) 0) (set! short + "-")
+          (do (set! short + (conv string (.-letter m))) (set! long (append long (.-name m))))))
+      (if (.Has c \l)
+        (do (when (== (len long) 0) (set! long (lit (slice string) "---")))
+            (.Say (.-Out c) (+ said (behind name 28) " " (strings/Join long ", ") "\n")))
+        (.Say (.-Out c) (+ said short " " name "\n"))))))
+
+(go/type marking "One run of chattr: what is put on, what taken off, or, when IS, all there shall be; version and project, -1 for as they are.\n"
+  (struct (* Call) ^uint32 on ^uint32 off ^bool is ^bool inward ^int64 version ^int64 project))
+(go/func chattr "chattr changes the marks of files. What can't be changed is told, and is no failure.\n" ^int [^{:tag (* Call)} c]
+  (let [m (addr (lit marking :Call c :version -1 :project -1))
+        words (.-Args c)
+        other false ; whether + or - was there
+        i 0]
+    (for [] (< i (len words)) (inc! i)
+      (let [word (aget words i)]
+        (when (or (== word "") (== (strings/IndexByte "-+=" (aget word 0)) -1) (== word "-")) (break))
+        (let [sign (aget word 0)]
+          (cond (== sign \=) (set! (.-is m) true) (== sign \+) (set! other true))
+          (range [_ letter (conv (slice byte) (subslice word 1))]
+            (let [bit (conv uint32 0)]
+              (range [_ k fileMarks] (when (== (.-letter k) letter) (set! bit (.-bit k))))
+              (cond (!= bit 0) (if (!= sign \-) (set! (.-on m) bit-or bit) (do (set! other true) (set! (.-off m) bit-or bit)))
+                    (or (!= sign \-) (== (strings/IndexByte "RVfvp" letter) -1)) (return (.wrong c ""))
+                    (== letter \R) (set! (.-inward m) true)
+                    (or (== letter \v) (== letter \p))
+                    (do (inc! i)
+                        (when (== i (len words)) (return (.wrong c "")))
+                        (let [(values n ok) (.whole c (aget words i) 0 math/MaxUint32)]
+                          (when (not ok) (return 1))
+                          (if (== letter \v) (set! (.-version m) (conv int64 n)) (set! (.-project m) (conv int64 n)))))))))))
+    (let [names (subslice words i)]
+      (cond (and (.-is m) other) (return (.fail c "= is incompatible with - and +"))
+            (!= (bit-and (.-on m) (.-off m)) 0) (return (.fail c "can't set and unset a flag"))
+            (== (len names) 0) (return (.wrong c ""))
+            (and (not (.-is m)) (not other) (< (.-version m) 0) (< (.-project m) 0)) (return (.fail c "must use -v, -p, =, - or +")))
+      (range [_ name names] (.mark m name))
+      (set! (.-status c) 0)
+      0)))
+(go/method mark [^{:tag (* marking)} m ^string name]
+  (let [(values f err) (look/File name false)]
+    (when (!= err nil) (.cant m (+ "stat '" name "'") err) (return))
+    (let [kind (look/Kind (aget f look/Mode))]
+      (when (and (!= kind \-) (!= kind \d) (!= kind \l)) (return)) ; a pipe or a device has none
+      (let [fd (.peek m name)]
+        (when (< fd 0) (return))
+        (.markOpen m name fd)
+        (syscall/Close fd))
+      (when (and (== kind \d) (.-inward m))
+        (let [(values names err) (look/Names name)]
+          (when (!= err nil) (.closed m name err))
+          (range [_ inner names] (.mark m (within name inner))))))))
+(go/method markOpen [^{:tag (* marking)} m ^string name ^int fd]
+  (let [^{:tag (array 7 uint32)} more (zero (array 7 uint32))
+        ^int64 v 0
+        told (fn [^string what ^error err] (when (!= err nil) (.complain m (+ "setting " what " on " name ": " (reason err)))))]
+    (when (>= (.-version m) 0) (set! v (.-version m)) (told "version" (ask64 fd setVersion (addr v))))
+    (when (>= (.-project m) 0)
+      (let [err (askMany fd getMore (addr more))]
+        (when (== err nil) (set! (aget more 3) (conv uint32 (.-project m))) (set! err (askMany fd setMore (addr more))))
+        (told "project ID" err)))
+    (when (or (.-is m) (!= (bit-or (.-on m) (.-off m)) 0))
+      (set! v 0)
+      (let [^error err nil]
+        (when (not (.-is m)) (set! err (ask64 fd getMarks (addr v))))
+        (set! v (conv int64 (bit-or (bit-and-not (conv uint32 v) (.-off m)) (.-on m))))
+        (when (== err nil) (set! err (ask64 fd setMarks (addr v))))
+        (told "flags" err)))))
+
+;; ---- fatattr: a file's marks on a FAT, as the kernel's linux/msdos_fs.h has them
+(go/const fatMarks "rhsvda")
+(go/func fatattr ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        ^int64 on 0
+        ^int64 off 0
+        get (conv uintptr 0x80047210)]
+    (while (and (> (len words) 0) (!= (aget words 0) "") (or (== (aget (aget words 0) 0) \-) (== (aget (aget words 0) 0) \+)))
+      (range [_ letter (conv (slice byte) (subslice (aget words 0) 1))]
+        (let [n (strings/IndexByte fatMarks letter)]
+          (when (< n 0) (return (.fail c (+ "invalid character '" (conv string letter) "'"))))
+          (if (== (aget (aget words 0) 0) \+) (set! on bit-or (<< 1 (conv uint n))) (set! off bit-or (<< 1 (conv uint n))))))
+      (set! words (subslice words 1)))
+    (when (== (len words) 0) (return (.wrong c "")))
+    (range [_ name words]
+      (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)
+            ^int64 v 0]
+        (when (!= err nil) (.closed c name err) (return 1))
+        (defer (syscall/Close fd))
+        (set! err (ask64 fd get (addr v)))
+        (when (!= err nil) (return (.fail c (+ (requestOf get) (reason err)))))
+        (if (== (bit-or on off) 0)
+          (do (range [i letter (conv (slice byte) fatMarks)]
+                (if (!= (bit-and v (<< 1 (conv uint i))) 0) (.Byte (.-Out c) letter) (.Byte (.-Out c) \space)))
+              (.Say (.-Out c) (+ "   " name "\n")))
+          (do (set! v (bit-and-not (bit-or v on) off))
+              (set! err (ask64 fd 0x40047211 (addr v)))
+              (when (!= err nil) (return (.fail c (+ (requestOf 0x40047211) (reason err)))))))))
+    0))
+
+;; ---- blockdev, blkdiscard: requests of the kernel's linux/fs.h
+(go/type diskAsk "One of blockdev's: the request; whether it gives a number or takes one; of how many bytes, and by how much it is divided.\n" (struct ^string name ^uintptr what ^byte how ^int size ^int64 by))
+(go/var ^{:tag (slice diskAsk)} diskAsks
+  (lit (slice diskAsk) (lit _ "setro" 0x125d \1 4 1) (lit _ "setrw" 0x125d \0 4 1) (lit _ "getro" 0x125e \g 4 1) (lit _ "getss" 0x1268 \g 4 1) (lit _ "getbsz" 0x80081270 \g 4 1) (lit _ "setbsz" 0x40081271 \s 4 1)
+       (lit _ "getsz" 0x80081272 \g 8 512) (lit _ "getsize" 0x80081272 \g 8 512) (lit _ "getsize64" 0x80081272 \g 8 1) (lit _ "getra" 0x1263 \g 8 1) (lit _ "setra" 0x1262 \v 8 1) (lit _ "flushbufs" 0x1261 \0 4 1) (lit _ "rereadpt" 0x125f \0 4 1)))
+(go/func blockdev ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)]
+    (when (< (len words) 2) (return (.wrong c "")))
+    (range [_ k diskAsks]
+      (when (!= (aget words 0) (+ "--" (.-name k))) (continue))
+      (let [^int64 v 0
+            takes (or (== (.-how k) \s) (== (.-how k) \v))]
+        (cond takes
+              (do (let [(values n ok) (.whole c (aget words 1) 0 math/MaxInt32)]
+                    (when (not ok) (return 1))
+                    (set! v (conv int64 n)))
+                  (set! words (subslice words 1)))
+              (== (.-how k) \1) (set! v 1))
+        (when (!= (len words) 2) (return (.wrong c "")))
+        (let [name (aget words 1)
+              (values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+          (when (!= err nil) (.closed c name err) (return 1))
+          (defer (syscall/Close fd))
+          (if (!= (.-how k) \v) (set! err (ask64 fd (.-what k) (addr v)))
+            (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) (.-what k) (conv uintptr v))] ; the number itself, not where it is
+              (when (!= e 0) (set! err e))))
+          (when (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+          (when (== (.-how k) \g)
+            (.Say (.-Out c) (+ (strconv/FormatUint (/ (conv uint64 v) (conv uint64 (.-by k))) 10) "\n")))
+          (return 0))))
+    (.wrong c "")))
+(go/func blkdiscard "blkdiscard tells a disk that what is on it, from o on and l bytes long, isn't wanted any more.\n" ^int [^{:tag (* Call)} c]
+  (let [ends "k=1024 K=1024 KiB=1024 kiB=1024 kB=1000 KB=1000 m=1048576 M=1048576 MiB=1048576 miB=1048576 MB=1000000 g=1073741824 G=1073741824 GiB=1073741824 giB=1073741824 GB=1000000000"
+        ^{:tag (array 2 int64)} part (zero (array 2 int64))
+        what (conv uintptr 0x1277)
+        called "BLKDISCARD"]
+    (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+    (range [i s (lit (slice string) (.Last c \o "0") (.Last c \l "0"))]
+      (let [(values n why) (large s ends)]
+        (when (!= why "") (return (.fail c why)))
+        (set! (aget part i) n)))
+    (let [name (aget (.-Args c) 0)
+          (values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_EXCL syscall/O_CLOEXEC) 0)
+          ^int64 size 0]
+      (when (!= err nil) (.closed c name err) (return 1))
+      (defer (syscall/Close fd))
+      (when (not (.Has c \l))
+        (set! err (ask64 fd 0x80081272 (addr size)))
+        (when (!= err nil) (return (.fail c (+ (requestOf 0x80081272) (reason err)))))
+        (set! (aget part 1) (- size (aget part 0))))
+      (when (.Has c \s) (set! (values what called) (values 0x127d "BLKSECDISCARD")))
+      (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) what (conv uintptr (conv unsafe/Pointer (addr part))))]
+        (when (!= e 0) (return (.fail c (+ name ": " called " failed: " (reason e))))))
+      0)))
+
+;; ---- findfs
+(go/func findfs "findfs is the disk, or the part of one, whose file system has that name or number.\n" ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [asked (aget (.-Args c) 0)
+        (values what wanted _) (strings/Cut asked "=")]
+    (when (strings/HasPrefix asked "/dev/") (.Say (.-Out c) (+ asked "\n")) (return 0))
+    (when (and (!= what "LABEL") (!= what "UUID")) (return (.wrong c "")))
+    (let [(values text _) (look/Text "/proc/partitions")]
+      (range [line (strings/Lines text)]
+        (let [f (strings/Fields line)]
+          (when (or (!= (len f) 4) (== (aget f 0) "major")) (continue))
+          (let [at (+ "/dev/" (aget f 3))
+                (values label number _) (known (beginOf at))]
+            (when (or (and (== what "LABEL") (!= label "") (== label wanted)) (and (== what "UUID") (!= number "") (strings/EqualFold number wanted)))
+              (.Say (.-Out c) (+ at "\n"))
+              (return 0))))))
+    1))
+(go/func beginOf "beginOf is what a disk begins with, as far as the marks of file systems go.\n" ^string [^string at]
+  (let [b (make (slice byte) 69632)
+        n 0
+        (values fd err) (syscall/Open at (bit-or syscall/O_RDONLY syscall/O_NONBLOCK syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (return ""))
+    (while (< n (len b))
+      (let [(values k err) (read fd (subslice b n))]
+        (when (or (!= err nil) (<= k 0)) (break))
+        (set! n + k)))
+    (syscall/Close fd)
+    (conv string (subslice b _ n))))

@@ -1,0 +1,17 @@
+The Lisp machine, ready to start: whose work is in it, and under which licence
+
+  kernel          Linux 7.3.11 with Alpine Linux's patches, in a configuration of ours, built by us; no change of our own in its sources.
+                  The GNU General Public License, version 2, with the note about system calls: its text stands at the end of this file.
+  arbace.img      Arbace, a disk with that one program. The Eclipse Public License 1.0, and the licences of what it contains, the GPL 2 with the Classpath Exception (classes of
+                  OpenJDK) and Go's BSD licence among them: arbace-LICENSE.md beside this file names them all, with their texts.
+  first-disk      our own first program and files of Arbace: the Eclipse Public License 1.0; the forms under /commands derive in part from TRE (BSD) and musl (MIT), whose notices stand below.
+  monitor         the program that is the machine's hardware, and lisp-machine, the one that starts it: ours, the Eclipse Public License 1.0, with the runtime and library of Go, whose
+                  BSD licence stands in arbace-LICENSE.md.
+
+The sources. Beside the file lisp-machine-x86_64, on the same page, lies lisp-machine-sources.tar: the archive of Linux as kernel.org gives it, Alpine's recipe and patches, and this
+repository at the commit that made the file, with the configuration and the scripts that build the kernel (bin/fetch, bin/gcc-kernel). The sources of Arbace, OpenJDK's classes among them, are those of its release @ARBACE_RELEASE@.
+
+You may pass the file on as it is, with these sources or the same way to them. There is no warranty for any of it, as far as the law permits: each licence says so in its own words.
+
+==== This repository's own LICENSE.md
+

@@ -1,0 +1,164 @@
+(in-ns 'go.lispm.text)
+(go/file "share.go" :imports [[bits "math/bits"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"] [look "lispm/look"]])
+
+;; taskset and chrt: on which processors a program may run, and by which of the kernel's rules it gets them. On Alpine they come from util-linux; busybox has none of the two.
+
+(go/type places "The processors, a bit each.\n" (array 16 uint64))
+(go/func maskOf "maskOf reads a mask of hexadecimal digits; commas may part them.\n" [^string s] :results [^places m ^bool ok]
+  (let [digits (strings/ReplaceAll (strings/TrimPrefix s "0x") "," "")]
+    (for [i 0] (< i (len digits)) (inc! i)
+      (let [(values d err) (strconv/ParseUint (subslice digits i (+ i 1)) 16 8)
+            at (* 4 (- (len digits) 1 i))]
+        (when (!= err nil) (return m false))
+        (when (< at 1024) (set! (aget m (/ at 64)) bit-or (<< d (conv uint (% at 64)))))))
+    (return m true)))
+(go/func listOf "listOf reads a list such as 0,3,8-15:2.\n" [^string s] :results [^places m ^bool ok]
+  (range [_ part (strings/Split s ",")]
+    (let [(values ends by stepped) (strings/Cut part ":")
+          (values low high several) (strings/Cut ends "-")
+          step (conv uint64 1)
+          (values from err) (strconv/ParseUint low 10 32)
+          to from]
+      (when (!= err nil) (return m false))
+      (when several (set! (values to err) (strconv/ParseUint high 10 32)) (when (or (!= err nil) (< to from)) (return m false)))
+      (when stepped (set! (values step err) (strconv/ParseUint by 10 32)) (when (or (!= err nil) (== step 0)) (return m false)))
+      (for [i from] (and (<= i to) (< i 1024)) (set! i + step) (set! (aget m (/ i 64)) bit-or (<< (conv uint64 1) (% i 64))))))
+  (return m true))
+(go/method mask ^string [^places m]
+  (let [s ""]
+    (for [i 15] (>= i 0) (dec! i)
+      (cond (!= s "") (let [h (strconv/FormatUint (aget m i) 16)] (set! s + (+ (strings/Repeat "0" (- 16 (len h))) h)))
+            (!= (aget m i) 0) (set! s (strconv/FormatUint (aget m i) 16))))
+    (when (== s "") (return "0"))
+    s))
+(go/method list "list names three or more that stand equally far apart by the first and the last.\n" ^string [^places m]
+  (let [^{:tag (slice int)} all nil
+        ^{:tag (slice string)} out nil]
+    (range [i w m] (while (!= w 0) (set! all (append all (+ (* 64 i) (bits/TrailingZeros64 w)))) (set! w bit-and (- w 1))))
+    (for [i 0] (< i (len all)) _
+      (let [j i]
+        (while (and (< (+ j 1) (len all)) (== (- (aget all (+ j 1)) (aget all j)) (- (aget all (+ i 1)) (aget all i)))) (inc! j))
+        (if (< (- j i) 2) (do (set! out (append out (numeral (aget all i)))) (inc! i))
+          (let [s (+ (numeral (aget all i)) "-" (numeral (aget all j))) step (- (aget all (+ i 1)) (aget all i))]
+            (when (> step 1) (set! s + (+ ":" (numeral step))))
+            (set! out (append out s))
+            (set! i (+ j 1))))))
+    (strings/Join out ",")))
+(go/func tasksOf "tasksOf is the process, or with ALL every thread of it.\n" ^{:tag (slice int)} [^int pid ^bool all]
+  (let [^{:tag (slice int)} out nil]
+    (when all (range [_ n (look/Processes (+ "/proc/" (numeral pid) "/task"))] (set! out (append out (conv int n)))))
+    (when (== (len out) 0) (set! out (append out pid)))
+    out))
+(go/method processNumber "processNumber is the process a word names, 0 this one; false when it is no number, which is told.\n" [^{:tag (* Call)} c ^string w] :results [int bool]
+  (let [(values n err) (strconv/ParseUint w 10 31)]
+    (when (!= err nil) (.fail c (+ "invalid PID argument: '" w "'")) (return 0 false))
+    (when (== n 0) (return (syscall/Getpid) true))
+    (return (conv int n) true)))
+(go/func taskset ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) kind "mask" ^places to (zero places)
+        tell (fn [^int pid ^string when] :results [bool]
+               (let [^places m (zero places)
+                     (values _ _ err) (syscall/RawSyscall syscall/SYS_SCHED_GETAFFINITY (conv uintptr pid) 128 (conv uintptr (conv unsafe/Pointer (addr m))))
+                     s (.mask m)]
+                 (when (!= err 0) (.fail c (+ "failed to get pid " (numeral pid) "'s affinity: " (reason err))) (return false))
+                 (when (.Has c \c) (set! s (.list m)))
+                 (.Say (.-Out c) (+ "pid " (numeral pid) "'s " when " affinity " kind ": " s "\n"))
+                 (return true)))
+        put (fn [^int pid] :results [bool]
+              (let [(values _ _ err) (syscall/RawSyscall syscall/SYS_SCHED_SETAFFINITY (conv uintptr pid) 128 (conv uintptr (conv unsafe/Pointer (addr to))))]
+                (when (!= err 0) (.fail c (+ "failed to set pid " (numeral pid) "'s affinity: " (reason err))))
+                (return (== err 0))))]
+    (when (.Has c \c) (set! kind "list"))
+    (when (or (== (len words) 0) (and (.Has c \p) (> (len words) 2)) (and (not (.Has c \p)) (< (len words) 2))) (return (.wrong c "")))
+    (when (or (not (.Has c \p)) (== (len words) 2))
+      (let [ok false]
+        (if (.Has c \c) (set! (values to ok) (listOf (aget words 0))) (set! (values to ok) (maskOf (aget words 0))))
+        (when (not ok) (return (.fail c (+ "failed to parse CPU " kind ": " (aget words 0)))))))
+    (when (.Has c \p)
+      (let [(values pid ok) (.processNumber c (aget words (- (len words) 1)))]
+        (when (not ok) (return 1))
+        (range [_ n (tasksOf pid (.Has c \a))]
+          (when (not (tell n "current")) (return 1))
+          (when (== (len words) 2) (when (or (not (put n)) (not (tell n "new"))) (return 1))))
+        (return 0)))
+    (when (.inMemory c) (return 126))
+    (when (not (put (syscall/Getpid))) (return 1))
+    (.replaced c (subslice words 1) "failed to execute " ": ")))
+
+(go/const [fifo 1] [roundRobin 2] [batched 3] [whenIdle 5] [deadline 6] [extensible 7])
+(go/var ^{:tag (slice string)} rules (lit (slice string) "SCHED_OTHER" "SCHED_FIFO" "SCHED_RR" "SCHED_BATCH" "" "SCHED_IDLE" "SCHED_DEADLINE" "SCHED_EXT"))
+(go/type schedule "struct sched_attr of the kernel.\n" (struct ^uint32 size ^uint32 rule ^uint64 flags ^int32 nice ^uint32 priority ^uint64 runtime ^uint64 deadline ^uint64 period))
+(go/func scheduled "scheduled asks for, or with SET gives, the rule of a thread.\n" ^error [^int pid ^{:tag (* schedule)} s ^bool set]
+  (let [call 315]
+    (when set (set! call 314))
+    (when (== runtime/GOARCH "arm64") (set! call - 40))
+    (set! (.-size s) 48)
+    (let [(values _ _ err) (syscall/RawSyscall6 (conv uintptr call) (conv uintptr pid) (conv uintptr (conv unsafe/Pointer s)) (conv uintptr (* 48 (- 1 (truth set)))) 0 0 0)]
+      (when (!= err 0) (return err))
+      nil)))
+(go/func truth "truth is 1 for true.\n" ^int [^bool b] (when b (return 1)) 0)
+(go/method rule "rule tells by which rule a thread runs; BRIEFLY without its numbers.\n" ^bool [^{:tag (* Call)} c ^int pid ^string when ^bool briefly]
+  (let [^schedule s (zero schedule)
+        err (scheduled pid (addr s) false)
+        head (+ "pid " (numeral pid) "'s " when " ")
+        name "unknown"]
+    (when (!= err nil) (.fail c (+ "failed to get pid " (numeral pid) "'s policy: " (reason err))) (return false))
+    (when (< (conv int (.-rule s)) (len rules)) (set! name (aget rules (.-rule s))))
+    (when (!= (bit-and (.-flags s) 1) 0) (set! name + "|SCHED_RESET_ON_FORK"))
+    (.Say (.-Out c) (+ head "scheduling policy: " name "\n"))
+    (when briefly (return true))
+    (.Say (.-Out c) (+ head "scheduling priority: " (numeral (conv int (.-priority s))) "\n"))
+    (let [n (fn ^string [^uint64 v] (return (strconv/FormatUint v 10)))]
+      (cond (== (.-rule s) deadline) (.Say (.-Out c) (+ head "runtime/deadline/period parameters: " (n (.-runtime s)) "/" (n (.-deadline s)) "/" (n (.-period s)) "\n"))
+            (and (!= (.-runtime s) 0) (or (== (.-rule s) 0) (== (.-rule s) batched))) (.Say (.-Out c) (+ head "runtime parameter: " (n (.-runtime s)) "\n"))))
+    true))
+(go/func bounds "bounds are the least and the greatest priority of a rule.\n" [^int rule] :results [int int]
+  (let [(values low _ _) (syscall/RawSyscall syscall/SYS_SCHED_GET_PRIORITY_MIN (conv uintptr rule) 0 0)
+        (values high _ _) (syscall/RawSyscall syscall/SYS_SCHED_GET_PRIORITY_MAX (conv uintptr rule) 0 0)]
+    (return (conv int low) (conv int high))))
+(go/func chrt ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) rule roundRobin chosen false priority 0
+        ^schedule to (zero schedule)]
+    (when (.Has c \m)
+      (range [i name rules]
+        (when (!= name "") (let [(values low high) (bounds i)] (.Say (.-Out c) (+ name " min/max priority\t: " (numeral low) "/" (numeral high) "\n")))))
+      (return 0))
+    (range [_ o (.-given c)]
+      (let [^int r -1]
+        (switch (.-letter o)
+          (case [\o] (set! r 0)) (case [\f] (set! r fifo)) (case [\r] (set! r roundRobin)) (case [\b] (set! r batched)) (case [\i] (set! r whenIdle)) (case [\d] (set! r deadline)) (case [\e] (set! r extensible))
+          (case [\T \P \D]
+            (let [(values n err) (strconv/ParseUint (.-value o) 10 64)]
+              (when (!= err nil)
+                (return (.fail c (+ "invalid " (aget (lit (map byte string) [\T "runtime"] [\P "period"] [\D "deadline"]) (.-letter o)) " argument: '" (.-value o) "'"))))
+              (switch (.-letter o) (case [\T] (set! (.-runtime to) n)) (case [\P] (set! (.-period to) n)) (case [\D] (set! (.-deadline to) n))))))
+        (when (>= r 0) (set! (values rule chosen) (values r true)))))
+    (when (== (len words) 0) (return (.wrong c "too few arguments")))
+    (when (and (.Has c \p) (== (len words) 1) (not chosen))
+      (let [(values pid ok) (.processNumber c (aget words 0))]
+        (when (not ok) (return 1))
+        (range [_ n (tasksOf pid (.Has c \a))] (when (not (.rule c n "current" false)) (return 1)))
+        (return 0)))
+    (let [^int pid 0 bare true]
+      (when (> (len words) 1)
+        (let [(values n err) (strconv/Atoi (aget words 0))]
+          (if (== err nil) (set! (values priority words bare) (values n (subslice words 1) false))
+            (when (.Has c \p) (return (.fail c (+ "invalid priority argument: '" (aget words 0) "'")))))))
+      (when (and bare (or (== rule roundRobin) (== rule fifo))) (return (.fail c (+ "policy " (aget rules rule) " requires a priority argument"))))
+      (when (.Has c \p) (let [(values n ok) (.processNumber c (aget words 0))] (when (not ok) (return 1)) (set! pid n)))
+      (let [(values low high) (bounds rule)]
+        (when (or (< priority low) (> priority high)) (return (.fail c (+ "unsupported priority value for the policy: " (numeral priority) ": see --max for valid range")))))
+      (when (and (not (.Has c \p)) (.inMemory c)) (return 126))
+      (let [threads (tasksOf pid (and (.Has c \a) (.Has c \p)))]
+        (when (and (.Has c \v) (.Has c \p)) (range [_ n threads] (when (not (.rule c n "current" false)) (return 1))))
+        (range [_ n threads]
+          (let [^schedule now (zero schedule)]
+            (scheduled n (addr now) false)
+            (set! (values (.-rule to) (.-priority to) (.-nice to) (.-flags to)) (values (conv uint32 rule) (conv uint32 priority) (.-nice now) (conv uint64 (truth (.Has c \R)))))
+            (let [err (scheduled n (addr to) true)]
+              (when (!= err nil) (return (.fail c (+ "failed to set pid " (numeral n) "'s policy: " (reason err))))))))
+        (when (.Has c \v)
+          (when (== pid 0) (set! threads (lit (slice int) (syscall/Getpid))))
+          (range [_ n threads] (when (not (.rule c n "new" (not (.Has c \p)))) (return 1)))))
+      (when (.Has c \p) (return 0))
+      (.replaced c words "failed to execute " ": "))))

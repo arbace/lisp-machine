@@ -1,0 +1,10 @@
+#!/bin/busybox sh
+# test/commands-full-guest PROGRAM: vi of PROGRAM on the disk /disk, an ext4 that the cases fill. FOR A MACHINE OF ITS OWN ALONE, never a host: it goes on only where the kernel was started with the word commands-full-guest and
+# /init.ae is there. test/commands-full makes that machine and judges what it writes.
+b=/bin/busybox p=$1
+[ "$($b id -u)" = 0 ] && [ -f /init.ae ] && $b grep -qw commands-full-guest /proc/cmdline && [ -x "$p" ] ||
+  { echo 'commands-full-guest: this is no machine of its own that was started for it: nothing is done' >&2; exit 3; }
+for m in /m/*.ko; do $b insmod $m; done
+$b mount -o loop /disk /t || exit 1
+echo "== begun"; exec 9< /proc 10<> /dev/ptmx; cd /; PATH=/bin /bin/pictures show "$p vi" 9 10 < /cases; echo "guest: ended $?"
+$b df -k /t; $b umount /t

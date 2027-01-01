@@ -1,0 +1,34 @@
+;; The judge of test/commands-root: arbace test/commands-root.ae THEIRS OURS default|faults [PLANTED] compares what the two machines wrote, case by case; what differs on purpose stands in commands-root-known.ae. With faults each command of PLANTED must be told in a case that names it.
+(ns commands-root (:require [arbace.string :as str]))
+(def here (.getParent (java.io.File. ^String *file*)))
+(defn plain "Without what no two runs have alike: the hour, a process's number, a key and a version that the kernel drew." [s]
+  (-> s (str/replace #"\b\d\d:\d\d:\d\d\b" "TIME") (str/replace #"([A-Z][a-z][a-z] [ 123]\d) \d\d:\d\d\b(?!:)" "$1 HOUR") (str/replace #"(login|passwd|su)\[\d+\]" "$1[N]") (str/replace #"0x(?!80)[0-9a-f]{8}\b" "KEY") (str/replace #"(?m)^( *\d+ )?\d{8,10} +([-a-zA-Z]{20} )" "$1V $2")
+      (str/replace #"(?m)^(! )?\s*$\n?" "") (str/replace #"0m (\d)\.\d\ds" "0m $1s") (str/replace #"cpid=\d+|lpid=\d+" "pid") (str/replace #"(?m)^(\d+ +root +)\d+( +)\d+ *$" "$1P")))
+(defn cases "The blocks of what a machine wrote: number, whom it is about, the line, and what came of it." [f]
+  (let [s (slurp f), parts (rest (str/split s #"(?m)^=== "))]
+    (when-not (re-find #"(?m)^guest: ended 0$" s) (println (str "commands-root: " f " has no end")) (System/exit 1))
+    (vec (for [p parts :let [[head & more] (str/split-lines p) [_ n who line] (re-matches #"(\d+) ([^|]*)\|(.*)" head)]]
+           {:n n :who who :line line :said (plain (str (str/join "\n" (take-while #(not (str/starts-with? % "guest: ended")) more)) "\n"))}))))
+(let [[theirs ours want planted] *command-line-args*
+      a (cases theirs), b (cases ours)
+      known (binding [*ns* (find-ns 'commands-root)] (load-file (str here "/commands-root-known.ae")))
+      judged (vec (for [[t o] (map vector a b) :when (not= (:said t) (:said o))] (assoc o :theirs (:said t) :ours (:said o) :known (:name (first (filter #((:when %) (:line o) (:said t) (:said o)) known))))))
+      wrong (remove :known judged)
+      shown (fn [{:keys [n who line theirs ours]}]
+              (let [x (str/split-lines theirs) y (str/split-lines ours) sx (set x) sy (set y)]
+                (println (str "FAIL: case " n " " who ": " line))
+                (doseq [l (remove sy x)] (println (str "  theirs " l))) (doseq [l (remove sx y)] (println (str "  ours   " l)))
+                (when (and (every? sy x) (every? sx y)) (println "  the same lines in another order, or more often"))))]
+  (when (not= (map (juxt :n :line) a) (map (juxt :n :line) b)) (println "FAIL: the two machines had other cases") (System/exit 1))
+  (if (= want "faults")
+    (let [names (read-string planted), told (fn [c] (some #(re-find (re-pattern (str "%%? " c "( |;|$|\")")) (:line %)) wrong)), silent (remove told names)]
+      (doseq [c silent] (println (str "FAIL: the fault planted in " c " isn't told")))
+      (println (str (- (count names) (count silent)) " of " (count names) " planted faults told"))
+      (System/exit (if (seq silent) 1 0)))
+    (do
+      (doseq [w wrong] (shown w))
+      (doseq [[k n] (sort (frequencies (keep :known judged)))] (println (str "differs on purpose, " n " cases: " k)))
+      (when (and (nil? (System/getenv "ONLY")) (= (count a) (count b)))
+        (doseq [k known :when (not-any? #(= (:name k) (:known %)) judged)] (println (str "FAIL: in the list of what differs, but no case shows it: " (:name k)))))
+      (println (str (count a) " cases in two machines: " (- (count a) (count judged)) " the same, " (- (count judged) (count wrong)) " differ on purpose, " (count wrong) " wrong"))
+      (System/exit (if (or (seq wrong) (and (nil? (System/getenv "ONLY")) (some (fn [k] (not-any? #(= (:name k) (:known %)) judged)) known))) 1 0)))))

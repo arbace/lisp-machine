@@ -1,0 +1,11 @@
+#!/bin/bash
+# bin/own-config STEP...: the configuration files of the machine's kernels, written by the kernel's own program conf, which Arbace compiled and linked with its own musl: no gcc, make, shell or awk. STEPs:
+#   conf             the program, built when it isn't there or its sources are others (8 minutes the first time, by Arbace's bin/core-kernel native-build): scripts/kconfig of the pinned tree and
+#                    bin/lib/conf-answers.c, which answers from pin/conf-answers.tsv what conf would ask a shell: which options gcc takes, what the assembler is called. Two of its files, the lexer and the
+#                    parser, are what flex and bison made in the kernel's build by gcc: they come from outside, by pin/kconfig-made.edn
+#   k0 b4 b4c alp    the configuration NAME in the store's own/config/NAME/.config: seconds. Refused when it isn't byte for byte what gcc's conf wrote (ref/build-NAME.edn, or the build in the store),
+#                    where that is there. The same bytes for alp need the same place of the key that signs modules: LISPM_KEY
+#   judge            conf beside gcc's conf (CONF_GCC, the build of B4 in the store), given the same, wrong files too; and two controls. Starts gcc, for its side
+#   ask              pin/conf-answers.tsv anew, after another kernel, gcc or binutils: here gcc and ld are asked
+# Needs the pinned tree (bin/fetch), an Arbace that has native-build (ARBACE). Environment: LISPM_STORE, OWN_WORK (the store's own/).
+exec "${0%/*}/lib/tool" --makes conf "$@"

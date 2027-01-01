@@ -1,0 +1,29 @@
+;; The record that lies beside a kernel's image and goes where it goes: IMAGE.files.tsv, each file of its build, who made it, its digest and what was asked of the compiler, the rows of own-record.ae;
+;; IMAGE.record.edn, the image's digest, that list's, who made how many, and what was started. Written by bin/own-kernel made and bin/gcc-kernel one record; bin/one-offline asks it who built the kernel that runs.
+;; It holds the image and the list to each other. A record that somebody writes whole, every digest of it, says what they like: the build made again is what tells that.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["host" "own-record"]] (when-not (find-ns (symbol f)) (load-file (str lib "/" f ".ae")))))
+(ns image-record (:require [arbace.string :as str] [host] [own-record :as own]))
+
+(def q host/quoted)
+(defn files-at [image] (str image ".files.tsv"))
+(defn record-at [image] (str image ".record.edn"))
+(defn ours? "Whether Arbace made the file, all of it: `our compiler + ours`." [{:keys [who]}] (every? own/ours (str/split (str who) #" \+ ")))
+(defn- counted "Of the files ROWS: how many, how many of Arbace's and of the others', gcc's and its tools'; one that came with another (-) is nobody's." [rows]
+  (let [rows (remove #(= "-" (:who %)) rows), ours (count (filter ours? rows))] {:files (count rows) :by-arbace ours :by-gcc (- (count rows) ours)}))
+
+(defn write! "FILES: the text of the list; STARTED: [[PROGRAM DIGEST TIMES]]; MORE: a text of more keys." [image {:keys [files started configuration more]}]
+  (let [{n :files :keys [by-arbace by-gcc]} (counted (own/rows files))]
+    (host/write! (files-at image) files)
+    (host/write! (record-at image)
+      (str ";; The record of the kernel beside it, whose files " (last (str/split (files-at image) #"/")) " lists (bin/lib/image-record.ae)\n"
+           "{:bzImage-sha256 " (q (host/digest image)) "\n :files-sha256 " (q (host/digest (files-at image))) " :files " n " :by-arbace " by-arbace " :by-gcc " by-gcc "\n"
+           " :configuration-sha256 " (q configuration) "\n :started [" (str/join "\n  " (for [[program sha n] started] (str "[" (q program) " " (q sha) " " n "]"))) "]" more "}\n"))))
+
+(defn faults "Why the record and the list FILES aren't those of the image whose digest is IMAGE, in words; nothing when they are." [image record files]
+  (let [rows (own/rows files), its (:sha256 (first (filter #(= "arch/x86/boot/bzImage" (:file %)) rows)))]
+    (remove nil? [(when (not= image (:bzImage-sha256 record)) "the kernel that was started is not the one its record tells of")
+                  (when (not= image its) "the kernel that was started is not the one its list of files has")
+                  (when (not= (:files-sha256 record) (host/sha256 (host/latin-bytes files))) "the list of the kernel's files is not the one its record tells of")
+                  (when (not= (counted rows) (select-keys record [:files :by-arbace :by-gcc])) "the record counts other files than its list has")])))
+(defn by "Who built it, by a record that fits: \"arbace\" when every file is Arbace's and nothing else was started, else \"gcc\"." [record files]
+  (if (and (every? #(or (= "-" (:who %)) (ours? %)) (own/rows files)) (seq (:started record)) (every? #(own/may-start (first %)) (:started record)) (empty? (own/not-ours record))) "arbace" "gcc"))

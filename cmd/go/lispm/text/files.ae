@@ -1,0 +1,176 @@
+(in-ns 'go.lispm.text)
+(go/file "files.go" :doc "install, dos2unix, unix2dos, tree, pwdx, uuidgen.\n"
+  :imports [[bytes "bytes"] [look "lispm/look"] [rand "math/rand/v2"] [slices "slices"] [strings "strings"] [syscall "syscall"]])
+
+;; ---- install
+(go/type installer "One run of install: whose the files shall be, -1 as they are, and their mode.\n" (struct (* Call) ^int user ^int group ^int64 mode))
+(go/func install ^int [^{:tag (* Call)} c]
+  (let [k (addr (lit installer :Call c :user -1 :group -1))
+        (values mode ok) (remoded (.Last c \m "755") 0 0 false)]
+    (when (not ok) (return (.fail c (+ "invalid mode '" (.Last c \m "") "'"))))
+    (set! (.-mode k) mode)
+    (range [_ one (lit (slice byte) \o \g)]
+      (when (.Has c one)
+        (let [name (.Last c one "")
+              file "/etc/passwd"
+              what "user"]
+          (when (== one \g) (set! (values file what) (values "/etc/group" "group")))
+          (let [(values id _ ok) (numbered name file)]
+            (when (not ok) (return (.fail c (+ "unknown " what " " name))))
+            (if (== one \o) (set! (.-user k) (conv int id)) (set! (.-group k) (conv int id)))))))
+    (when (.Has c \d)
+      (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+      (syscall/Umask 022)
+      (range [_ place (.-Args c)]
+        (when (and (.parents c place 022 (.Has c \v)) (.folder c place mode true true (.Has c \v))) ; one that is there gets the mode too
+          (let [^error err nil]
+            (when (or (>= (.-user k) 0) (>= (.-group k) 0))
+              (set! err (syscall/Chown place (.-user k) (.-group k)))
+              (when (!= err nil) (.cant c (+ "change ownership of " place) err)))
+            (when (== err nil) (set! err (syscall/Chmod place (conv uint32 mode))) (when (!= err nil) (.cant c (+ "change permissions of " place) err))))))
+      (return 0))
+    (when (.Has c \D)
+      (syscall/Umask 022)
+      (let [to (.Last c \t "")]
+        (if (!= to "") (when (not (and (.parents c to 022 (.Has c \v)) (.folder c to 0755 true false (.Has c \v)))) (return 1))
+          (when (> (len (.-Args c)) 1) (let [(values at _) (room_ (trimmed (aget (.-Args c) (- (len (.-Args c)) 1))))]
+              (when (and (!= at "") (!= at "/")) (when (not (and (.parents c at 022 (.Has c \v)) (.folder c (trimmed at) 0755 true false (.Has c \v)))) (return 1))))))))
+    (.pairs c false (fn ^bool [^string _ ^string _] false) (fn [^string from ^string to] (.one k from to)))))
+(go/method one "one installs a file. It takes the name when it is whole and has its owner and mode: until then what was there stays, and who runs it keeps running it.\n" [^{:tag (* installer)} k ^string from ^string to]
+  (let [c (.-Call k)
+        (values f err) (look/File from true)]
+    (when (!= err nil) (.cant c (+ "stat '" from "'") err) (return))
+    (when (== (look/Kind (aget f look/Mode)) \d) (.complain c (+ "omitting directory '" from "'")) (return))
+    (let [(values t none) (look/File to false)]
+      (when (and (!= none nil) (!= none syscall/ENOENT)) (.cant c (+ "stat '" to "'") none) (return))
+      (when (== none nil)
+        (when (is f t) (.complain c (+ "'" from "' and '" to "' are the same file")) (return))
+        (when (== (look/Kind (aget t look/Mode)) \d) (.cant c (+ "create '" to "'") syscall/EEXIST) (return))))
+    (let [(values in err) (.open c (ownPath from))]
+      (when (!= err nil) (.cant c (+ "open '" from "'") err) (return))
+      (defer (shut in))
+      (let [(values fd name err) (beside to 0600)]
+        (when (!= err nil) (.cant c (+ "create '" to "'") err) (return))
+        (set! err (pour in (To fd)))
+        (when (!= err nil) (.complain c (+ to ": " (reason err))))
+        (when (and (== err nil) (or (>= (.-user k) 0) (>= (.-group k) 0)))
+          (let [why (syscall/Fchown fd (.-user k) (.-group k))]
+            (when (!= why nil) (.cant c (+ "change ownership of " to) why) (set! (.-mode k) bit-and 0777))))
+        (when (== err nil) (set! err (syscall/Fchmod fd (conv uint32 (.-mode k)))) (when (!= err nil) (.cant c (+ "change permissions of " to) err)))
+        (when (and (== err nil) (.Has c \p))
+          (let [times (lit (array 2 syscall/Timespec) (lit _ :Sec (aget f look/Read) :Nsec (aget f look/ReadNano)) (lit _ :Sec (aget f look/Written) :Nsec (aget f look/WrittenNano)))]
+            (timed name (addr times) true)))
+        (let [why (syscall/Close fd)] (when (and (== err nil) (!= why nil)) (set! err why) (.complain c (+ "write error: " (reason err)))))
+        (when (and (== err nil) (!= name to)) (set! err (syscall/Rename name to)) (when (!= err nil) (.cant c (+ "create '" to "'") err)))
+        (when (!= err nil) (syscall/Unlink name) (return))
+        (when (.Has c \v) (.Say (.-Out c) (+ "'" from "' -> '" to "'\n")))
+        (when (.Has c \s) (.complain c (+ "'" to "' is installed with its symbols: taking them out isn't done here")))))))
+(go/func ownPath "ownPath is a name that open doesn't take for the input.\n" ^string [^string name] (when (== name "-") (return "./-")) name)
+
+;; ---- dos2unix, unix2dos
+(go/func dos2unix "dos2unix takes the returns out; unix2dos does that too and then puts one before each end of a line. A file is replaced when the new one is whole; a link leads on to it.\n" ^int [^{:tag (* Call)} c]
+  (let [adds (== (.-Name c) "unix2dos")
+        turn (fn [^{:tag (* In)} in ^{:tag (* Out)} out]
+               (while true
+                 (let [b (.Piece in)]
+                   (when (or (== (len b) 0) (!= (.-Err out) nil)) (break))
+                   (while (> (len b) 0)
+                     (let [i (bytes/IndexByte b \return)
+                           piece b]
+                       (if (< i 0) (set! b nil) (set! (values piece b) (values (subslice b _ i) (subslice b (+ i 1)))))
+                       (while adds
+                         (let [k (bytes/IndexByte piece \newline)]
+                           (when (< k 0) (break))
+                           (.Write out (subslice piece _ k))
+                           (.Say out "\r\n")
+                           (set! piece (subslice piece (+ k 1)))))
+                       (.Write out piece))))))]
+    (when (and (.Has c \u) (.Has c \d)) (return (.wrong c "")))
+    (cond (.Has c \u) (set! adds false) (.Has c \d) (set! adds true))
+    (when (== (len (.-Args c)) 0)
+      (turn (.-In c) (.-Out c))
+      (.unread c (.-In c))
+      (return 0))
+    (range [_ name (.-Args c)]
+      (let [(values in err) (.open c (ownPath name))
+            s (lit syscall/Stat_t)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (set! err (syscall/Fstat (.-fd in) (addr s)))
+        (when (and (== err nil) (== (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFDIR)) (set! err syscall/EISDIR))
+        (when (!= err nil) (shut in) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (let [(values at none) (whole name)]
+          (when (!= none nil) (set! at name))
+          (let [(values fd made err) (beside at 0600)]
+            (when (!= err nil) (shut in) (return (.fail c (+ "can't create a file beside '" name "': " (reason err)))))
+            (let [out (To fd)]
+              (turn in out)
+              (flush out)
+              (set! err (.-Err in))
+              (when (== err nil) (set! err (.-Err out)))
+              (when (== err nil)
+                (syscall/Fchown fd (conv int (.-Uid s)) (conv int (.-Gid s))) ; who may not stays its owner
+                (set! err (syscall/Fchmod fd (bit-and (.-Mode s) 0777))))
+              (let [why (syscall/Close fd)] (when (== err nil) (set! err why)))
+              (when (== err nil) (set! err (syscall/Rename made at)))
+              (shut in)
+              (when (!= err nil) (syscall/Unlink made) (return (.fail c (+ name ": " (reason err))))))))))
+    0))
+
+;; ---- tree
+(go/type branches "One run of tree: how it draws, and how many directories and files it has met.\n" (struct (* Call) ^{:tag (array 4 string)} signs ^int64 folders ^int64 files))
+(go/func tree ^int [^{:tag (* Call)} c]
+  (let [b (addr (lit branches :Call c :signs (lit (array 4 string) "├── " "└── " "│   " "    ")))
+        names (.-Args c)]
+    (range [_ name (lit (slice string) "LC_ALL" "LC_CTYPE" "LANG")]
+      (let [(values v _) (syscall/Getenv name)]
+        (when (== v "") (continue))
+        (when (or (== v "C") (== v "POSIX")) (set! (.-signs b) (lit (array 4 string) "|-- " "`-- " "|   " "    ")))
+        (break)))
+    (when (== (len names) 0) (set! names (lit (slice string) ".")))
+    (range [_ name names]
+      (.Say (.-Out c) (masked name))
+      (.below b name ""))
+    (.Say (.-Out c) (+ "\n" (decimal (.-folders b)) " directories, " (decimal (.-files b)) " files\n"))
+    0))
+(go/method below "below draws what is in a directory, behind FRONT; its own name stands already.\n" [^{:tag (* branches)} b ^string at ^string front]
+  (let [(values all err) (look/Names at)
+        names (subslice all _ 0)
+        out (.-Out (.-Call b))]
+    (when (!= err nil) (.Say out " [error opening dir]\n") (return))
+    (.Byte out \newline)
+    (range [_ name all] (when (not (strings/HasPrefix name ".")) (set! names (append names name))))
+    (slices/Sort names)
+    (range [i name names]
+      (let [path (within at name)
+            (values f err) (look/File path false)
+            (values sign more) (values (aget (.-signs b) 0) (aget (.-signs b) 2))]
+        (when (== i (- (len names) 1)) (set! (values sign more) (values (aget (.-signs b) 1) (aget (.-signs b) 3))))
+        (.Say out (+ front sign (masked name)))
+        (when (and (== err nil) (== (look/Kind (aget f look/Mode)) \d)) (inc! (.-folders b)) (.below b path (+ front more)) (continue))
+        (inc! (.-files b))
+        (when (and (== err nil) (== (look/Kind (aget f look/Mode)) \l))
+          (let [(values to err) (look/Target path)] (when (== err nil) (.Say out (+ " -> " (masked to))))))
+        (.Byte out \newline)))))
+
+(go/func pwdx ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (range [_ word (.-Args c)]
+    (let [pid (strings/TrimPrefix word "/proc/")]
+      (when (or (== pid "") (> (len pid) 9) (!= (digits pid) (len pid))) (return (.fail c (+ "invalid process id: '" pid "'"))))
+      (let [(values at err) (look/Target (+ "/proc/" pid "/cwd"))]
+        (when (== err syscall/ENOENT) (set! err syscall/ESRCH))
+        (when (!= err nil) (set! at (reason err)))
+        (.Say (.-Out c) (+ word ": " at "\n")))))
+  0)
+(go/func uuidgen "uuidgen is a UUID of version 4 (RFC 9562): of its 128 bits 122 are drawn, by a generator that begins with what the kernel has drawn.\n" ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [b (make (slice byte) 16)
+        s ""]
+    (range [i b] (set! (aget b i) (conv byte (rand/Uint64))))
+    (set! (aget b 6) (bit-or (bit-and (aget b 6) 0x0f) 0x40))
+    (set! (aget b 8) (bit-or (bit-and (aget b 8) 0x3f) 0x80))
+    (range [i x b]
+      (when (or (== i 4) (== i 6) (== i 8) (== i 10)) (set! s + "-"))
+      (set! s + (subslice (sixteens (conv uint32 x)) 6)))
+    (.Say (.-Out c) (+ s "\n"))
+    0))

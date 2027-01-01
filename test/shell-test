@@ -1,0 +1,41 @@
+#!/bin/bash
+# test/shell-test [--random N [SEED]] [--group G] [--controls] [--try FILE] [--usual] [--own] [--xargs]: our shell (cmd/go/lispm/shell, plan/SHELL.md) beside the installed busybox's sh: output, error output, status and the files left, for scripts made by
+# hand (test/shell-read.ae, only read by sh -n, printed and read again; test/shell-made.ae) and for drawn ones (test/shell-drawn.ae). Every script runs as the user 65534 in a folder of its own, in a jail (chroot) that holds busybox, its C library and our
+# program, with a limit of time, memory, processes and file size; what runs them there goes on only where it finds the jail's mark. Needs root, to make the jail and enter it.
+# --controls: with planted faults (test/shell-faults.ae), each of which must be told. --try FILE: what both make of one script. --usual: our program with Go's own runtime. --own: the other commands in our jail are ours too, and not busybox's, so that the shell does them in its own process (with --controls always).
+# --xargs: of our commands xargs alone is judged so, by scripts of its own (test/xargs-*.ae), which busybox's sh does on both sides.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=300 seed=1 want= only=() usual= own= about=shell at=shell
+while [ $# -gt 0 ]; do case $1 in
+  --random) n=${2:?--random N}; shift; case ${2:-} in [0-9]*) seed=$2; shift ;; esac ;;
+  --group) only=("${2:?--group G}"); shift ;;
+  --controls) want=faults n=0 own=1 ;;
+  --try) want=show n=0 only=("$(realpath "${2:?--try FILE}")"); shift ;;
+  --usual) usual=--usual ;;
+  --own) own=1 ;;
+  --xargs) about=xargs at=text ;;
+  *) echo "shell-test: $1: no such word" >&2; exit 2 ;;
+esac; shift; done
+[ "$(id -u)" = 0 ] || { echo "shell-test: it takes root to enter the jail, where the scripts run as nobody" >&2; exit 1; }
+[ -x /bin/busybox ] || { echo "shell-test: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/shell-test.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" -e "(doseq [{:keys [what file old new]} (read-string (slurp \"$repo/test/$about-faults.ae\"))] (let [f (str \"$w/faulty/cmd/go/lispm/$at/\" file) s (slurp f) i (.indexOf s old)] (when (or (neg? i) (not= i (.lastIndexOf s old))) (println \"FAIL: not there once:\" what) (System/exit 1)) (spit f (str (subs s 0 i) new (subs s (+ i (count old)))))))"
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" $usual --build)
+else ours=${SHELL_EXE:-$("$repo/bin/commands" $usual --build)}; fi
+for side in theirs ours; do
+  j=$w/$side; mkdir -p "$j"/{bin,lib,etc,dev,home,tmp,t,i,o,s}; cp /bin/busybox "$j/bin/"; cp /lib/ld-musl-*.so.1 "$j/lib/"; echo "$w" > "$j/this-is-the-jail"; mknod -m 666 "$j/dev/null" c 1 3
+  printf 'root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/home:/bin/sh\nann:x:1000:1001:Ann:/ann:/bin/sh\n' > "$j/etc/passwd"; printf 'root:x:0:\nnobody:x:65534:\n' > "$j/etc/group"
+  for c in cat sort wc tr sed head tail cut grep uniq ls mkdir rm rmdir touch sleep env basename dirname seq expr id uname date tee mktemp ln chmod readlink stat true false test echo printf pwd awk xargs find usleep mv cp which yes timeout time md5sum; do ln -s busybox "$j/bin/$c"; done
+  ln -s busybox "$j/bin/sh"; chown 65534:65534 "$j"/{t,o,home,tmp}; chmod 755 "$j" "$j"/{bin,lib,etc,dev,i,s}
+done
+cp "$ours" "$w/ours/bin/commands"; [ $about = xargs ] && ln -sfn commands "$w/ours/bin/xargs" || ln -sfn commands "$w/ours/bin/sh"
+[ -z "$own" ] || for c in $("$ours" | grep -vx find); do [ ! -L "$w/ours/bin/$c" ] || ln -sfn commands "$w/ours/bin/$c"; done
+ABOUT=$about "$exe" "$repo/test/shell.ae" make "$w" "$seed" "$n" "${only[@]}"
+jailed() { env -i PATH=/none LC_ALL=C.UTF-8 JAIL="$w" /usr/sbin/chroot --userspec=65534:65534 --groups= "$w/$1" /bin/busybox sh /run < /dev/null; }
+jailed theirs & jailed ours & wait
+ABOUT=$about "$exe" "$repo/test/shell.ae" judge "$w" "$want"

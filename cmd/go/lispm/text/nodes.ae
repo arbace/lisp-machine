@@ -1,0 +1,113 @@
+(in-ns 'go.lispm.text)
+(go/file "nodes.go" :doc "The small commands about one file, each little more than one call of the kernel: link, unlink, mkfifo, mknod, chgrp, fallocate, readahead, volname.\n"
+  :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func linkTo "linkTo is link: one more name for a file; of a soft link, the link itself.\n" ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 2) (return (.wrong c "")))
+  (let [(values from to) (values (aget (.-Args c) 0) (aget (.-Args c) 1))
+        err (syscall/Link from to)]
+    (when (!= err nil) (.cant c (+ "create hardlink '" to "' to '" from "'") err))
+    0))
+(go/func unlink ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [name (aget (.-Args c) 0)
+        err (syscall/Unlink name)]
+    (when (!= err nil) (.cant c (+ "remove file '" name "'") err))
+    0))
+
+(go/method exactly "exactly is the mode the option m asks for, with the mask out of the way; 0666 without one, which the mask holds back.\n" [^{:tag (* Call)} c] :results [^uint32 mode ^bool ok]
+  (when (not (.Has c \m)) (return 0666 true))
+  (let [words (.Last c \m "")
+        (values bits fine) (remoded words 0666 (heldBack) false)]
+    (when (not fine) (.fail c (+ "invalid mode '" words "'")))
+    (syscall/Umask 0)
+    (return (conv uint32 bits) fine)))
+(go/func mkfifo ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [mask (heldBack)
+        (values mode ok) (.exactly c)]
+    (defer (syscall/Umask (conv int mask)))
+    (when ok
+      (range [_ name (.-Args c)]
+        (let [err (syscall/Mkfifo name mode)] (when (!= err nil) (.complain c (+ name ": " (reason err)))))))
+    0))
+(go/func mknod "mknod makes a name for a device, which only root may, or a pipe.\n" ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)
+        ^{:tag (array 2 int)} device (zero (array 2 int))
+        kind (conv uint32 syscall/S_IFIFO)
+        need 4]
+    (when (or (< (len words) 2) (== (aget words 1) "")) (return (.wrong c "")))
+    (switch (aget (aget words 1) 0)
+      (case [\p] (set! need 2))
+      (case [\b] (set! kind syscall/S_IFBLK))
+      (case [\c \u] (set! kind syscall/S_IFCHR))
+      (default (return (.wrong c ""))))
+    (when (!= (len words) need) (return (.wrong c "")))
+    (range [i s (subslice words 2)]
+      (let [(values n ok) (.whole c s 0 (aget (lit (slice int) 4095 1048575) i))]
+        (when (not ok) (return (.-Bad c)))
+        (set! (aget device i) n)))
+    (let [mask (heldBack)
+          (values mode ok) (.exactly c)
+          (values large small) (values (aget device 0) (aget device 1))]
+      (defer (syscall/Umask (conv int mask)))
+      (when ok
+        (let [err (syscall/Mknod (aget words 0) (bit-or kind mode) (bit-or (<< large 8) (bit-and small 0xff) (<< (bit-and-not small 0xff) 12)))]
+          (when (!= err nil) (.complain c (+ (aget words 0) ": " (reason err))))))
+      0)))
+
+(go/func chgrp ^int [^{:tag (* Call)} c]
+  (when (< (len (.-Args c)) 2) (return (.wrong c "")))
+  (let [o (addr (lit ownership :Call c :user -1))
+        (values group _ ok) (numbered (aget (.-Args c) 0) "/etc/group")]
+    (when (not ok) (return (.fail c (+ "unknown group " (aget (.-Args c) 0)))))
+    (set! (.-group o) group)
+    (range [_ place (subslice (.-Args c) 1)] (.reown o place true))
+    0))
+
+(go/func fallocate "fallocate sees to it that a file has its blocks, as far as the option l says; what was in it stays.\n" ^int [^{:tag (* Call)} c]
+  (let [ends "k=1024 K=1024 KiB=1024 kiB=1024 KB=1000 m=1048576 M=1048576 MiB=1048576 miB=1048576 MB=1000000 g=1073741824 G=1073741824 GiB=1073741824 giB=1073741824 GB=1000000000"
+        ^{:tag (array 2 int64)} at (zero (array 2 int64))]
+    (when (or (not (.Has c \l)) (!= (len (.-Args c)) 1)) (return (.wrong c "")))
+    (range [i s (lit (slice string) (.Last c \o "0") (.Last c \l ""))]
+      (let [(values n why) (large s ends)]
+        (when (!= why "") (return (.fail c why)))
+        (set! (aget at i) n)))
+    (let [name (aget (.-Args c) 0)
+          (values fd err) (syscall/Open name (bit-or syscall/O_RDWR syscall/O_CREAT syscall/O_CLOEXEC) 0666)]
+      (when (!= err nil) (.closed c name err) (return 0))
+      (defer (syscall/Close fd))
+      (set! err (syscall/Fallocate fd 0 (aget at 0) (aget at 1)))
+      (when (!= err nil) (.complain c (+ "fallocate '" name "': " (reason err))))
+      0)))
+
+(go/func readahead "readahead has the kernel read files before anybody asks for what is in them.\n" ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (range [_ name (.-Args c)]
+    (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+      (when (!= err nil) (.closed c name err) (continue))
+      (let [(values _ _ e) (syscall/Syscall syscall/SYS_READAHEAD (conv uintptr fd) 0 0x7fffffff)]
+        (when (!= e 0) (set! (.-status c) (.-Bad c))))
+      (syscall/Close fd)))
+  0)
+
+(go/func volname "volname is the name a disc of ISO 9660 (ECMA-119) gives itself: 32 bytes, 40 behind the begin of its first descriptor, which is its seventeenth piece of 2048.\n" ^int [^{:tag (* Call)} c]
+  (let [name "/dev/cdrom"
+        b (make (slice byte) 32)]
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (== (len (.-Args c)) 1) (set! name (aget (.-Args c) 0)))
+    (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+      (when (!= err nil) (.closed c name err) (return 0))
+      (defer (syscall/Close fd))
+      (let [(values n err) (syscall/Pread fd b 32808)]
+        (cond (!= err nil) (return (.fail c (+ "read error: " (reason err))))
+              (< n 32) (return (.fail c "short read"))))
+      (let [(values said _ _) (strings/Cut (conv string b) "\u0000")]
+        (.Say (.-Out c) (+ (strings/Repeat " " (- 32 (len said))) said "\n")))
+      0)))
+
+(go/func ask64 "ask64 is a request to the driver behind FD, with a number it reads, or writes; of 4 bytes or 8, as the request has it.\n" ^error [^int fd ^uintptr what ^{:tag (* int64)} v]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) what (conv uintptr (conv unsafe/Pointer v)))]
+    (when (!= e 0) (return e))
+    nil))
+(go/func requestOf ^string [^uintptr what] (+ "ioctl 0x" (strconv/FormatUint (conv uint64 what) 16) " failed: "))

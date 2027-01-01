@@ -1,5 +1,5 @@
 (in-ns 'go.runtime)
-(go/file "commands.go")
+(go/file "commands.go" :imports [[abi "internal/abi"]])
 
 (go/const ^{:doc "No thread that watches the others: nothing here has a processor taken from it, or waits for a network.\n"} haveSysmon false)
 (go/func lockOSThread "The program's first routine isn't bound to its thread while it begins: the collector's helpers begin on that thread too, not on a second one.\n" [])
@@ -8,3 +8,5 @@
 (go/func defaultGOMAXPROCS "One processor, for there is one thread.\n" ^int32 [^int32 _] (return 1))
 (go/func ^:go/nosplit ^:go/nowritebarrierrec initsig "No signal is taken over: a command ends by it as the kernel has it, by SIGPIPE silently.\n" [^bool early]
   (when (not early) (set! signalsOK true)))
+(go/var ^{:tag (func []) :doc "For the shell (cmd/go/lispm/shell/within.ae), which does other commands in its own process and has to outlive their faults: from then on a pointer to nowhere is a signal that the runtime takes, and makes a panic of, as Go's does.\n"} takeFaults
+  (fn [] (range [_ n (lit (array 3 uint32) _SIGBUS _SIGFPE _SIGSEGV)] (setsig n (abi/FuncPCABIInternal sighandler)))))

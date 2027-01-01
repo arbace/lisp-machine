@@ -12,6 +12,7 @@
     (case [syscall/EPERM] (return "Operation not permitted"))
     (case [syscall/EROFS] (return "Read-only file system"))
     (case [syscall/ENOSPC] (return "No space left on device"))
+    (case [syscall/ESRCH] (return "No such process"))
     (case [syscall/EIO] (return "I/O error"))
     (case [syscall/EBADF] (return "Bad file descriptor"))
     (case [syscall/EINVAL] (return "Invalid argument"))
@@ -27,8 +28,21 @@
     (case [syscall/ENOTEMPTY] (return "Directory not empty"))
     (case [syscall/EBUSY] (return "Resource busy"))
     (case [syscall/EXDEV] (return "Cross-device link"))
+    (case [syscall/EHOSTUNREACH] (return "Host is unreachable"))
+    (case [syscall/ENETUNREACH] (return "Network unreachable"))
+    (case [syscall/ENETDOWN] (return "Network is down"))
+    (case [syscall/EADDRNOTAVAIL] (return "Address not available"))
+    (case [syscall/ECONNREFUSED] (return "Connection refused"))
     (case [syscall/EMLINK] (return "Too many links"))
     (case [syscall/EFBIG] (return "File too large"))
+    (case [syscall/ESPIPE] (return "Invalid seek"))
     (case [syscall/EDQUOT] (return "Quota exceeded"))
+    (case [syscall/ENOTTY] (return "Not a tty"))
     (case [syscall/ENOTSUP] (return "Not supported")))
   (.Error err))
+
+(go/func byBytes "byBytes says whether a character is a byte: in the locale C, or POSIX; Alpine's C library takes every other for UTF-8.\n" ^bool []
+  (range [_ name (lit (slice string) "LC_ALL" "LC_CTYPE" "LANG")]
+    (let [(values v _) (syscall/Getenv name)]
+      (when (!= v "") (return (or (== v "C") (== v "POSIX"))))))
+  false)

@@ -56,7 +56,8 @@
   ;; every name is in the part that has what it needs
   "all" (let [e (java.io.StringWriter.)]
           (doseq [n (commands/names)] (let [said (failing #(commands/run n ["--help"] ""))] (must (str n ": " said) (nil? said))))
-          (must "find starts a command of another part" (= "x\n" (commands/said "find" ["/etc" "-maxdepth" "0" "-exec" "echo" "x" ";"])))))
+          (must "find starts a command of another part" (= "x\n" (commands/said "find" ["/etc" "-maxdepth" "0" "-exec" "echo" "x" ";"]))))
+          (must "xargs starts a command of another part, and what is none of ours" (= ["3 2 1\n" "a\nb\n"] [(commands/said "xargs" ["-n" "3" "echo"] "3 2\n1") (commands/said "xargs" ["-n1" "/bin/echo"] "a b")])))
   (catch Throwable e (must (str "it ends with: " (or (ex-message e) e)) false)))
 (shutdown-agents) (flush)
 (System/exit (if (zero? @bad) 0 1))

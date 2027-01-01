@@ -1,0 +1,22 @@
+;; test/acpi-test, which says what it is: the tables of vmm/acpi.ae held to test/acpi-tables.txt.
+(let [repo (.getParent (.getParentFile (java.io.File. ^String *file*)))] (load-file (str repo "/bin/lib/host.ae")) (load-file (str repo "/vmm/acpi.ae")))
+(ns acpi-test (:require [arbace.string :as str] [host] [acpi]))
+
+(def record (str host/repo "/test/acpi-tables.txt"))
+(def monitors "The monitor's own maker of them, and the two places of main.ae it uses."
+  (str (host/text (str host/repo "/vmm/go/kdvmm/acpi.ae")) (str/join (for [l (host/lines (host/text (str host/repo "/vmm/go/kdvmm/main.ae"))) :when (re-find #"^ *\[(kernelAddr|uartBase) " l)] (str l "\n")))))
+(defn- named [text] (str "go/kdvmm/acpi.ae " (host/sha256 (host/latin-bytes text)) "\n"))
+(defn- fail [& words] (host/say (apply str "FAIL: " words)) (host/end 1))
+
+(let [how (not-empty (first *command-line-args*)), _ (when-not (contains? #{nil "--full" "--record"} how) (doseq [l (take-while #(str/starts-with? % "#") (rest (host/lines (host/text (str host/repo "/test/acpi-test")))))] (host/warn (str/replace-first l #"^# ?" ""))) (host/end 2))
+      tables (for [mode [:full :reduced] rtc [true false] :let [b (acpi/image {:mode mode :rtc rtc})]] (str (name mode) " " (if rtc "rtc" "-") " " (alength ^bytes b) " " (host/sha256 b) "\n"))
+      now (str (named monitors) (str/join tables)), was (host/text record)]
+  (when how
+    (when-not (zero? (host/pass {:with {"ARBACE_PATH" (str host/repo "/vmm")}} host/exe (str host/repo "/vmm/acpi-check.ae"))) (fail "the tables differ from the monitor's"))
+    (when (= how "--record") (host/write! record now) (host/say "recorded: test/acpi-tables.txt")))
+  (let [was (if (= how "--record") now was), t (host/scratch "acpi-test")]
+    (when-not (= was now)
+      (host/say "FAIL: not as recorded (after a change of the monitor's acpi.ae: test/acpi-test --record):") (host/write! (str t "/now") now) (host/pass {} "diff" record (str t "/now")) (host/end 1))
+    (when (or (= now (str/replace-first was #"(?m)^(full - .*).$" "$1x")) (= was (str (named (str "x\n" monitors)) (str/join tables)))) (fail "a control passes")))
+  (host/say (str "acpi-test: " (count tables) " of 4 machines' tables are the monitor's, as recorded; 2 of 2 controls refused"))
+  (host/end 0))

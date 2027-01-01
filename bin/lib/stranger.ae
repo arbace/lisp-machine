@@ -1,0 +1,286 @@
+;; stranger.ae WORK OUT faults [WORD] | TOOLS RATE: the judge of the download in OUT (bin/stranger says how it is asked and who the stranger is). WORK is a folder for it, and it is started in
+;; WORK/computer, in a network namespace of its own.
+(doseq [f ["host" "terminal"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns stranger (:require [arbace.string :as str] [host] [go.terminal :as terminal]) (:import (java.io File RandomAccessFile)))
+
+(let [[work out mode word] *command-line-args*] (def work (host/real work)) (def out (host/real out)) (def mode mode) (def word (or word "")))
+(def user 54321)
+(def file-name "lisp-machine-x86_64")
+(def page "https://github.com/arbace/lisp-machine/releases/latest/download/lisp-machine.sh")
+(def whole (.length (host/file out "/" file-name)))
+(defn- now [] (System/currentTimeMillis))
+(defn- fail [& why] (throw (ex-info (apply str why) {:seen true})))
+(defn- sh [& words] (apply host/out-of {} words))
+
+;; ---- a stranger's computer: a folder with home, bin (the tools, and no other), road (curl's and wget's stand-ins), site (what the page has) and state (the road's)
+(def tools ["sh" "uname" "sha256sum" "cut" "mkdir" "rm" "head" "wc" "tail" "chmod" "mv" "cat"])
+(defn- turned "The download once more, with the byte AT turned." [dir at]
+  (let [to (str dir "/" file-name)]
+    (.mkdirs (host/file dir)) (sh "cp" (str out "/" file-name) to)
+    (with-open [r (RandomAccessFile. to "rw")] (.seek r (long at)) (let [b (.read r)] (.seek r (long at)) (.write r (bit-xor b 1))))))
+(defn- computer "A new one, with busybox's tools and wget or with GNU's and curl; :state are the road's files." [nm {:keys [kind rate state without]}]
+  (let [at (str work "/" nm), dir #(str at "/" %)]
+    (doseq [d ["home" "bin" "road" "site" "state"]] (sh "rm" "-rf" (dir d))) ; (the folder itself stays: this program stands in it, and so does the stranger, who may not go there by its name)
+    (doseq [d ["" "home" "bin" "road" "site" "state"]] (.mkdirs (host/file (dir d))))
+    (doseq [f ["curl" "wget"]] (host/copy! (str host/repo "/test/stranger/" f) (dir (str "road/" f))) (sh "chmod" "755" (dir (str "road/" f))))
+    (doseq [t (remove (set without) tools)] (sh "ln" "-s" (cond (= kind "busybox") "/bin/busybox" (= t "sh") "/bin/bash" :else "/bin/coreutils") (dir (str "bin/" t))))
+    (let [f (if (= kind "busybox") "wget" "curl")] (when-not (contains? (set without) f) (sh "ln" "-s" (str "../road/" f) (dir (str "bin/" f)))))
+    (doseq [f [file-name "lisp-machine.sh"]] (sh "ln" (str out "/" f) (dir (str "site/" f))))
+    (host/write! (dir "state/rate") (str rate "\n"))
+    (doseq [[f s] state]
+      (host/write! (dir (str "state/" f)) (str s "\n"))
+      (when (= f "turned") (turned (dir "site/turned") (- whole 5000000)))
+      (when (= f "turned-head") (turned (dir "site/turned-head") 100000)))
+    (sh "chown" "-R" (str user ":" user) (dir "home") (dir "state"))
+    (sh "chmod" "-R" "a+rX" at)
+    {:at at :kind kind :road (if (= kind "busybox") "wget" "curl -fsSLO")}))
+(defn- lies "A path in the machine's folder." [{:keys [at]} & more] (str at "/home/.local/share/lisp-machine" (apply str more)))
+(defn- set-state! [{:keys [at]} f s] (let [p (str at "/state/" f)] (if s (do (host/write! p (str s "\n")) (sh "chown" (str user) p)) (.delete (host/file p)))))
+(defn- asked [{:keys [at]}] (let [f (host/file at "/state/asked")] (if (.exists f) (host/lines (host/text f)) [])))
+
+;; ---- the stranger at a terminal
+(def holder "A process of the stranger's that does nothing but stand in the folder: /proc/HOLDER/cwd is a way there for all that are the stranger's, whoever may not go through the folders above it."
+  (let [[_ its] (or (terminal/Open 24 80) (host/die "stranger: no pseudo-terminal here"))]
+    (terminal/StartAs its "/bin/busybox\u0000sleep\u0000100000" "A=b" "" user user)))
+(def here (str "/proc/" holder "/cwd"))
+(def environment [(str "HOME=" here "/home") (str "PATH=" here "/bin") "TERM=xterm-256color" "USER=ada" "LANG=C.UTF-8"])
+(defn- as-stranger [trace line] (concat ["/bin/busybox" "setpriv" "--nnp"] trace [(str here "/bin/sh") "-c" (str "cd \"$HOME\" && " line)]))
+(defn- start "LINE typed by the stranger on that computer, in a new terminal; TRACE is strace with a fault, or nothing." [_ trace line]
+  (let [[ours its] (or (terminal/Open 30 110) (host/die "stranger: no pseudo-terminal here"))
+        _ (terminal/Given its user user)
+        settings (:out (host/run {} "stty" "-F" (str "/proc/" (.pid (java.lang.ProcessHandle/current)) "/fd/" its) "-g"))
+        pid (terminal/StartAs its (str/join "\u0000" (as-stranger trace line)) (str/join "\u0000" environment) "" user user)]
+    (when (neg? pid) (host/die "stranger: it can't be started"))
+    {:ours ours :its its :pid pid :settings settings :unread (atom "") :all (atom "")}))
+(defn- hear [{:keys [ours unread all]}]
+  (let [s (terminal/Hear ours)] (case s "\u0100" false "" (do (terminal/Wait ours 50) false) (do (swap! unread str s) (swap! all str s) true))))
+(defn- tail [s] (host/shown (subs s (max 0 (- (count s) 600)))))
+(defn- see "Waits SECONDS at most until TEXT is there; what came up to its end is read then." ([line text] (see line text 60))
+  ([{:keys [unread] :as line} text seconds]
+   (let [end (+ (now) (* 1000 seconds))]
+     (loop []
+       (if-let [at (str/index-of @unread text)]
+         (let [seen (subs @unread 0 (+ at (count text)))] (swap! unread subs (count seen)) seen)
+         (do (when (> (now) end) (fail "no " (host/shown text) " in " (tail @unread))) (hear line) (recur)))))))
+(defn- enter [{:keys [ours]} text] (terminal/Say ours (str text "\r")))
+(defn- over "Its status at its end, and all that it said behind what was read; the terminal must have its first settings again." [{:keys [pid ours its settings unread] :as line}]
+  (let [end (+ (now) 90000)
+        status (loop [] (let [s (terminal/Ended pid)] (cond (not (neg? s)) s (> (now) end) (fail "it doesn't end; last: " (tail @unread)) :else (do (hear line) (recur)))))]
+    (while (hear line))
+    (let [after (:out (host/run {} "stty" "-F" (str "/proc/" (.pid (java.lang.ProcessHandle/current)) "/fd/" its) "-g"))]
+      (terminal/Close its) (terminal/Close ours)
+      (when (not= after settings) (fail "the terminal is left changed: " (str/trim settings) " before, " (str/trim after) " after")))
+    [status (str/replace @unread "\r" "")]))
+(defn- processes "The stranger's own that still live." []
+  (for [^File d (.listFiles (host/file "/proc")) :when (re-matches #"\d+" (.getName d)) :when (not= (.getName d) (str holder))
+        :let [s (try (slurp (str d "/status")) (catch Exception _ ""))] :when (and (re-find (re-pattern (str "\nUid:\\s+" user "\\s")) s) (not (re-find #"\nState:\s+Z" s)))]
+    (str (.getName d) " " (second (re-find #"^Name:\s+(.*)" s)))))
+(defn- alone "Nobody of the stranger's is left, after three seconds at most." []
+  (let [end (+ (now) 3000)] (while (and (seq (processes)) (< (now) end)) (Thread/sleep 50)))
+  (when-let [p (seq (processes))] (fail "still running: " (str/join ", " p))))
+(defn- strayed "What the stranger has in the places that everybody may write." []
+  (str/trim (:out (host/run {} "find" "/tmp" "/var/tmp" "/dev/shm" "/run" "-xdev" "-user" (str user)))))
+(defn- listening "What listens or is bound in the stranger's network, of the process PID." [pid]
+  (mapcat (fn [f] (rest (host/lines (slurp (str "/proc/" pid "/net/" f))))) ["tcp" "tcp6" "udp" "udp6" "raw" "packet"]))
+
+(defn- line-of "The page's line." [{:keys [road]}] (str road " " page " && sh lisp-machine.sh"))
+(defn- said "The one sentence of the program in what was SEEN; it must have each of TEXTS." [seen & texts]
+  (let [s (last (re-seq #"lisp-machine: [^\n]*" seen))]
+    (when-not s (fail "no sentence in " (tail seen)))
+    (doseq [t texts] (when-not (str/includes? s t) (fail "no " (host/shown t) " in the sentence: " s)))
+    s))
+(defn- refused "LINE ends with status 1 and a sentence that has TEXTS." [c trace line & texts]
+  (let [[status seen] (over (start c trace line))]
+    (when (not= status 1) (fail "status " status ": " (tail seen)))
+    (let [s (apply said seen texts)] (alone) s)))
+(defn- stages "From LINE to the prompt's answer: the terminal, and what stood there first at which second." [c line seconds first-words]
+  (let [t0 (now) l (start c nil line) end (+ t0 (* 1000 seconds))
+        when-seen (fn [texts] (loop [] (cond (some #(str/includes? @(:all l) %) texts) (/ (- (now) t0) 1000.0) (> (now) end) (fail "no " (str/join " or " texts) " in " (tail @(:all l))) :else (do (hear l) (recur)))))
+        head (when-seen ["lisp-machine: fetching"]), fetched (when-seen ["it is here; unpacking" first-words]), unpacked (when-seen [first-words]), prompt (when-seen ["\nuser=> "])] ; (at a line's beginning: the first screen may speak of it)
+    (see l "\nuser=> ") (enter l "(+ 1 2)") (see l "(+ 1 2)") (see l "\n3\r\n" 20)
+    [l [["the head fetched and compared" head] ["all fetched" fetched] ["all unpacked, each block compared" unpacked] ["the prompt" prompt] ["(+ 1 2) answered" (/ (- (now) t0) 1000.0)]]]))
+(defn- at-prompt "From LINE to the prompt that answers: the terminal, and the milliseconds." [c trace line seconds]
+  (let [t0 (now) l (start c trace line)]
+    (see l "\nuser=> " seconds) (enter l "(+ 1 2)") (see l "(+ 1 2)") (see l "\n3\r\n" 20)
+    [l (- (now) t0)]))
+(defn- halted [l]
+  (see l "user=> ") (enter l "(halt)")
+  (let [[status seen] (over l)]
+    (when (not= status 0) (fail "status " status " at (halt): " (tail seen)))
+    (when-not (str/includes? seen "what you made in it is kept") (fail "no last word: " (tail seen)))
+    (alone)))
+(defn- again [] ".local/share/lisp-machine/lisp-machine")
+(defn- strace [& words] (concat ["/usr/bin/strace" "-f" "-qq" "-o" (str here "/state/trace")] words))
+
+;; ---- what can go wrong, on the small machine
+(def small {:kind "gnu" :rate 40000000})
+(def faults
+  (array-map
+   "the small machine, busybox's tools and wget"
+   (fn [nm] (let [c (computer nm {:kind "busybox" :rate 40000000}) [l _] (at-prompt c nil (line-of c) 60)]
+              (when-let [n (seq (listening (:pid l)))] (fail "it listens: " n))
+              (halted l) (when-not (str/includes? @(:all l) "The first screen.") (fail "no first screen")) "the prompt answers, (halt) leaves the terminal as it was, nothing listens"))
+   "the small machine, GNU's tools and curl | sh"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (str "curl -fsSL " page " | sh") 60)] (halted l) "the prompt answers"))
+   "the computer's own curl"
+   (fn [nm] (let [c (computer nm (assoc small :state {"real" ""})) [l _] (at-prompt c nil (line-of c) 60)] (halted l) "with the words that we give it it fetches the script, the head and the rest"))
+   "no network"
+   (fn [nm] (refused (computer nm (assoc small :state {"gone" ""})) nil "sh ../site/lisp-machine.sh" "didn't come" "Could not resolve host"))
+   "neither curl nor wget"
+   (fn [nm] (refused (computer nm (assoc small :without ["curl"])) nil "sh ../site/lisp-machine.sh" "curl or wget is needed"))
+   "no terminal"
+   (fn [nm] (refused (computer nm small) nil "sh ../site/lisp-machine.sh < /dev/null > ../state/out" "it needs a terminal"))
+   "no /dev/kvm"
+   (fn [nm] (refused (computer nm small) (strace "-P" "/dev/kvm" "-e" "trace=openat" "-e" "inject=openat:error=ENOENT") "sh ../site/lisp-machine.sh" "no /dev/kvm"))
+   "no right to /dev/kvm"
+   (fn [nm] (let [c (computer nm small) s (refused c (strace "-P" "/dev/kvm" "-e" "trace=openat" "-e" "inject=openat:error=EACCES") "sh ../site/lisp-machine.sh" "You may not open /dev/kvm" "ada")]
+              (when (> (count (asked c)) 1) (fail "it fetched the rest all the same")) s))
+   "a cut download"
+   (fn [nm] (let [c (computer nm (assoc small :state {"cut" (- whole 9000000)}))
+                  s (refused c nil (line-of c) "the download stopped" "Start this once more")
+                  [l _] (at-prompt c nil "sh lisp-machine.sh" 60)
+                  from (parse-long (last (str/split (last (asked c)) #" ")))]
+              (halted l) (when (< from (- whole 9000000)) (fail "it began anew, at " from)) (str s " [then it goes on at byte " from "]")))
+   "a server without ranges, curl"
+   (fn [nm] (let [c (computer nm (assoc small :state {"cut" (- whole 9000000)})) _ (refused c nil (line-of c) "the download stopped") _ (set-state! c "norange" "")
+                  [l _] (at-prompt c nil "sh lisp-machine.sh" 60)]
+              (halted l) (when (not= "0" (last (str/split (last (asked c)) #" "))) (fail "not fetched anew: " (asked c))) "after a cut curl refuses to go on in the middle; the file is fetched from its beginning, and the prompt answers"))
+   "a server without ranges, wget"
+   (fn [nm] (let [c (computer nm (assoc small :kind "busybox" :state {"norange" ""})) [l _] (at-prompt c nil (line-of c) 60)] (halted l) "wget writes the file over from its beginning, and the prompt answers"))
+   "a byte turned once"
+   (fn [nm] (let [c (computer nm (assoc small :state {"turned" "once"})) [l _] (at-prompt c nil (line-of c) 60)]
+              (halted l) (or (re-find #"a piece of the download is damaged[^\r\n]*" @(:all l)) (fail "nothing was said of it: " (tail @(:all l))))))
+   "a byte turned for ever"
+   (fn [nm] (let [c (computer nm (assoc small :state {"turned" "always"})) s (refused c nil (line-of c) "damaged")]
+              (when (seq (filter #(str/starts-with? % "machine-") (.list (host/file (lies c))))) (fail "parts are left")) s))
+   "a byte turned in the head"
+   (fn [nm] (let [c (computer nm (assoc small :state {"turned-head" ""})) s (refused c nil (line-of c) "nothing was started")]
+              (when (seq (.list (host/file (lies c)))) (fail "something is left: " (str/join " " (.list (host/file (lies c)))))) s))
+   "no room on the disk"
+   (fn [nm] (let [c (computer nm small) s (refused c (strace "-e" "trace=pwrite64" "-e" "inject=pwrite64:error=ENOSPC:when=200+") (line-of c) "no room is left")
+                  [l _] (at-prompt c nil "sh lisp-machine.sh" 60)] (halted l) (str s " [then, with room, the prompt answers]")))
+   "started twice"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (line-of c) 60)
+                  [status seen] (over (start c nil "sh lisp-machine.sh"))]
+              (when (not= status 1) (fail "the second has status " status ": " (tail seen)))
+              (let [s (said seen "started already")] (enter l "(+ 1 2)") (see l "\n3\r\n" 20) (halted l) s)))
+   "the terminal closed while it fetches"
+   (fn [nm] (let [c (computer nm (assoc small :rate 8000000)) l (start c nil (line-of c))]
+              (see l "fetched") (Thread/sleep 800) (terminal/Close (:its l)) (terminal/Close (:ours l)) (alone) (terminal/Ended (:pid l))
+              (set-state! c "rate" 40000000)
+              (let [[l _] (at-prompt c nil "sh lisp-machine.sh" 60)] (halted l) (str "nobody is left; the next start goes on at byte " (last (str/split (last (asked c)) #" "))))))
+   "the terminal closed at the prompt"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (line-of c) 60)]
+              (terminal/Close (:its l)) (terminal/Close (:ours l)) (alone) (terminal/Ended (:pid l))
+              (let [[l _] (at-prompt c nil (again) 20)] (halted l) "nobody is left; the next start has the prompt")))
+   "killed at the prompt"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (line-of c) 60)]
+              (terminal/Kill (:pid l)) (alone) (terminal/Ended (:pid l)) (terminal/Close (:its l)) (terminal/Close (:ours l))
+              (let [[l _] (at-prompt c nil (again) 20)] (halted l) "its monitor goes with it; the next start has the prompt")))
+   "the machine stops by itself"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (line-of c) 60)]
+              (see l "user=> ") (enter l "(panic)")
+              (let [[status seen] (over l)] (when (not= status 1) (fail "status " status)) (str (said seen "stopped by itself") " " (str/trim (second (re-find #"(?s)by itself[^\n]*\n([^\n]*)" seen)))))))
+   "a word that opens something"
+   (fn [nm] (let [c (computer nm small) line "sh ../site/lisp-machine.sh more"
+                  l (start c nil line)]
+              (see l "Is that well?") (see l "to leave it: ") (enter l "y")
+              (let [[status seen] (over l)] (when (or (not= status 1) (not (str/includes? seen "Nothing was started"))) (fail "status " status " at y: " (tail seen))) (alone))
+              (let [l (start c nil line)]
+                (see l "to leave it: ") (enter l "yes") (see l "The other screen.") (see l "\nuser=> ") (enter l "(halt)")
+                (let [[status seen] (over l)]
+                  (when (not= status 0) (fail "status " status " after yes: " (tail seen)))
+                  (doseq [t ["  web.test, 2 times" "  other.test (refused: not on the list), 1 times"]] (when-not (str/includes? seen t) (fail "no line" t " in " (tail seen))))))
+              (let [[l _] (at-prompt c nil line 60)]
+                (when (str/includes? @(:all l) "to leave it: ") (fail "it asks again")) (enter l "(halt)") (over l))
+              (let [[l _] (at-prompt c nil (again) 60)]
+                (when (or (str/includes? @(:all l) "The other screen.") (not (str/includes? @(:all l) "The first screen."))) (fail "without the word it starts as with it")) (halted l))
+              "it says what it opens, and only yes starts it; afterwards it says where the machine went; asked once; without the word nothing of it"))
+   "removed"
+   (fn [nm] (let [c (computer nm small) [l _] (at-prompt c nil (line-of c) 60)]
+              (halted l) (host/write! (lies c "/disk.left-20270101T000000Z") "x")
+              (let [l (start c nil "sh lisp-machine.sh remove")]
+                (see l "Type yes: ") (enter l "no") (let [[status _] (over l)] (when (not= status 1) (fail "status " status " at no"))) (when-not (.exists (host/file (lies c "/disk"))) (fail "the disk is gone at no")))
+              (let [l (start c nil "sh lisp-machine.sh remove")]
+                (see l "Type yes: ") (enter l "yes") (let [[status seen] (over l)] (when (not= status 0) (fail "status " status ": " (tail seen)))
+                  (when (.exists (host/file (lies c))) (fail "the folder is there still: " (str/join " " (.list (host/file (lies c))))))
+                  (str/trim (last (str/split-lines (str/trim seen))))))))))
+
+(defn- judged [nm f]
+  (let [t0 (now)]
+    (try (let [s (f "computer")
+               o (strayed)]
+           (when (not= o "") (fail "written beside its folder: " o))
+           (host/say (format "PASS: %s (%.1f s)\n      %s" nm (/ (- (now) t0) 1000.0) s)) true)
+         (catch Exception e (when-not (:seen (ex-data e)) (throw e)) (doseq [p (processes)] (terminal/Kill (parse-long (first (str/split p #" "))))) (host/say (str "FAIL: " nm ": " (.getMessage e))) false))))
+
+;; ---- the download itself
+(defn- five "The five things of the first screen, typed as it gives them: the machine's answers must come." [l]
+  (let [shell? (str/includes? @(:all l) "  (sh) ")
+        typed (fn [s answer] (see l "user=> ") (enter l s) (see l (str s "\r\n")) (see l answer 30))]
+    (typed "(ls \"/\")" "etc  ") (typed "(map :name (ls \"/\"))" "\"etc\"")
+    (typed "(defn twice [n] (* 2 n))" "twice") (typed "(twice 21)" "42\r\n")
+    (see l "user=> ") (enter l "(edit \"my.ae\")") (see l "\u001b[1;1H" 30) (terminal/Say (:ours l) "(* 6 111)\u0014") (see l "666" 30) (terminal/Say (:ours l) "\u0013\u0011")
+    (typed "(slurp \"my.ae\")" "(* 6 111)")
+    (if shell?
+      (do (see l "user=> ") (enter l "(sh)") (see l "$ " 30) (enter l "echo $((6 * 7)) $(id -un)") (see l "\n42 " 30) (enter l "exit"))
+      (typed "(help \"ls\")" "ls"))
+    (typed "(+ 1 2)" "3\r\n")
+    (host/say (str "the five things of the first screen, typed: each answers, " (if shell? "the shell" "the help") " too"))))
+(defn- lived "What a person does with the machine at whose prompt L is: the first screen's five things, halted, started again, the plug pulled, the terminal closed, removed." [c l]
+  (let [keeps? (re-find #"ten\s+seconds\s+later" @(:all l))]
+    (five l)
+    (see l "user=> ") (enter l "(spit \"mine\" \"kept\")") (see l "nil\r\n" 20) (see l "user=> ") (enter l "(halt)")
+    (let [[status seen] (over l)] (when (or (not= status 0) (not (str/includes? seen "is kept"))) (fail "(halt): " status " " (tail seen))) (alone))
+    (let [[l ms] (at-prompt c nil (again) 120)]
+      (see l "user=> ") (enter l "(slurp \"mine\")") (see l "\"kept\"\r\n" 20)
+      (host/say (format "started again: %.1f s to the answer, and what was made is there" (/ ms 1000.0)))
+      (see l "user=> ") (enter l "(spit \"mine\" \"made later\")") (see l "nil\r\n" 20) (see l "user=> ")
+      (when keeps? (Thread/sleep 10000)) ; (the first screen's word is held to it)
+      (terminal/Kill (:pid l)) (alone) (terminal/Ended (:pid l)) (terminal/Close (:its l)) (terminal/Close (:ours l)))
+    (let [[l _] (at-prompt c nil (again) 120)]
+      (see l "user=> ") (enter l "(slurp \"mine\")")
+      (let [s (see l "\"\r\n" 20)] (when (and keeps? (not (str/includes? s "made later"))) (fail "what was made ten seconds before the plug was pulled is lost: " (tail s)))
+        (host/say (str "after the plug was pulled it starts, and has " (last (re-seq #"\"[^\"\r\n]*\"" s)))))
+      (see l "user=> ") (terminal/Close (:its l)) (terminal/Close (:ours l)) (alone) (terminal/Ended (:pid l)))
+    (host/say (str "on the disk: " (first (str/split (sh "du" "-sm" (lies c)) #"\s")) " MB"))
+    (let [[l _] (at-prompt c nil (again) 120)]
+      (see l "user=> ") (terminal/Say (:ours l) "\u001d")
+      (let [[status seen] (over l)] (when (or (not= status 0) (not (str/includes? seen "pulled the machine's plug"))) (fail "Ctrl-]: " status " " (tail seen)))))
+    (let [[status seen] (over (start c nil (str (again) " remove --yes")))]
+      (when (or (not= status 0) (.exists (host/file (lies c)))) (fail "remove: " status " " (tail seen))))
+    "the terminal closed, Ctrl-] and the removal too"))
+
+(defn- timed [_]
+  (let [c (computer "computer" {:kind mode :rate word})
+        [l at] (stages c (line-of c) 900 "The Lisp machine: ")
+        listens (listening (:pid l))]
+    (when (seq listens) (fail "it listens: " listens))
+    (host/say (format "from the page's line, at %s bytes a second, %s's tools: %s" word mode (str/join "; " (for [[what s] at] (format "%.1f s %s" s what)))))
+    (if (System/getenv "ONLY_TIME") (do (halted l) "timed alone") (lived c l))))
+
+(defn- tried-claude "The word claude, with the invented network behind the card (bin/stranger claude): asked, and no; asked, and yes; the one line typed, the stand-in fetched and started; the next start has it." [_]
+  (let [c (computer "computer" {:kind "gnu" :rate 40000000}) l (start c nil (str (line-of c) " claude"))]
+    (see l "The word claude gives" 30) (see l "to leave it: ") (enter l "no")
+    (let [[status seen] (over l)] (when (not= status 1) (fail "status " status " at no: " (tail seen))) (alone))
+    (let [l (start c nil "sh lisp-machine.sh claude")]
+      (see l "to leave it: " 30) (enter l "yes") (see l "its installer was here as lisp" 300) (see l "this stands in for Claude Code" 30)
+      (see l "user=> " 30) (enter l "(halt)")
+      (let [[status seen] (over l)]
+        (when (not= status 0) (fail "status " status ": " (tail seen)))
+        (when-not (str/includes? seen "web.test, 1 times") (fail "not said where it went: " (tail seen)))
+        (alone)))
+    (let [l (start c nil (str (again) " claude"))]
+      (see l "this stands in for Claude Code" 120) (see l "user=> " 30) (enter l "(halt)")
+      (let [[_ seen] (over l)] (when (str/includes? seen "Where the machine went") (fail "fetched twice: " (tail seen)))))
+    (let [[l _] (at-prompt c nil (again) 120)]
+      (see l "user=> ") (enter l "(map :name (ls \"/sys/class/net\"))") (let [s (see l "\r\n(" 20) s (str s (see l ")" 20))] (when (str/includes? s "eth") (fail "a card without the word: " (tail s))))
+      (halted l))
+    "the word says what it opens; no starts nothing; yes fetches, starts and lists the places; the second start fetches nothing; without the word there is no card"))
+
+(let [chosen (if (= mode "faults") (filter #(str/includes? (first %) word) faults) [(if (= mode "claude") ["the word claude" tried-claude] [(str "the download, with " mode "'s tools") timed])])
+      good (mapv (fn [[nm f]] (judged nm f)) chosen)]
+  (when (empty? good) (host/die "stranger: no fault is called" word))
+  (host/say (str "stranger: " (count (filter true? good)) " of " (count good)))
+  (terminal/Kill holder)
+  (host/end (if (every? true? good) 0 1)))

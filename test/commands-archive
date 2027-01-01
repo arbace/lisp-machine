@@ -1,0 +1,45 @@
+#!/bin/bash
+# test/commands-archive [--random N [SEED]] [--controls] [--time]: the commands of cmd/ that pack (gzip to lzma, tar cpio unzip) beside the busybox installed here (plan/COMMANDS.md, test/commands-archive.ae): the cases made by hand
+# and N drawn ones for each command (default 40), among them archives that want to write where they may not. Both run as the user 65534 in a jail (chroot) that holds two programs, the archives and a folder for each case; what its dev has are plain files.
+# SET=disk: dd, truncate, install, dos2unix, tree, getopt, makemime and their like instead; SET=calc: bc and dc; SET=rest: link, mkfifo, fallocate, run-parts, time, cryptpw and the other small ones of test/commands-rest-made.ae.
+# --controls: with a fault planted in each command (test/commands-faults.ae), which must be told. --time: how long both take over 100 MB, the first three sets; with SET=rest what a start takes and a password's hash. ONLY="NAME...": these alone. KEEP=DIR: all that both gave stays there. Needs root, to enter the jail.
+set -euo pipefail
+export LC_ALL=C.UTF-8 SET=${SET:-archive}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=40 seed=1 want=default
+case ${1:-} in
+  --random) n=${2:?--random N} seed=${3:-1} want=some ;;
+  --controls) want=faults ;;
+  --time) want=time ;;
+  '') ;;
+  *) echo "commands-$SET: $1: no such word" >&2; exit 2 ;;
+esac
+[ -z "${ONLY:-}" ] || [ "$want" != default ] || want=some
+[ "$(id -u)" = 0 ] || { echo "commands-$SET: it takes root to enter the jail, where the commands run as nobody" >&2; exit 1; }
+[ -x /bin/busybox ] || { echo "commands-$SET: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-$SET.XXXXXX"); trap 'chmod -R u+rwX "${w:?}"; rm -rf "${w:?}"' EXIT
+planted=
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" "$SET"
+  planted=$("$exe" "$repo/test/commands-faults.ae" --names "$SET")
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=${COMMANDS_EXE:-$("$repo/bin/commands" --build)}; fi
+if [ "$want" = time ]; then . "$repo/test/commands-archive-time"; exit 0; fi
+j=$w/jail; mkdir -p "$j"/{bin,lib,etc,tmp,box,theirs,ours,dev}
+"$exe" "$repo/test/commands-archive.ae" make "$j" "$seed" "$n"
+cp /bin/busybox "$j/bin/"; cp "$ours" "$j/bin/commands"; cp /lib/ld-musl-*.so.1 "$j/lib/"; : > "$j/empty"; : > "$j/dev/null"; head -c 30000 /bin/busybox > "$j/dev/urandom"; truncate -s 30000 "$j/dev/zero"
+for l in $(/bin/busybox --list); do [ "$l" = busybox ] || ln -s busybox "$j/bin/$l"; done
+printf 'root:x:0:0:root:/:/bin/sh\ndaemon:x:2:2::/:/bin/sh\nann:x:1000:1000::/:/bin/sh\nnobody:x:65534:65534::/:/bin/sh\n' > "$j/etc/passwd"; printf 'root:x:0:\ndaemon:x:2:\nann:x:1000:\nnobody:x:65534:\n' > "$j/etc/group"; echo jail > "$j/etc/hostname"; printf '127.0.0.1\tlocalhost localhost.localdomain\n# 1.1.1.1 no\n' > "$j/etc/hosts"
+rmdir "$j/box"; chown 65534:65534 "$j" "$j/dev" "$j/dev/null" "$j"/{arc,tmp,theirs,ours}
+in_jail() { chroot --userspec=65534:65534 --groups= "$j" /bin/busybox env -i PATH=/bin LC_ALL=C.UTF-8 TZ=UTC HOME=/ "$@"; }
+in_jail /bin/busybox sh -e /plant
+date +%s > "$j/since"; : > "$j/clean"; mkdir -p "$j/box/in"; in_jail /bin/busybox ls -A / /box /etc /arc/z > "$w/clean"; cp "$w/clean" "$j/clean"; rm -r "$j/box"
+in_jail WHO=theirs P="/bin/busybox" /bin/busybox sh /script
+in_jail WHO=ours P="/bin/commands" /bin/busybox sh /script
+bad=0
+"$exe" "$repo/test/commands-archive.ae" judge "$j" "$want" "$planted" || bad=1
+[ -z "${KEEP:-}" ] || cp -r "$j" "$KEEP"
+if [ "$want" = default ] && [[ $SET = @(archive|rest) ]]; then "$repo/test/commands-manner" "$ours" "--$SET" || bad=1; "$repo/test/commands-manner" "$ours" "--$SET" --deaf || bad=1; fi
+exit $bad

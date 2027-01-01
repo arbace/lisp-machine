@@ -1,0 +1,99 @@
+;; bin/one-offline, which says what it is for. `judge` takes the facts and nothing else; `facts` has them from the kernel's record and from what the machine said.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["host" "image-record"]] (load-file (str lib "/" f ".ae"))))
+(ns one-offline (:require [arbace.string :as str] [host] [image-record]))
+
+(def asked "(* 6 7)")
+(defn- lines-of "Without what the editor tells the terminal of its place." [said] (map #(str/replace % #"\r|\x1b[78]|\x1b\[[0-9;?]*[A-Za-z]" "") (host/lines said)))
+(defn- facts "IMAGE: the digest of the kernel's file; RECORD, FILES: what lies beside it, nil where nothing does; EXE: the digest of the Arbace that was given; STATUS: how the session ended."
+  [{:keys [image record files said status seconds] :as given}]
+  (let [ls (lines-of said), all (fn [word] (keep #(when (str/starts-with? % (str word ": ")) (subs % (+ 2 (count word)))) ls)), one #(first (all %))
+        [_ pid version] (re-matches #"(\d+) (.*)" (or (one "one-process") "")), fits (if (and record files) (image-record/faults image record files) ["no record lies beside the kernel's file"])
+        answer (second (drop-while #(not (str/ends-with? % (str "user=> " asked))) ls))]
+    (assoc (select-keys given [:image :record :said :seconds :exe :status]) :misfits (vec fits) :by (when (empty? fits) (image-record/by record files)) :linux (one "one-linux") :version (one "one-version")
+           :process-1 {:pid (some-> pid parse-long) :sha256 (second (re-find #"^([0-9a-f]{64})\b" (or (one "one-exe") ""))) :arbace (second (re-find #":describe \"([^\"]*)\"" (or version "")))}
+           :claude (first (filter #(re-matches #"\d+\.\d+\.\d+ \(Claude Code\)" %) ls)) :file (not-empty (str (one "one-file"))) :prompt {:asked asked :answer answer} :network (vec (all "one-net")))))
+(defn- says-who? "Whether the kernel's own line, /proc/version, names Arbace's compiler at the commit of the record, and no gcc." [version {:keys [arbace]}]
+  (boolean (and version arbace (str/includes? version (str "(Arbace's C compiler at " (subs arbace 0 (min 10 (count arbace))) ", its own linker)")) (not (str/includes? version "gcc")))))
+(defn- judge "The facts with :faults and :met." [{:keys [misfits by record version process-1 exe claude file prompt network said status] :as facts}]
+  (let [faults (concat misfits
+                 (remove nil? [(when (= by "gcc") "the kernel is gcc's, by its record")
+                               (when (and (= by "arbace") (not (says-who? version record))) (str "the kernel's first line doesn't say that Arbace of its record built it: " (pr-str version)))
+                               (when-not (and (= 1 (:pid process-1)) (str/includes? said "init: process 1 is Arbace")) "process 1 is not Arbace")
+                               (when (not= exe (:sha256 process-1)) "the program of process 1 is not the Arbace that the machine was given")
+                               (when-not (and claude file) "no answer of claude --version from the disk")
+                               (when (not= "42" (:answer prompt)) (str "the prompt answers " (pr-str (:answer prompt)) " to " asked))
+                               (when (not= ["lo"] network) (str "the machine has another network than lo: " (pr-str network)))
+                               (when (not= 0 status) (str "the session ended with " status))]))]
+    (-> (dissoc facts :misfits :exe :status) (assoc :faults (vec faults) :met (empty? faults)))))
+
+;; ---- the controls
+(def ^:private files "file\twho\tsha256\tasked\nmm/slub.o\tour compiler + ours\tbb\t\n.x.c\t-\tcc\t\narch/x86/boot/bzImage\tours\taa\t\n")
+(def ^:private right
+  {:image "aa" :files files :record {:bzImage-sha256 "aa" :files-sha256 (host/sha256 (host/latin-bytes files)) :files 2 :by-arbace 2 :by-gcc 0 :arbace "0123456789abcdef" :started [["arbace" "dd" 1] ["cirun" "ee" 2]]} :exe (str/join (repeat 64 "f")) :status 0
+   :said (str "init: process 1 is Arbace x-1, on Linux 7.3.11\r\nuser=> (println \"one-process:\" 1)\r\none-process: 1 {:describe \"x-1\"}\r\none-exe: " (str/join (repeat 64 "f")) " -\r\none-linux: 7.3.11\r\none-version: Linux version 7.3.11 (kd@kd) (Arbace's C compiler at 0123456789, its own linker) #1 PREEMPT 2027-01-01\r\none-net: lo\r\n"
+              "one-file: /home/lisp/x/2.1.0\r\n\u001b7\u001b[999;999H\u001b[6n\u001b82.1.0 (Claude Code)\r\nuser=> (* 6 7)\r\n42\r\n")})
+(defn- of-gcc "The same with gcc's list, and a record of it." [g]
+  (let [f (str/replace files "our compiler + ours" "gcc")] (-> g (assoc :files f) (update :record assoc :files-sha256 (host/sha256 (host/latin-bytes f)) :by-arbace 1 :by-gcc 1 :started [["gcc" "dd" 2]]))))
+(defn- said [from to] #(update % :said str/replace from to))
+(def planted "[THE FAULT, what it makes of the right facts, a word of the reason]"
+  [["another kernel than its record's" #(assoc % :image "ab") "is not the one its record tells of"]
+   ["a record of this image, the list another's" #(-> % (assoc :image "ab") (assoc-in [:record :bzImage-sha256] "ab")) "its list of files has"]
+   ["a list changed behind its record" #(update % :files str/replace "bb" "b0") "the list of the kernel's files is not"]
+   ["gcc's kernel, by its own record" of-gcc "is gcc's"]
+   ["gcc's kernel given as Arbace's, by the count alone" #(update (of-gcc %) :record assoc :by-arbace 2 :by-gcc 0) "counts other files"]
+   ["gcc's kernel beside Arbace's record" #(assoc % :files (:files (of-gcc %))) "the list of the kernel's files is not"]
+   ["gcc's kernel beside Arbace's record and list" #(assoc % :image "99") "is not the one its record tells of"]
+   ["gcc was started, and every file said to be ours" #(assoc-in % [:record :started] [["gcc" "dd" 1]]) "is gcc's"]
+   ["a record that names no program" #(assoc-in % [:record :started] []) "is gcc's"]
+   ["a kernel that calls itself gcc's, by Arbace's record" (said "Arbace's C compiler at 0123456789, its own linker" "gcc (Alpine 15.2.0) 15.2.0, GNU ld (GNU Binutils) 2.45.1") "first line doesn't say"]
+   ["a kernel that names another Arbace than its record" (said "at 0123456789," "at 9876543210,") "first line doesn't say"]
+   ["a kernel that says nothing of itself" (said #"one-version: [^\r]*" "one-version: ") "first line doesn't say"]
+   ["no record" #(dissoc % :record :files) "no record"]
+   ["a disk without the program" (said #"one-file: \S+\r\n\S+2\.1\.0 \(Claude Code\)" "one-file:\r\nsh: claude: not found") "no answer of claude"]
+   ["the program's words, and no file of it" (said #"one-file: \S+" "one-file: ") "no answer of claude"]
+   ["the prompt isn't process 1" (said "one-process: 1 " "one-process: 71 ") "process 1 is not"]
+   ["another program is process 1" (said "one-exe: ff" "one-exe: 0f") "not the Arbace"]
+   ["a wrong answer" (said "\r\n42\r\n" "\r\n41\r\n") "the prompt answers"]
+   ["a network card" (said "one-net: lo" "one-net: eth0\r\none-net: lo") "another network"]
+   ["the machine didn't halt" #(assoc % :status 1) "ended with 1"]])
+(defn- controls []
+  (let [told (for [[what plant word] planted :let [{:keys [faults met]} (judge (facts (plant right)))] :when (or met (not-any? #(str/includes? % word) faults))] (str "NOT TOLD: " what ": " (pr-str faults))), sound (judge (facts right))]
+    (doseq [t told] (host/say t))
+    (when-not (:met sound) (host/say (str "right facts are refused: " (:faults sound))))
+    (let [bad (+ (count told) (if (:met sound) 0 1))]
+      (host/say (str "one-offline: " (if (zero? bad) "ok: " "FAIL: ") "right facts are " (if (:met sound) "met" "not met") "; " (- (count planted) (count told)) " of " (count planted) " planted faults told")) (host/end (if (zero? bad) 0 1)))))
+
+;; ---- the machine
+(defn- not-run [& why] (host/warn (apply str "one-offline: not run: " why)) (host/end 3))
+(def store (System/getenv "LISPM_STORE"))
+(defn- kernel "The file that is started." []
+  (let [asked (host/said-of "GUEST_KERNEL" "one")]
+    (if (not= asked "one") (if (.isFile (host/file asked)) (host/real asked) (not-run "no kernel " asked))
+        (or (first (filter #(.isFile (host/file %)) (for [k (:kernels (read-string (host/text (str host/repo "/init/one.edn"))))] (str store "/" (str/replace k "VERSION" (System/getenv "LISPM_VERSION"))))))
+            (not-run "no kernel of the one machine is built (bin/own-kernel ready build made one-own, or bin/gcc-kernel one config build record)")))))
+(def boot-claude (str host/repo "/bin/boot-claude"))
+(defn- disk! "The made disk with the program on it." []
+  (let [kept (str store "/kept"), disk (host/said-of "ONE_DISK" (str store "/offline/claude.img")), program (host/said-of "PROGRAM"), persons? #(str/starts-with? (host/real %) (str (host/real kept) "/"))]
+    (when (persons? disk) (not-run disk " is a person's own disk"))
+    (when-not (host/there? disk)
+      (when-not (and program (.isFile (host/file program))) (not-run "no disk with the Claude Code program at " disk " (PROGRAM=FILE, a file of it, makes one)"))
+      (.mkdirs (.getParentFile (host/file disk)))
+      (let [{:keys [exit err]} (host/run {} "env" "-u" "GUEST_KERNEL" "-u" "GUEST_INIT" boot-claude "disk" disk program)] (when-not (zero? exit) (not-run "no disk could be made: " (last (host/lines err))))))
+    disk))
+(defn- run [dir]
+  (when (= "aarch64" (System/getProperty "os.arch")) (not-run "the one machine is x86-64's"))
+  (when-not (.canWrite (host/file "/dev/kvm")) (not-run "no /dev/kvm here"))
+  (let [image (kernel), disk (disk!), t (host/scratch "one-offline" (str store "/tmp")), copy (str t "/disk.img"), dir (or dir t), at #(str dir "/one-offline" %), beside (fn [f] (let [p (f image)] (when (host/there? p) (host/text p))))
+        _ (.mkdirs (host/file dir)), _ (host/out-of {} "cp" "--sparse=always" disk copy), digest (host/digest image), record (some-> (beside image-record/record-at) read-string)
+        {:keys [exit out err]} (host/run {} "env" "-u" "NET" "-u" "GUEST_SHELL" (str "GUEST_KERNEL=" image) "GUEST_INIT=arbace" boot-claude "session" copy "one-offline" dir)]
+    (when-not (host/there? (at ".txt")) (not-run "no machine was started: " (last (host/lines (str out err)))))
+    (host/warn (str "one-offline: " (last (host/lines (str out err)))))
+    (when (not= digest (host/digest image)) (not-run "the kernel's file changed meanwhile: " image))
+    (let [ms (some-> (re-find #"typed_ms \[(\d+)" (host/text (at ".err"))) second parse-long)
+          {:keys [faults met] :as form} (judge (facts {:image digest :record record :files (beside image-record/files-at) :said (host/text (at ".txt")) :status exit :exe (host/digest host/exe) :seconds (some-> ms (/ 1000.0))}))]
+      (host/say (pr-str form))
+      (doseq [f faults] (host/warn (str "one-offline: " f))) (host/warn (str "one-offline: " (if met "met" "not met")))
+      (host/end (if met 0 1)))))
+
+(let [[a & more] *command-line-args*]
+  (cond (and (= a "--controls") (empty? more)) (controls) (or more (str/starts-with? (str a) "-")) (host/usage "one-offline") :else (run a)))

@@ -1,0 +1,54 @@
+;; Which kernel a machine of bin/boot-user runs (KERNEL there), and what follows from that: its image, its objects, the records that hold, where its files go.
+;; A kernel is a map: :conf     the configuration it has: b4, b4c or alp. alp's needs three modules before its disk is there, so its first root is an archive of ours
+;;                    :image    the bzImage; :vmlinux, :build where they are known, the directory of the build whose headers and objects it has
+;;                    :objects  the objects it was linked of, where that isn't :build
+;;                    :other    true: the records are of another kernel, gcc's, and this one is held to them; :name what it is called then
+;;                    :modules  the directory of alp's three modules, where they aren't in alp's build
+;;                    :records  where what it says is recorded; :dir where its disks and transcripts go; :kept somebody's own disk
+(when-not (find-ns 'host) (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae")))
+(ns kernels (:require [arbace.string :as str] [host]))
+
+(def store (System/getenv "LISPM_STORE"))
+(def work (System/getenv "LISPM_WORK"))
+(defn- say-die [status & words] (apply host/warn (cons (str "boot-user: " (first words)) (rest words))) (host/end status))
+(defn build "Where gcc's kernel of the configuration CONF was built." [conf] (str work "/" conf "/a/out"))
+(defn image-of [build] (str build "/arch/x86/boot/bzImage"))
+(defn alpine? "Whether its disk is a module." [kernel] (= "alp" (:conf kernel)))
+(defn by-gcc "gcc's kernel of the configuration CONF." [conf] {:conf conf :image (image-of (build conf)) :vmlinux (str (build conf) "/vmlinux.unstripped")})
+
+(defn- elsewhere "A bzImage that somebody names by its path; with KO it is one of Alpine's configuration, KO the directory of its three modules." [path]
+  (when-not (.isFile (host/file path)) (say-die 1 (str "KERNEL=" path ": no such file")))
+  (let [f (.getAbsoluteFile (host/file path)), dir (host/real (.getParent f)), ko (some-> (host/said-of "KO") host/real)]
+    (doseq [m ["mbcache" "ext2" "virtio_blk"] :when (and ko (not (.isFile (host/file ko "/" m ".ko"))))] (say-die 2 (str "KO=" (host/said-of "KO") ": no " m ".ko")))
+    (host/say (str "boot-user: the kernel is " dir "/" (.getName f) ", SHA-256 " (host/digest f)))
+    {:conf (if ko "alp" "b4") :image (str dir "/" (.getName f)) :other true :name (.getName (host/file dir)) :modules ko}))
+
+(def own-at "Where bin/own-kernel's build is looked for." (host/said-of "OWN" (str store "/own/b4-own")))
+(defn- own "The machine's configuration by Arbace's own compiler, assembler and linker (bin/own-kernel). Its objects are there where the whole build is, not the image alone." []
+  (let [at (host/real own-at)]
+    (when-not (.isFile (host/file (image-of at))) (say-die 1 (str "no kernel at " own-at " (bin/own-kernel)")))
+    {:conf "b4" :image (image-of at) :vmlinux (str at "/vmlinux") :other true :name "own" :objects (when (.isFile (host/file at "/.kernel-build.done")) at)}))
+
+(defn kernel "The kernel that ASKED names, KERNEL's words; nil: b4." [asked]
+  (let [asked (or asked "b4")
+        k (cond (= asked "own") (own)
+                (str/includes? asked "/") (elsewhere asked)
+                (#{"b4" "b4c" "alp"} asked) (by-gcc asked)
+                :else (say-die 2 (str "KERNEL=" asked ": own, b4, b4c, alp, or a bzImage with a / in its name")))
+        given (host/said-of "DIR"), dir (or given (str work "/" (:conf k) "/user" (when (:name k) (str "-" (:name k)))))
+        apart? (or given (alpine? k) (and (:name k) (not= "own" (:name k))))] ; (what it writes is apart: never somebody's own disk)
+    (when-not (.isFile (host/file (:image k))) (say-die 1 (str "no " (:image k) " (bin/gcc-kernel " (:conf k) " config build)")))
+    (.mkdirs (host/file dir))
+    (assoc k :asked asked :dir dir :kept (if apart? (str dir "/kept.img") (str store "/kept/user.img"))
+             :records (str host/repo "/results/user" (when (alpine? k) "/alp")))))
+
+(defn- holds-objects? [k] (or (alpine? k) (:objects k)))
+(defn refusal "Why the step STEP has nothing to do with the kernel K, whose sessions are another's records; nil when it has." [k step]
+  (let [is? (fn [& names] (some #{step} names)), objects "it holds the image to the objects it was linked of, and only the build's own directory has them (OWN)"]
+    (cond (or (not (:other k)) (is? "tty" "run" "words" "control" "kept-take" "cc" "cc-control" "tty-cc" "image-cc")) nil
+          (or (str/ends-with? step "record") (is? "made-host" "first" "exe-disk")) "it is of the reference's"
+          (or (is? "module" "tty-module" "image-module" "first-cpio") (str/ends-with? step "next")) (when-not (alpine? k) "it begins on Alpine's configuration (KO=DIR)")
+          (str/starts-with? step "serve") "it needs a kernel with sockets (b4c, alp)"
+          (is? "kexec" "image-kexec" "tty-kexec") (when-not (holds-objects? k) objects)
+          (is? "kernel" "look" "made" "image-kernel" "tty-kernel") (when-not (:objects k) objects)
+          (not= "own" (:name k)) "it tells nothing of this kernel")))

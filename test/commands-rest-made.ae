@@ -1,0 +1,92 @@
+;; The cases made by hand for link, unlink, mkfifo, chgrp, fallocate, readahead, volname, hostid, linux32 and linux64, run-parts, time, pipe_progress, logger, cryptpw and mkpasswd, for test/commands-archive with SET=rest: lines for the shell. % is the program; commands-archive-made.ae has the same shape.
+;; The commands that take root, other users or a disk are test/commands-root's.
+{:lib ""
+ :plant "mkdir /arc/z"
+ :cases
+ {"chgrp"
+  ["% chgrp; echo $?; % chgrp x; echo $?; : > a; % chgrp nope a; echo $?; % chgrp nogroup nofile a; echo $?"
+   ": > a; % chgrp -v 65534 a; % chgrp : a; % chgrp '' a; echo $?; % chgrp nobody:nobody a; % chgrp -c 65534 a; % chgrp -v nobody a; % chgrp +5 a; echo $?"
+   "% chgrp root /etc/passwd; echo $?;  % chgrp -f root /etc/passwd; echo $?"]
+  "cryptpw"
+  ["echo secret | % cryptpw -S abcdefgh -m md5 | od -c | head -4"
+   "echo secret | % cryptpw -s -S abcdefgh -m md5"
+   "% cryptpw -S abcdefgh -m md5 < /dev/null; echo $?"
+   "printf 'sec\\0ret\\nx' | % cryptpw -S abcdefgh -m md5"
+   "% cryptpw -m sha256 secret 12345678901234567890; % cryptpw -m sha256 secret 'rounds=5$ab'; % cryptpw -m sha256 secret 'rounds=999$ab';  % cryptpw -m sha256 secret 'rounds=1001$'; % cryptpw -m sha256 secret 'rounds=x$ab';"
+   "% cryptpw -m md5 secret 123456789; % cryptpw -m md5 secret 'a$b'; % cryptpw -m md5 '' 'ab'; % cryptpw -m des '' ab; % cryptpw -m sha256 '' ab; % cryptpw '' ab"
+   "% cryptpw -m des secret 'a.b'; % cryptpw -m des secret '/.'; % cryptpw -m des secret 'é'; % cryptpw -m des 'pässwörd' zz; % cryptpw -m des 'longerthaneight' zz; % cryptpw -m des 'longerth' zz; % cryptpw -m des secret 'a$'"
+   "% cryptpw -m sha256 pässwörd abc; % cryptpw -m sha512 \"$(printf '%0100d' 7)\" abc; % cryptpw -m sha256 \"$(printf '%0256d' 7)\" abc; % cryptpw -m sha256 \"$(printf '%0257d' 7)\" abc; % cryptpw -m sha512 \"$(printf '%0300d' 7)\" abc;  % cryptpw -m md5 \"$(printf '%0300d' 7)\" abc"
+   "% cryptpw -m foo secret ab"
+   "% cryptpw -m DES secret ab"
+   "% cryptpw -m '' secret ab"
+   "% cryptpw -m sha2 secret ab"
+   "% cryptpw -m shb secret ab"
+   "% cryptpw -m sha5 secret ab"
+   "% cryptpw -m sha513 secret ab"
+   "% cryptpw -m m secret ab"
+   "% cryptpw -m sha25600 secret ab"
+   "% cryptpw -m bcrypt secret ab"
+   "% cryptpw -m yescrypt secret ab"
+   "printf 'a\\nb\\n' > in; % cryptpw -P 3 -S ab -m md5 3< in; echo $?"
+   "% cryptpw a b c; echo $?"
+   "% cryptpw -m 'md5' -- -x ab; % cryptpw -m sha256 a 'a b:c'; % cryptpw -S '$5$rounds=1000$abc' x; % cryptpw -m md5 -S '$1$abc' x;  % cryptpw x '$5$abc$'; % cryptpw x '$5$abc$zzz'"
+   "% cryptpw -m des secret | wc -c; % cryptpw -m md5 secret | sed \"s/[^$]*$/H/\" | cut -c1-3; % cryptpw -m sha256 secret | wc -c; % cryptpw secret | wc -c; % cryptpw secret | cut -c1-3; echo x | % cryptpw | wc -c"]
+  "fallocate"
+  ["% fallocate -l 0t f"
+   "% fallocate -l 0T f"
+   "% fallocate -l 0miB f; % fallocate -l 0giB f; % fallocate -l 0MiB f; % fallocate -l 0TiB f; % fallocate -l 0TB f; % fallocate -l 0gB f"
+   "% fallocate -l 0g f; % fallocate -l 0GB f; % fallocate -l 0G f;  % fallocate -l 0P f; % fallocate -l 0Ki f; % fallocate -l 0e f"
+   "% fallocate -l 5 f; echo $?; % fallocate -l 10 -o 20 f; % fallocate -l 3 f; % fallocate f; echo $?; % fallocate -l x f; echo $?; % fallocate -l -1 f; echo $?; % fallocate -l 5; echo $?; % fallocate -l 5 f g; echo $?; % fallocate -l 5 d/f; echo $?; % fallocate -o x -l 1 f; echo $?"]
+  "hostid"
+  ["% hostid; echo $?; % hostid x; echo $?"]
+  "link"
+  ["% link a b c; echo $?"
+   "echo x > a; % link -- a b; cat b; % link -x a; echo $?"
+   "echo x > a; % link a b; ls -l | cut -c1-14; % link a b; echo $?; mkdir d; % link d e; echo $?; % link a; echo $?; ln -s a s; % link s t; readlink t"]
+  "linux32"
+  ["% linux32 uname -m; echo $?; % linux32 linux64 uname -m; % linux32 sh -c \"exit 7\"; echo $?; % linux32 nofile; echo $?; % linux32 /etc; echo $?; % linux32 -x; echo $?; % linux32 -- uname -m"]
+  "linux64"
+  ["% linux64 uname -m; echo $?; linux32 /bin/busybox sh -c \"% linux64 uname -m; uname -m\"; % linux64 nofile; echo $?; echo \"echo in; uname -m\" | % linux64; echo $?"]
+  "logger"
+  ["% logger -s a b; echo $?; % logger -s -t me -p user.err x 2>&1; printf \"a\\n\\nb\" | % logger -s -t in; % logger -s -p foo.err x; echo $?; % logger -s -p user.foo x; echo $?; % logger -x; echo $?; % logger -t"
+   "% logger -s -p 9999 x; echo $?"
+   "% logger -s \"\"; % logger -s \"\" a; % logger -s -- -a; % logger -s a -t b"]
+  "mkfifo"
+  ["% mkfifo -m 0644 a b; echo $?; ls -l | cut -c1-10; ls"
+   "% mkfifo; echo $?"
+   "% mkfifo a b; ls -l | cut -c1-10; % mkfifo a c; echo $?; % mkfifo -m 600 d; % mkfifo -m u=rw,g=r e; % mkfifo -m +x f; % mkfifo -m 9 g; echo $?; % mkfifo d/x; echo $?; ls -l | cut -c1-10"]
+  "mkpasswd"
+  ["% mkpasswd -m md5 secret abc; % mkpasswd -m sha256 secret abc; % mkpasswd secret abc; % mkpasswd -m des secret ab"
+   "echo secret | % mkpasswd -S abcd; echo $?"
+   "% mkpasswd a b c; echo $?"]
+  "pipe_progress"
+  ["printf 'a\\nb\\n' | % pipe_progress 2> /tmp/e; echo $?; cat /tmp/e; : | % pipe_progress; echo $?"
+   "(echo a; sleep 2.5; echo b) | % pipe_progress x; echo $?"
+   ": > d; % pipe_progress < d"
+   "head -c 200000 /bin/busybox | % pipe_progress | md5sum"]
+  "readahead"
+  ["echo x > d; % readahead d; echo $?; % readahead d nofile d; echo $?; % readahead; echo $?; % readahead .; echo $?"]
+  "run-parts"
+  ["mkdir d; printf '#!/bin/sh\\necho \"$0|$*|$(umask)\"\\n' > d/a; chmod 755 d/a; cp d/a d/b; cp d/a d/c.sh; : > d/e; % run-parts d --test; echo $?; % run-parts -a x d -a y; % run-parts d d; echo $?; % run-parts -u 27 d; % run-parts -u 999 d; echo $?; % run-parts -u 7777 d; echo $?; % run-parts d/; % run-parts ./d; % run-parts --list d; % run-parts --reverse --test d; % run-parts nod; echo $?; % run-parts d/a; echo $?"
+   "mkdir d; printf '#!/bin/sh\\necho \"$0|$*|$(umask)\"\\nexit 3\\n' > d/a; chmod 755 d/a; cp d/a d/b; printf '#!/bin/sh\\nkill -9 $$\\n' > d/c; chmod 755 d/c; : > d/f; chmod 755 d/f; printf '#!/nofile\\n' > d/g; chmod 755 d/g; ln -s no d/h; % run-parts d; echo $?; % run-parts --exit-on-error d; echo $?; printf '\\177ELF' > d/f; % run-parts d; echo $?; % run-parts --test d; echo $?;  % run-parts --list d; echo $?"
+   "mkdir d; printf \"#!/bin/sh\\necho \\$0 \\$#\\n\" > d/a; chmod 755 d/a; cp d/a d/A_b-1; cp d/a d/a.b; cp d/a d/.h; mkdir d/dir; ln -s a d/l; % run-parts d; % run-parts -a \"1 2\" -a 3 d; % run-parts; echo $?; % run-parts -x d; echo $?; % run-parts d e; echo $?"]
+  "time"
+  ["{ % time -v sh -c 'exit 3' x 'a b'; } > all 2>&1; sed \"s/[0-9][0-9.]*/N/g; s/?%/N%/g\" all; rm all"
+   "{ % time -f '%C|%D|%F|%I|%K|%M|%O|%P|%R|%S|%U|%W|%X|%Z|%c|%e|%E|%k|%p|%r|%s|%t|%w|%x|%%|%y' sleep 0.3; } > all 2>&1; sed \"s/[0-9][0-9.]*/N/g; s/?%/N%/g\" all; rm all"
+   "% time -f '%T|%H|%u|%h|%m|%' true; echo; % time -f 'a\\tb\\n\\\\c\\qd\\' true; echo; % time -f '' true; echo $?"
+   "% time; echo $?; % time -p; echo $?"
+   "% time -x true; echo $?"
+   "% time nofile; echo $?; % time /etc; echo $?; % time /etc/passwd; echo $?"
+   "% time -f %x sh -c 'kill -9 $$'; echo $?"
+   "% time true 2> e; sed \"s/[0-9][0-9.]*/N/g\" e; rm e"
+   "% time -p sh -c \"cat; exit 4\" < /etc/hostname 2> e; echo $?; sed \"s/[0-9][0-9.]*/N/g\" e; rm e"
+   "% time -f %e sleep 1.2 2> e; cut -c1-3 e; rm e; % time -f %E sleep 1 2> e; cut -c1-6 e; rm e"
+   "% time -p -o o true; sed \"s/[0-9.][0-9.]*/N/g\" o; rm o; % time -f %x -a -o o false; echo $?; cat o; % time -o o -f %x false; cat o; % time -a -o o -f %x true; cat o"
+   "{ % time -p sh -c \"kill -9 \\$\\$\"; echo $?; % time -p sh -c \"kill -15 \\$\\$\"; echo $?; } 2>&1 | sed \"s/[0-9]\\.[0-9]*/N/\""]
+  "unlink"
+  ["% unlink -x; echo $?"
+   "echo x > a; % unlink a; ls; % unlink a; echo $?; mkdir b; % unlink b; echo $?; ln -s no l; % unlink l; ls; % unlink a b; echo $?; % unlink; echo $?"]
+  "volname"
+  ["truncate -s 40000 d; % volname d; echo $?"
+   "truncate -s 32808 d; printf \"MY DISK                         \" >> d; truncate -s 40000 d; % volname d | od -c; % volname nofile; echo $?"
+   "printf abc > d; % volname d; echo $?; % volname a b; echo $?"]}}

@@ -1,0 +1,11 @@
+;; Faults planted in two copies of our shell's forms (test/shell-prompt --controls): in FILE the text OLD becomes NEW. :told: the session TOLD of test/shell-prompt-made.ae must then look different, and what is said about it have SAYS in it.
+;; :survived: a nil and an index that is too great, as a mistake in these forms would be: the sessions with :survives say what must be seen then.
+{:told
+ [{:what "the editor leaves the terminal as it had it when no line was typed" :file "edit.ae" :old "(defer (tty fd 0x5403 (conv unsafe/Pointer was)))" :new "(defer ((fn [] (when (> (len (.-line e)) 0) (tty fd 0x5403 (conv unsafe/Pointer was))))))" :told "the end: Ctrl-D" :says "the terminal isn't as it was found"}
+  {:what "at the end the terminal isn't given back to who had it" :file "job.ae" :old "(belongs fd (.-before all)) (syscall/Setpgid 0 (.-before all))" :new "(syscall/Setpgid 0 (.-before all))" :told "the end: exit" :says "has"}
+  {:what "fg doesn't have a stopped job go on" :file "job.ae" :old "(when (> (.-left j) 0) (syscall/Kill (- (.-group j)) syscall/SIGCONT))" :new "(when (and back_ (> (.-left j) 0)) (syscall/Kill (- (.-group j)) syscall/SIGCONT))" :told "stopped, in the back, in front again" :says "after \"^C\""}
+  {:what "Ctrl-W takes the blanks only" :file "edit.ae" :old "(while (and (> n 0) (not (blank_ (aget (.-line e) (- n 1))))) (dec! n))\n                         (.takes e n (.-at e))" :new "(.takes e n (.-at e))" :told "taking away; names completed" :says "after \"^W\""}]
+ :survived
+ [{:what "a nil in history" :file "edit.ae" :old "(.tell s (.String (addr b)))" :new "(let [^{:tag (* Shell)} none nil] (.tell none (.String (addr b))))"}
+  {:what "an index too great in alias" :file "builtin.ae" :old "(go/func alias ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]\n" :new "(go/func alias ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]\n  (when (== (aget args 9) \"\") (return 1))\n"}
+  {:what "a nil in the editor, by Ctrl-O" :file "edit.ae" :old "(case [1 kHome] (.moves e 0))" :new "(case [1 kHome] (.moves e 0))\n            (case [15] (let [^{:tag (* editor)} none nil] (.moves none 0)))"}]}

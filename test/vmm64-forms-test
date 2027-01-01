@@ -1,0 +1,4 @@
+#!/bin/bash
+# test/vmm64-forms-test: bin/vmm64 and the steps under it (bin/lib/vmm64.ae, vmm64-linux.ae, steps.ae) keep their word when something goes wrong: a failed step is named and its status given on, nothing half made has its name,
+# no scratch folder and no program stays, also after a signal, and the monitor gets its words as they were typed. A stand-in takes the place of Go; no guest, no build. Each trial has its planted fault. Two or three minutes. (test/vmm64-forms.ae)
+exec "${0%/*}/../bin/lib/tool" --makes test/vmm64-forms "$@"

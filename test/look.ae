@@ -1,0 +1,55 @@
+;; The judge of test/look-test: init/look.ae and cmd/go/lispm/look.ae tell the same of the same things.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns look-test (:require [arbace.string :as str] [host]) (:import (java.io File) (java.nio.file Files LinkOption) (java.nio.file.attribute FileAttribute)))
+
+(def here (str host/repo "/"))
+(binding [*ns* *ns*] (load-file (str here "cmd/go/lispm/look.ae")))
+(arbace.lang.RT/afterLoad "/go/lispm/look" true)
+(defn- theirs [nm] (ns-resolve 'go.lispm.look nm))
+(defn- of "A call's answer as plain values: numbers, texts, whether there was an error." [v]
+  (letfn [(plain [x] (cond (nil? x) nil (string? x) x (number? x) (long x) (or (sequential? x) (.isArray (class x))) (mapv plain x) :else (try (mapv plain x) (catch Throwable _ :error))))]
+    (if (and (sequential? v) (= 2 (count v)) (some? (second v)) (not (sequential? (second v))) (not (string? (second v)))) :error (plain v))))
+
+(def tree "A folder of the test's own with a file of each kind that needs no root." (str (Files/createTempDirectory (.toPath (File. ^String (System/getenv "TMPDIR"))) "look-test" (make-array FileAttribute 0))))
+(spit (str tree "/a file") "text") (.mkdir (File. (str tree "/folder")))
+(Files/createSymbolicLink (.toPath (File. (str tree "/link"))) (.toPath (File. "a file")) (make-array FileAttribute 0))
+(Files/createSymbolicLink (.toPath (File. (str tree "/nowhere"))) (.toPath (File. (str "is/not/there/" (str/join (repeat 700 "x"))))) (make-array FileAttribute 0))
+(def files (concat (map #(str tree "/" %) ["a file" "folder" "link" "nowhere" "missing"]) ["/" "/dev/null" "/dev/tty" "/etc/passwd" "/proc" "/proc/self/exe" "/proc/self/stat"]))
+(def me (str "/proc/" (.pid (java.lang.ProcessHandle/current))))
+
+(defn- asked "What differs between the package's functions and those of the namespace OURS, a line each. What moves between two looks (times and sizes of /proc) is left out by its place." [ours]
+  (let [own #(ns-resolve ours %), faults (atom [])
+        same! (fn [what a b] (when (not= a b) (swap! faults conj (str what ": " (pr-str a) ", and the package: " (pr-str b)))))
+        but (fn [row & places] (if (vector? row) (reduce #(assoc %1 %2 0) row places) row))]
+    (doseq [nm '[Mode Links User Group Size Blocks Best On Device Read ReadNano Written WrittenNano Changed ChangedNano Source Where What Block All Free Usable Files FilesFree Magic Longest
+                 Parent Family Session Terminal Ticks KernelTicks Nice Threads Begun Memory Pages]]
+      (same! (str "the place " nm) @(own nm) (long @(theirs nm))))
+    (doseq [f files, followed [true false]]
+      (let [still #(let [v (of %)] (if (str/starts-with? f "/proc") (if (vector? v) [(but (first v) 1 4 7 10 11 12 13 14 15)] v) (if (vector? v) [(but (first v) 10 11)] v)))]
+        (same! (str "file " f " " followed) (still ((own 'file) f followed)) (still ((theirs 'File) f followed)))))
+    (doseq [m (range 0 65536 4096)] (same! (str "kind " m) (long ((own 'kind) m)) (long ((theirs 'Kind) m))))
+    (doseq [f files] (same! (str "target " f) (of ((own 'target) f)) (of ((theirs 'Target) f))))
+    (same! "mounts" (of (first ((own 'mounts)))) (of (first ((theirs 'Mounts)))))
+    (doseq [f ["/" "/proc" "/dev" "/missing"]]
+      (let [row #(let [v (of %)] (if (vector? v) (but (vec (take 8 (first v))) 2 3 5) v))] (same! (str "space " f) (row ((own 'space) f)) (row ((theirs 'Space) f)))))
+    (let [a (set (map long ((own 'processes) "/proc"))), b (set (map long ((theirs 'Processes) "/proc")))]
+      (when-not (and (a 1) (< (count (remove b a)) 20) (< (count (remove a b)) 20) (a (.pid (java.lang.ProcessHandle/current)))) (swap! faults conj "processes: not the same")))
+    (doseq [p ["/proc/1" me "/proc/0"]]
+      (let [row (fn [[nm state row]] [nm (if (= p me) "" (str state)) (but (when row (mapv long row)) 4 5 7 9 10)])] (same! (str "process " p) (row ((own 'process) p)) (row ((theirs 'Process) p))))
+      (same! (str "words " p) (str ((own 'words) p)) (str ((theirs 'Words) p))))
+    @faults))
+(defn- loaded "The file's text TEXT as namespaces of this program; `look` names it." [text]
+  (let [f (str tree "/look.ae")] (spit f text) (binding [*ns* *ns*] (load-file f)) 'look))
+
+(def text (slurp (str here "init/look.ae")))
+(def controls "[WHAT, TEXT, what stands there instead]"
+  [["a link's own facts not told" "(sc/Stat at s) (sc/Lstat at s)" "(sc/Stat at s) (sc/Stat at s)"] ["a place moved" "(places Parent Family Session" "(places Family Parent Session"]
+   ["a link of no error" "(os/Readlink at)" "[(first (os/Readlink at)) nil]"] ["a kind told wrongly" "\"?pc?d?b?-?l?s???\"" "\"?pc?d?b?-?f?s???\""]
+   ["the blocks for the files" "(:Files s)" "(:Blocks s)"] ["a process's name with its bracket" "(subs s (inc from) to)" "(subs s from to)"]])
+(let [found (asked (loaded text))
+      untold (doall (for [[what from to] controls :when (do (assert (str/includes? text from) from) (empty? (asked (loaded (str/replace-first text from to)))))] what))]
+  (doseq [f (reverse (file-seq (File. ^String tree)))] (Files/deleteIfExists (.toPath ^File f)))
+  (doseq [f found] (host/say (str "look-test: " f)))
+  (doseq [what untold] (host/say (str "look-test: the control \"" what "\" is not told")))
+  (host/say (str "look-test: " (if (or (seq found) (seq untold)) "FAIL" "ok") ": the prompt's words and the commands are told the same of files, file systems and processes; " (- (count controls) (count untold)) " of " (count controls) " planted faults told"))
+  (host/end (if (or (seq found) (seq untold)) 1 0)))

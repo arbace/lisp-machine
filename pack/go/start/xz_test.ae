@@ -1,0 +1,59 @@
+(in-ns 'go.start)
+
+(go/file "xz_test.go"
+  :imports [[bytes "bytes"] [rand "math/rand"] [os "os"] [exec "os/exec"] [testing "testing"] [time "time"]])
+
+(go/func texts "texts are what is packed: nothing but one byte, a program's like, noise, and a mixture of them whose matches reach far back.\n" ^{:tag (map string (slice byte))} []
+  (let [(values r noise) (values (rand/New (rand/NewSource 7)) (make (slice byte) 300000))]
+    (.Read r noise)
+    (let [^bytes/Buffer words (zero bytes/Buffer)]
+      (range [60000]
+        (.WriteString words (aget (lit (slice string) "mov " "call " "\u0000\u0000\u0000\u0000" "0123456789" "a" "ret\n") (.Intn r 6))))
+      (lit (map string (slice byte)) ["one" (lit (slice byte) 42)] ["zeros" (make (slice byte) 5000000)] ["noise" noise] ["words" (.Bytes words)]
+           ["mixed" (bytes/Join (lit (slice (slice byte)) (.Bytes words) noise (.Bytes words) noise (make (slice byte) 70000) (.Bytes words)) nil)]))))
+
+(go/func packed ^{:tag (slice byte)} [^{:tag (* testing/T)} t ^{:tag (slice byte)} b & ^{:tag (slice string)} how]
+  (let [c (exec/Command "xz" (spread (append (lit (slice string) "-c" "-T1" "--format=xz") (spread how))))]
+    (set! (.-Stdin c) (bytes/NewReader b))
+    (let [(values out err) (.Output c)]
+      (when (!= err nil)
+        (.Skip t "no xz here to pack with:" err))
+      out)))
+
+(go/func TestUnxz "What xz packs in several ways comes out as it was.\n" [^{:tag (* testing/T)} t]
+  (range [name b (texts)]
+    (range [_ how (lit (slice string) "--lzma2=preset=8,dict=32MiB" "--lzma2=preset=0" "--lzma2=preset=6,lc=0,lp=4,pb=0" "--lzma2=preset=6,lc=1,lp=2,pb=4")]
+      (let [(values in out) (values (packed t b "--check=crc32" how) (make (slice byte) (len b)))
+          (values n err) (unxz in out)]
+        (when (or (!= err nil) (!= n (len b)) (not (bytes/Equal out b)))
+          (.Errorf t "%s, %s: %d of %d bytes, %v" name how n (len b) err))))))
+
+(go/func TestDamaged "A file cut short or with a byte turned is an error or other bytes, never a panic; one for too small a place is an error.\n" [^{:tag (* testing/T)} t]
+  (let [b (aget (texts) "mixed")
+      in (packed t b "--check=crc32" "--lzma2=preset=6")
+      r (rand/New (rand/NewSource 9))
+      (values said other) (values 0 0)]
+    (when [(values n err) (unxz in (make (slice byte) (len b)))] (or (!= err nil) (!= n (len b)))
+      (.Fatalf t "undamaged it is told too: %v" err))
+    (range [i 300]
+      (let [(values x out) (values (bytes/Clone in) (make (slice byte) (len b)))]
+        (if (== (% i 3) 0)
+          (set! x (subslice x _ (.Intn r (len x))))
+          (set! (aget x (.Intn r (- (len x) 64))) bit-xor (conv byte (+ 1 (.Intn r 255)))))
+        (let [(values n err) (unxz x out)]
+          (cond (!= err nil) (inc! said)
+                (or (!= n (len b)) (not (bytes/Equal out b))) (inc! other)))))
+    (.Logf t "%d told, %d came out otherwise (their SHA-256 tells them)" said other)
+    (when (< (+ said other) 290)
+      (.Errorf t "of 300 damaged files %d came out whole" (- 300 said other)))
+    (when [(values _ err) (unxz in (make (slice byte) (- (len b) 1)))] (== err nil)
+      (.Error t "a place too small by a byte was not told"))))
+
+(go/func TestPace [^{:tag (* testing/T)} t]
+  (let [(values all err) (os/ReadFile "/proc/self/exe")]
+    (when (!= err nil)
+      (.Skip t err))
+    (let [(values in out begun) (values (packed t all "--check=crc32" "--lzma2=preset=8,dict=32MiB") (make (slice byte) (len all)) (time/Now))]
+      (when [(values _ err) (unxz in out)] (!= err nil)
+        (.Fatal t err))
+      (.Logf t "%d bytes from %d: %.0f MB/s" (len all) (len in) (/ (conv float64 (len all)) 1e6 (.Seconds (time/Since begun)))))))

@@ -1,0 +1,73 @@
+;; A machine of bin/boot-user started with lines to type, and what it said judged: the session is the recorded one, byte for byte, but for one word. Its first line names the Arbace that runs;
+;; that version is held to what the executable says of itself, never to the recorded one, for the next Arbace has another. A machine is a map (user-steps.ae) with, besides,
+;;   :disk-file  the disk's file, in the place of :disk's     :drives  the monitor's words for the disk, in the place of both
+;;   :archive    the first root's, in the place of DIR/first.cpio   :net  the monitor's words for a network card   :before  a program that starts the monitor and looks on   :monitor  another one   :size  the terminal's, in init's words
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [elf "elf"] [disks "user-disks"] [user-steps "user-steps"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns session (:require [arbace.string :as str] [host] [elf] [kernels] [disks] [user-steps] [machine] [diskfs]))
+
+(def ^:dynamic *kept-words* "A builder that takes what is said here, where nobody is to read it at once." nil)
+(defn say [& words] (let [s (apply str words)] (if *kept-words* (.append ^StringBuilder *kept-words* (str s "\n")) (host/say s))))
+(defn- say-lines [text] (doseq [l (host/lines text) :when (seq text)] (say l)))
+(def fail "Ends the step." disks/fail)
+(defn at "A file of the machine M's directory." [m & path] (apply str (:dir m) "/" path))
+
+;; ---- the machine
+(defn command "The words that start the machine M; MORE: the monitor's." [{:keys [mem drives disk disk-file still words environ net image forms monitor before size] :as m} more]
+  (let [root (if (:alpine-first m) "" "root=/dev/vda rootfstype=ext2 rw init=/first")]
+    (concat before (or monitor [(str host/repo "/bin/kdvmm")]) (when (and forms (not monitor)) ["--forms"])
+            ["-mem" (str mem)] (or drives ["-disk" (or disk-file (at m disk ".img"))]) ["-disk2" (disks/exe-disk)]
+            ["-cmdline" (str "console=ttyS0 " root " " environ " -- /init.ae " words (or size " cols=160") (when still (str " " still)))]
+            (when (:alpine-first m) ["-initrd" (or (:archive m) (disks/initramfs m "first")) "-acpi" "full"]) net more [image])))
+
+(defn- typing "The file of the lines to type. In kernel.session stands an address, B4's hex_to_bin and one: on alp's configuration, that of its C kernel, whichever kernel runs." [{:keys [talk] :as m}]
+  (let [f (str host/repo "/init/" talk ".session")]
+    (if-not (and (= talk "kernel") (kernels/alpine? m)) f
+      (let [b (host/bytes-of (:vmlinux (kernels/by-gcc "alp"))), place (first (keep #(when (= "hex_to_bin" (:name %)) (:value %)) (elf/symbols b (elf/sections b))))]
+        (host/write! (at m "typing.session") (str/replace (host/text f) #"(:functions [0-9]* 1\] )\"[0-9a-f]*\"" (str "$1\"" (format "%x" (inc place)) "\"")))
+        (at m "typing.session")))))
+
+(defn- files-hold "What the guest wrote is on the disk it left: {TALK [PATH TEXT WORDS]}." [talk]
+  ({"user" ["/note" "a line of my own" "the file written at the prompt is not on the disk the guest left"]
+    "words" ["/twice.ae" "(defn twice [n]\n  (* 2 n))\n\n(twice 21)" "the file written in the editor is not on the disk the guest left"]} talk))
+(defn file-of "The text of PATH on the disk IMAGE, nil when it has none." [image path] (diskfs/with-disk [d image] (some-> (diskfs/file-bytes d path) host/latin)))
+(def second-opinion "Whether the host has e2fsck, which is asked beside our own check." (delay (zero? (:exit (host/run {} "sh" "-c" "command -v e2fsck")))))
+(defn whole? "The disk IMAGE has no fault, by our own check and by e2fsck where there is one; LOG has their words." [image log]
+  (let [faults (diskfs/check image)] (host/write! log (str (str/join (map #(str % "\n") faults)) (when (empty? faults) (str image ": no fault found\n"))))
+    (and (empty? faults) (or (not @second-opinion) (zero? (host/pass {:log log :more true} "e2fsck" "-fn" image))))))
+
+(defn halted! "What the monitor said when machine NAME ended; the step's end where the machine did not halt. B4 has no ACPI and halts; a kernel with it, on a machine that has it too, powers off." [m name status]
+  (let [said (host/text (at m name ".err"))] (say-lines said)
+    (when-not (re-find #"(?m)^kdvmm: (system halted|powered off);" said) (fail "FAIL: " name ": the machine did not halt" (when status (str " (kdvmm " status ")")) ": " (at m name ".txt")))))
+(defn start!
+  "The machine M with the lines of its :talk typed, to its end: the transcript is DIR/NAME.txt, the session, what was typed and answered without the kernel's own lines and the times, NAME.session. The monitor's status."
+  [{:keys [timeout] :as m} name & more]
+  (let [{:keys [exit err]} (apply host/run {:to (at m name ".txt")} (command m (concat ["-timeout" (host/said-of "TIMEOUT" timeout) "-session" (typing m) "-prompt" "user=> "] more)))]
+    (host/write! (at m name ".err") err) (host/write! (at m name ".session") (#'machine/session (host/text (at m name ".txt")))) exit))
+(defn typed! "The same, and what must be so at the end of any: the machine halted, its disk whole, what was written on it there. The disk's file, which goes when the step does, unless KEEP says otherwise." [{:keys [talk] :as m} name]
+  (let [after (at m name ".after"), _ (.delete (host/file after)), status (start! m name "-disk-out" after), [path text words] (files-hold talk)]
+    (halted! m name status)
+    (when-not (whole? after (at m name ".fsck")) (fail "FAIL: " name ": the disk has faults: " (at m name ".fsck")))
+    (when (and path (not= text (some-> (file-of after path) str/trim-newline))) (fail "FAIL: " name ": " words))
+    (say "ok: " name ": the machine halted, and our check" (if @second-opinion " and e2fsck find" " finds") " the disk clean" (when (= talk "user") ", the file written at the prompt on it"))
+    after))
+(defn dropped! "Takes the disk AFTER away." [after] (when-not (host/said-of "KEEP") (.delete (host/file after))))
+(defn times! "Says the lines of NAME's transcript that begin with ;; and fit WHICH: what took how long." [m name which]
+  (doseq [l (host/lines (str/replace (host/text (at m name ".txt")) "\r" "")) :when (and (str/starts-with? l ";; ") (re-find which l))] (say l)))
+
+;; ---- the judge
+(defn judged? "Whether the session GOT is the record WANT, as this executable has to say it; NAME.diff has what differs, and it is said." [m name want got]
+  (let [diff (at m name ".diff"), wanted (str diff ".wanted"), record (host/text want), own (machine/wanted record)]
+    (host/write! wanted own)
+    (if (zero? (host/pass {:log diff} "diff" wanted got))
+      (do (say "ok: " name ": the session is " (str/replace want (str host/repo "/") "") ", " (count (filter #{\newline} record)) " lines" (when (not= own record) ", with the version of the Arbace that runs")) true)
+      (do (say "FAIL: " name ": the session differs:") (say-lines (host/text diff)) false))))
+(defn record "The file of the record NAME of the machine M." [m name] (str (:records m) "/" name ".txt"))
+(defn judge! "Ends the step unless the session NAME is the record of its :talk, or of WANT." [m name & [want]] (when-not (judged? m name (or want (record m (:talk m))) (at m name ".session")) (fail)))
+(defn recorded! "The session NAME of the machine M, written where its record stands." [m name & [want]] (host/copy! (at m name ".session") (or want (record m (:talk m)))))
+
+;; ---- a step that is one machine
+(defn machine-of "STEP's machine, with the prompt's disk as the files are now where it has that one." [k step & [record?]] (let [m (user-steps/machine k step record?)] (when (= "prompt" (:disk m)) (disks/prompt m)) m))
+(defn ended! "The machine of STEP, started, typed at and ended." [k step & [record?]] (let [m (machine-of k step record?)] (dropped! (typed! m step)) m))
+(defn judged! "STEP ended and judged, or, with RECORD?, its session written into its record first." [k step record?] (let [m (ended! k step record?)] (when record? (recorded! m step)) (judge! m step)))
+
+(defn all-of! "Ends the step when one of OKS isn't true; all are asked before." [& oks] (when-not (every? identity oks) (fail)))

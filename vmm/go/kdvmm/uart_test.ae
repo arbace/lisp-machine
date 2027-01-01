@@ -1,7 +1,7 @@
 (in-ns 'go.kdvmm)
 
 (go/file "uart_test.go"
-  :imports [[testing "testing"]])
+  :imports [[binary "encoding/binary"] [testing "testing"]])
 
 (go/func TestTyped
   "What is typed raises the interrupt that a waiting processor wakes for, once until it is received, and comes byte for byte.\n"
@@ -27,3 +27,34 @@
     (.WriteString (.-out u) "=> ")
     (when [got (conv string (.said u))] (!= got "=> ")
       (.Errorf t "said %q" got))))
+
+(go/func TestGathered
+  "What KVM kept of the serial line comes in its order, round the ring's end, once; without a ring nothing.\n"
+  [^{:tag (* testing/T)} t]
+  (let [u (addr (lit uart :ier 2))]
+    (when (.gathered u)
+      (.Error t "something of no ring"))
+    (set! (.-ring u) (make (slice byte) 4096))
+    (let [le binary/LittleEndian]
+      (.PutUint32 le (.-ring u) 168) ; of 170 entries two are left before the end
+      (range [i c (conv (slice byte) "abcd")]
+        (aset (.-ring u) (+ 8 (* 24 (% (+ 168 i) 170)) 16) c))
+      (.PutUint32 le (subslice (.-ring u) 4) 2)
+      (when (or (not (.gathered u)) (!= (conv string (.said u)) "abcd") (!= (.pending u) 2))
+        (.Errorf t "said %q, pending %d" (.said u) (.pending u)))
+      (when (or (.gathered u) (!= (.Uint32 le (.-ring u)) 2) (!= (len (.said u)) 4))
+        (.Errorf t "again: said %q, first %d" (.said u) (.Uint32 le (.-ring u)))))))
+
+(go/func TestGatheredKeys
+  "A session's keys are typed where the text it waits for ends, with more behind it in the same burst; once.\n"
+  [^{:tag (* testing/T)} t]
+  (let [u (addr (lit uart :ring (make (slice byte) 4096)))
+        was typing
+        le binary/LittleEndian]
+    (set! typing (addr (lit session :lines (lit (slice typedLine) (lit _ (conv (slice byte) "ab") "x") (lit _ (conv (slice byte) "cd") "y")))))
+    (defer ((fn [] (set! typing was))))
+    (range [i c (conv (slice byte) "-abcdef")]
+      (aset (.-ring u) (+ 8 (* 24 i) 16) c))
+    (.PutUint32 le (subslice (.-ring u) 4) 7)
+    (when (or (not (.gathered u)) (!= (conv string (.-in u)) "xy") (!= (conv string (.said u)) "-abcdef"))
+      (.Errorf t "typed %q behind %q" (conv string (.-in u)) (.said u)))))

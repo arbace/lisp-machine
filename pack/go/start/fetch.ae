@@ -1,0 +1,139 @@
+;; The download, by the computer's own curl or wget: this program has no code for a network. What is there already is not fetched again, so a cut download goes on where it stopped.
+(in-ns 'go.start)
+
+(go/file "fetch.go"
+  :imports [[bytes "bytes"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"] [exec "os/exec"] [strings "strings"] [sync "sync"] [syscall "syscall"] [time "time"]])
+
+(go/type source "source is the download on this computer's disk, whole or still growing.\n"
+  (struct
+    ^{:tag (* os/File)} f
+    ^{:tag (* exec/Cmd)} tool ; who fetches the rest; nil when all is there
+    ^bytes/Buffer said ; by it, on stderr
+    ^{:tag (chan (struct))} over ; closed when it has ended
+    ^error failed ; and how, then
+    ^sync/Mutex held ^bool ended)) ; nobody is to be started any more
+
+(go/func open "open takes the download in FILE; what is missing of its WHOLE bytes is fetched from FROM. ME is this program, whose head begins it.\n"
+  [^string file ^string from ^string me ^int64 whole] :results [(* source) error]
+  (let [s (addr (lit source :over (make (chan (struct)))))
+      how (bit-or os/O_RDWR os/O_CREATE)]
+    (when (== file me) ; whole, and running: it can't be written
+      (set! how os/O_RDONLY))
+    (let [(values f err) (os/OpenFile file how 8r700)]
+    (when (!= err nil)
+      (return nil err))
+    (set! (.-f s) f)
+    (when (< (.size s) headSize)
+      (when [err (begin f me)] (!= err nil)
+        (return nil err)))
+    (when (== (.size s) whole)
+      (close (.-over s))
+      (return s nil))
+    (let [(values curl err) (exec/LookPath "curl")]
+      (if (== err nil)
+        (set! (.-tool s) (exec/Command curl "-fsSL" "-C" "-" "--connect-timeout" "30" "--speed-limit" "1" "--speed-time" "60" "-o" file from))
+        (let [(values wget err) (exec/LookPath "wget")]
+          (when (!= err nil)
+            (return nil (errors/New "curl or wget is needed to fetch the machine, and neither is here")))
+          (set! (.-tool s) (exec/Command wget "-q" "-c" "-T" "60" "-O" file from)))))
+    (set! (.-Stderr (.-tool s)) (addr (.-said s)))
+    (set! (.-SysProcAttr (.-tool s)) (addr (lit syscall/SysProcAttr :Pdeathsig syscall/SIGTERM)))
+    (when [err (.Start (.-tool s))] (!= err nil)
+      (return nil err))
+    (go ((fn []
+          (set! (.-failed s) (.Wait (.-tool s)))
+          (when (== (.ExitCode (.-ProcessState (.-tool s))) 33) ; curl's word for a server that gives a file from its beginning alone; the wgets manage by themselves
+            (.anew s (aget (.-Args (.-tool s)) 0) file from))
+          (close (.-over s)))))
+    (return s nil))))
+
+(go/method anew "anew fetches the download from its beginning, by curl. The file gets short by it, and who reads there waits (one, in unpack.ae).\n" [^{:tag (* source)} s ^string curl ^string file ^string from]
+  (.Lock (.-held s))
+  (when (.-ended s)
+    (.Unlock (.-held s))
+    (return))
+  (.Reset (.-said s))
+  (set! (.-tool s) (exec/Command curl "-fsSL" "--connect-timeout" "30" "--speed-limit" "1" "--speed-time" "60" "-o" file from))
+  (set! (.-Stderr (.-tool s)) (addr (.-said s)))
+  (set! (.-SysProcAttr (.-tool s)) (addr (lit syscall/SysProcAttr :Pdeathsig syscall/SIGTERM)))
+  (set! (.-failed s) (.Start (.-tool s)))
+  (.Unlock (.-held s))
+  (when (== (.-failed s) nil)
+    (set! (.-failed s) (.Wait (.-tool s)))))
+
+(go/func begin "begin has the download begin with this program's head, which whoever started it has checked.\n" ^error [^{:tag (* os/File)} f ^string me]
+  (let [(values p err) (os/Open me)]
+    (when (!= err nil)
+      (return err))
+    (defer (.Close p))
+    (when [err (.Truncate f 0)] (!= err nil)
+      (return err))
+    (set! (values _ err) (io/CopyN f p headSize))
+    err))
+
+(go/method size ^int64 [^{:tag (* source)} s]
+  (let [(values st err) (.Stat (.-f s))]
+    (when (!= err nil)
+      (return 0))
+    (.Size st)))
+
+(go/method wait "wait waits until the download has come to END.\n" ^error [^{:tag (* source)} s ^int64 end]
+  (while (< (.size s) end)
+    (select
+      (case (<! (.-over s))
+        (when (>= (.size s) end)
+          (return nil))
+        (let [(values why _ _) (strings/Cut (strings/TrimSpace (.String (.-said s))) "\n")]
+          (when (and (== why "") (!= (.-failed s) nil))
+            (set! why (.Error (.-failed s))))
+          (return (addr (lit stopped :why why)))))
+      (case (<! (time/After (* 50 time/Millisecond))))))
+  nil)
+
+(go/type stopped "stopped is a download that ended before its end.\n" (struct ^string why))
+(go/method Error ^string [^{:tag (* stopped)} e]
+  (fmt/Sprintf "the download stopped (%s)" (.-why e)))
+
+(go/method end "end ends the one who fetches, if it is still at work.\n" [^{:tag (* source)} s]
+  (when (!= (.-tool s) nil)
+    (.Lock (.-held s))
+    (set! (.-ended s) true)
+    (when (!= (.-Process (.-tool s)) nil)
+      (.Signal (.-Process (.-tool s)) syscall/SIGTERM))
+    (.Unlock (.-held s))
+    (<! (.-over s)))
+  (.Close (.-f s)))
+
+(go/type meter "meter says on one line of the terminal how far the download is.\n"
+  (struct ^{:tag (* source)} s ^int64 whole ^int64 first ^time/Time begun ^{:tag (chan (struct))} quit ^sync/WaitGroup gone))
+
+(go/func newMeter ^{:tag (* meter)} [^{:tag (* source)} s ^int64 whole]
+  (let [m (addr (lit meter :s s :whole whole :first (.size s) :begun (time/Now) :quit (make (chan (struct)))))]
+    (.Add (.-gone m) 1)
+    (go (.run m))
+    m))
+
+(go/method run [^{:tag (* meter)} m]
+  (defer (.Done (.-gone m)))
+  (while true
+    (select
+      (case (<! (.-quit m))
+        (fmt/Fprint os/Stderr "\r\u001b[K")
+        (return))
+      (case (<! (time/After (* 300 time/Millisecond)))))
+    (fmt/Fprintf os/Stderr "\r  %s\u001b[K" (progress (.size (.-s m)) (.-first m) (.-whole m) (time/Since (.-begun m))))))
+
+(go/func progress ^string [^int64 have ^int64 first ^int64 whole ^time/Duration since]
+  (when (>= have whole)
+    (return "it is here; unpacking"))
+  (let [s (fmt/Sprintf "fetched %d of %d MB" (/ have 1000000) (/ whole 1000000))]
+    (when (and (> have first) (> since (* 2 time/Second)))
+      (let [left (time/Duration (/ (* (conv float64 since) (conv float64 (- whole have))) (conv float64 (- have first))))]
+        (if (> left (* 90 time/Second))
+          (set! s + (fmt/Sprintf ", about %d minutes left" (conv int (+ (.Minutes left) 0.5))))
+          (set! s + (fmt/Sprintf ", about %d seconds left" (conv int (+ (.Seconds left) 0.5)))))))
+    s))
+
+(go/method stop [^{:tag (* meter)} m]
+  (close (.-quit m))
+  (.Wait (.-gone m)))

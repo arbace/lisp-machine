@@ -1,0 +1,7 @@
+;; test/older-user-test, which says what it is: a file held to its recorded digest, and the same file with a byte more.
+(load-file (str (.getParent (.getParentFile (java.io.File. ^String *file*))) "/bin/lib/host.ae"))
+(let [[_ sha path] (re-matches #"(?s)(\w{64})  (\S+)\n" (host/text (str host/repo "/test/older-user.txt"))), as-recorded? (fn [text] (= sha (host/sha256 (host/latin-bytes text)))), now (host/text (str host/repo "/" path))]
+  (when-not (as-recorded? now) (host/die (str "older-user-test: FAIL: " path " is not the recorded one")))
+  (when (as-recorded? (str now "\n")) (host/say "older-user-test: FAIL: a changed file passes") (host/end 1))
+  (host/say "older-user-test: ok: 1 of 1 file is the recorded one; 1 of 1 changed copy refused")
+  (host/end 0))

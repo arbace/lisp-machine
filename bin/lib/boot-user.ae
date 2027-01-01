@@ -1,0 +1,40 @@
+;; bin/boot-user, which says what its steps are. A step's machine is data (user-steps.ae), its kernel user-kernels.ae's, its disk user-disks.ae's, its session user-session.ae's; what a step does with
+;; what was said there: user-own.ae (the prompt and its own kernel), user-linked.ae (kernels that a machine makes, modules), user-cc.ae (C at the prompt), user-outside.ae (servers, networks, disks that last).
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["host" "user-kernels" "user-disks" "user-steps" "user-session" "user-own" "user-linked" "user-cc" "user-outside"]] (load-file (str lib "/" f ".ae"))))
+(ns boot-user (:require [arbace.string :as str] [host] [kernels] [disks] [user-steps] [session] [machine] [prompt-steps] [linked-steps] [cc-steps] [outside-steps]))
+
+(defn- machine-disk "The disk of a step's machine, made anew." [k step] (let [m (user-steps/machine k step)] (disks/image! m (:disk m))))
+(def making "The steps that make a disk or a program."
+  {"image"        #(disks/image! % "prompt")
+   "image-kernel" #(disks/image! % "kernel")
+   "image-klink"  #(machine-disk % "klink")
+   "image-kexec"  #(machine-disk % "kexec")
+   "image-next"   #(machine-disk % "next")
+   "image-cc"     (fn [k] (disks/cc k true))
+   "image-module" #(machine-disk % "module")
+   "first"        (fn [_] (machine/first-program))
+   "first-cpio"   #(disks/initramfs! (user-steps/machine % "module") "first")
+   "exe-disk"     (fn [_] (disks/exe-disk!))})
+
+;; ---- the user's own disk (init/machine.ae has its rules, plan/USER.md says them)
+(defn- kept-trials "RECORD?: what it says becomes the record." [record?]
+  (fn [k]
+    (disks/prompt k)
+    (let [said (str (:dir k) "/kept.session"), want (str host/repo "/results/user/kept.txt")
+          passed (zero? (host/pass {:log said :with {"KERNEL" (:asked k) "MONITOR" (host/said-of "MONITOR" "go")}} (str host/repo "/bin/lib/tool") "userkept" host/repo (str (:dir k) "/kept-trial") (str (:dir k) "/prompt.img")))]
+      (when-not passed (doseq [l (host/lines (host/text said))] (host/say l)) (disks/fail))
+      (when record? (host/copy! said want)) (session/judge! k "kept" want))))
+(def keeping {"kept" (kept-trials false) "kept-record" (kept-trials true) "kept-renew" (fn [k] (disks/prompt k) (disks/kept k #(#'machine/kept-end (machine/kept-ready true (str (:dir k) "/prompt.img")))))
+              "kept-reset" (fn [k] (disks/kept k machine/kept-reset))})
+(def doing "{STEP (fn [KERNEL])}" (merge making keeping prompt-steps/doing linked-steps/doing cc-steps/doing outside-steps/doing))
+
+(defn- refuse [& words] (host/warn (apply str "boot-user: " words)) (host/end 2))
+(let [args *command-line-args*, k (kernels/kernel (host/said-of "KERNEL")), maker (host/said-of "MAKER" "arbace")]
+  (when-not (#{"arbace" "mke2fs"} maker) (refuse "MAKER=" maker ": arbace, or mke2fs"))
+  (loop [bad 0, [step & more :as steps] args]
+    (when (empty? steps) (host/end bad))
+    (let [numbers ((merge prompt-steps/with-numbers outside-steps/with-numbers) step), [sizes more] (if numbers (split-with #(re-matches #"[0-9]+" %) more) [nil more]), does (or (doing step) (when numbers #(numbers % (map parse-long sizes))) (refuse step " is no step"))]
+      (when-let [why (kernels/refusal k step)] (refuse "KERNEL=" (:asked k) ": no step " step ": " why))
+      (recur (try (does k) bad
+                  (catch arbace.lang.ExceptionInfo e (if (:step-failed (ex-data e)) (do (when (seq (ex-message e)) ((if (str/starts-with? (ex-message e) "FAIL") host/say host/warn) (ex-message e))) 1) (throw e))))
+             more))))

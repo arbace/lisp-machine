@@ -1,0 +1,288 @@
+(in-ns 'go.lispm.text)
+(go/file "vi.go" :imports [[bytes "bytes"] [strings "strings"]])
+
+;; vi: the editor. The text is one array of bytes that always ends in a newline, and the cursor a place in it; what is seen is worked out anew for each key and only what differs is written. Every change goes through
+;; `change`, which keeps what stood there, so that any can be taken back. This file holds the text, the screen and the keys; vimove.ae where the cursor goes, vido.ae what the keys do, viline.ae the commands behind a colon.
+;; The judge, test/commands-screen, compares the screen after each key with that of Alpine's own.
+
+(go/type former "A step back: at the place AT stood OUT, where now IN stands; more: the step before is of the same change; kind: i typed, b rubbed out, which go on with the like.\n"
+  (struct ^int at ^{:tag (slice byte)} out ^{:tag (slice byte)} in ^bool more ^byte kind))
+(go/type stored "What a register holds; lines: whole ones.\n" (struct ^{:tag (slice byte)} text ^bool lines))
+(go/type sheet "A text that is edited.\n"
+  (struct ^{:tag (* Call)} c ^{:tag (* terminal)} t
+          ^{:tag (slice byte)} text ^int dot ^int top ^int left ; top: where the first line begins that is seen; left: the columns that are out of sight
+          ^string name ^bool locked ^bool sealed ; locked: -R; sealed: this file may not be written
+          ^{:tag (slice string)} files ^int file
+          ^{:tag (slice former)} steps ^bool apart ^int changes ; apart: what is typed next begins a step of its own; changes: since the text was written
+          ^{:tag (map byte int)} marks ^int from ; from: where '' goes
+          ^{:tag (map byte stored)} shelves ^byte shelf
+          ^{:tag (slice string)} shown ^byte mode ^string said ^bool loud ^string line ^int spot ^int typedOver ; typedOver: how many bytes were just typed over others, in the mode R; line: what is typed on the last row; spot: a place where the cursor is for a moment
+          ^{:tag (slice int)} keys ^{:tag (slice int)} heard ^{:tag (slice int)} again ^int times ; keys: what . repeats; heard: the keys of this command; again and times: the last that changed the text
+          ^int column ^bool ends ^int by ; the column that j and k keep; ends: that it is every line's end; by: the move that an operator took
+          ^{:tag (slice byte)} kept ^int keptAt ; the line as it was when the cursor came to it, for U
+          ^int sought ^int soughtKey ^string search ^string swap ^bool back ; sought: the command, f F t T, and its key; swap: what :s put there last
+          ^bool indents ^bool spaces ^bool flash ^bool folds ^bool pairs ^int tab
+          ^bool asked ^bool over ^int status)) ; asked: :q was told that there are more files; over: the end
+
+;; ---- the text
+(go/method begin "begin is where the line begins that P is in.\n" ^int [^{:tag (* sheet)} e ^int p] (+ (bytes/LastIndexByte (subslice (.-text e) _ p) 10) 1))
+(go/method end "end is where its newline is.\n" ^int [^{:tag (* sheet)} e ^int p] (+ p (bytes/IndexByte (subslice (.-text e) p) 10)))
+(go/method last "last is where the last line begins.\n" ^int [^{:tag (* sheet)} e] (.begin e (- (len (.-text e)) 1)))
+(go/method down "down is where the line begins that is N below the one at P; how many there weren't.\n" [^{:tag (* sheet)} e ^int p ^int n] :results [int int]
+  (set! p (.begin e p))
+  (while (> n 0)
+    (let [next (+ (.end e p) 1)]
+      (when (>= next (len (.-text e))) (return p n))
+      (set! p next)
+      (dec! n)))
+  (return p 0))
+(go/method up [^{:tag (* sheet)} e ^int p ^int n] :results [int int]
+  (set! p (.begin e p))
+  (while (and (> n 0) (> p 0))
+    (set! p (.begin e (- p 1)))
+    (dec! n))
+  (return p n))
+(go/method number "number is the number of the line that P is in.\n" ^int [^{:tag (* sheet)} e ^int p] (+ (bytes/Count (subslice (.-text e) _ p) (lit (slice byte) 10)) 1))
+(go/method lines "lines is how many there are.\n" ^int [^{:tag (* sheet)} e] (bytes/Count (.-text e) (lit (slice byte) 10)))
+(go/method first "first is the first place in the line at P that isn't blank.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (set! p (.begin e p))
+  (while (or (== (aget (.-text e) p) \space) (== (aget (.-text e) p) \tab)) (inc! p))
+  p)
+(go/func standing "standing brings the cursor to where it may stand between commands: on a byte of its line, if that has one.\n" [^{:tag (* sheet)} e]
+  (when (>= (.-dot e) (len (.-text e))) (set! (.-dot e) (.last e)))
+  (when (< (.-dot e) 0) (set! (.-dot e) 0))
+  (when (and (== (aget (.-text e) (.-dot e)) 10) (> (.-dot e) 0) (!= (aget (.-text e) (- (.-dot e) 1)) 10)) (dec! (.-dot e))))
+
+(go/func spliced "spliced is TEXT with IN for the N bytes at AT; the array is used again where it is large enough.\n" ^{:tag (slice byte)} [^{:tag (slice byte)} text ^int at ^int n ^{:tag (slice byte)} in]
+  (let [size (len text)
+        more (- (len in) n)]
+    (when (> more 0) (set! text (append text (spread (make (slice byte) more)))))
+    (copy (subslice text (+ at (len in)) (+ size more)) (subslice text (+ at n) size))
+    (copy (subslice text at) in)
+    (subslice text _ (+ size more))))
+(go/method move "move has the marks follow a change.\n" [^{:tag (* sheet)} e ^int at ^int n ^int more]
+  (range [k p (.-marks e)]
+    (cond (>= p (+ at n)) (set! (aget (.-marks e) k) (+ p more))
+          (> p at) (set! (aget (.-marks e) k) at)))
+  (cond (>= (.-from e) (+ at n)) (set! (.-from e) + more)
+        (> (.-from e) at) (set! (.-from e) at))
+  (when (and (> (.-top e) at) (>= (.-top e) (+ at n))) (set! (.-top e) + more)))
+(go/method change "change puts IN in the place of the N bytes at AT; MORE: with the change before it is one.\n" [^{:tag (* sheet)} e ^int at ^int n ^{:tag (slice byte)} in ^bool more ^byte kind]
+  (let [out (bytes/Clone (subslice (.-text e) at (+ at n)))
+        k (- (len (.-steps e)) 1)
+        joined false]
+    (when (and (!= kind 0) (not (.-apart e)) (>= k 0) (== (.-kind (aget (.-steps e) k)) kind))
+      (let [s (addr (aget (.-steps e) k))]
+        (cond (and (== kind \i) (== (+ (.-at s) (len (.-in s))) at)) (do (set! (.-in s) (append (.-in s) (spread in))) (set! joined true))
+              (and (== kind \b) (== (.-at s) (+ at n))) (do (set! (.-at s) at) (set! (.-out s) (append out (spread (.-out s)))) (set! joined true)))))
+    (when (not joined)
+      (set! (.-steps e) (append (.-steps e) (lit former :at at :out out :in (bytes/Clone in) :more more :kind kind)))
+      (inc! (.-changes e)))
+    (set! (.-apart e) false)
+    (set! (.-text e) (spliced (.-text e) at n in))
+    (.move e at n (- (len in) n))))
+(go/func undoLast "undoLast takes the last change back.\n" [^{:tag (* sheet)} e]
+  (when (== (len (.-steps e)) 0) (.say e "Already at oldest change") (return))
+  (while true
+    (let [k (- (len (.-steps e)) 1)
+          s (aget (.-steps e) k)]
+      (set! (.-steps e) (subslice (.-steps e) _ k))
+      (dec! (.-changes e))
+      (set! (.-text e) (spliced (.-text e) (.-at s) (len (.-in s)) (.-out s)))
+      (.move e (.-at s) (len (.-in s)) (- (len (.-out s)) (len (.-in s))))
+      (set! (.-dot e) (.-at s))
+      (when (not (.-more s)) (return)))))
+
+;; ---- the screen
+(go/method wide "wide is how many columns the byte B takes at column AT.\n" ^int [^{:tag (* sheet)} e ^byte b ^int at]
+  (cond (== b \tab) (return (- (.-tab e) (% at (.-tab e))))
+        (or (< b 32) (== b 127)) (return 2))
+  1)
+(go/method before "before is how many columns the line takes before P.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (let [at 0]
+    (range [_ b (subslice (.-text e) (.begin e p) p)] (set! at + (.wide e b at)))
+    at))
+(go/method columnOf "columnOf is the column, from 0, where the cursor is seen when it is at P: on the last of a byte's, but while one types in front of a tab that isn't the line's first.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (let [at (.before e p)
+        b (aget (.-text e) p)]
+    (when (or (== b 10) (and (== b \tab) (!= (.-mode e) \-) (> at 0))) (return at))
+    (+ at (- (.wide e b at) 1))))
+(go/method under "under is the place in the line at P that is seen at column AT, or its last.\n" ^int [^{:tag (* sheet)} e ^int p ^int at]
+  (set! p (.begin e p))
+  (let [have 0]
+    (while (!= (aget (.-text e) p) 10)
+      (set! have + (.wide e (aget (.-text e) p) have))
+      (when (> have at) (return p))
+      (inc! p)))
+  p)
+(go/method row "row is what is seen of the line at P.\n" ^string [^{:tag (* sheet)} e ^int p ^int width]
+  (let [b (make (slice byte) 0 width)
+        at 0
+        to (+ (.-left e) width)
+        put (fn [^byte c] (when (and (>= at (.-left e)) (< at to)) (set! b (append b c))) (inc! at))]
+    (while (and (!= (aget (.-text e) p) 10) (< at to))
+      (let [c (aget (.-text e) p)]
+        (cond (== c \tab) (for [n (.wide e c at)] (> n 0) (dec! n) (put \space))
+              (or (< c 32) (== c 127)) (do (put \^) (put (bit-xor c 64)))
+              (> c 127) (put \.)
+              :else (put c)))
+      (inc! p))
+    (strings/TrimRight (conv string b) " ")))
+(go/method frame "frame has the cursor's line and column among those that are seen: by as little as is needed, and where that were half a screen and more, in the middle.\n" [^{:tag (* sheet)} e ^int rows ^int width]
+  (set! (.-top e) (.begin e (min (.-top e) (- (len (.-text e)) 1))))
+  (let [b (.begin e (.-dot e))]
+    (if (< b (.-top e))
+      (if (< (bytes/Count (subslice (.-text e) b (.-top e)) (lit (slice byte) 10)) (/ rows 2))
+        (set! (.-top e) b)
+        (set! (values (.-top e) _) (.up e b (/ rows 2))))
+      (let [far (- (bytes/Count (subslice (.-text e) (.-top e) b) (lit (slice byte) 10)) (- rows 1))]
+        (cond (<= far 0) (do)
+              (< far (/ rows 2)) (set! (values (.-top e) _) (.down e (.-top e) far))
+              :else (set! (values (.-top e) _) (.up e b (/ rows 2)))))))
+  (let [first (.before e (.-dot e))
+        at (.columnOf e (.-dot e))]
+    (cond (< first (.-left e)) (set! (.-left e) first)
+          (>= at (+ (.-left e) width)) (set! (.-left e) (+ (- at width) 1)))))
+(go/method foot "foot is the last row: the mode, the file, the line.\n" ^string [^{:tag (* sheet)} e]
+  (when (!= (.-line e) "") (return (.-line e)))
+  (when (!= (.-said e) "")
+    (when (.-loud e) (return (+ "\u001b[7m" (.-said e) "\u001b[m")))
+    (return (.-said e)))
+  (let [s (+ (conv string (.-mode e)) " ")
+        at (.number e (.-dot e))
+        all (.lines e)]
+    (if (== (.-name e) "") (set! s + "No file") (set! s + (.-name e)))
+    (when (or (.-locked e) (.-sealed e)) (set! s + " [Readonly]"))
+    (let [n (.-changes e)
+          k (- (len (.-steps e)) 1)]
+      (when (and (!= (.-mode e) \-) (not (.-apart e)) (>= k 0) (== (.-kind (aget (.-steps e) k)) \i)) (dec! n)) ; what is being typed is no change yet
+      (when (!= n 0) (set! s + " [Modified]")))
+    (set! s + (+ " " (numeral at) "/" (numeral all) " " (numeral (/ (* at 100) all)) "%"))
+    (range [i c (conv (slice byte) s)] (when (or (< c 32) (>= c 127)) (set! s (+ (subslice s _ i) "?" (subslice s (+ i 1)))))) ; a file's name may hold anything
+    (when (> (len s) (.-columns (.-t e))) (set! s (subslice s _ (.-columns (.-t e)))))
+    s))
+(go/func draw "draw brings the screen up to date.\n" [^{:tag (* sheet)} e]
+  (let [t (.-t e)
+        out (.-to t)
+        rows (- (.-rows t) 1)
+        width (.-columns t)
+        now (make (slice string) 0 (.-rows t))]
+    (when (and (== (.-line e) "") (>= (len (.-said e)) width)) (pauseHere e)) ; too long for the last row
+    (.frame e rows width)
+    (let [p (.-top e)]
+      (while (< (len now) rows)
+        (if (< p (len (.-text e)))
+          (do (set! now (append now (.row e p width))) (set! p (+ (.end e p) 1)))
+          (if (== (.-left e) 0) (set! now (append now "~")) (set! now (append now ""))))))
+    (set! now (append now (.foot e)))
+    (when (!= (len (.-shown e)) (len now))
+      (.Say out "\u001b[m\u001b[H\u001b[J")
+      (set! (.-shown e) (make (slice string) (len now))))
+    (range [i s now]
+      (let [was (aget (.-shown e) i)
+            same 0]
+        (when (== s was) (continue))
+        (if (or (strings/HasPrefix s "\u001b") (strings/HasPrefix was "\u001b"))
+          (do (.goTo t (+ i 1) 1) (.Say out "\u001b[K") (set! was ""))
+          (while (and (< same (len s)) (< same (len was)) (== (aget s same) (aget was same))) (inc! same)))
+        (.goTo t (+ i 1) (+ same 1))
+        (.Say out (subslice s same))
+        (when (< (len s) (len was)) (.Say out "\u001b[K"))))
+    (set! (.-shown e) now)
+    (if (!= (.-line e) "")
+      (.goTo t (.-rows t) (min width (+ (len (.-line e)) 1)))
+      (let [at (.-dot e)]
+        (when (>= (.-spot e) 0) (set! at (.-spot e)))
+        (.goTo t (+ (bytes/Count (subslice (.-text e) (.-top e) at) (lit (slice byte) 10)) 1) (+ (max 0 (- (.columnOf e at) (.-left e))) 1))))))
+(go/method say "say puts words on the last row, until the next command.\n" [^{:tag (* sheet)} e ^string what] (set! (.-said e) what) (set! (.-loud e) false))
+(go/method cry "cry is say for what went wrong.\n" [^{:tag (* sheet)} e ^string what] (set! (.-said e) what) (set! (.-loud e) true))
+(go/func ring [^{:tag (* sheet)} e]
+  (set! (.-keys e) nil) ; what . was still to do
+  (if (.-flash e)
+    (do (.Say (.-to (.-t e)) "\u001b[?5h") (flush (.-to (.-t e))) (.wait (.-t e) -1 100 true) (.Say (.-to (.-t e)) "\u001b[?5l"))
+    (.Say (.-to (.-t e)) "\u0007")))
+(go/func pauseHere "pauseHere shows what is too long for one row, or what a program wrote, until Return.\n" [^{:tag (* sheet)} e]
+  (let [t (.-t e)]
+    (when (!= (.-said e) "") (.goTo t (.-rows t) 1) (.Say (.-to t) (+ "\u001b[K" (.-said e))))
+    (.Say (.-to t) "\u001b[7m[Hit return to continue]\u001b[m")
+    (set! (.-said e) "")
+    (while (not (.-over e))
+      (let [k (.press e)] (when (or (== k 13) (== k 10) (== k 3)) (break))))
+    (set! (.-shown e) nil)))
+
+;; ---- the keys
+(go/method press "press waits for the next key that is pressed: its byte, or the name of one that sends several. Esc is one when nothing that belongs to such a name follows at once.\n" ^int [^{:tag (* sheet)} e]
+  (while true
+    (let [t (.-t e)
+          c (.one t -1)]
+      (cond (== c gone) (do (set! (.-over e) true) (set! (.-status e) 1) (return 27))
+            (== c resized) (do (set! (.-shown e) nil) (return resized))
+            (!= c 27) (return c))
+      (let [d (.one t 50)]
+        (cond (== d resized) (do (set! (.-shown e) nil) (return 27))
+              (== d noKey) (return 27)
+              (and (!= d \[) (!= d \O)) (do (when (< d 256) (set! (.-typed t) (append (lit (slice byte) (conv byte d)) (spread (.-typed t))))) (return 27)))
+        (let [n 0
+              k (.one t 50)]
+          (while (or (and (>= k \0) (<= k \9)) (== k \;))
+            (if (== k \;) (set! n (* n 1000)) (set! n (+ (* (% n 100000) 10) (- k \0))))
+            (set! k (.one t 50)))
+          (switch k
+            (case [noKey] (return 27))
+            (case [\A] (return keyUp))
+            (case [\B] (return keyDown))
+            (case [\C] (return keyRight))
+            (case [\D] (return keyLeft))
+            (case [\H] (return keyHome))
+            (case [\F] (return keyEnd))
+            (case [\~] (switch n
+                         (case [1 7] (return keyHome))
+                         (case [2] (return keyInsert))
+                         (case [3] (return keyDelete))
+                         (case [4 8] (return keyEnd))
+                         (case [5] (return keyPageUp))
+                         (case [6] (return keyPageDown))))
+            (case [resized] (set! (.-shown e) nil)))))))) ; any other such key is none
+(go/const [^int keyInsert 0x3000])
+(go/method key "key is the next key of a command, the screen brought up to date before one waits for it.\n" ^int [^{:tag (* sheet)} e]
+  (let [k 27]
+    (cond (> (len (.-keys e)) 0) (do (set! k (aget (.-keys e) 0)) (set! (.-keys e) (subslice (.-keys e) 1)))
+          (not (.-over e))
+          (while true
+            (when (== (len (.-typed (.-t e))) 0) (draw e))
+            (set! k (.press e))
+            (when (!= k resized) (break))))
+    (set! (.-heard e) (append (.-heard e) k))
+    k))
+(go/method read "read is a line typed on the last row behind SIGN; false when it was given up.\n" [^{:tag (* sheet)} e ^string sign] :results [string bool]
+  (let [s sign]
+    (defer ((fn [] (set! (.-line e) ""))))
+    (while (!= s "")
+      (set! (.-line e) s)
+      (let [k (.key e)]
+        (cond (or (.-over e) (== k 3)) (return "" false)
+              (or (== k 13) (== k 10) (== k 27)) (return (subslice s 1) true)
+              (or (== k 8) (== k 127)) (set! s (subslice s _ (- (len s) 1)))
+              (and (< k 256) (or (>= k 32) (== k \tab))) (set! s + (conv string (lit (slice byte) (conv byte k)))))))
+    (return "" false)))
+
+;; ---- the command
+(go/func vi ^int [^{:tag (* Call)} c]
+  (let [e (addr (lit sheet :c c :text (lit (slice byte) 10) :marks (lit (map byte int)) :shelves (lit (map byte stored)) :mode \- :spot -1 :tab 8 :files (.-Args c)))
+        ^{:tag (slice string)} first (zero (slice string))]
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\R] (set! (.-locked e) true))
+        (case [\c] (set! first (append first (.-value o))))
+        (case [\H] (return (.wrong c "")))))
+    (when (not (isTerminal (.-fd (.-Out c)))) (return (.fail c "the screen is not a terminal")))
+    (let [t (take (keysOf true) (.-Out c))]
+      (when (== t nil) (return (.fail c "no terminal")))
+      (set! (.-t e) t)
+      (set! (.-leave t) (fn [] (.goTo t (.-rows t) 1) (.Say (.-to t) "\u001b[K\u001b[?1049l")))
+      (set! (.-again t) (fn [] (.Say (.-to t) "\u001b[?1049h")))
+      (.Say (.-to t) "\u001b[?1049h")
+      (.start e first)
+      (while (not (.-over e)) (doCommand e))
+      (setBack t)
+      (.-status e))))

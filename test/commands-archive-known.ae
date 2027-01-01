@@ -1,0 +1,56 @@
+;; What of the packing commands differs from Alpine's on purpose: {:name WHY :when (fn [CASE THEIRS OURS])}, the first that fits a case. What one gave is {:out :err :status :left}. Said is what ours does.
+(let [line? (fn [re] (fn [c _ _] (boolean (re-find re (:line c)))))
+      has (fn [k s] (fn [_ _ o] (str/includes? (str (k o)) s)))
+      theirs-has (fn [k s] (fn [_ t _] (str/includes? (str (k t)) s)))
+      but ; all but these is the same
+          (fn [& ks] (fn [_ t o] (= (apply dissoc t ks) (apply dissoc o ks))))
+      less ; what ours left is a part of what Alpine's left
+           (fn [_ t o] (every? (set (:left t)) (:left o)))
+      all (fn [& fs] (fn [c t o] (every? #(% c t o) fs)))
+      either (fn [& fs] (fn [c t o] (boolean (some #(% c t o) fs))))]
+  [{:name "packed again by ours and by Alpine's a file has other bytes, and the same when it is unpacked"
+    :when (all (line? #"bzip2 .*held|gzip .*held") (but :out))}
+   {:name "a complaint is made once: when what packed it is broken, not also that the archive inside is short" :when (all (theirs-has :err "short read") (but :err) (either (has :err "invalid magic") (has :err "unexpected end of file")))}
+   {:name "a file that can't be made whole isn't left there" :when (all (but :left) less (either (has :err "short read") (has :err "unexpected end") (has :err "crc error") (has :err "corrupted data") (has :err "incorrect length") (has :err "bad length")))}
+   {:name "what was unpacked before the packed file broke off is written" :when (all (line? #"@z/cut\.gz \| wc") (but :out))}
+   {:name "other words for what is broken" :when (all (but :err) (either (theirs-has :err "bunzip error") (theirs-has :err "corrupted data") (theirs-has :err "crc error")) (either (has :err "unexpected end of file") (has :err "corrupted data") (has :err "invalid magic")))}
+   {:name ".tbz, .tbz2 and .z are known as endings too" :when (line? #"cp @z/t\.\w+ a\.(tbz2?|z);")}
+   {:name "a file named .gz alone keeps its name" :when (line? #"gunzip \.gz")}
+   {:name "gzip leaves folders alone, and no file that it couldn't fill" :when (all (line? #"mkdir d; % gzip d") (but :err :left))}
+   {:name "what isn't packed by xz is told, and an empty input" :when (all (line? #"^(% xzcat (@z/t|< /empty)|cp @z/t a\.xz)") (has :status "1"))}
+   {:name "the files behind one that isn't packed are read too" :when (all (line? #"zcat @z/s\.gz @z/s ") (but :out))}
+   {:name "cpio tells more of a directory that can't be made, or of a file without a name" :when (all (line? #"cpio") (but :err :left) (either (has :err "can't make dir") (has :err "can't create ''")))}
+   {:name "a file that can't be read makes the status 1" :when (all (line? #"cpio -pd x") (but :status) (has :status "1"))}
+   {:name "the sum of each file is looked at, and a file with a wrong one isn't left there" :when (line? #"@badcrc")}
+   {:name "unzip makes directories by the umask too" :when (all (line? #"umask 077; % unzip|unzip -$") (but :left))}
+   {:name "a place that is a directory, or a file where one should be, is told in other words" :when (all (line? #"unzip -l /arc|> dir; % unzip|-d x/y") (but :out :err))}
+   {:name "the end of the answers is told without a further reason" :when (all (but :err) (has :err "unzip: can't read standard input\n"))}
+   {:name "no way leads through a link out of the directory" :when (line? #"ln -s \.\. dir; % unzip|echo \.\./c")}
+   {:name "a size that isn't as it was told makes the file a broken one, which isn't left there" :when (all (line? #"unzip (-t )?@(size2?|csize|stored|raw|method|filedir)") (has :status "1"))}
+   {:name "when the place runs out what was there stays, whole, and no part of the new one" :when (line? #"ulimit")}
+   {:name "no archive is left when nothing could be written into it" :when (all (but :left) less (has :err "can't change directory"))}
+   {:name "compress isn't read or made, which is told before anything else; packing for xz and lzma isn't done either" :when (all (line? #"^% tar [cx][ZJ]|--lzma") (has :err "is made here"))}
+   {:name "a file of several names that can't be read is told at each name, and no name leads to one that isn't in the archive" :when (all (line? #"chmod 0 d/f") (has :err "d/f"))}
+   {:name "-a knows .tbz, .tbz2, .txz and .tlz too" :when (line? #"tar caf a\.tbz")}
+   {:name "a time before 1970 is kept, in the way of GNU's tar" :when (all (line? #"@-315619200") (but :out))}
+   {:name "of the names asked for those are told that nothing fitted" :when (all (theirs-has :err "not found in archive") (but :err))}
+   {:name "with x, v and O each name stands before what its file holds" :when (all (line? #"tar x\w*(vO|v\w+O)") (but :out) (fn [_ t o] (= (sort (str/split-lines (:out t))) (sort (str/split-lines (:out o))))))}
+   {:name "a file that is in an archive twice, the second time as another name of itself, stays" :when (fn [c t o] (and (= "" (:err o)) (or (and (re-find #"tar cf t\.tar a b \./a;" (:line c)) (= "one\none\n" (:out o)))
+                                                                                                                                 (some (fn [[_ a b]] (= a b)) (re-seq #"can't create hardlink '\./([^']*)' to '([^']*)'" (:err t))))))}
+   {:name "that a directory can't be read as a file is told as that" :when (all (but :err) (has :err "Is a directory"))}
+   {:name "-k leaves what is there and goes on" :when (all (line? #"tar x\w*k") (theirs-has :err "File exists"))}
+   {:name "-p gives the modes as they were, whatever the umask" :when (all (line? #"tar xpf @modes") (but :left))}
+   {:name "who can't give a file to its owner keeps neither of the bits by which it would run as another" :when (all (line? #"@modes") (but :left))}
+   {:name "who unpacks another's file gets none that runs as its owner" :when (let [plain (fn [l] (set (map #(str/replace % #"^(\"?.{3})s(..)[sx]" "$1x$2x") l)))] (fn [c t o] (and (re-find #"chmod 4755" (:line c)) (not= (:left t) (:left o)) (= (plain (:left t)) (plain (:left o))) (= (dissoc t :left) (dissoc o :left)))))}
+   {:name "the folders get their times when all is in them, and links get theirs" :when (all (line? #"times|%Y %n") (but :out))}
+   {:name "the old way of letters without a sign takes their words in their order" :when (line? #"xfC @ok")}
+   {:name "a name that is only .. is refused, which is told" :when (all (has :err "leads out of the folder") (but :err :status :out :left))}
+   {:name "every link that can't be made is told" :when (all (but :err) (has :err "can't create symlink"))}
+   {:name "other words for a folder that can't be opened" :when (all (but :err) (either (has :err "Symbolic link loop") (has :err "File exists")))}
+   {:name "--overwrite writes into files; a link in the place is replaced and never followed" :when (line? #"--overwrite -f @ok")}
+   {:name "what a header of pax says of size, time and owner counts" :when (line? #"@pax(size)?\.tar")}
+   {:name "sizes that no file has end the reading" :when (all (line? #"@(paxbad2?|b256neg|b256huge)") (either (has :err "bad archive") (has :err "corrupted octal")))}
+   {:name "what couldn't be made makes the status 1" :when (all (but :status) (has :err "can't create node") (has :status "1"))}
+   {:name "all that is in a folder that is shut is made before it is shut" :when (line? #"@shut")}
+   {:name "a file in the place of a folder is told" :when (all (line? #"@filefolder") (has :err "can't make dir a/: File exists"))}
+   {:name "what would steer the terminal in a name is written as ? by t as by x" :when (all (line? #"@names") (but :out))}])

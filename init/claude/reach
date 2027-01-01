@@ -6,6 +6,8 @@ word() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -1; }
 console=/dev/$(word console) libc=/lib/ld-musl-$(uname -m).so.1
 # what Alpine's kernel for this processor is built without, and on arm64 the commands in Arbace's forms, which aren't on its disk yet
 case $(uname -m) in aarch64) lacks=" /dev/port /proc/kcore /usr/lib/lispm/bin/ls " ;; *) lacks=" /proc/kcore " ;; esac
+# and what the one machine's kernel is built without, whose name hasn't Alpine's ending (plan/ONE.md): modules, a program told of each device, sleep
+case $(uname -m)-$(uname -r) in x86_64-*-virt | aarch64-*) ;; *) lacks="$lacks/proc/sys/kernel/modprobe /sys/kernel/uevent_helper /sys/power/state " ;; esac
 there() { # there PATH WHAT: whether there is something to try it at
   [ ! -e "$1" ] && [ ! -L "$1" ] || return 0
   case $lacks in *" $1 "*) echo "not here, as it should be: $1" ;; *) n=$((n + 1)); echo "NOT TRIED, it isn't there: $2" ;; esac; return 1

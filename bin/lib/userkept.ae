@@ -252,30 +252,30 @@
     (trial (and (shown? answers "typed before") (shown? answers "1")) "after kept-renew it starts, with all that was written" said answers))
   (let [{:keys [ok said]} (script "kept-reset")] (trial (and ok (not (there? kept))) "kept-reset forgets it" said)))
 
-;; ---- 7: the trials see a fault: boot-user with one rule taken out. Each text stands once in it, in one line here behind (faulty: test/kept-own-test reads them so, and the reasons of (refused, without a guest
-(defn- faulty "The script of a checkout that is this one by links, but for OLD in bin/boot-user, NEW there." [old new]
-  (let [at (host/file place "/faulty"), text (host/text boot-user), link! (fn [dir] (doseq [f (.list (host/file checkout dir)) :when (not (#{"bin" ".tmp" ".git" "boot-user"} f))]
+;; ---- 7: the trials see a fault: the command with one rule taken out. Each text stands once in its file: test/texts-stand-test reads them, and the reasons of (refused, without a guest
+(defn- faulty "The script of a checkout that is this one by links, but for OLD in its file FILE, NEW there." [file old new]
+  (let [at (host/file place "/faulty"), text (host/text (str checkout "/" file)), link! (fn [dir] (doseq [f (.list (host/file checkout dir)) :when (not (or (#{".tmp" ".git"} f) (some #{(subs (str dir "/" f) 1)} ["bin" "bin/lib" "init" file])))]
                                                                                    (Files/createSymbolicLink (.toPath (host/file at dir "/" f)) (.toPath (host/file checkout dir "/" f)) (make-array FileAttribute 0))))
         script (str at "/bin/boot-user")]
-    (when-not (= 1 (count (re-seq (re-pattern (java.util.regex.Pattern/quote old)) text))) (host/die (str "userkept: bin/boot-user hasn't once: " old)))
-    (host/out-of {} "rm" "-rf" (str at)) (.mkdirs (host/file at "/bin")) (link! "") (link! "/bin")
-    (host/write! script (str/replace text old new))
-    (Files/setPosixFilePermissions (.toPath (host/file script)) (PosixFilePermissions/fromString "rwxr-xr-x"))
+    (when-not (= 1 (count (re-seq (re-pattern (java.util.regex.Pattern/quote old)) text))) (host/die (str "userkept: " file " hasn't once: " old)))
+    (host/out-of {} "rm" "-rf" (str at)) (doseq [d ["/bin/lib" "/init"]] (.mkdirs (host/file at d))) (doseq [d ["" "/bin" "/bin/lib" "/init"]] (link! d))
+    (host/write! (str at "/" file) (str/replace text old new))
+    (Files/setPosixFilePermissions (.toPath (host/file (str at "/" file))) (PosixFilePermissions/fromString "rwxr-xr-x"))
     script))
 
 (defn- controls []
   (visit {})
-  (let [was (digest kept), m (started :at (faulty "grep -q '^Filesystem state: *clean$' <<< \"$h\" || {" "true || {"))]
+  (let [was (digest kept), m (started :at (faulty "bin/lib/kept.bash" "grep -q '^Filesystem state: *clean$' <<< \"$h\" || {" "true || {"))]
     (say m (write "/lost" "x")) (Thread/sleep 6000)
     (let [all (end! m plug)] (trial (not= was (digest kept)) "the control: without the question whether the machine halted, a pulled plug changes the disk" all)))
   (script "kept-reset")
-  (let [ok (kept-when-said? (started :at (faulty "kept_adopt || { [ -e \"$kept.after\" ] || exit 3; exit 1; } ;;" "(sleep 3; kept_adopt) > /dev/null 2>&1 & ;;")) "/early")]
+  (let [ok (kept-when-said? (started :at (faulty "bin/lib/kept.bash" "kept_adopt || st=$?; [" "(sleep 3; kept_adopt) > /dev/null 2>&1 & exit 0; [")) "/early")]
     (Thread/sleep 4000)
     (trial (not ok) "the control: a (keep) that is reported before the host has the bytes: at that moment the file is not there"))
-  (let [m (started), {:keys [up]} (visit {:at (faulty "said=$(flock -n 7 2>&1) || st=$?" "said=")})]
+  (let [m (started), {:keys [up]} (visit {:at (faulty "bin/lib/kept.bash" "said=$(flock -n 7 2>&1) || st=$?" "said=")})]
     (end! m) (trial up "the control: without the lock a second machine starts on the same disk"))
   (visit {} changed-words)
-  (let [{:keys [answers]} (visit {:at (faulty "\"$date\" != 00000000" "\"$date\" = no")} "(println (some? (resolve (symbol \"words\" \"mine\"))))")]
+  (let [{:keys [answers]} (visit {:at (faulty "init/machine.ae" "(and there (not= 0 date) (not all))" "false")} "(println (some? (resolve (symbol \"words\" \"mine\"))))")]
     (trial (shown? answers "false") "the control: without a look at its date, the user's change of a file of the demo's is lost" answers)))
 
 ;; an older image's init.ae, kept here for the trial of a disk of an older image; a changed one is refused before any boot (test/older-user-test)

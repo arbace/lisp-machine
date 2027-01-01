@@ -1,0 +1,10 @@
+;; What differs from Alpine's on purpose in the commands of SET=rest (test/commands-archive.ae), as commands-archive-known.ae has it.
+(let [line? (fn [re] (fn [c _ _] (boolean (re-find re (:line c)))))
+      has (fn [k s] (fn [_ _ o] (str/includes? (str (k o)) s)))
+      but (fn [& ks] (fn [_ t o] (= (apply dissoc t ks) (apply dissoc o ks))))
+      all (fn [& fs] (fn [c t o] (every? #(% c t o) fs)))]
+  [{:name "the kinds of a password are des, md5, sha256 and sha512; another word is refused" :when (all (line? #"^% cryptpw") (has :err "unknown way '"))}
+   {:name "a number beyond what a log's line can have is refused" :when (all (line? #"^% logger .*9999") (has :err "number 9999 is not in 0..191 range"))}
+   {:name "a mode that is none is told as that" :when (all (line? #"mkfifo -m 9 ") (has :err "invalid mode '9'") (but :err))}
+   {:name "time's status is 127 or 126 where the program can't be started" :when (all (line? #"^% time nofile") (has :out "127\n126\n126\n"))}
+   {:name "a \\ at the end of time's form is written as it is" :when (all (line? #"\\qd\\' true") (but :err))}])

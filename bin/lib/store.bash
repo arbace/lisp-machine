@@ -21,7 +21,7 @@ if [ -z "${ARBACE:-}" ]; then
   d=$(cd "$repo/.." && pwd)
   while [ "$d" != / ]; do
     if [ -x "$d/bin/arbace-go" ] && [ -d "$d/arbace" ] && [ -e "$d/.git" ]; then ARBACE=$d; break; fi
-    d=$(dirname "$d")
+    d=${d%/*}; d=${d:-/}
   done
   [ -n "${ARBACE:-}" ] || ARBACE=$(cd "$repo/.." && pwd)/arbace
   unset d
@@ -30,13 +30,13 @@ export ARBACE
 export LISPM_STORE=${LISPM_STORE:-$ARBACE/.tmp/lisp-machine}
 if [ -z "${LISPM_GO:-}" ]; then
   if [ -n "${ARBACE_GOROOT:-}" ]; then LISPM_GO=$ARBACE_GOROOT/bin/go
-  else LISPM_GO=$(dirname "$ARBACE")/tamago-go/bin/go; fi
+  else d=${ARBACE%/*}; [ "$d" != "$ARBACE" ] || d=.; LISPM_GO=$d/tamago-go/bin/go; unset d; fi
 fi
 export LISPM_GO
+# first_in FILE PATTERN: what the pattern's group fits in the first line of FILE that has it. No program is started: every tool begins here
+first_in() { local l; while IFS= read -r l || [ -n "$l" ]; do if [[ $l =~ $2 ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; break; fi; done < "$1"; }
 # edn_str FILE KEY: the string value of the first :KEY "..." in FILE.
-edn_str() { sed -n "s/.*:$2 \"\\([^\"]*\\)\".*/\\1/p" "$1" | head -1; }
-# edn_num FILE KEY: the number value of the first :KEY N in FILE.
-edn_num() { sed -n "s/.*:$2 \\([0-9][0-9]*\\).*/\\1/p" "$1" | head -1; }
+edn_str() { first_in "$1" ".*:$2 \"([^\"]*)\""; }
 # What the pins say of the subject (pin/linux.edn, pin/alpine.edn), for every script; no script names a version:
 #   LISPM_VERSION   the pinned Linux
 #   LISPM_TREE      the source tree every build reads: the archive's with Alpine's patches applied (bin/fetch), in src/
@@ -49,24 +49,15 @@ LISPM_WORK=$LISPM_STORE/work/$LISPM_VERSION
 export LISPM_VERSION LISPM_STAMP LISPM_TREE LISPM_WORK
 # LISPM_RESOLVE_ONLY=1: the locations alone, nothing made (bin/check, which reads only what is committed)
 if [ "${LISPM_RESOLVE_ONLY:-}" = 1 ]; then return 0; fi
-mkdir -p "$LISPM_STORE"
+# A checkout whose bin/kdvmm is a stand-in, for a trial, one that doesn't read this file, is given no store but one that says it is a trial's, by a file `trial` in it: in any other, what the stand-in says would pass for what a machine said.
+if [ ! -e "$LISPM_STORE/trial" ] && [ -e "$repo/bin/kdvmm" ] && [ -z "$(first_in "$repo/bin/kdvmm" '^(\. "\$repo/bin/lib/store\.bash")$')" ]; then
+  echo "store.bash: refused: $repo/bin/kdvmm is not the monitor but a stand-in, and $LISPM_STORE has no file \`trial\`: set LISPM_STORE to a directory of the trial's own, with that file in it" >&2; return 1
+fi
+[ -d "$LISPM_STORE" ] || mkdir -p "$LISPM_STORE"
 if [ -z "${TMPDIR:-}" ]; then
   export TMPDIR=$LISPM_STORE/tmp
 fi
-mkdir -p "$TMPDIR"
-
-# lispm_cc: LISPM_MAKEVARS, what every make of the kernel is given: the C compiler (LISPM_CC), and no pahole and no rustc, whose
-# versions Kconfig would else write into the configuration from whatever the host has (neither is used: no BTF, no CONFIG_RUST). The
-# compiler is gcc at Arbace's pin (bin/lib/repr-c/gcc-pin.bash: the apks of tools/gcc/, extracted, never installed), refused when its
-# tree is not taken. The host's own gcc, which follows apk upgrade, builds the host's tools alone (HOSTCC).
-lispm_cc() {
-  local root=$ARBACE
-  . "$ARBACE/bin/lib/repr-c/gcc-pin.bash"
-  gcc_pin_taken || { echo "lisp-machine: $(gcc_pin_why)" >&2; return 1; }
-  LISPM_CC=$(gcc_pin_home)/bin/gcc
-  LISPM_MAKEVARS="CC=$LISPM_CC PAHOLE=no-pahole RUSTC=no-rustc"
-  export LISPM_CC LISPM_MAKEVARS
-}
+[ -d "$TMPDIR" ] || mkdir -p "$TMPDIR"
 
 # lispm_disktools: the host's mke2fs and e2fsck are pin/disktools.edn's, else refused by name (bin/diskimage)
 lispm_disktools() {

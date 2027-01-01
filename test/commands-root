@@ -1,0 +1,51 @@
+#!/bin/bash
+# test/commands-root [--controls]: the commands of cmd/ that take root, other users, devices or a whole /etc (chattr to mknod, adduser to login) in two machines of their own, one with the busybox installed here and one with
+# ours (test/commands-root-guest); the cases are test/commands-root-cases, what differs on purpose stands in test/commands-root-known.ae (test/commands-root.ae judges). Nothing of this host is in the machines but
+# copies, in their memory: no disk of it, no network. --controls: a fault planted in each command (test/commands-faults.ae), which must be told. ONLY="NAME...": the cases of these alone. SHOW=1: what Alpine's gave, and ours isn't run.
+# 1 GiB, two minutes. The kernel is the one installed here, or KERNEL=FILE, or else Alpine's configuration by gcc (bin/gcc-kernel alp config build), with the modules of its own build in MODULES=DIR, this host's when it has them: without them the cases of fat's and loop's are left out.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} want=default
+case ${1:-} in --controls) want=faults ;; '') ;; *) echo "commands-root: $1: no such word" >&2; exit 2 ;; esac
+kernel=${KERNEL:-/boot/vmlinuz-virt} modules=${MODULES:-/lib/modules/$(edn_str "$repo/pin/linux.edn" version)-0-virt}
+[ -f "$kernel" ] || kernel=$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage
+[ -f "$kernel" ] || { echo "commands-root: no kernel at $kernel (bin/gcc-kernel alp config build)" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-root.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+planted=
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" root
+  planted=$("$exe" "$repo/test/commands-faults.ae" --names root)
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=${COMMANDS_EXE:-$("$repo/bin/commands" --build)}; fi
+t=$w/t; mkdir -p "$t"/{bin,lib,etc/skel,proc,dev,sys,tmp,m,mnt,var/mail}
+cp /bin/busybox "$t/bin/"; cp "$ours" "$t/bin/commands"; cp /lib/ld-musl-x86_64.so.1 "$t/lib/"; cp "$repo/test/commands-root-guest" "$t/guest"; : > "$t/init.ae"
+for l in $(/bin/busybox --list); do [ "$l" = busybox ] || ln -s busybox "$t/bin/$l"; done
+i=0; for m in drivers/block/loop fs/fat/fat fs/fat/vfat fs/nls/nls_cp437 fs/nls/nls_ascii fs/mbcache lib/crc/crc16 fs/jbd2/jbd2 fs/ext4/ext4; do i=$((i + 1)); [ ! -f "$modules/kernel/$m.ko.gz" ] || gzip -dc "$modules/kernel/$m.ko.gz" > "$t/m/$i.ko"; done
+if [ -n "${ONLY:-}" ]; then awk -F'|' -v only=" $ONLY " '{ split($1, a, " "); if (index(only, " " a[1] " ")) print }' "$repo/test/commands-root-cases"; else cat "$repo/test/commands-root-cases"; fi > "$t/cases"
+[ -f "$t/m/3.ko" ] || { grep -v '^[a-z]* (modules)' "$t/cases" > "$w/c"; cat "$w/c" > "$t/cases"; echo "no modules at $modules: the cases of fat and of loops are left out"; }
+if [ -x /sbin/mke2fs ]; then : > "$w/ext"; truncate -s 4M "$w/ext"; /sbin/mke2fs -q -t ext4 -I 256 -O inline_data,project,casefold,encrypt,verity "$w/ext"; gzip -9 < "$w/ext" > "$t/ext.gz"; fi
+cp /usr/bin/ipcmk "$t/bin/" 2> /dev/null || true
+if [ -x /usr/bin/script ]; then cp /usr/bin/script "$t/bin/"; else grep -v '[ ;|]at ' "$t/cases" > "$w/c"; cat "$w/c" > "$t/cases"; echo "no script (util-linux) here, which has a terminal: the cases of login and su at one are left out"; fi
+e=$t/etc
+printf '%s\n' root:x:0:0:root:/root:/bin/sh bin:x:1:1:bin:/bin:/sbin/nologin ann:x:1000:1000:Ann,,,:/home/ann:/bin/sh bob:x:1001:1001::/home/bob:/bin/sh old:aa3kxsKzvuQMc:1002:1002::/:/bin/sh nobody:x:65534:65534:nobody:/:/sbin/nologin > "$e/passwd"
+printf '%s\n' root:x:0:root bin:x:1:root,bin users:x:100: staff:x:50:ann,bob ann:x:1000: bob:x:1001: old:x:1002: nogroup:x:65533: nobody:x:65534: > "$e/group"
+printf '%s\n' 'root::20000:0:::::' 'bin:!::0:::::' 'ann:$1$abc$Kb85XxsXB.VXinPhbS4431:20000:0:99999:7:::' 'bob:!$1$abc$Kb85XxsXB.VXinPhbS4431:20000:0:99999:7:::' 'nobody:*::0:::::' > "$e/shadow"; chmod 640 "$e/shadow"
+printf '%s\n' '# valid login shells' /bin/sh /bin/ash > "$e/shells"; echo welcome > "$e/motd"; echo box > "$e/hostname"; echo 127.0.0.1 localhost > "$e/hosts"; echo skel > "$e/skel/.profile"; printf '%s\n' ttyS0 tty1 pts/0 pts/1 > "$e/securetty"
+cat > "$t/init" <<'END'
+#!/bin/busybox sh
+b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sys /sys; $b mount -t devtmpfs dev /dev; $b mkdir -p /dev/pts; $b mount -t devpts pts /dev/pts; $b mount -t tmpfs -o mode=1777 tmp /tmp
+$b hostname box; $b mknod /dev/null c 1 3 2> /dev/null
+$b sh /guest "/bin/$($b sed -n 's/.*guest\.program=\([a-z]*\).*/\1/p' /proc/cmdline)"; echo "guest: ended $?"; $b poweroff -f
+END
+chmod 755 "$t/init"; "$repo/bin/lib/tool" archive tree "$t" "$w/root.cpio"
+for p in busybox commands; do
+  [ "$p" = busybox ] || [ -z "${SHOW:-}" ] || break
+  "$repo/bin/kdvmm" -mem 1024 -acpi full -irq -timeout "${LIMIT:-500}s" -initrd "$w/root.cpio" -cmdline "console=ttyS0 quiet commands-root-guest guest.program=$p" "$kernel" 2> "$w/$p.err" | tr -d '\r' > "$w/$p.txt" || true
+  grep -q '^guest: ended 0$' "$w/$p.txt" || { echo "FAIL: the machine with $p did not come to its end"; for f in "$w/$p.txt" "$w/$p.err"; do tail -n 400 "$f"; done; exit 1; }
+done
+[ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$w"/*.txt "$KEEP/"; }
+if [ -n "${SHOW:-}" ]; then cat "$w/busybox.txt"; exit 0; fi
+"$exe" "$repo/test/commands-root.ae" "$w/busybox.txt" "$w/commands.txt" "$want" "$planted"

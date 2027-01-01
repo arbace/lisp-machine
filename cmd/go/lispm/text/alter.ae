@@ -6,9 +6,9 @@
 
 ;; ---- questions
 (go/method agreed "agreed asks at the error output and reads a line; whether it begins with a y.\n" ^bool [^{:tag (* Call)} c ^string question]
-  (.Flush (.-Out c))
+  (flush (.-Out c))
   (.Say (.-Err c) (+ (.-Name c) ": " question "? "))
-  (.Flush (.-Err c))
+  (flush (.-Err c))
   (let [(values line _ _) (.Line (.-In c) \newline)
         answer (strings/TrimLeft (conv string line) " \t")]
     (or (strings/HasPrefix answer "y") (strings/HasPrefix answer "Y"))))
@@ -215,12 +215,15 @@
   false)
 (go/method removed [^{:tag (* remover)} r ^string what ^string path]
   (when (.Has r \v) (.Say (.-Out r) (+ "removed " what "'" path "'\n"))))
-(go/func kindAt "kindAt is what NAME in the directory open as AT is, itself and not what it leads to.\n" [^int at ^string name] :results [byte error]
+(go/func statAt "statAt is what the kernel tells of NAME in the directory open as AT, itself and not what it leads to.\n" [^int at ^string name] :results [syscall/Stat_t error]
   (let [(values fd err) (syscall/Openat at name (bit-or 010000000 syscall/O_NOFOLLOW syscall/O_CLOEXEC) 0) ; O_PATH: nothing is read, so no right to read is asked for
         s (lit syscall/Stat_t)]
-    (when (!= err nil) (return 0 err))
+    (when (!= err nil) (return s err))
     (defer (syscall/Close fd))
     (set! err (syscall/Fstat fd (addr s)))
+    (return s err)))
+(go/func kindAt "kindAt is what kind of file it is.\n" [^int at ^string name] :results [byte error]
+  (let [(values s err) (statAt at name)]
     (return (look/Kind (conv int64 (.-Mode s))) err)))
 
 (go/func mktemp ^int [^{:tag (* Call)} c]

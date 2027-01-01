@@ -1,0 +1,129 @@
+;; pack.ae DIR OUT START SEEK: the download made of the parts that DIR/machine.edn names (bin/pack): OUT/lisp-machine-x86_64, the program START with the list and the parts' blocks behind it
+;; (pack/go/start/list.ae has the layout), OUT/lisp-machine.sh, which knows its head's SHA-256, OUT/contents.txt and OUT/SHA256SUMS. The same parts, program and xz make the same bytes.
+;; Before anything is packed SEEK looks through the parts for what may not go out; one find ends it.
+(doseq [f ["host" "image-record"]] (load-file (str (.getParent (java.io.File. ^String *file*)) "/" f ".ae")))
+(ns pack (:require [arbace.string :as str] [host] [image-record]) (:import (java.io File RandomAccessFile FileOutputStream)))
+
+(def list-at (* 3 1024 1024))                              ; pack/go/start/list.ae has the same two
+(def head-size (+ list-at (* 64 1024)))
+(def block-size (* 16 1024 1024))
+(def xz-how ["xz" "-T1" "--check=crc32" (str "--lzma2=preset=8,dict=" block-size) "-c"])
+(def xz-version "xz (XZ Utils) 5.8.5")
+
+(let [[dir out start seek] *command-line-args*]
+  (def dir (host/real dir)) (def out out) (def start start) (def seek seek))
+(def machine (read-string (host/text (str dir "/machine.edn"))))
+(def parts (for [[n f] (:parts machine)] [n (if (str/starts-with? f "/") f (str dir "/" f))]))
+(doseq [[n f] parts]
+  (when-not (re-matches #"[A-Za-z0-9._-]+" n) (host/die "pack: a part's name is letters and digits:" n))
+  (when-not (.isFile (host/file f)) (host/die "pack: no file for the part" (str n ":") f)))
+(when-not ((set (map first parts)) (:disk machine)) (host/die "pack: :disk names no part:" (:disk machine)))
+(def ways (:ways machine))
+(when-not (= "start" (:name (first ways))) (host/die "pack: the first of :ways is not start"))
+(doseq [w ways] (when-not ((set (map first parts)) (:run w)) (host/die "pack: the way" (:name w) "runs no part:" (:run w))))
+
+;; ---- what the texts say that nobody writes by hand: who built the kernel, by the record beside it, and where the card leads, by the monitor's own list
+(defn- part-file [n] (or (second (first (filter #(= n (first %)) parts))) (host/die "pack: no part is called" n)))
+(def kernel-by "A kernel without a record is called that; one whose record doesn't fit is refused."
+  (when-let [k (:kernel machine)]
+    (let [f (part-file k), record (str f ".record.edn"), files (str f ".files.tsv")]
+      (if-not (and (.isFile (host/file record)) (.isFile (host/file files))) "compiled by nobody knows whom, for no record lies beside it"
+        (let [record (read-string (host/text record)), files (host/text files), faults (image-record/faults (host/digest f) record files)]
+          (when (seq faults) (host/die (str "pack: the kernel's record: " (str/join "; " faults))))
+          ({"arbace" "compiled by Arbace alone", "gcc" "compiled by gcc, not yet by Arbace"} (image-record/by record files)))))))
+(def names (when (some #(= "outside.names" (first %)) parts)
+             (let [ns (for [l (host/lines (host/text (part-file "outside.names"))) :when (not (or (str/blank? l) (str/starts-with? l "#")))] (str/split l #" "))]
+               (when-not (every? #(= "443" (second %)) ns) (host/die "pack: a name by another port than 443"))
+               (str (str/join ", " (map first (butlast ns))) " and " (first (last ns))))))
+(defn- filled "S with these words in it." [s]
+  (reduce (fn [s [k v]] (if-not (str/includes? s k) s (str/replace s k (or v (host/die "pack: nothing is known for" k)))))
+          s {"{kernel-by}" kernel-by, "{names}" names, "{names-count}" (when names (str (count (str/split names #", | and "))))}))
+
+;; ---- what may not go out
+(defn- here "This host's words: its name, its addresses, its people's directories and mail." []
+  (let [run (fn [& w] (let [{:keys [exit out]} (apply host/run {} w)] (if (zero? exit) (str/split-lines out) [])))
+        text (fn [f] (if (.canRead (host/file f)) (host/lines (host/text f)) []))
+        nets (.list (host/file "/sys/class/net"))]
+    (->> (concat (text "/proc/sys/kernel/hostname") (text "/etc/machine-id") (text "/proc/sys/kernel/random/boot_id")
+                 (mapcat #(text (str "/sys/class/net/" % "/address")) nets)
+                 (keep #(second (re-find #"^\s*inet6? ([0-9a-f.:]+)/" %)) (run "ip" "addr"))
+                 (for [l (text "/etc/passwd") :let [[_ _ uid _ _ home] (str/split l #":")] :when (<= 1000 (parse-long uid) 65533)] home)
+                 (run "git" "config" "--get" "user.email")
+                 [(System/getenv "ARBACE") host/repo "arbace/.tmp" "lisp-machine/work" "kernel-demo/work"])
+         (remove #{"localhost" "127.0.0.1" "0.0.0.0" "00:00:00:00:00:00"}) (filter #(and % (> (count %) 5))) distinct sort)))
+(let [words (str out "/words.part") named (concat [["program" start]] parts)]
+  (.mkdirs (host/file out))
+  (host/write! words (str (str/join "\n" (here)) "\n"))
+  (let [{:keys [exit err] said :out} (apply host/run {} seek words (str host/repo "/pack/allowed") (for [[n f] named] (str n "=" f)))]
+    (.delete (host/file words))
+    (host/warn (str/trim err))
+    (when-not (zero? exit) (host/die "pack: this may not go out, and nothing is packed:\n" said))))
+
+;; ---- the blocks
+(when-not (= xz-version (first (host/lines (host/out-of {} "xz" "--version")))) (host/die "pack: another xz than" (str xz-version ", with which the same parts give the same bytes")))
+(def kept "Packed blocks, by the digest of what is in them and of how they were packed: most of a machine is the one of before." (str (System/getenv "PACK_BLOCKS") "/" (subs (host/sha256 (host/latin-bytes (str xz-how))) 0 8)))
+(.mkdirs (host/file kept))
+(def zeros (byte-array block-size))
+(defn- rooms "How many bytes of B stand in pieces of 64 KiB that aren't zeros." [^bytes b]
+  (let [k 65536] (reduce + (for [at (range 0 (alength b) k) :let [to (min (alength b) (+ at k))] :when (not (java.util.Arrays/equals b (int at) (int to) ^bytes zeros (int 0) (int (- to at))))] (- to at)))))
+(defn- block "The block of the file F at TO, packed into a file of its own; nil where it is zeros." [n f to size]
+  (let [b (byte-array size)]
+    (with-open [r (RandomAccessFile. ^String f "r")] (.seek r (long to)) (.readFully r b))
+    (let [room (rooms b)]
+      (when (pos? room)
+        (let [sum (host/sha256 b), in (str kept "/" sum ".xz"), raw (str out "/" n "." to ".raw"), new (str raw ".xz")]
+          (when-not (.isFile (host/file in))
+            (with-open [o (FileOutputStream. ^String raw)] (.write o b))
+            (let [{:keys [exit err]} (apply host/run {:to new} (conj xz-how raw))]
+              (.delete (host/file raw))
+              (when-not (zero? exit) (host/die "pack: xz:" err)))
+            (.renameTo (host/file new) (host/file in)))
+          {:part n :to to :size size :file in :packed (.length (host/file in)) :sum sum :room room})))))
+(def blocks
+  (vec (remove nil? (host/at-once 4 (fn [[n f to size]] (block n f to size))
+                                  (for [[n f] parts :let [len (.length (host/file f))] to (range 0 len block-size)] [n f to (min block-size (- len to))])))))
+
+;; ---- the list
+(def placed (map #(assoc %1 :at %2) blocks (reductions + head-size (map :packed blocks))))
+(def whole (reduce + head-size (map :packed blocks)))
+(def mb #(long (Math/ceil (/ % 1e6))))
+(def taken "What the files take: the parts, the person's disk beside them, the download until it is unpacked, and a twentieth more."
+  (mb (* 1.05 (+ (reduce + (map :room blocks)) (reduce + (map :room (filter #(= (:disk machine) (:part %)) blocks))) whole head-size))))
+(def body
+  (str/join "\n"
+    (concat (mapcat (fn [{:keys [name run args ask say room]}]
+                      (concat [(str "way " name) (str "run " run)] (for [a args] (str "arg " a)) (for [s ask] (str "ask " (filled s))) (for [s say] (str "say " (filled s))) (when room [(str "room " room)]))) ways)
+            [(str "disk " (:disk machine))]
+            (mapcat (fn [[n f]] (cons (str "part " n " " (.length (host/file f))) (for [{:keys [at packed to size sum part]} placed :when (= part n)] (str "block " at " " packed " " to " " size " " sum)))) parts))))
+(def id (subs (host/sha256 (host/latin-bytes (str (host/sha256 (host/bytes-of start)) body))) 0 16))
+(def text (str "lisp-machine 1\nid " id "\nfrom " (:from machine) "\nneeds " whole " " (:memory machine) " " taken "\n" body "\nend\n"))
+(let [b (.length (host/file start)) t (count (.getBytes text "UTF-8"))]
+  (when (> b list-at) (host/die "pack: the program has" b "bytes, and the list begins at" list-at))
+  (when (> t (- head-size list-at)) (host/die "pack: the list has" t "bytes, and there is room for" (- head-size list-at))))
+
+;; ---- the files
+(def head (let [h (byte-array head-size) p (host/bytes-of start) t (.getBytes text "UTF-8")]
+            (System/arraycopy p 0 h 0 (alength p)) (System/arraycopy t 0 h list-at (alength t)) h))
+(def file (str out "/lisp-machine-x86_64"))
+(with-open [o (FileOutputStream. ^String file)]
+  (.write o ^bytes head)
+  (doseq [{:keys [file]} placed] (.write o (host/bytes-of file))))
+(.setExecutable (host/file file) true false)
+(def script
+  (reduce (fn [s [k v]] (when-not (str/includes? s k) (host/die "pack: pack/lisp-machine.sh has no" k)) (str/replace s k (str v)))
+          (host/text (str host/repo "/pack/lisp-machine.sh")) {"@FROM@" (:from machine) "@HEAD@" head-size "@SUM@" (host/sha256 head) "@MB@" (mb whole)}))
+(host/write! (str out "/lisp-machine.sh") script)
+(host/write! (str out "/contents.txt")
+  (str "lisp-machine-x86_64, " whole " bytes, the machine " id "; packed by " xz-version ", " (str/join " " (rest xz-how)) "\n\n"
+       (format "%-20s %13s %12s  %s\n" "part" "bytes" "packed" "SHA-256")
+       (format "%-20s %13d %12d  %s\n" "the program" (.length (host/file start)) head-size (host/sha256 (host/bytes-of start)))
+       (str/join (for [[n f] parts] (format "%-20s %13d %12d  %s\n" n (.length (host/file f)) (reduce + 0 (map :packed (filter #(= n (:part %)) placed))) (first (str/split (host/out-of {} "sha256sum" f) #" ")))))
+       "\non the stranger's disk while it is unpacked: " taken " MB at the most\n"))
+(when (:page machine)
+  (host/write! (str out "/page.md")
+    (reduce (fn [s [k v]] (str/replace s k (str v))) (filled (host/text (str host/repo "/pack/" (:page machine))))
+            {"{MB}" (mb whole), "{memory}" (format "%.1f" (/ (:memory machine) 1000.0)), "{room}" (format "%.1f" (/ taken 1000.0))})))
+(let [sums (host/out-of {:in out} "sha256sum" "contents.txt" "lisp-machine-x86_64" "lisp-machine.sh")]
+  (host/write! (str out "/SHA256SUMS") sums)
+  (host/say (str (host/text (str out "/contents.txt")) "\n" sums)))
+(host/end 0)

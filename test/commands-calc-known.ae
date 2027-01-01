@@ -1,0 +1,16 @@
+;; What differs from Alpine's on purpose in bc and dc (test/commands-archive.ae, SET=calc), as commands-archive-known.ae has it.
+(let [line? (fn [re] (fn [c _ _] (boolean (re-find re (:line c)))))
+      has (fn [k s] (fn [_ _ o] (str/includes? (str (k o)) s)))
+      but (fn [& ks] (fn [_ t o] (= (apply dissoc t ks) (apply dissoc o ks))))
+      theirs-has (fn [k s] (fn [_ t _] (str/includes? (str (k t)) s)))
+      all (fn [& fs] (fn [c t o] (every? #(% c t o) fs)))]
+  [{:name "the functions of -l are their own, whatever a script calls s" :when (line? #"define s\(x\) \{ return 7")}
+   {:name "where a fault begins is told at another sign" :when (all (line? #"!a=3|=\+|a\[0\n|\+\+\+") (but :err))}
+   {:name "a variable counts with what it holds when it is reached, from left to right" :when (line? #"x\+\(x=5\)")}
+   {:name "a sine or cosine is calculated with as many digits more as its angle takes" :when (all (line? #"[sc]\(-?\d\d") (but :out) (fn [_ t o] (= (count (re-seq #"\n" (str (:out t)))) (count (re-seq #"\n" (str (:out o)))))))}
+   {:name "it is calculated to its end" :when (theirs-has :err "out of memory")}
+   {:name "a ! may stand before or behind another sign" :when (theirs-has :err "bad expression at '!")}
+   {:name "a line is counted from where it begins" :when (line? #"DC_LINE_LENGTH=20")}
+   {:name "what s has put into a register L takes out, and s fills it again" :when (all (line? #"La.* sa|sa.* La") (theirs-has :err "too few"))}
+   {:name "a 0 that was raised has the digits behind the point that it has" :when (all (line? #"dc" ) (line? #"(\^|%_1).* Z") (but :out))}
+   {:name "what stands before a fault is done" :when (fn [_ t o] (and (= (:err t) (:err o)) (= (:status t) (:status o)) (str/includes? (str (:err t)) "bad character") (str/starts-with? (str (:out o)) (str (:out t)))))}])

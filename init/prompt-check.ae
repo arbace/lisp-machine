@@ -4,6 +4,6 @@
 (in-ns 'user)
 (refer 'words :only '[edit show draw])
 (refer 'init :only '[sh jobs fg])
-(let [e (go.term/Raw)] (when-not (zero? e) (println "no terminal:" e) (System/exit 2)))
+(let [e (terminal/raw!)] (when-not (zero? e) (println "no terminal:" e) (System/exit 2)))
 (#'init/prompt-thread *ns*)
 (try (#'init/console) (catch java.io.EOFException _ (System/exit 0)))

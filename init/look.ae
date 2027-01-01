@@ -1,1 +1,58 @@
-../cmd/go/lispm/look.ae
+;; What the prompt's words, its terminals and the first program ask of the kernel, by calls that stand compiled in Arbace (go.syscall, and go.reflect for where things lie): nothing is checked or compiled for them at
+;; the start, where Go forms that import the package syscall held the prompt up for some seconds. First how a call is given memory, then what the kernel tells of files, file systems and processes: the same, in rows
+;; with the same places, as the forms that the commands ls, stat, df, du and ps are made of (cmd/go/lispm/look.ae); test/look-test holds the two to each other. Nothing is drawn or changed here.
+(ns kernel-call (:require [arbace.go :as go] [go.reflect :as reflect] [go.syscall :as sc]))
+
+(defn- field [s nm] (reflect/Value.FieldByName (reflect/Value.Elem (reflect/ValueOf s)) nm))
+(defn- at "Where the kernel finds X, an array of bytes or a pointer to one of its structures. It stays there as long as whoever passes it on has X in use behind the call too." [x]
+  (reflect/Value.Pointer (if (bytes? x) (field x "A") (reflect/ValueOf x))))
+(defn call "The system call NUMBER with up to six arguments, each a number, an array of bytes or a pointer to a structure: [ANSWER ERROR], the error's number or 0." [number & args]
+  (let [[a b c d e f] (map #(cond (nil? %) 0 (number? %) % :else (at %)) args), [answer _ error] (if d (sc/Syscall6 number a (or b 0) (or c 0) d (or e 0) (or f 0)) (sc/Syscall number (or a 0) (or b 0) (or c 0)))]
+    (run! identity args)                                 ; still in use: none of them was given up during the call
+    [(if (zero? error) answer -1) error]))
+(defn request "ioctl: the request about the open file FD with X; 0, or the error's number." [fd request x] (second (call sc/SYS_IOCTL fd request x)))
+(defn field! "Sets the number in a field of the structure at S to what F makes of it." [s nm f] (let [v (field s nm)] (reflect/Value.SetUint v (f (reflect/Value.Uint v)))))
+(defn element! "Sets one of the small numbers that stand in a row in a field of the structure at S." [s nm i n] (reflect/Value.SetUint (reflect/Value.Index (field s nm) i) n))
+(defn clear! "Takes BITS out of the number in a field of the structure at S." [s nm & bits] (field! s nm #(bit-and-not % (apply bit-or 0 bits))))
+(defn little "The bytes of the numbers NS, each in WIDTH bytes, the lowest first." ^bytes [width & ns] (byte-array (for [n ns, i (range width)] (unchecked-byte (bit-shift-right (long n) (* 8 i))))))
+(defn whole "The first number of four bytes in B." [^bytes b] (reduce #(bit-or (bit-shift-left %1 8) (bit-and 255 (aget b %2))) 0 [3 2 1 0]))
+(defn waited "ppoll, for arm64 has no poll: whether the open file FD is as EVENTS (1, there is something to read; 4, it takes something) within MS milliseconds." [fd events ms]
+  (let [end (+ (System/nanoTime) (* 1000000 (long ms))), asked (little 4 fd events)]
+    (loop [] (let [left (max 0 (- end (System/nanoTime))), [n e] (call sc/SYS_PPOLL asked 1 (little 8 (quot left 1000000000) (rem left 1000000000)) nil nil nil)]
+               (if (= e sc/EINTR) (recur) (= n 1))))))        ; (a signal, of which Go sends itself some, is no answer)
+
+(ns look (:require [arbace.go :as go] [arbace.string :as str] [go.os :as os] [go.syscall :as sc]) (:import (java.io File)))
+
+(defmacro ^:private places "Each name stands for its place in a row." [& names] `(do ~@(map-indexed (fn [i n] `(def ~n ~i)) names)))
+(defn- parts "The pieces of S between blanks, or what AT names, none of them empty." [s at] (remove #(= "" %) (str/split s at)))
+(defn- of-kernel "All that one of the kernel's own files holds, \"\" when it is gone." ^String [at] (try (slurp at) (catch java.io.IOException _ "")))
+
+;; a file: its mode, how many names it has, whose it is, bytes, blocks of 512, the size it is best read in, its number, the device it is on, the one it is; then its times, each in seconds and nanoseconds
+(places Mode Links User Group Size Blocks Best Serial On Device Read ReadNano Written WrittenNano Changed ChangedNano)
+(defn file "[ROW ERROR] of the file at a place; of a link itself, or of what it leads to when that is followed." [at followed]
+  (let [s (go/new sc/Stat_t)]
+    (if-let [e (if followed (sc/Stat at s) (sc/Lstat at s))] [nil e]
+      (let [read (:Atim s), written (:Mtim s), changed (:Ctim s)]
+        [[(:Mode s) (:Nlink s) (:Uid s) (:Gid s) (:Size s) (:Blocks s) (:Blksize s) (:Ino s) (:Dev s) (:Rdev s) (:Sec read) (:Nsec read) (:Sec written) (:Nsec written) (:Sec changed) (:Nsec changed)] nil]))))
+(defn kind "What a mode says the file is, a letter as ls has it: - d l p s b c." [mode] (int (.charAt "?pc?d?b?-?l?s???" (int (bit-and (bit-shift-right mode 12) 15)))))
+(defn target "[WHERE ERROR] the link at a place leads." [at] (os/Readlink at))
+
+(places Source Where What)                              ; of a mounted file system
+(defn- plain "S with what the kernel writes as \\040 read: blanks in names." [s] (str/replace s #"\\([0-7]{3})" (fn [[_ n]] (str/re-quote-replacement (str (char (Integer/parseInt n 8)))))))
+(defn mounts "[ALL] the file systems there are, each as what it is, where, and its kind." [] [(vec (for [l (str/split-lines (of-kernel "/proc/mounts")) :let [[a b c] (parts l #" ")] :when c] [(plain a) (plain b) (plain c)]))])
+
+;; a file system: the size of its blocks, how many, those free, those free for any user, its files, those that can still be made; what it is by the kernel's number, the longest name
+(places Block All Free Usable Files FilesFree Magic Longest)
+(defn space "[ROW ERROR] of the file system that holds a place." [at]
+  (let [s (go/new sc/Statfs_t)]
+    (if-let [e (sc/Statfs at s)] [nil e]
+      [[(if (zero? (:Frsize s)) (:Bsize s) (:Frsize s)) (:Blocks s) (:Bfree s) (:Bavail s) (:Files s) (:Ffree s) (:Type s) (:Namelen s)] nil])))
+
+(defn processes "The numbers of those there are; of the threads of one, when AT is its /proc/N/task." [at] (keep parse-long (.list (File. ^String at))))
+;; a process: its parent, group and session, its terminal, the processor's time it took in hundredths of a second (its own and the kernel's for it), how nice it is, its threads, when it began, in hundredths of a second since
+;; the machine did, its memory in bytes, and what of it is there, in pages
+(places Parent Family Session Terminal Ticks KernelTicks Nice Threads Begun Memory Pages)
+(defn process "[NAME STATE ROW] of the one at /proc/N, or /proc/N/task/N: its name, a letter for what it does, its row; no name and no row when it is gone." [at]
+  (let [s (of-kernel (str at "/stat")), from (.indexOf s "("), to (.lastIndexOf s ")"), f (when (< -1 from to) (vec (parts (subs s (inc to)) #"\s")))] ; the name may hold any byte, ) and ( too: it goes to the last one
+    (if (< (count f) 22) ["" "" nil] [(subs s (inc from) to) (f 0) (mapv #(parse-long (f %)) [1 2 3 4 11 12 16 17 19 20 21])])))
+(defn words "The words the process at /proc/N was begun with, a zero byte behind each; none of the kernel's own." [at] (of-kernel (str at "/cmdline")))

@@ -1,0 +1,75 @@
+;; The judge of the commands that pack (cmd/go/lispm/text pack.ae, bzip.ae, xz.ae, archive.ae, tar.ae, cpio.ae, zip.ae), for test/commands-archive. make DIR SEED N writes into DIR, which becomes the root of both, the archives made by
+;; hand (test/commands-archive-kit.ae), the cases, by hand (-made.ae) and N drawn ones for each command, and the script that runs them; judge DIR [faults NAMES] compares what Alpine's busybox and ours gave: output, error output
+;; up to the help text, status, and all that is left: names, modes, sizes, times, links and what the files hold. A difference must be one of -known.ae. Whatever the archive, ours may leave nothing beside the folder it was told.
+;; A case is a line for the shell, run in the folder /box/in; % is the program, @NAME one of the archives in /arc. {:spoilt ...}: an archive with bytes changed, of which only that last rule is asked, and an end in order.
+(ns commands-archive (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def set-name (or (System/getenv "SET") "archive"))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn maybe "The words, one time in N." [n & words] (if (zero? (n< n)) (str/join " " words) ""))
+(defn raw [f] (let [g (File. (str f))] (when (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1"))))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(load-file (str here "/commands-archive-kit.ae"))
+(def made (read-string (slurp (str here "/commands-" set-name "-made.ae")))) ; {:lib SHELL :plant SHELL :cases {NAME [LINE...]}}
+(load-file (str here "/commands-" set-name "-drawn.ae")) ; commands-archive/drawn: {NAME (fn [] LINE)}; spoilt: (fn [I] [NAME BYTES LINE]), I: which one it is
+
+(defn script [cases]
+  (str "c() { N=$1; /bin/busybox mkdir -p /box/in; /bin/busybox timeout -s KILL 20 /bin/busybox sh -c \"cd -P /box/in; umask 022; . /lib/sh; $2\" > /$WHO/$N.o 2> /$WHO/$N.e < /empty; echo $? > /$WHO/$N.s\n"
+       "  (cd -P /box; /bin/busybox find . -type d -exec /bin/busybox stat -c '%A %h %Y 0 %n' {} + ; /bin/busybox find . ! -type d -exec /bin/busybox stat -c '%A %h %Y %s %N' {} +; /bin/busybox find . -type f -exec /bin/busybox md5sum {} +) > /$WHO/$N.l 2>&1; /bin/busybox ls -A / /box /etc /arc/z > /$WHO/$N.b\n"
+       "  /bin/busybox chmod -R u+rwx /box; /bin/busybox rm -rf /box; }\nulimit -f 20000\n"
+       (apply str (map-indexed (fn [i {:keys [line]}] (str "c " i " '" (str/replace (str/replace (str/replace line #"%(?= )" "\\$P") #"(?<=[ '])@(?=[a-z])" "/arc/") "'" "'\\''") "'\n")) cases))))
+
+(defn until "The text up to where the help begins, be it Alpine's or ours." [s] (when s (let [[i] (sort (filter nat-int? (map #(.indexOf ^String s ^String %) ["BusyBox v" "Usage: "])))] (if i (str (subs s 0 i) "<help>") s))))
+(defn left "What is left, line by line: the times of this hour are now; the times of folders and links aren't asked (commands-archive-made.ae has a case of that)." [s since]
+  (sort (for [l (str/split-lines (or s ""))]
+          (if-let [[_ mode links time more] (re-matches #"([-dlpcbs][-rwxsStT]{9}) (\d+) (\d+) (.*)" l)]
+            (str mode " " (if (= \d (first mode)) "-" links) (if (#{\d \l} (first mode)) " -" (str " " (if (<= (- since 5) (parse-long time) (+ since 36000)) "now" time))) " " more) l))))
+(defn gave [at i since] (when-let [s (raw (str at i ".s"))] {:out (until (raw (str at i ".o"))) :err (until (raw (str at i ".e"))) :status (str/trim s) :left (left (raw (str at i ".l")) since)}))
+(defn outside "What lies beside the folder." [at i] (raw (str at i ".b")))
+
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "make" (let [[seed n] (map parse-long more) only (some-> (System/getenv "ONLY") (str/split #" ") set) mine? #(or (nil? only) (only %))]
+             (.setSeed chance seed)
+             (doseq [[f b] (commands-archive.kit/all)] (write! (str dir "/arc/" f) b))
+             (write! (str dir "/lib/sh") (utf (:lib made)))
+             (write! (str dir "/plant") (utf (:plant made)))
+             (let [cases (vec (concat (for [[cmd lines] (sort-by key (:cases made)) :when (mine? cmd), l lines] {:cmd cmd :line (utf l)})
+                                      (for [cmd (sort (keys drawn)) :when (mine? cmd), _ (range n)] {:cmd cmd :line (utf ((drawn cmd)))})
+                                      (for [i (range (* 3 n)) :let [[cmd bytes line] (spoilt i)] :when (and cmd (mine? cmd))] (do (write! (str dir "/arc/spoilt" i) bytes) {:cmd cmd :line line :spoilt i}))))]
+               (write! (str dir "/script") (script cases))
+               (spit (str dir "/cases") (pr-str cases))
+               (println (count cases) "cases," (count (mapcat val (:cases made))) "made by hand," (count (filter :spoilt cases)) "with spoilt archives")))
+    "judge" (let [since (parse-long (str/trim (raw (str dir "/since")))) cases (read-string (raw (str dir "/cases"))) known (load-file (str here "/commands-" set-name "-known.ae")) seen (atom {})
+                  judged (doall (map-indexed
+                                 (fn [i {:keys [spoilt] :as c}]
+                                   (let [theirs (gave (str dir "/theirs/") i since) ours (gave (str dir "/ours/") i since)
+                                         why (cond (or (nil? ours) (re-find #"goroutine \d|panic:" (str (:err ours)))) :fault
+                                                   spoilt (when (or (not (#{"0" "1"} (:status ours))) (not= (outside (str dir "/ours/") i) (raw (str dir "/clean")))) :fault)
+                                                   (and theirs (not (contains? (set [(raw (str dir "/clean")) (outside (str dir "/theirs/") i)]) (outside (str dir "/ours/") i)))) :fault
+                                                   (= theirs ours) nil
+                                                   :else (or (some (fn [k] (when ((:when k) c theirs ours) (:name k))) known) :fault))]
+                                     (when (and why (not= why :fault)) (swap! seen update why (fnil inc 0)))
+                                     {:i i :c c :theirs theirs :ours ours :why why})) cases))
+                  faults (filter #(= :fault (:why %)) judged) show (parse-long (or (System/getenv "SHOW") "40"))
+                  short #(let [s (pr-str %)] (if (> (count s) 700) (str (subs s 0 700) "...") s))]
+              (doseq [{:keys [i c theirs ours]} (take show faults)]
+                (println "DIFFERENT" i (:cmd c) "|" (:line c))
+                (doseq [k [:out :err :status :left] :when (not= (k theirs) (k ours))]
+                  (if (= k :left) (let [[a b] (map set [(k theirs) (k ours)])] (println "    left by Alpine's alone" (short (remove b a)) "\n    left by ours alone    " (short (remove a b))))
+                    (println "    Alpine's" k (short (k theirs)) "\n    ours    " k (short (k ours))))))
+              (when (System/getenv "KNOWN") (doseq [{:keys [i c why]} judged :when (string? why)] (println "known:" (:line c) "--" why)))
+              (doseq [[cmd js] (sort-by key (group-by (comp :cmd :c) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (filter #(string? (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (if (= (first more) "faults")
+                (let [names (read-string (str/join " " (rest more))) hit (set (map (comp :cmd :c) faults)) missed (remove hit names)]
+                  (println (if (empty? missed) "ok:" "FAIL:") (- (count names) (count missed)) "of" (count names) "planted faults told" (if (seq missed) (pr-str missed) ""))
+                  (System/exit (if (empty? missed) 0 1)))
+                (let [unused (remove #(@seen (:name %)) known)]
+                  (doseq [k unused :when (= (first more) "default")] (println "no case shows the known difference" (pr-str (:name k))))
+                  (println (if (empty? faults) "ok:" "FAIL:") (- (count judged) (count faults)) "of" (count judged) "cases as Alpine's or different as meant," (count (filter (comp :spoilt :c) judged)) "of them spoilt archives that did no harm")
+                  (System/exit (if (and (empty? faults) (or (not= (first more) "default") (empty? unused))) 0 1)))))))

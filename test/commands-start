@@ -1,68 +1,7 @@
 #!/bin/bash
-# test/commands-start [--control | --usual | --time]: starting a program and waiting for it (cmd/go/lispm/text/start.ae, find -exec) is right without the thread and the signals that the small commands' runtime leaves out (cmd/overlay): beside the
+# test/commands-start [--control | --usual | --time]: starting a program and waiting for it (cmd/go/lispm/text/start.ae: find -exec; xargs; awk with system, a program it reads from and one it writes to; timeout, flock, setsid; time, run-parts) is right without the thread and the signals that the small commands' runtime leaves out (cmd/overlay): beside the
 # busybox installed here, a started program has the same signals blocked and ignored, open files, limits, folder and environment; its status and a signal that ends it are seen; none stays behind as a zombie, also while the
 # collector works all the time; Ctrl-C ends both, SIGTERM the command alone; a reader that has gone ends both. --control: with a program that doesn't wait for what it started, which must be told.
 # --usual: the same with Go's own runtime. --time: how long 1,000 starts take, with both runtimes and with busybox.
-set -euo pipefail
 for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -le 2 ] || [ "$f" = 255 ] || eval "exec $f>&-"; done # what whoever started this has open, a lock's file for one, would be counted below among the commands' own
-export LC_ALL=C.UTF-8
-repo=$(cd "$(dirname "$0")/.." && pwd)
-. "$repo/bin/lib/store.bash"
-exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
-[ -x /bin/busybox ] || { echo "commands-start: no /bin/busybox here to compare with" >&2; exit 1; }
-w=$(mktemp -d "$TMPDIR/commands-start.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
-usual() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --arch "$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)" --go-flag "-ldflags=-s -w -buildid=" -o "$w/usual" "$repo/cmd" > "$w/log" 2>&1 || { cat "$w/log" >&2; exit 1; }; }
-if [ "${1:-}" = --control ]; then
-  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
-  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" start
-  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
-elif [ "${1:-}" = --usual ]; then usual; ours=$w/usual
-else ours=$("$repo/bin/commands" --build); fi
-if [ "${1:-}" = --time ]; then
-  usual; mkdir "$w/t"; for i in $(seq 1000); do : > "$w/t/$i"; done
-  for round in 1 2 3; do for who in /bin/busybox "$ours" "$w/usual"; do t=$EPOCHREALTIME; "$who" find "$w/t" -type f -exec /bin/true {} \; ; e=$EPOCHREALTIME; echo "$(((${e/./} - ${t/./}) / 1000)) ms $who"; done; done \
-    | sed "s|$ours|ours, the changed runtime|; s|$w/usual|ours, Go's own runtime|" | sort -k2 -s
-  exit 0
-fi
-mkdir "$w/d" "$w/d/many" "$w/d/lots"; cp "$ours" "$w/ours"; chmod 755 "$w"; cd "$w/d"; for i in $(seq 300); do : > "many/$i"; done; (cd lots && seq 5000 | sed 's/$/-a-name-that-is-long-enough-for-several-starts/' | xargs touch)
-as=(); [ "$(id -u)" != 0 ] || { chown -R 65534:65534 "$w/d"; as=(chroot --userspec=65534:65534 --groups= --skip-chdir /); } # an ordinary user may not go by the whole name of a place below /root
-theirs=/bin/busybox ours=../ours bad=0 n=0
-same() { # WHAT WORDS...: both write and end alike, and write something
-  local what=$1 a b; shift; n=$((n + 1))
-  a=$(timeout 60 env ONE=two "${as[@]}" "$theirs" find "$@" 2>&1 < /dev/null; echo "status $?") || true; b=$(timeout 60 env ONE=two GOGC="${gogc:-100}" "${as[@]}" "$ours" find "$@" 2>&1 < /dev/null; echo "status $?") || true
-  a=$(grep -v '^GOGC=\|^_=' <<< "$a"); b=$(grep -v '^GOGC=\|^_=' <<< "$b")
-  if [ "$a" = "$b" ]; then echo "ok: $what"; else bad=1; echo "DIFFERENT: $what"; diff <(echo "$a") <(echo "$b") | head -n 8 || true; fi
-}
-ulimit -Sn 512
-one='many -maxdepth 0 -exec'
-same "the signals a started program has blocked, ignored and caught" $one grep '^Sig[BIC]' /proc/self/status \;
-same "its open files" $one sh -c 'for f in /proc/$$/fd/*; do echo "${f##*/}"; done' \;
-same "its limits" $one cat /proc/self/limits \;
-same "its environment and folder" $one sh -c 'env | sort; [ -d many ] && echo here' \;
-same "statuses of 300 programs" many -type f -exec sh -c 'case $1 in *7) exit 3 ;; *8) kill -KILL $$ ;; esac' x {} \; -print
-same "that every one is waited for before the next begins, and no zombie stays" many -name '1?' -exec sh -c 'for p in /proc/[0-9]*/stat; do l=; read -r l < $p; set -- ${l##*) }; [ "$2" != "$PPID" ] || echo "$1"; done 2> /dev/null' \;
-gogc=1 same "the same while the collector works all the time" many many many many -exec sh -c 'exit $((${#1} % 2))' x {} \; -print -exec echo {} +
-same "every name of 5,000 files comes to a program once, with +" lots -type f -exec sh -c 'for f; do echo "$f"; done' x {} +
-same "a program that fills a pipe many times over" $one sh -c 'seq 200000' \; -print
-same "programs that run for a while" many -name '1?' -exec sh -c 'sleep 0.05; echo "$1"' x {} \;
-same "a program that leaves another one behind: the next begins at once" many -name '2?' -exec sh -c '(sleep 1; :) > /dev/null 2>&1 & echo "$1"' x {} \;
-same "after 1,000 starts no descriptor and no process is left" many many many many -name '*[1-9]' -exec true {} \; -name 299 -exec sh -c '[ "$(ls /proc/$PPID/fd | wc -l)" -le 4 ] && echo few; cat /proc/$PPID/task/*/children | wc -w' \;
-same "one start for all, and its status" many -type f -exec sh -c 'echo $#; exit 5' x {} +
-
-set -m # each is a job of its own, as a person's command is
-ended() { # WHO SIGNAL WHOM: into how: how WHO ends when SIGNAL comes to it or to both while its program sleeps, and whether that sleeps on
-  local st=0 p s= who=$1; "${as[@]}" "$who" find many -maxdepth 0 -exec sleep 60 \; 2> /dev/null & p=$!
-  for i in $(seq 100); do s=$(cat "/proc/$p/task/$p/children" 2> /dev/null || true); s=${s%% *}; [ -z "$s" ] || [ "$(cat "/proc/$s/comm" 2> /dev/null)" != sleep ] || break; s=; sleep 0.1; done
-  if [ -z "$s" ]; then how="no program began"; kill -KILL "$p" 2> /dev/null || true; wait "$p" 2> /dev/null || true; return; fi
-  if [ "$3" = both ]; then kill -"$2" -- "-$p"; else kill -"$2" "$p"; fi
-  wait "$p" 2> /dev/null || st=$?; sleep 0.2
-  if { tr '\0' ' ' < "/proc/$s/cmdline"; } 2> /dev/null | grep -q '^sleep '; then how="$st, the program goes on"; kill -KILL "$s"; else how="$st, the program too"; fi
-}
-for c in INT:both:130 TERM:both:143 TERM:one:143; do IFS=: read -r sig whom want <<< "$c"; n=$((n + 1)); ended "$theirs" "$sig" "$whom"; a=$how; ended "$ours" "$sig" "$whom"; b=$how
-  if [ "$a" = "$b" ] && [ "${a%%,*}" = "$want" ]; then echo "ok: SIG$sig to $whom: $b"; else bad=1; echo "DIFFERENT: SIG$sig to $whom: Alpine's $a; ours $b"; fi; done
-set +m
-n=$((n + 1)); got=(); for who in theirs ours; do { st=0; "${as[@]}" timeout 20 "${!who}" find many -exec yes {} + 2> /dev/null || st=$?; echo "$st" > "$w/st"; } | head -n 1 > "$w/line"; got+=("$(cat "$w/line" "$w/st" | tr '\n' ' ' | cut -c 1-40)"); done
-if [ "${got[0]}" = "${got[1]}" ]; then echo "ok: its program's reader has gone"; else bad=1; echo "DIFFERENT: its program's reader has gone: ${got[*]}"; fi
-if [ "${1:-}" = --control ]; then if [ $bad = 1 ]; then echo "ok: control: a program that isn't waited for is told"; exit 0; else echo "FAIL: control: not told"; exit 1; fi; fi
-[ $bad = 0 ] && echo "ok: $n of $n as Alpine's: a program may be started and waited for in the small commands" || echo "FAIL: starting and waiting differ from Alpine's"
-exit $bad
+exec "${0%/*}/../bin/lib/tool" --makes test/commands-drive commands-start "$@"

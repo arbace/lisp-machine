@@ -2,8 +2,8 @@
 ;; doesn't. First on a record made up here, so that what must be told is told; then, when results/k3/NAME.own.edn is there, on that. Reads committed files alone.
 ;; Arguments: the checkout, and the build's NAME. What must hold of a record is bin/lib/own-record.ae's.
 (def repo (first *command-line-args*))
-(doseq [f ["host" "boot-judge" "own-record"]] (load-file (str repo "/bin/lib/" f ".ae")))
-(ns own-kernel (:require [arbace.string :as str] [host] [boot-judge :as judge] [own-record :as own]))
+(doseq [f ["toolchain" "boot-judge" "own-record"]] (load-file (str repo "/bin/lib/" f ".ae")))
+(ns own-kernel (:require [arbace.string :as str] [host] [toolchain] [boot-judge :as judge] [own-record :as own]))
 (def nm "The build's name." (second *command-line-args*))
 
 (defn- text "A file of the repository." [path] (host/text (str host/repo "/" path)))
@@ -62,6 +62,15 @@
       told (own/held files "x" units)]
   (row (str "a record made up here: " (or (first told) "nothing foreign")) (empty? told))
   (changed files "x" units "made up"))
+;; the tools compiled: allowed as Arbace's own of the commit that the record names, and as nothing else
+(let [sha-of (sha "tools"), record {:arbace "1" :started [["kernel-tools" sha-of 3] ["cirun" (sha "c") 5]] :compiled {:commit "1" :dirty false :sha256 sha-of}}]
+  (row (str "compiled tools of the record's commit: " (or (first (own/not-ours record)) "Arbace's own")) (empty? (own/not-ours record)))
+  (doseq [[change r words] [["of another commit" (assoc-in record [:compiled :commit] "2") "another commit"] ["of a checkout with changes" (assoc-in record [:compiled :dirty] true) "changes no commit has"]
+                            ["that don't say whether it had changes" (update record :compiled dissoc :dirty) "changes no commit has"] ["of another digest" (assoc-in record [:started 0 1] (sha "other")) "another kernel-tools"]
+                            ["a second one beside them" (update record :started conj ["kernel-tools" (sha "other") 1]) "another kernel-tools"]
+                            ["that nobody tells of" (dissoc record :compiled) "doesn't say"] ["told of and never started" (update record :started subvec 1) "none were started"]]
+          :let [told (own/not-ours r)]]
+    (row (str "compiled tools " change ": " (or (first told) "NOT TOLD")) (some #(str/includes? % words) told))))
 (row (str "vmlinux of B4's reference has 773 units in C: " (count b4-units)) (= 773 (count b4-units)))
 
 ;; ---- the committed record
@@ -95,7 +104,7 @@
               (every? (fn [[all calls]] (and (str/includes? page (str "| " calls " | ")) (str/includes? page (str "| " all " |")))) causes))))
   (let [{:keys [exit out err]} (host/run {:in host/repo} "bin/window-check" "--held" nm)]
     (row (or (last (host/lines out)) err) (#{0 2} exit)))
-  (let [{:keys [exit out err]} (host/run {:in host/repo} "bin/window-check" "--controls")] (row (str "its walk on small texts: " (or (last (host/lines out)) err)) (zero? exit))))
+  (when (toolchain/x86-64?) (let [{:keys [exit out err]} (host/run {:in host/repo} "bin/window-check" "--controls")] (row (str "its walk on small texts: " (or (last (host/lines out)) err)) (zero? exit)))))
 
 (if-not (.exists (host/file host/repo "/" (of-record ".own.edn")))
   (host/say (str "own-kernel-test: no record of " nm " yet"))
@@ -110,4 +119,6 @@
     (let [said (str/trim (text (of-record "-gcc.said")))] (row said (str/includes? said "refused before a file was made")))))
 
 (host/say (str "own-kernel-test: " (count (filter true? @rows)) " of " (count @rows) " as they must be"))
-(host/end (if (every? true? @rows) 0 1))
+(when-not (every? true? @rows) (host/end 1))
+(when-not (toolchain/x86-64?) (host/not-run "own-kernel-test" "the walk on small texts (bin/window-check --controls): no x86-64 assembler here; the " (count @rows) " other rows hold"))
+(host/end 0)

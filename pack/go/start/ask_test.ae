@@ -1,0 +1,36 @@
+(in-ns 'go.start)
+
+(go/file "ask_test.go"
+  :imports [[strings "strings"] [syscall "syscall"] [testing "testing"] [time "time"]])
+
+(go/func TestMissing "Each thing that can be missing has its own sentence, the most basic first, and a computer that has all gets none.\n" [^{:tag (* testing/T)} t]
+  (let [whole (lit facts :kernel "6.1.0-28-amd64" :able true :group "kvm" :who "ada" :memory 8000 :room 9000 :place "/home/ada/.local/share/lisp-machine")
+      with (fn ^facts [^{:tag (func [^{:tag (* facts)} f])} change] (let [f whole] (change (addr f)) f))
+      (values none little) (values (fn [^{:tag (* facts)} f]) (fn [^{:tag (* facts)} f] (set! (values (.-memory f) (.-room f)) (values 700 400))))]
+    (range [_ c (lit (slice (struct ^{:tag (func [^{:tag (* facts)} f])} change ^string want))
+                   (lit _ none "")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (values (.-memory f) (.-room f)) (values -1 -1))) "")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kernel f) "4.19.0-21-amd64")) "Linux is 4.19.0-21-amd64")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kernel f) "5.3.18")) "not tried on one before 5.4")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kernel f) "5.4.0")) "")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kvm f) syscall/ENOENT)) "sudo modprobe -a kvm_intel kvm_amd")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (values (.-kvm f) (.-able f)) (values syscall/ENOENT false))) "switched on in the BIOS")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kvm f) syscall/EACCES)) "`sudo usermod -aG kvm ada`")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (values (.-kvm f) (.-group f)) (values syscall/EACCES ""))) "`sudo chown ada /dev/kvm`")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kvm f) syscall/EBUSY)) "VirtualBox")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-kvm f) syscall/EINVAL)) "invalid argument")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-memory f) 700)) "needs 2.2 GB of free memory, and 700 MB are free")
+                   (lit _ (fn [^{:tag (* facts)} f] (set! (.-room f) 400)) "needs 1.3 GB of room in /home/ada/.local/share/lisp-machine, and there are 400 MB")
+                   (lit _ little "free memory"))]
+      (let [got (missing (with (.-change c)) 2200 1300)]
+        (when (or (!= (== got "") (== (.-want c) "")) (not (strings/Contains got (.-want c))))
+          (.Errorf t "not %q: %s" (.-want c) got))))))
+
+(go/func TestProgress [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^int64 have ^int64 first ^time/Duration since ^string want))
+                 (lit _ 3000000 3000000 time/Second "fetched 3 of 145 MB")
+                 (lit _ 74000000 3000000 (* 60 time/Second) "fetched 74 of 145 MB, about 60 seconds left")
+                 (lit _ 23000000 3000000 (* 60 time/Second) "fetched 23 of 145 MB, about 6 minutes left")
+                 (lit _ 145000000 3000000 (* 60 time/Second) "it is here; unpacking"))]
+    (when [got (progress (.-have c) (.-first c) 145000000 (.-since c))] (!= got (.-want c))
+      (.Errorf t "%q, not %q" got (.-want c)))))

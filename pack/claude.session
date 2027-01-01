@@ -1,0 +1,2 @@
+# what the word claude types for the person at the first prompt: Claude Code fetched by its own installer where it isn't there yet, and started
+(sh "command -v claude > /dev/null || { curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh && bash /tmp/install.sh; } && claude")

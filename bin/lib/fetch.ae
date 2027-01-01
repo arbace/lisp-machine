@@ -1,0 +1,127 @@
+;; bin/fetch, which says what it is: the pinned kernel into the store, every byte checked. What unpacks, patches and fetches is the host's tar, patch and curl: what they leave is held to digests here.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns fetch (:require [arbace.string :as str] [host])
+  (:import (java.nio.file CopyOption Files StandardCopyOption)))
+
+(defn- env [name] (System/getenv name))
+(def check? (= "--check" (first *command-line-args*)))
+(def offline? (or check? (some? (host/said-of "LISPM_OFFLINE"))))
+(defn- say [& words] (host/say (apply str "fetch: " words)))
+(defn- warn [& words] (host/warn (apply str "fetch: " words)))
+(defn- die [& words] (host/die (apply str "fetch: " words)))
+(defn- pin [name] (read-string (host/text (str host/repo "/pin/" name ".edn"))))
+(def linux (pin "linux"))
+(def alpine (pin "alpine"))
+(def patches "[NAME SHA-256] in the order the recipe applies them." (:patches alpine))
+(def recipe (seq (:recipe alpine)))
+(def config-name (.getName (host/file (:file (:config alpine)))))
+(def src (str (env "LISPM_STORE") "/src"))
+(def alp "The recipe's files, patches and the configuration, by their pinned names." (str src "/alpine-" (:version alpine)))
+(def tree (env "LISPM_TREE"))
+(def archive (str "aports-linux-lts-" (:commit (:aports alpine)) ".tar.gz"))
+(def places (atom (into [src alp (str (env "LISPM_STORE") "/src-" (env "LISPM_VERSION")) (str (env "LISPM_STORE") "/alpine-" (env "LISPM_VERSION") "/recipe")] (host/words (host/said-of "LISPM_PLACES" "/boot")))))
+
+(defn- file? [path] (.isFile (host/file path)))
+(defn- name! "Gives the finished file FROM the name TO." [from to]
+  (.mkdirs (.getParentFile (host/file to))) (Files/move (.toPath (host/file from)) (.toPath (host/file to)) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE])))
+(defn- there? "Whether the file TO, once it is there, holds the bytes of SHA: taken from the first of the places that has them." [name sha to]
+  (let [own (when (file? to) (host/digest to))]
+    (or (= own sha)
+        (do (when own (warn to " is not the pin's " name " (sha256 " own ", pinned " sha ")"))
+            (when-not check?
+              (true? (some (fn [place]
+                      (let [f (str place "/" name)]
+                        (when (and (file? f) (not (and own (Files/isSameFile (.toPath (host/file f)) (.toPath (host/file to))))))
+                          (if (= sha (host/digest f)) (try (host/copy! f (str to ".new")) (name! (str to ".new") to) (say name " from " place) true
+                                                     (catch java.io.IOException _ (.delete (host/file to ".new")) (warn f " could not be copied to " to) :not-copied))
+                              (warn f " passed over: not the pin's " name)))))
+                    @places)))))))
+(defn- fetched? "From the network, refused unless its bytes are SHA's." [url sha to]
+  (when-not offline?
+    (say "fetching " url)
+    (let [t (str src "/.fetch." (.pid (ProcessHandle/current))), _ (.mkdirs (host/file src)), got (and (zero? (host/pass {} "curl" "-fsSL" "-o" t url)) (host/digest t))]
+      (cond (not got) (do (.delete (host/file t)) false)
+            (= got sha) (do (name! t to) true)
+            :else (do (warn url ": sha256 " got ", pinned " sha ": refused") (.delete (host/file t)) false)))))
+
+(defn- files-of "How many regular files the directory DIR holds, no link followed." [dir] (count (host/files-under dir)))
+(defn- tree-digest "The SHA-256 of the lines `SHA256  ./PATH` of its regular files, in the order of the paths' bytes." [dir]
+  (host/sha256 (host/latin-bytes (str/join (host/at-once 4 #(str (host/digest dir "/" %) "  ./" % "\n") (sort-by #(str % "\u0000") (host/files-under dir)))))))
+
+;; ---- the files
+(defn- unpacked "Unpacks TAR into the new directory DIR; the end where that fails." [tar dir & opts]
+  (.mkdirs (host/file dir)) (let [exit (apply host/pass {} "tar" (concat opts [tar "-C" dir]))] (when-not (zero? exit) (host/end exit))) dir)
+(defn- files! []
+  (.mkdirs (host/file src))
+  (let [{:keys [file url sha256 size]} linux, to (str src "/" file)]
+    (when-not (or (there? file sha256 to) (fetched? url sha256 to)) (die "no " file " with the pinned sha256 " sha256 ": refused"))
+    (when-not (= size (.length (host/file to))) (die file ": size " (.length (host/file to)) ", pinned " size))
+    (say file " ok (" size " bytes, sha256 " sha256 "); signature NOT checked: " (:needs (:signature linux))))
+  ;; Alpine's recipe and patches, each file by its own digest; the recipe's archive is one more place, opened only at its pin
+  (let [wanted (concat patches recipe), missing (fn [] (vec (remove (fn [[n sha]] (there? n sha (str alp "/" n))) wanted))), {:keys [url sha256]} (:aports alpine), to (str src "/" archive)]
+    (when (< (count wanted) 2) (die host/repo "/pin/alpine.edn: no patches or recipe files read"))
+    (when (and (seq (missing)) (not check?) (or (there? archive sha256 to) (fetched? url sha256 to)))
+      (let [t (unpacked to (host/scratch ".recipe" src) "-xzf"), at (first (filter #(= "APKBUILD" (.getName (host/file %))) (host/files-under t)))]
+        (when at (swap! places conj (.getParent (host/file t "/" at))))))
+    (let [lost (missing)]
+      (doseq [[n sha] lost] (warn "no " n " with the pinned sha256 " sha ": refused"))
+      (when (seq lost) (die "Alpine's recipe is not the pin's"))))
+  ;; the resolved configuration, the aim's: no build reads it yet, so its absence is only said; a wrong one is refused
+  (let [to (str alp "/" config-name)]
+    (cond (there? config-name (:sha256 (:config alpine)) to) (say config-name " ok")
+          (file? to) (die to " is not the pin's: refused")
+          :else (say config-name ": not found at its pin (the aim's configuration; no build reads it yet)")))
+  (say "alpine " (:version alpine) " ok: " (count patches) " patches, " (count recipe) " recipe files, each at its sha256"))
+
+;; ---- the tree
+(defn- tree! []
+  (let [{:keys [files sha256]} (:tree alpine)]
+    (if-not (.isDirectory (host/file tree))
+      (let [_ (when check? (die tree " not extracted")), _ (say "extracting " (:file linux))
+            t (unpacked (str src "/" (:file linux)) (str src "/.extract." (.pid (ProcessHandle/current))) "-xJf"), top (str t "/" (:top linux)), n (files-of top)]
+        (when-not (= n (:files (:tree linux))) (die (:file linux) " holds " n " files, pinned " (:files (:tree linux))))
+        (doseq [[p] patches]
+          (when-not (zero? (host/pass {:log (str t "/log")} "patch" "-d" top "-p1" "-N" "--no-backup-if-mismatch" "-i" (str alp "/" p))) (host/warn (str/trim-newline (host/text (str t "/log")))) (die p " does not apply"))
+          (say "applied " p))
+        (let [d (tree-digest top)] (when-not (= d sha256) (die "the patched tree's digest is " d ", pinned " sha256 ": refused (" top ")")))
+        (name! top tree) (host/tree! t))
+      (when check? (let [d (tree-digest tree)] (when-not (= d sha256) (die tree ": the tree's digest is " d ", pinned " sha256 ": refused")))))
+    (let [n (files-of tree)]
+      (when-not (= n files) (die tree " has " n " files, pinned " files " (remove it to extract again)"))
+      (say tree " ok (" n " files" (when check? ", the tree's digest") ")"))))
+
+;; ---- the controls: a copy of this command, in a store of its own, without the network and without another place
+(defn- controls []
+  (let [d (host/scratch "fetch-controls" (env "TMPDIR")), store (str d "/store"), their-pin (fn [n] (str d "/repo/pin/" n ".edn")), rows (atom []), alp-name (.getName (host/file alp)), tree-name (.getName (host/file tree))
+        flip (fn [sha n] (host/made-of! (their-pin n) #(str/replace % sha (str/join (map (zipmap "0123456789abcdef" "123456789abcdef0") sha))))) ; every digit of the digest another
+        cp (fn [& words] (when-not (zero? (apply host/pass {} "cp" words)) (die "controls: cp " (str/join " " words))))
+        fresh (fn [] (host/tree! store) (host/copy-tree! (str host/repo "/pin") (str d "/repo/pin")) (.mkdirs (host/file store "/src")) ; (the archive and the tree by hard links: nothing may be written into them)
+                (cp "-al" (str src "/" (:file linux)) (str store "/src/")) (cp "-a" alp (str store "/src/")) (cp "-al" tree (str store "/src/")))
+        row (fn [what passes? words & args]
+              (let [{:keys [exit out err]} (apply host/run {:env (-> (into {} (System/getenv)) (dissoc "LISPM_TREE" "LISPM_WORK") (assoc "LISPM_STORE" store "LISPM_OFFLINE" "1" "LISPM_PLACES" (str d "/none")))} (str d "/repo/bin/fetch") args)
+                    ls (host/lines (str out err)), line (first (filter #(str/includes? % words) ls)), ok (and (= passes? (zero? exit)) (some? line))]
+                (swap! rows conj ok) (when-not ok (doseq [l (take-last 3 ls)] (host/say l)))
+                (host/say (str (if ok "ok" "WRONG") ": " what ": " (if (zero? exit) "passes" "refused") ": " line))))
+        [patch patch-sha] (first patches), [file file-sha] (first recipe), only-archive (fn [] (fresh) (host/tree! (str store "/src/" alp-name)) (cp (str src "/" archive) (str store "/src/")))]
+    (host/copy-tree! (str host/repo "/bin") (str d "/repo/bin"))
+    (fresh) (row "the store as it is" true "the tree's digest" "--check")
+    (flip (:sha256 linux) "linux") (row "the archive's digest wrong" false (str "no " (:file linux) " with the pinned sha256") "--check")
+    (fresh) (flip patch-sha "alpine") (row "a patch's digest wrong" false (str "no " patch " with the pinned sha256") "--check")
+    (fresh) (flip file-sha "alpine") (row "the recipe's digest wrong" false (str "no " file " with the pinned sha256") "--check")
+    (fresh) (flip (:sha256 (:config alpine)) "alpine") (row "the configuration's digest wrong" false (str config-name " is not the pin's") "--check")
+    (fresh) (flip (:sha256 (:tree alpine)) "alpine") (row "the tree's digest wrong" false "the tree's digest is" "--check")
+    (fresh) (let [readme (str store "/src/" tree-name "/README"), was (host/text readme)] (.delete (host/file readme)) (host/write! readme (str/replace was "L" "l"))) ; (taken away first: it is a link to the store's own)
+    (row "one file of the tree changed" false "the tree's digest is" "--check")
+    ;; the recipe's archive as the only place of the files: at its pin it serves, at a wrong one it isn't opened
+    (if (there? archive (:sha256 (:aports alpine)) (str src "/" archive))
+      (do (only-archive) (row "the files from the recipe's archive alone" true (str patch " from"))
+          (only-archive) (flip (:sha256 (:aports alpine)) "alpine") (row "the recipe's archive's digest wrong" false (str archive " is not the pin's")))
+      (do (swap! rows conj false) (host/say "WRONG: no recipe archive at its pin: two rows not run")))
+    ;; a wrong file in the first place, the right one in another
+    (fresh) (name! (str store "/src/" alp-name "/" patch) (str store "/src-" (env "LISPM_VERSION") "/" patch)) (host/write! (str store "/src/" patch) "wrong\n")
+    (row "a wrong file in one place, the pinned one in another" true "passed over")
+    (say "controls: " (count (filter true? @rows)) " of " (count @rows) " as they must be")
+    (if (every? true? @rows) 0 1)))
+
+(let [[how] *command-line-args*]
+  (host/end (cond (= how "controls") (controls) (contains? #{nil "" "--check"} how) (do (files!) (tree!) 0) :else (host/usage "fetch"))))

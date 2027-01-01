@@ -1,0 +1,147 @@
+(in-ns 'go.lispm.shell)
+(go/file "signal.go" :imports [[os "os"] [signal "os/signal"] [runtime "runtime"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/var signalNames (lit (slice string) "EXIT" "HUP" "INT" "QUIT" "ILL" "TRAP" "ABRT" "BUS" "FPE" "KILL" "USR1" "SEGV" "USR2" "PIPE" "ALRM" "TERM" "STKFLT" "CHLD" "CONT" "STOP" "TSTP" "TTIN" "TTOU" "URG" "XCPU" "XFSZ" "VTALRM" "PROF" "WINCH" "IO" "PWR" "SYS"))
+(go/func signalOf "signalOf is the number of a signal: 15, TERM, SIGTERM; -1 when there is none.\n" ^int [^string name]
+  (when [n (numbered name)] (>= n 0) (if (< n 65) (return n) (return -1)))
+  (let [up (strings/TrimPrefix (strings/ToUpper name) "SIG")]
+    (range [i one signalNames] (when (== one up) (return i))))
+  -1)
+(go/func signalName ^string [^int n] (if (< n (len signalNames)) (return (aget signalNames n)) (return (decimal n))))
+
+(go/type doing_ (array 4 uint64)) ; what the kernel does with a signal
+(go/func action "action has the kernel do with a signal what it does by itself, 0, or nothing, 1; what it did before.\n" ^doing_ [^syscall/Signal n ^uint64 to]
+  (let [now (lit doing_ to)
+        old (lit doing_)]
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGACTION (conv uintptr n) (conv uintptr (conv unsafe/Pointer (addr now))) (conv uintptr (conv unsafe/Pointer (addr old))) 8 0 0)
+    old))
+(go/func restored "restored has the kernel do that with a signal; what it did before.\n" ^doing_ [^syscall/Signal n ^doing_ to]
+  (let [old (lit doing_)]
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGACTION (conv uintptr n) (conv uintptr (conv unsafe/Pointer (addr to))) (conv uintptr (conv unsafe/Pointer (addr old))) 8 0 0)
+    old))
+(go/func handed_ "handed_ is what the kernel does with a signal now.\n" ^doing_ [^int n]
+  (let [old (lit doing_)]
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGACTION (conv uintptr n) 0 (conv uintptr (conv unsafe/Pointer (addr old))) 8 0 0)
+    old))
+(go/var ^{:tag (array 65 uint32) :go/linkname "noted runtime.handlingSig"} noted) ; what Go's runtime notes of the signals it takes: the kernel may hand them to it, and what this process starts has the kernel do with them what it does by itself
+(go/var ^{:tag (func []) :go/linkname "takeFaults runtime.takeFaults"} takeFaults) ; only the changed runtime has it: nil with Go's own runtime, which takes faults from the start
+(go/var faults (lit (array 3 syscall/Signal) syscall/SIGBUS syscall/SIGFPE syscall/SIGSEGV))
+(go/type threefold (array 3 doing_))
+(go/var ^threefold taken) ; what the kernel does with these three when Go's runtime takes them
+(go/func outliving "outliving has a pointer to nowhere in a command's forms be a panic, which ends that command alone; what the kernel did with such faults before, for mortal.\n" ^threefold []
+  (let [^threefold was (zero threefold)]
+    (when (== takeFaults nil) (return was))
+    (if (== (aget (aget taken 0) 0) 0)
+      (do (range [i n faults] (aset was i (handed_ (conv int n))))
+          (takeFaults)
+          (range [i n faults] (aset taken i (handed_ (conv int n)))))
+      (range [i n faults] (aset was i (restored n (aget taken i)))))
+    (range [_ n faults] (aset noted n 1))
+    was))
+(go/func mortal "mortal is the end of that.\n" [^threefold was]
+  (when (== takeFaults nil) (return))
+  (range [i n faults] (aset noted n 0) (restored n (aget was i))))
+(go/var single true) ; this process has one thread, as with the changed runtime
+(go/func unwatched "unwatched gives back what Go's own runtime takes over at the start; the changed one takes nothing.\n" []
+  (when (== (aget (handed_ 15) 0) 0) (return))
+  (set! single false)
+  (range [_ n (lit (slice int) 1 2 3 6 10 12 13 14 15 16 17 20 21 22 24 25 26 28 29 30)]
+    (when (> (aget (handed_ n) 0) 1)
+      (signal/Ignore (conv syscall/Signal n))
+      (action (conv syscall/Signal n) 0))))
+
+(go/func masked "masked sets which signals have to wait; the ones before.\n" ^uint64 [^uint64 to]
+  (let [^uint64 was 0]
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGPROCMASK 2 (conv uintptr (conv unsafe/Pointer (addr to))) (conv uintptr (conv unsafe/Pointer (addr was))) 8 0 0)
+    was))
+(go/method holding "holding has SIGINT wait while the shell waits for a program: the program may have a use for Ctrl-C and go on, and only when it has ended does the shell end too. What it gives is for masked, afterwards.\n" ^uint64 [^{:tag (* Shell)} s]
+  (when (or (not single) (aget (.-watched (.-all s)) syscall/SIGINT)) (return 0))
+  (let [was (masked 0)]
+    (masked (bit-or was 2))
+    was))
+(go/method freed [^{:tag (* Shell)} s ^uint64 was] (when (and single (not (aget (.-watched (.-all s)) syscall/SIGINT))) (masked was)))
+
+(go/var ^{:tag (array 65 bool)} deaf) ; the signals that the shell ignores and what it starts doesn't
+(go/func hush "hush has the shell itself ignore SIGQUIT, when it wasn't told to before it began.\n" []
+  (when (== (aget (handed_ 3) 0) 0) (action syscall/SIGQUIT 1) (set! (aget deaf 3) true)))
+
+(go/method ignores ^bool [^{:tag (* Shell)} s ^int n] (let [(values what there) (aget (.-traps s) n)] (and there (== what ""))))
+(go/method settle "settle has the signal done what the trap says: ignored, caught, or what the kernel does by itself.\n" [^{:tag (* Shell)} s ^int n]
+  (let [(values what there) (aget (.-traps s) n)
+        sig (conv syscall/Signal n)
+        all (.-all s)]
+    (when (== n 0) (return))
+    (when (and (aget deaf n) (not there)) (return))
+    (when (aget deaf n) (set! (aget deaf n) false) (action sig 0))
+    (when (.heeds s n what there)
+      (when (not (aget (.-watched all) sig))
+        (when (and (== (aget (handed_ n) 0) 1) (not (aget (.-muted all) sig))) (return)) ; ignored before the shell began: so it stays
+        (when (== (.-told all) nil)
+          (set! (.-told all) (make (chan os/Signal) 256))
+          (signal/Notify (.-told all) (conv syscall/Signal marker)))
+        (delete (.-muted all) sig)
+        (signal/Notify (.-told all) sig)
+        (set! (aget (.-watched all) sig) true))
+      (return))
+    (when (aget (.-watched all) sig)
+      (signal/Ignore sig)
+      (set! (aget (.-muted all) sig) true)
+      (delete (.-watched all) sig))
+    (when (and (not (aget (.-muted all) sig)) (== (aget (handed_ n) 0) 1)) (return))
+    (set! (aget (.-muted all) sig) there)
+    (if there (action sig 1) (action sig 0))
+    (when (or (== n 7) (== n 8) (== n 11)) (set! (aget noted n) 0) (when (and (not there) (.-interactive all)) (.minds s n)))
+    (when (and (not there) (or (== n 3) (and (== n 15) (.-interactive all)) (and (> (.-tty all) 0) (>= n 20) (<= n 22)))) (.rests s n))))
+(go/method restore "restore is the end of a subshell for the process: signals, directory and the rest are again what they were. OF is the shell it was in.\n" [^{:tag (* Shell)} s ^{:tag (* Shell)} of]
+  (range [n what (.-traps s)]
+    (let [(values was there) (aget (.-traps of) n)]
+      (when (or (not there) (!= (== was "") (== what ""))) (.settle of n))))
+  (range [n _ (.-traps of)] (when [(values _ there) (aget (.-traps s) n)] (not there) (when (.ignores of n) (.settle of n))))
+  (when (!= (.-undo s) nil) (.back (.-undo s))))
+
+(go/func toSelf "toSelf sends a signal to this process: to the thread that runs here, so that it has done what it does before the next command. One to the whole process may wait for another thread, which holds its signals back for a moment when it makes a further one.\n" ^error [^syscall/Signal n]
+  (let [(values thread _ _) (syscall/RawSyscall syscall/SYS_GETTID 0 0 0)] (syscall/Tgkill (syscall/Getpid) (conv int thread) n)))
+(go/const marker 64) ; a signal that no script uses
+(go/method flush "flush waits until all signals that have come so far are told: Go's package tells of them from another thread.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)]
+    (when (== (.-told all) nil) (return))
+    (syscall/Kill (syscall/Getpid) marker)
+    (while true
+      (let [n (conv int (assert syscall/Signal (<! (.-told all))))]
+        (when (== n marker) (return))
+        (set! (.-pending all) (append (.-pending all) n))))))
+(go/method heard "heard does the traps of the signals that have come.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)]
+    (when (and (== (len (.-watched all)) 0) (== (len (.-pending all)) 0)) (return))
+    (runtime/Gosched)
+    (while true
+      (let [none false]
+        (select (case [one (<! (.-told all))] (when (!= one (conv syscall/Signal marker)) (set! (.-pending all) (append (.-pending all) (conv int (assert syscall/Signal one))))))
+                (default (set! none true)))
+        (when none (break))))
+    (while (and (> (len (.-pending all)) 0) (== (.-skip s) on))
+      (let [n (aget (.-pending all) 0)
+            (values what there) (aget (.-traps s) n)
+            mine there]
+        (set! (.-pending all) (subslice (.-pending all) 1))
+        (when (and (> (.-sub s) 0) (not (minor n)) (or (not there) (== n 2))) (set! (.-above all) (append (.-above all) n))) ; the keyboard's goes to all
+        (when (and (not mine) (== n 2))
+          (when (> (.-sub s) 0) (delete (.-traps s) 0) (.leave s 130))
+          (when (.-interactive all) (.say s 2 "\n") (.leave s 130))
+          (action syscall/SIGINT 0)
+          (toSelf syscall/SIGINT))
+        (when (and (not mine) (.-interactive all) (!= n 2) (not (minor n)) (== (.-sub s) 0)) ; what would have ended it does, but the terminal is as it was
+          (.uncontrol s)
+          (signal/Reset (conv syscall/Signal n))
+          (action (conv syscall/Signal n) 0)
+          (toSelf (conv syscall/Signal n)))
+        (when (!= what "")
+          (let [status (.-status s)]
+            (.evaluate s what (.-doing s))
+            (when (== (.-skip s) on) (set! (.-status s) status))))))))
+(go/method passed_ "passed_ gives the shell around a subshell that has ended what came for it meanwhile.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)
+        ^{:tag (slice int)} stays nil]
+    (range [_ n (.-above all)]
+      (if (and (> n 255) (> (.-sub s) 0)) (set! stays (append stays n)) (set! (.-pending all) (append (.-pending all) (bit-and n 255)))))
+    (set! (.-above all) stays)))

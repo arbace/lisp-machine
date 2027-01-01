@@ -1,0 +1,23 @@
+;; What differs from Alpine's on purpose in the commands of SET=disk (test/commands-archive.ae), as commands-archive-known.ae has it.
+(let [line? (fn [re] (fn [c _ _] (boolean (re-find re (:line c)))))
+      has (fn [k s] (fn [_ _ o] (str/includes? (str (k o)) s)))
+      theirs-has (fn [k s] (fn [_ t _] (str/includes? (str (k t)) s)))
+      but (fn [& ks] (fn [_ t o] (= (apply dissoc t ks) (apply dissoc o ks))))
+      all (fn [& fs] (fn [c t o] (every? #(% c t o) fs)))
+      either (fn [& fs] (fn [c t o] (boolean (some #(% c t o) fs))))]
+  [{:name "a directory, and a link that leads nowhere, are told by their own names, and no file is left beside" :when (line? #"(dos2unix|unix2dos) [dl]$")}
+   {:name "behind a value that lacks nothing is told" :when (line? #"getopt -o ab: -- -a x -b$")}
+   {:name "a mode that is none installs nothing" :when (all (line? #"install .*-m xyz") (has :err "invalid mode"))}
+   {:name "several files are installed into a directory, never one over the other" :when (all (line? #"install (-D )?a [bc] (nodir|[bc]|n3/n4)$") (has :status "1"))}
+   {:name "that the symbols stay is told in other words" :when (all (line? #"install -s") (but :err))}
+   {:name "what couldn't be written whole doesn't take the name" :when (all (line? #"ulimit") (has :out "4\n"))}
+   {:name "a quote in a name doesn't end it" :when (all (line? #"makemime 'q") (but :out))}
+   {:name "the head of a part whose file can't be opened isn't written" :when (all (line? #"makemime nofile") (but :out))}
+   {:name "a letter can't be written where no directory is" :when (line? #"makemime -o nodir")}
+   {:name "the parts of a letter, those in others too, whatever follows the last, and quoted-printable" :when (all (line? #"reformime") (either (theirs-has :status "139") (theirs-has :err "Segmentation") (theirs-has :err "no support") (theirs-has :err "not supported")) (has :status "0"))}
+   {:name "what stands behind the last part is no part" :when (all (line? #"makemime a.* reformime") (but :left))}
+   {:name "the files behind one that can't be written over are done too" :when (all (line? #"shred nofile d s") (has :out "0\n"))}
+   {:name "no program is started for a part" :when (line? #"reformime -X")}
+   {:name "a name that the letter gives is shown with the prefix when its file can't be made" :when (line? #"reformime -x nodir/")}
+   {:name "a link in the place of a part is replaced, not followed; .. is no name" :when (all (line? #"ln -s \.\./out|filename=.\.\.") (but :left :out :err :status))}
+   {:name "what would steer the terminal is shown as ?" :when (line? #"T2/a.*033")}])

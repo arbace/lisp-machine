@@ -1,0 +1,38 @@
+#!/bin/bash
+# test/shell-prompt [--controls] [--only TITLE] [--usual]: our shell with a person (cmd/go/lispm/shell/prompt.ae, edit.ae, job.ae) beside the installed busybox's sh: the sessions of test/shell-prompt-made.ae, typed at a pseudo-terminal, give the same
+# picture after every step: the keys, the earlier lines, names completed, jobs stopped and continued; and however it ends, the terminal is as it was found. Both run as the user 65534 in a jail (chroot) of busybox, its C library and our program.
+# --controls: with planted faults, each of which must be told; and with two faults of the forms themselves, a nil and an index that is too great, after which the shell must go on. Needs root, to make the jail and enter it.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} only=() controls= usual=
+while [ $# -gt 0 ]; do case $1 in
+  --controls) controls=1 ;;
+  --only) only=(only "${2:?--only TITLE}"); shift ;;
+  --usual) usual=--usual ;;
+  *) echo "shell-prompt: $1: no such word" >&2; exit 2 ;;
+esac; shift; done
+[ "$(id -u)" = 0 ] || { echo "shell-prompt: it takes root to enter the jail, where the shells run as nobody" >&2; exit 1; }
+[ -x /bin/busybox ] || { echo "shell-prompt: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/shell-prompt.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+jails() { # OUR PROGRAM: the two jails, with the files that the sessions find
+  local side j c; rm -rf "${w:?}/theirs" "${w:?}/ours"
+  for side in theirs ours; do
+    j=$w/$side; mkdir -p "$j"/{bin,lib,etc,dev,t,s/dir/sub,s/many}; cp /bin/busybox "$j/bin/"; cp /lib/ld-musl-*.so.1 "$j/lib/"; echo "$w" > "$j/this-is-the-jail"; mknod -m 666 "$j/dev/null" c 1 3; mknod -m 666 "$j/dev/tty" c 5 0
+    printf 'root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n' > "$j/etc/passwd"
+    for c in cat sed wc ls sleep stty true false seq grep printf head tail cp; do ln -s busybox "$j/bin/$c"; done
+    echo one > "$j/s/alpha.txt"; echo two > "$j/s/alpine.md"; echo > "$j/s/sp ace"; : > "$j/s/.hid"; printf '#!/bin/busybox sh\necho prog\n' > "$j/s/prog"; chmod 755 "$j/s/prog"; : > "$j/s/dir/é1"; echo 'sleep 0.1; kill -9 $$' > "$j/s/die"; echo 'kill -STOP $$; echo on' > "$j/s/halt"
+    for c in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do : > "$j/s/many/f$c"; done
+    ln -s busybox "$j/bin/sh"; chown 65534:65534 "$j/t"; chmod 755 "$j" "$j"/{bin,lib,etc,dev}
+  done
+  cp "$1" "$w/ours/bin/commands"; ln -sfn commands "$w/ours/bin/sh"
+}
+judge() { "$exe" "$repo/test/shell-prompt.ae" "$w" "$@"; }
+if [ -n "$controls" ]; then
+  for how in told survived; do
+    f=$w/$how; mkdir -p "$f/bin/lib" "$f/pin"; cp -r "$repo/cmd" "$f/"; cp "$repo/bin/commands" "$f/bin/"; cp "$repo/bin/lib/store.bash" "$f/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$f/pin/"
+    "$exe" -e "(doseq [{:keys [what file old new]} (get (read-string (slurp \"$repo/test/shell-prompt-faults.ae\")) :$how)] (let [f (str \"$f/cmd/go/lispm/shell/\" file) s (slurp f) i (.indexOf s old)] (when (or (neg? i) (not= i (.lastIndexOf s old))) (println \"FAIL: not there once:\" what) (System/exit 1)) (spit f (str (subs s 0 i) new (subs s (+ i (count old)))))))"
+    ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$f/bin/commands" --build); jails "$ours"; judge "$how"
+  done
+else jails "${SHELL_EXE:-$("$repo/bin/commands" $usual --build)}"; judge "${only[@]}"; fi

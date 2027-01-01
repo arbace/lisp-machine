@@ -1,0 +1,215 @@
+;; One block of the download unpacked: an .xz file as `xz` writes one (https://tukaani.org/xz/xz-file-format.txt), of one block by LZMA2. The stranger's computer needs no xz for it.
+;; The block goes into a buffer of its whole size, so what was written before is the dictionary, and there is no other. Anything that isn't so is an error, never a panic; what comes out
+;; is held to its SHA-256 by who asked (unpack.ae), so the file's own checks (CRC32) aren't looked at.
+(in-ns 'go.start)
+
+(go/file "xz.go"
+  :imports [[errors "errors"] [fmt "fmt"]])
+
+(go/type lengths "lengths is how a match's length is coded: below 8, below 16, or above.\n"
+  (struct
+    ^{:tag (array 2 uint16)} choice
+    ^{:tag (array 128 uint16)} low
+    ^{:tag (array 128 uint16)} mid
+    ^{:tag (array 256 uint16)} high))
+
+(go/type lzma (struct
+    ^{:tag (slice byte)} in ^int at
+    ^uint32 rng ^uint32 code
+    ^{:tag (slice byte)} out ^int n
+    ^uint lc ^int lp ^int pb ; lp and pb as masks
+    ^int state
+    ^{:tag (array 4 int)} back ; the last four distances, 0 the byte before
+    ^{:tag (array 192 uint16)} match
+    ^{:tag (array 192 uint16)} short
+    ^{:tag (array 12 uint16)} rep ^{:tag (array 12 uint16)} rep0 ^{:tag (array 12 uint16)} rep1 ^{:tag (array 12 uint16)} rep2
+    ^{:tag (array 256 uint16)} slot
+    ^{:tag (array 128 uint16)} near
+    ^{:tag (array 16 uint16)} align
+    ^lengths len ^lengths again
+    ^{:tag (array 0x3000 uint16)} lit))
+
+(go/func even "even sets each chance to one half.\n" [^{:tag (slice uint16)} p]
+  (range [i p] (aset p i 1024)))
+
+(go/method fresh "fresh forgets what was learned, but not what was written.\n" [^{:tag (* lzma)} d]
+  (set! (values (.-state d) (.-back d)) (values 0 (lit (array 4 int))))
+  (range [_ p (lit (slice (slice uint16)) (subslice (.-match d)) (subslice (.-short d)) (subslice (.-rep d)) (subslice (.-rep0 d)) (subslice (.-rep1 d)) (subslice (.-rep2 d)) (subslice (.-slot d))
+                (subslice (.-near d)) (subslice (.-align d)) (subslice (.-lit d))
+                (subslice (.-choice (.-len d))) (subslice (.-low (.-len d))) (subslice (.-mid (.-len d))) (subslice (.-high (.-len d)))
+                (subslice (.-choice (.-again d))) (subslice (.-low (.-again d))) (subslice (.-mid (.-again d))) (subslice (.-high (.-again d))))]
+    (even p)))
+
+(go/method more "more keeps the range wide enough for the next bit.\n" [^{:tag (* lzma)} d]
+  (when (< (.-rng d) (<< 1 24))
+    (set! (.-rng d) (<< (.-rng d) 8))
+    (set! (.-code d) (bit-or (<< (.-code d) 8) (conv uint32 (aget (.-in d) (.-at d)))))
+    (inc! (.-at d))))
+
+(go/method bit ^int [^{:tag (* lzma)} d ^{:tag (* uint16)} p]
+  (.more d)
+  (let [chance (conv uint32 @p)
+      bound (* (>> (.-rng d) 11) chance)]
+    (when (< (.-code d) bound)
+      (set! (.-rng d) bound)
+      (set! @p (conv uint16 (+ chance (>> (- 2048 chance) 5))))
+      (return 0))
+    (set! (.-rng d) - bound)
+    (set! (.-code d) - bound)
+    (set! @p (conv uint16 (- chance (>> chance 5))))
+    1))
+
+(go/method tree "tree is a number of so many bits, its highest first.\n" ^int [^{:tag (* lzma)} d ^{:tag (slice uint16)} p ^uint bits]
+  (let [m 1]
+    (range [bits]
+      (set! m (+ (* 2 m) (.bit d (addr (aget p m))))))
+    (- m (<< 1 bits))))
+
+(go/method reverse "reverse is one, its lowest first.\n" ^int [^{:tag (* lzma)} d ^{:tag (slice uint16)} p ^uint bits]
+  (let [(values m v) (values 1 0)]
+    (range [i bits]
+      (let [b (.bit d (addr (aget p m)))]
+        (set! m (+ (* 2 m) b))
+        (set! v + (<< b i))))
+    v))
+
+(go/method length ^int [^{:tag (* lzma)} d ^{:tag (* lengths)} l ^int place]
+  (when (== (.bit d (addr (aget (.-choice l) 0))) 0)
+    (return (+ 2 (.tree d (subslice (.-low l) (* 8 place) (+ 8 (* 8 place))) 3))))
+  (when (== (.bit d (addr (aget (.-choice l) 1))) 0)
+    (return (+ 10 (.tree d (subslice (.-mid l) (* 8 place) (+ 8 (* 8 place))) 3))))
+  (+ 18 (.tree d (subslice (.-high l)) 8)))
+
+(go/method distance "distance is a new one, for a match of this length.\n" ^int [^{:tag (* lzma)} d ^int length]
+  (let [kind (* 64 (- (min length 5) 2))
+      slot (.tree d (subslice (.-slot d) kind (+ kind 64)) 6)]
+    (when (< slot 4)
+      (return slot))
+    (let [bits (- (conv uint (>> slot 1)) 1)
+        far (<< (bit-or 2 (bit-and slot 1)) bits)]
+      (when (< slot 14)
+        (return (+ far (.reverse d (subslice (.-near d) (- far slot)) bits))))
+      (let [v 0]
+        (range [(- bits 4)]
+          (.more d)
+          (set! (.-rng d) >> 1)
+          (set! v << 1)
+          (when (>= (.-code d) (.-rng d))
+            (set! (.-code d) - (.-rng d))
+            (inc! v)))
+        (+ far (<< v 4) (.reverse d (subslice (.-align d)) 4))))))
+
+(go/method literal [^{:tag (* lzma)} d]
+  (let [before 0]
+    (when (> (.-n d) 0)
+      (set! before (conv int (aget (.-out d) (- (.-n d) 1)))))
+    (let [p (subslice (.-lit d) (* 0x300 (+ (<< (bit-and (.-n d) (.-lp d)) (.-lc d)) (>> before (- 8 (.-lc d))))))
+        m 1]
+      (when (>= (.-state d) 7) ; after a match: the byte that would have gone on with it helps
+        (let [other (conv int (aget (.-out d) (- (.-n d) (aget (.-back d) 0) 1)))]
+          (while (< m 0x100)
+            (set! other << 1)
+            (let [high (bit-and other 0x100)
+                b (.bit d (addr (aget p (+ 0x100 high m))))]
+              (set! m (+ (* 2 m) b))
+              (when (!= (>> high 8) b)
+                (break))))))
+      (while (< m 0x100)
+        (set! m (+ (* 2 m) (.bit d (addr (aget p m))))))
+      (aset (.-out d) (.-n d) (conv byte m))
+      (inc! (.-n d))
+      (cond (< (.-state d) 4) (set! (.-state d) 0)
+            (< (.-state d) 10) (set! (.-state d) - 3)
+            :else (set! (.-state d) - 6)))))
+
+(go/method chunk "chunk unpacks until so much is written.\n" [^{:tag (* lzma)} d ^int end]
+  (let [r (subslice (.-back d))]
+    (while (< (.-n d) end)
+      (let [(values place s length) (values (bit-and (.-n d) (.-pb d)) (.-state d) 1)
+          (values new again single) (values 10 11 11)] ; the states that follow
+        (when (< s 7)
+          (set! (values new again single) (values 7 8 9)))
+        (when (== (.bit d (addr (aget (.-match d) (+ (* 16 s) place)))) 0)
+          (.literal d)
+          (continue))
+        (cond
+          (== (.bit d (addr (aget (.-rep d) s))) 0)
+          (do (set! length (.length d (addr (.-len d)) place))
+              (set! (values (aget r 0) (aget r 1) (aget r 2) (aget r 3)) (values (.distance d length) (aget r 0) (aget r 1) (aget r 2)))
+              (set! (.-state d) new))
+          (.single d s place)
+          (set! (.-state d) single)
+          :else
+          (do (set! length (.length d (addr (.-again d)) place))
+              (set! (.-state d) again)))
+        (let [(values n from) (values (.-n d) (- (.-n d) (aget r 0) 1))]
+          (when (or (< from 0) (> (+ n length) end))
+            (panic "a match from nowhere"))
+          (if (>= (- n from) length)
+            (copy (subslice (.-out d) n (+ n length)) (subslice (.-out d) from n))
+            (range [i length] ; byte by byte, for it reaches into itself
+              (aset (.-out d) (+ n i) (aget (.-out d) (+ from i)))))
+          (set! (.-n d) + length))))))
+
+(go/method single "single has one of the last distances become the first; true when it is the last one again, for one byte.\n" ^bool [^{:tag (* lzma)} d ^int s ^int place]
+  (when (== (.bit d (addr (aget (.-rep0 d) s))) 0)
+    (return (== (.bit d (addr (aget (.-short d) (+ (* 16 s) place)))) 0)))
+  (let [(values r k) (values (subslice (.-back d)) 1)]
+    (when (!= (.bit d (addr (aget (.-rep1 d) s))) 0)
+      (set! k (+ 2 (.bit d (addr (aget (.-rep2 d) s))))))
+    (let [far (aget r k)]
+      (copy (subslice r 1 (+ k 1)) (subslice r 0 k))
+      (aset r 0 far))
+    false))
+
+(go/method chunks "chunks is LZMA2: pieces that say their sizes, each packed or as it is.\n" [^{:tag (* lzma)} d]
+  (while true
+    (let [(values c in) (values (conv int (aget (.-in d) (.-at d))) (subslice (.-in d) (.-at d)))]
+      (when (== c 0)
+        (return))
+      (when (< c 3)
+        (let [size (+ (* 256 (conv int (aget in 1))) (conv int (aget in 2)) 1)]
+          (when (!= (copy (subslice (.-out d) (.-n d)) (subslice in 3 (+ 3 size))) size)
+            (panic "more than was said"))
+          (set! (.-n d) + size)
+          (set! (.-at d) + (+ 3 size))
+          (continue)))
+      (when (< c 0x80)
+        (panic "no piece of LZMA2's"))
+      (let [(values end size how) (values (+ (.-n d) (<< (bit-and c 0x1f) 16) (* 256 (conv int (aget in 1))) (conv int (aget in 2)) 1)
+                                          (+ (* 256 (conv int (aget in 3))) (conv int (aget in 4)) 1)
+                                          (bit-and (>> c 5) 3))
+          head 5]
+        (when (>= how 2)
+          (let [p (conv int (aget in 5))]
+            (set! (values (.-lc d) (.-lp d) (.-pb d)) (values (conv uint (% p 9)) (- (<< 1 (conv uint (% (/ p 9) 5))) 1) (- (<< 1 (conv uint (/ p 45))) 1)))
+            (set! head 6)))
+        (when (>= how 1)
+          (.fresh d))
+        (let [next (+ (.-at d) head size)]
+          (set! (.-rng d) 0xffffffff)
+          (set! (.-code d) (bit-or (<< (conv uint32 (aget in (+ head 1))) 24) (<< (conv uint32 (aget in (+ head 2))) 16) (<< (conv uint32 (aget in (+ head 3))) 8) (conv uint32 (aget in (+ head 4)))))
+          (set! (.-at d) + (+ head 5))
+          (.chunk d end)
+          (set! (.-at d) next))))))
+
+(go/func unxz "unxz unpacks the file in, one block, into out, and says how much of it was filled.\n"
+  [^{:tag (slice byte)} in ^{:tag (slice byte)} out] :results [^int n ^error err]
+  (when (or (< (len in) 24) (!= (aget in 0) 0xfd) (!= (conv string (subslice in 1 6)) "7zXZ\u0000"))
+    (return 0 (errors/New "no .xz file")))
+  (defer ((fn []
+            (when [e (recover)] (!= e nil)
+              (set! err (fmt/Errorf "a damaged .xz file: %v" e))))))
+  (let [head (* 4 (+ 1 (conv int (aget in 12)))) ; the block's: its size, the flags, sizes if they say so, one filter
+      flags (aget in 13)
+      at 14]
+    (range [_ f (lit (slice byte) 0x40 0x80)]
+      (when (!= (bit-and flags f) 0)
+        (while (>= (aget in at) 0x80)
+          (inc! at))
+        (inc! at)))
+    (when (or (!= (bit-and flags 3) 0) (!= (aget in at) 0x21))
+      (return 0 (errors/New "an .xz file with other filters than LZMA2")))
+    (let [d (addr (lit lzma :in in :at (+ 12 head) :out out))]
+      (.chunks d)
+      (return (.-n d) nil))))

@@ -1,6 +1,6 @@
 ;; What of Go's runtime is another one in our small commands (plan/COMMANDS.md, "It begins as fast as a small program"; decided on 31 December 2026), as Go forms: Go's is made for servers, a command has one
 ;; thread and is over in a moment. These six declarations stand in the place of Go's six; cmd/overlay.ae takes those out of a copy and puts these beside it. For the commands of cmd/go/lispm/text alone, none of which
-;; starts or watches another program: with these a program has no thread that would take the processor from one that waits, and no signal is told to it. test/commands-runtime-test tells when anything else is built so.
+;; starts or watches another program: with these a program has no thread that would take the processor from one that waits, and no signal is told to it. One thing is added: a word by which the shell has the faults of its own forms made panics (takeFaults). test/commands-runtime-test tells when anything else is built so.
 (ns go.runtime (:require [arbace.go :as go]))
 (go/package runtime :path "runtime" :files ["commands.go"])
 (load "runtime/commands")

@@ -1,0 +1,335 @@
+(in-ns 'go.lispm.text)
+(go/file "vido.go" :imports [[bytes "bytes"] [fmt "fmt"] [strconv "strconv"] [strings "strings"]])
+
+;; vi: what the keys do between commands, and what is typed into the text.
+
+(go/func keyName "keyName is how the key K is named to a person.\n" ^string [^int k]
+  (cond (and (< k 32) (>= k 0)) (return (+ "^" (conv string (conv rune (+ k 64)))))
+        (== k 127) (return "^?")
+        (< k 127) (return (conv string (conv rune k))))
+  "?")
+
+(go/method keepIn "keepIn puts B into the register that was named, or that without a name; nothing leaves it as it was.\n" [^{:tag (* sheet)} e ^{:tag (slice byte)} b ^bool lines]
+  (when (== (len b) 0) (return))
+  (set! (aget (.-shelves e) (.-shelf e)) (lit stored :text (bytes/Clone b) :lines lines))
+  (set! (.-shelf e) 0))
+
+(go/func doCommand "doCommand does one command, from its first key to its last.\n" [^{:tag (* sheet)} e]
+  (standing e)
+  (let [b (.begin e (.-dot e))]
+    (when (or (== (.-kept e) nil) (!= b (.-keptAt e)))
+      (set! (.-kept e) (bytes/Clone (subslice (.-text e) b (.end e b))))
+      (set! (.-keptAt e) b)))
+  (set! (.-heard e) nil)
+  (let [k (.key e)
+        n 0]
+    (set! (.-said e) "")
+    (while (or (and (>= k \1) (<= k \9)) (and (== k \0) (> n 0)))
+      (set! n (min 100000000 (+ (* n 10) (- k \0))))
+      (set! (.-heard e) nil)
+      (set! k (.key e)))
+    (set! (.-by e) k)
+    (when (not (.-over e)) (.obey e k n))
+    (standing e)
+    (let [by (.-by e)]
+      (when (and (!= by \j) (!= by \k) (!= by 10) (!= by keyUp) (!= by keyDown))
+        (set! (.-column e) (.columnOf e (.-dot e)))
+        (set! (.-ends e) (or (== by \$) (== by keyEnd)))))))
+
+(go/method again1 "again1 has . repeat this command.\n" [^{:tag (* sheet)} e ^int n]
+  (set! (.-shelf e) 0)
+  (set! (.-again e) (.-heard e))
+  (set! (.-times e) n))
+
+(go/method obey "obey does what the key K stands for, N times; 0 when no number was typed.\n" [^{:tag (* sheet)} e ^int k ^int n]
+  (let [many (max n 1)
+        p (.-dot e)
+        b (.begin e p)
+        stop (.end e p)
+        rows (- (.-rows (.-t e)) 1)]
+    (switch k
+      (case [3])
+      (case [27] (set! (.-shelf e) 0) (ring e))
+      (case [12 18] (set! (.-shown e) nil))
+      (case [7])
+      (case [2 keyPageUp] (.scroll e (- 1 rows)))
+      (case [6 keyPageDown] (.scroll e (- rows 1)))
+      (case [4] (.scroll e (/ (- rows 1) 2)))
+      (case [21] (.scroll e (- (/ (- rows 1) 2))))
+      (case [5] (.scroll e 1))
+      (case [25] (.scroll e -1))
+      (case [\"]
+        (let [d (.key e)
+              l (bit-or d 32)]
+          (if (and (>= l \a) (<= l \z) (< d 128)) (set! (.-shelf e) (conv byte l)) (ring e))))
+      (case [\:] (let [(values line ok) (.read e ":")] (when ok (.colon e line))))
+      (case [\.]
+        (when (== (.-again e) nil) (return))
+        (when (> n 0) (set! (.-times e) n))
+        (when (> (.-times e) 0) (range [_ c (strconv/Itoa (.-times e))] (set! (.-keys e) (append (.-keys e) (conv int c)))))
+        (set! (.-keys e) (append (.-keys e) (spread (.-again e)))))
+      (case [\u] (undoLast e))
+      (case [\U]
+        (when (and (!= (.-kept e) nil) (== (.-keptAt e) b))
+          (.change e b (- stop b) (.-kept e) false 0)
+          (set! (.-dot e) (.first e b))))
+      (case [\m]
+        (let [d (.key e)]
+          (if (and (>= (bit-or d 32) \a) (<= (bit-or d 32) \z) (< d 128)) (set! (aget (.-marks e) (conv byte (bit-or d 32))) p) (ring e))))
+      (case [\Z] (cond (!= (.key e) \Z) (ring e) (== (.-changes e) 0) (.colon e "q") :else (.colon e "x")))
+      (case [\z]
+        (let [d (.key e)
+              above 0]
+          (cond (== d \.) (set! above (/ (- rows 1) 2))
+                (== d \-) (set! above (- rows 1)))
+          (set! (values (.-top e) _) (.up e p above))
+          (set! (.-dot e) (.past e p))))
+      (case [\y] (.operate e k n))
+      (case [\Y] (.take1 e k b many))
+      (case [\d \c \< \>] (.operate e k n) (.again1 e n))
+      (case [\D \C]
+        (.keepIn e (subslice (.-text e) p stop) false)
+        (when (< p stop) (.change e p (- stop p) nil false 0))
+        (when (== k \C) (.insert e \I))
+        (.again1 e n))
+      (case [\x keyDelete \X \s]
+        (let [to (min stop (+ p many))]
+          (when (== k \X) (set! to p) (set! p (max b (- p many))) (when (and (== b 0) (> many to)) (ring e)))
+          (when (< p to)
+            (.keepIn e (subslice (.-text e) p to) false)
+            (.change e p (- to p) nil false 0))
+          (set! (.-dot e) p)
+          (when (== k \s) (.insert e \I))
+          (.again1 e n)))
+      (case [\~]
+        (let [to (min stop (+ p many))
+              other (bytes/Clone (subslice (.-text e) p to))]
+          (range [i c other]
+            (cond (and (>= c \a) (<= c \z)) (set! (aget other i) (- c 32))
+                  (and (>= c \A) (<= c \Z)) (set! (aget other i) (+ c 32))))
+          (range [i c other]
+            (when (!= c (aget (.-text e) (+ p i))) (.change e (+ p i) (- to p i) (subslice other i) false 0) (break)))
+          (set! (.-dot e) to)
+          (.again1 e n)))
+      (case [\r]
+        (let [d (.key e)]
+          (cond (or (== d 27) (== d 3) (> d 255)) (return)
+                (> (+ p many) stop) (do (ring e) (.again1 e n) (return)))
+          (if (or (== d 13) (== d 10))
+            (do (.change e p many (lit (slice byte) 10) false 0) (set! (.-dot e) (+ p 1)))
+            (do (.change e p many (bytes/Repeat (lit (slice byte) (conv byte d)) many) false 0) (set! (.-dot e) (+ p many -1))))
+          (.again1 e n)))
+      (case [\J]
+        (for [i many] (> i 0) (dec! i)
+          (let [at (.end e (.-dot e))
+                to (+ at 1)]
+            (when (>= to (len (.-text e))) (set! (.-dot e) at) (break))
+            (while (or (== (aget (.-text e) to) \space) (== (aget (.-text e) to) \tab)) (inc! to))
+            (.change e at (- to at) (lit (slice byte) \space) false 0)
+            (set! (.-dot e) (+ at 1))))
+        (.again1 e n))
+      (case [\p \P] (if (.put e (== k \p) many) (.again1 e n) (set! (.-again e) nil)))
+      (case [\i keyInsert] (.insert e \I) (.again1 e n))
+      (case [\I] (set! (.-dot e) (.first e p)) (.insert e \I) (.again1 e n))
+      (case [\a] (set! (.-dot e) (min stop (+ p 1))) (.insert e \I) (.again1 e n))
+      (case [\A] (set! (.-dot e) stop) (.insert e \I) (.again1 e n))
+      (case [\R] (.insert e \R) (.again1 e n))
+      (case [\o \O]
+        (let [blanks (.indent e p)]
+          (if (== k \o)
+            (do (.change e stop 0 (append (lit (slice byte) 10) (spread blanks)) false 0) (set! (.-dot e) (+ stop 1 (len blanks))))
+            (do (.change e b 0 (append (bytes/Clone blanks) 10) false 0) (set! (.-dot e) (+ b (len blanks)))))
+          (.insert e \L)
+          (.again1 e n)))
+      (default
+        (let [(values to how) (.aim e k n false)]
+          (cond (== how wrongKey) (.cry e (+ "'" (keyName k) "' is not implemented"))
+                (== how failed) (when (== (.-said e) "") (when (!= (aget (.-heard e) (- (len (.-heard e)) 1)) 3) (ring e)))
+                :else (do (when (strings/ContainsRune "GHLM'{}/?nNg%" (conv rune k)) (set! (.-from e) p))
+                          (set! (.-dot e) to))))))))
+
+(go/method past "past is the first place from P on in its line that isn't blank.\n" ^int [^{:tag (* sheet)} e ^int p]
+  (while (or (== (aget (.-text e) p) \space) (== (aget (.-text e) p) \tab)) (inc! p))
+  p)
+(go/method scroll "scroll moves the text N lines up behind the screen; the cursor stays where it is while that is seen.\n" [^{:tag (* sheet)} e ^int n]
+  (let [left 0]
+    (if (> n 0) (set! (values (.-top e) left) (.down e (.-top e) n)) (set! (values (.-top e) _) (.up e (.-top e) (- n))))
+    (let [(values low _) (.down e (.-top e) (- (.-rows (.-t e)) 2))]
+      (cond (> left 0) (set! (.-dot e) (- (len (.-text e)) 1))
+            (< (.-dot e) (.-top e)) (set! (.-dot e) (.-top e))
+            (> (.begin e (.-dot e)) low) (set! (.-dot e) low)))
+    (set! (.-dot e) (.past e (.-dot e)))))
+
+(go/method take1 "take1 keeps N whole lines from P on; false when there aren't as many.\n" ^bool [^{:tag (* sheet)} e ^int k ^int p ^int n]
+  (let [(values q left) (.down e p (- n 1))]
+    (when (> left 0) (ring e) (return false))
+    (.keepIn e (subslice (.-text e) (.begin e p) (+ (.end e q) 1)) true))
+  true)
+
+(go/method operate "operate is d c y < >: they wait for a move, and take what it passes; the same key twice is whole lines.\n" [^{:tag (* sheet)} e ^int k ^int n]
+  (let [d (.key e)
+        m 0
+        p (.-dot e)]
+    (while (or (and (>= d \1) (<= d \9)) (and (== d \0) (> m 0)))
+      (set! m (min 100000000 (+ (* m 10) (- d \0))))
+      (set! d (.key e)))
+    (when (or (> n 0) (> m 0)) (set! m (min 100000000 (* (max n 1) (max m 1)))))
+    (let [q p
+          how linewise
+          left 0]
+      (cond (== d k) (do (set! (values q left) (.down e p (- (max m 1) 1))) (when (> left 0) (set! how failed)))
+            (and (== k \c) (or (== d \w) (== d \W))) (do (set! q (.wordsEnd e p (max m 1) (== d \W))) (set! how before))
+            (and (or (== d \e) (== d \E)) (.bare e p) (or (== k \<) (== k \>))) (do (for [i (max m 1)] (> i 0) (dec! i) (set! q (.wordEnd e q (== d \E)))) (set! how with))
+            :else (set! (values q how) (.aim e d m true)))
+      (when (!= k \c) (set! (.-by e) d))
+      (when (== d k) (set! (.-by e) k) (when (> m 1) (set! (.-by e) \j)))
+      (when (and (== q p) (or (== how before) (== how with)) (not (and (== k \c) (or (== d \w) (== d \W))))) (set! how failed)) ; nothing was passed
+      (when (or (== how failed) (== how wrongKey)) (set! (.-by e) k) (when (== k \y) (.again1 e n)) (when (and (!= d 3) (!= d 27)) (ring e)) (return))
+      (let [from (min p q)
+            to (max p q)]
+        (when (== how with) (inc! to) (when (and (>= to (len (.-text e))) (!= from (.begin e from))) (set! to (- (len (.-text e)) 1)))) ; the last newline stays, or goes with its line
+        (when (and (or (== k \<) (== k \>)) (== how before) (< from to) (== to (.begin e to))) (dec! to)) ; the line that a move begins at the front of isn't passed
+        (when (or (== how linewise) (== k \<) (== k \>))
+          (set! how linewise)
+          (set! from (.begin e from))
+          (set! to (+ (.end e to) 1)))
+        (when (and (== how before) (or (== d \b) (== d \B)) (.bare e q) (!= k \<) (!= k \>)) (set! to from)) ; from an empty line on a word's move back takes nothing
+        (when (or (== k \<) (== k \>)) (.shift e from to (== k \>)) (return))
+        (when (and (== d \}) (== how before) (!= from (.begin e from)) (> to from) (== (aget (.-text e) (- to 1)) 10)) (dec! to)) ; the newline before the empty line stays, but whole lines are whole lines
+        (when (< from to) (.keepIn e (subslice (.-text e) from to) (or (== how linewise) (and (== d \}) (== from (.begin e from)) (== (aget (.-text e) (- to 1)) 10)))))
+        (when (== k \y) (when (and (< q p) (!= d k)) (set! (.-dot e) q)) (return))
+        (when (and (== k \c) (== how linewise))
+          (dec! to)
+          (set! from + (len (.indent e from)))
+          (when (== from to) (.change e from 0 nil false 0))) ; a step back of its own, as busybox's vi has it
+        (when (and (> to from) (!= how linewise) (or (and (== to (len (.-text e))) (== from 0)) (and (== k \c) (== d \}) (== (aget (.-text e) (- to 1)) 10)))) (dec! to))
+        (.cut e from to)
+        (when (>= from (len (.-text e))) (cond (== k \c) (set! from (- (len (.-text e)) 1)) (or (== d \w) (== d \W)) (set! from (max 0 (- (len (.-text e)) 2))) :else (set! how linewise))) ; the last line has gone
+        (set! (.-dot e) from)
+        (cond (!= k \c) (when (== how linewise) (set! (.-dot e) (.first e (min from (.last e)))))
+              (== how linewise) (.insert e \L)
+              :else (.insert e \I))))))
+(go/method wordsEnd "wordsEnd is where N words from P on end, which cw changes: without the blanks behind them.\n" ^int [^{:tag (* sheet)} e ^int p ^int n ^bool wide]
+  (let [k (.sort3At e p wide)
+        size (len (.-text e))]
+    (when (and (== k ofBlank) (== n 1)) (return (+ p 1)))
+    (while (> n 1) (set! p (.nextWord e p wide)) (dec! n) (when (>= p size) (if (.bare e (- size 1)) (return size) (return (- size 1)))))
+    (set! k (.sort3At e p wide))
+    (when (!= k ofBlank) (return (+ (.run e p wide 1) 1))))
+  (while (and (> p (+ (.-dot e) 1)) (== (aget (.-text e) (- p 1)) 10)) (dec! p))
+  p)
+(go/method cut "cut takes the bytes from FROM to TO away; a text without a line has an empty one.\n" [^{:tag (* sheet)} e ^int from ^int to]
+  (let [all (and (== from 0) (== to (len (.-text e))))]
+    (when all (dec! to))
+    (when (or all (< from to)) (.change e from (- to from) nil false 0))))
+(go/method shift "shift moves the lines from FROM to TO by one tab.\n" [^{:tag (* sheet)} e ^int from ^int to ^bool right]
+  (let [all (subslice (.-text e) from to)
+        now (make (slice byte) 0 (+ (len all) 64))
+        mine (bytes/Count (subslice (.-text e) from (max from (min to (.-dot e)))) (lit (slice byte) 10))] ; the cursor's line of those
+    (while (> (len all) 0)
+      (let [n (+ (bytes/IndexByte all 10) 1)
+            line (subslice all _ n)]
+        (set! all (subslice all n))
+        (cond right (when (> n 1) (if (.-spaces e) (set! now (append now (spread (bytes/Repeat (conv (slice byte) " ") (.-tab e))))) (set! now (append now \tab))))
+              (== (aget line 0) \tab) (set! line (subslice line 1))
+              :else (for [i 0] (and (< i (.-tab e)) (== (aget line 0) \space)) (inc! i) (set! line (subslice line 1))))
+        (set! now (append now (spread line)))))
+    (when (not (bytes/Equal now (subslice (.-text e) from to))) (.change e from (- to from) now false 0))
+    (set! (values from _) (.down e from mine))
+    (set! (.-dot e) (.first e from))))
+(go/method put "put is p, behind the cursor, and P, before it; false when there is nothing to put.\n" ^bool [^{:tag (* sheet)} e ^bool behind ^int n]
+  (let [(values s there) (aget (.-shelves e) (.-shelf e))
+        at (.-dot e)
+        name (.-shelf e)]
+    (when (== name 0) (set! name \D))
+    (when (not there) (.cry e (fmt/Sprintf "Nothing in register %c" name)) (return false))
+    (set! (.-shelf e) 0)
+    (cond (.-lines s) (if behind (set! at (+ (.end e at) 1)) (set! at (.begin e at)))
+          (and behind (!= (aget (.-text e) at) 10)) (inc! at))
+    (when (== (len (.-text s)) 0) (return true))
+    (let [all (bytes/Repeat (.-text s) n)]
+      (.change e at 0 all false 0)
+      (cond (.-lines s) (set! (.-dot e) (.first e at))
+            (bytes/Contains all (lit (slice byte) 10)) (set! (.-dot e) at)
+            :else (set! (.-dot e) (.past e (+ at (len all) -1))))))
+  true)
+
+;; ---- typing
+(go/method indent "indent is the blanks that the line at P begins with, where :set autoindent wants them in the next.\n" ^{:tag (slice byte)} [^{:tag (* sheet)} e ^int p]
+  (when (not (.-indents e)) (return nil))
+  (bytes/Clone (subslice (.-text e) (.begin e p) (.first e p))))
+(go/method insert "insert puts what is typed into the text, in the mode I, or over it, in the mode R, until Esc; in the mode L as in I, in a line of its own.\n" [^{:tag (* sheet)} e ^byte mode]
+  (let [blank (and (.-indents e) (== mode \L) (> (.-dot e) (.begin e (.-dot e))) (== (.first e (.-dot e)) (.end e (.-dot e))))] ; the line holds nothing but blanks that weren't typed
+    (when (== mode \L) (set! mode \I))
+    (set! (.-mode e) mode)
+    (set! (.-apart e) true)
+    (set! (.-typedOver e) 0)
+    (defer ((fn [] (set! (.-mode e) \-) (set! (.-apart e) true))))
+    (while true
+      (let [k (.key e)
+            p (.-dot e)
+            b (.begin e p)]
+        (when (!= k resized) (set! (.-said e) ""))
+        (when (or (.-over e) (== k 27) (== k 3))
+          (set! (aget (.-heard e) (- (len (.-heard e)) 1)) 27)
+          (when (and blank (== p (.end e p))) (.change e b (- p b) nil true 0) (set! p b))
+          (set! (.-dot e) (max b (- p 1)))
+          (return))
+        (switch k
+          (case [10 13]
+            (let [blanks (.indent e p)]
+              (when (and blank (== p (.end e p))) (.change e b (- p b) nil true 0) (set! p b))
+              (set! (.-apart e) true)
+              (.strike e p (append (lit (slice byte) 10) (spread blanks)))
+              (set! blank (> (len blanks) 0))
+              (continue)))
+          (case [8 127]
+            (when (> p 0)
+              (if (== (.-mode e) \R) (when (> (.-typedOver e) 0) (dec! (.-typedOver e)) (undoLast e)) ; what was there comes back
+                (do (.change e (- p 1) 1 nil false \b) (set! (.-dot e) (- p 1))))))
+          (case [4] ; Ctrl-D takes a tab's worth of blanks from the line's beginning
+            (let [n 0]
+              (while (and (< n (.-tab e)) (== (aget (.-text e) (+ b n)) \space)) (inc! n))
+              (when (== (aget (.-text e) b) \tab) (set! n 1))
+              (when (> n 0) (.change e b n nil false 0) (set! (.-dot e) (max b (- p n))))))
+          (case [22]
+            (.change e p 0 (lit (slice byte) \^) false 0)
+            (draw e)
+            (let [d (.one (.-t e) -1)
+                  s (aget (.-steps e) (- (len (.-steps e)) 1))]
+              (set! (.-steps e) (subslice (.-steps e) _ (- (len (.-steps e)) 1)))
+              (dec! (.-changes e))
+              (set! (.-text e) (spliced (.-text e) p (len (.-in s)) nil))
+              (.move e p 1 -1)
+              (when (< d 256) (.strike e p (lit (slice byte) (conv byte d))))))
+          (case [keyInsert] (if (== (.-mode e) \I) (set! (.-mode e) \R) (set! (.-mode e) \I)))
+          (case [keyDelete] (when (< (+ p 1) (len (.-text e))) (when (!= (aget (.-text e) p) 10) (.change e p 1 nil false 0))))
+          (case [keyUp keyDown keyLeft keyRight keyHome keyEnd]
+            (let [(values to how) (.aim e k 0 false)]
+              (if (== how failed) (ring e) (set! (.-dot e) to))
+              (set! (.-apart e) true)))
+          (case [keyPageUp] (.scroll e (- 2 (.-rows (.-t e)))) (set! (.-apart e) true))
+          (case [keyPageDown] (.scroll e (- (.-rows (.-t e)) 2)) (set! (.-apart e) true))
+          (default
+            (when (> k 255) (continue))
+            (if (and (== k \tab) (.-spaces e))
+              (.strike e p (bytes/Repeat (conv (slice byte) " ") (.wide e \tab (.columnOf e p))))
+              (.strike e p (lit (slice byte) (conv byte k))))
+            (when (and (.-pairs e) (strings/ContainsRune ")]}" (conv rune k))) (.point e p))))
+        (when (and (!= k keyUp) (!= k keyDown)) (set! (.-column e) (.columnOf e (.-dot e))) (set! (.-ends e) false))
+        (set! blank false)))))
+(go/method strike "strike puts IN at P, over what stands there in the mode R.\n" [^{:tag (* sheet)} e ^int p ^{:tag (slice byte)} in]
+  (if (and (== (.-mode e) \R) (!= (aget (.-text e) p) 10))
+    (do (.change e p 1 in false 0) (inc! (.-typedOver e)))
+    (do (when (and (== (.-mode e) \R) (!= (aget in 0) 10)) (set! (.-mode e) \I))
+        (.change e p 0 in false \i)))
+  (set! (.-dot e) (+ p (len in))))
+(go/method point "point shows for a moment where the bracket stands that the one at P closes.\n" [^{:tag (* sheet)} e ^int p]
+  (let [q (.partner e p)]
+    (when (< q 0) (ring e) (return))
+    (when (or (> (len (.-keys e)) 0) (< q (.-top e))) (return))
+    (set! (.-spot e) q)
+    (draw e)
+    (flush (.-to (.-t e)))
+    (.wait (.-t e) -1 400 true)
+    (set! (.-spot e) -1)))

@@ -1,0 +1,48 @@
+#!/bin/sh
+# The judge's road (bin/stranger) in the place of curl: an address's last name is taken from the folder site, so many bytes a second as state/rate says, by the clock (curl's own --limit-rate does
+# nothing for a file). Nothing leaves the computer. state/cut: the road ends when a file has so many bytes; state/turned: what comes behind the head has a byte turned, once, or always when it says so;
+# state/turned-head: the head has; state/gone: there is no network; state/norange: the server gives a file from its beginning alone, and then curl ends with 33 and busybox's wget writes
+# the file over from there (ROAD_AS=wget); state/real: the computer's own curl does it, with the words that it was given and a file's address, as fast as it can.
+set -u
+b=/bin/busybox
+at=$HOME/.. out='' url='' more=''
+for w; do case $w in https://github.com/arbace/lisp-machine/releases/*) url=$w ;; esac; done
+if [ -e "$at/state/real" ]; then
+  n=$#; while [ "$n" -gt 0 ]; do w=$1; shift; [ "$w" != "$url" ] || w=file://$at/site/${url##*/}; set -- "$@" "$w"; n=$((n - 1)); done
+  exec /usr/bin/curl "$@"
+fi
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift ;;
+    -C) [ "$2" = - ] || exit 2; more=1; shift ;;
+    --connect-timeout | --speed-limit | --speed-time) shift ;;
+    -fsSLO) out=${2##*/} ;;
+    -fsSL | "$url") ;;
+    *) echo "the road: a word that it doesn't know: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$url" ] || { echo "the road: no address of ours" >&2; exit 2; }
+have=0; [ -z "$more" ] || have=$($b stat -c %s "$out")
+echo "$url from $have" >> "$at/state/asked"
+[ ! -e "$at/state/gone" ] || { echo "curl: (6) Could not resolve host: github.com" >&2; exit 6; }
+if [ -n "$more" ] && [ -e "$at/state/norange" ]; then
+  [ "${ROAD_AS:-}" = wget ] || { echo "curl: (33) HTTP server does not seem to support byte ranges. Cannot resume." >&2; exit 33; }
+  over=1 have=0
+fi
+f=$at/site/${url##*/} end='' why=''
+if [ -n "$more" ]; then
+  if [ -e "$at/state/turned" ]; then f=$at/site/turned/${url##*/}; [ "$($b cat "$at/state/turned")" = always ] || $b rm "$at/state/turned"; fi
+  if [ -e "$at/state/cut" ]; then end=$($b cat "$at/state/cut"); $b rm "$at/state/cut"; why="curl: (18) transfer closed with outstanding read data remaining"; fi
+elif [ -e "$at/state/turned-head" ] && [ "${url##*/}" != lisp-machine.sh ]; then f=$at/site/turned-head/${url##*/}; fi
+[ -n "$end" ] || end=$($b stat -Lc %s "$f")
+rate=$($b cat "$at/state/rate")
+if [ -n "${over:-}" ]; then exec 1<> "$out"; elif [ -n "$more" ]; then exec >> "$out"; elif [ -n "$out" ]; then exec > "$out"; fi
+clock() { read -r up _ < /proc/uptime; echo "${up%.*}${up#*.}"; } # hundredths of a second
+t0=$(clock) first=$have
+while [ "$have" -lt "$end" ]; do
+  due=$((first + ($(clock) - t0) * rate / 100)); [ "$due" -lt "$end" ] || due=$end
+  if [ "$due" -gt "$have" ]; then $b dd if="$f" bs=$((due - have)) skip="$have" iflag=skip_bytes count=1 2> /dev/null || exit 23; have=$due; fi
+  $b usleep 50000
+done
+[ -z "$why" ] || { echo "$why" >&2; exit 18; }

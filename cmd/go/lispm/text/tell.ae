@@ -3,16 +3,6 @@
   :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [look "lispm/look"]])
 
 ;; ---- who: id, groups, whoami
-(go/type person (struct ^string name ^int64 user ^int64 group))
-(go/func personOf "personOf is the user of that name in /etc/passwd.\n" [^string name] :results [person bool]
-  (let [(values text _) (look/Text "/etc/passwd")]
-    (range [line (strings/Lines text)]
-      (let [f (strings/Split line ":")]
-        (when (and (> (len f) 6) (== (aget f 0) name))
-          (let [(values user e) (strconv/ParseUint (aget f 2) 10 32)
-                (values group e2) (strconv/ParseUint (aget f 3) 10 32)]
-            (when (and (== e nil) (== e2 nil)) (return (lit person name (conv int64 user) (conv int64 group)) true)))))))
-  (return (lit person) false))
 (go/func groupsWith "groupsWith are the groups that name the user as one of theirs.\n" ^{:tag (slice int64)} [^string name]
   (let [^{:tag (slice int64)} out (zero (slice int64))
         (values text _) (look/Text "/etc/group")]
@@ -134,6 +124,7 @@
               (and (!= err syscall/ENOENT) (!= err syscall/ENOTDIR)) (return err))))
     (when denied (return syscall/EACCES))
     syscall/ENOENT))
+(go/func takeSeat "takeSeat is become for the program in the file AT, which gets WORDS as they are, its own name too.\n" ^error [^string at ^{:tag (slice string)} words ^{:tag (slice string)} all] (syscall/Exec at words all))
 (go/func printenv ^int [^{:tag (* Call)} c]
   (let [all (syscall/Environ)]
     (when (== (len (.-Args c)) 0) (range [_ one all] (.Say (.-Out c) (+ one "\n"))))
@@ -145,21 +136,6 @@
     0))
 
 ;; ---- the machine: uname, arch, nproc, uptime, free, hostname
-(go/func unameOf "unameOf is what the kernel says of itself, by uname's letters.\n" ^string [^byte letter]
-  (let [^syscall/Utsname u (zero syscall/Utsname)
-        said (fn ^string [^{:tag (slice int8)} s]
-               (let [^{:tag (slice byte)} b (zero (slice byte))]
-                 (range [_ x s] (when (== x 0) (break)) (set! b (append b (conv byte x))))
-                 (conv string b)))]
-    (syscall/Uname (addr u))
-    (switch letter
-      (case [\s] (return (said (subslice (.-Sysname u) _ _))))
-      (case [\n] (return (said (subslice (.-Nodename u) _ _))))
-      (case [\r] (return (said (subslice (.-Release u) _ _))))
-      (case [\v] (return (said (subslice (.-Version u) _ _))))
-      (case [\m] (return (said (subslice (.-Machine u) _ _))))
-      (case [\o] (return "Linux")))
-    "unknown"))
 (go/func uname ^int [^{:tag (* Call)} c]
   (when (> (len (.-Args c)) 0) (return (.wrong c "")))
   (let [^{:tag (slice string)} out (zero (slice string))]

@@ -1,0 +1,10 @@
+(ns go.seek
+  (:require [arbace.go :as go]))
+
+(go/package main
+  :path "seek"
+  :files ["main.go"]
+  :test-files ["main_test.go"])
+
+(load "seek/main")
+(load "seek/main_test")

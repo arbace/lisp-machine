@@ -1,0 +1,487 @@
+(in-ns 'go.lispm.shell)
+(go/file "edit.go" :imports [[look "lispm/look"] [os "os"] [sort "sort"] [strings "strings"] [syscall "syscall"] [time "time"] [unicode "unicode"] [unsafe "unsafe"] [utf8 "unicode/utf8"]])
+
+;; The line that a person types at the prompt: shown, changed, completed, looked for among the earlier ones.
+(go/type editor (struct ^{:tag (* Shell)} s ^int fd ^string prompt ^int margin ^int wide ; margin: how many columns the prompt's last line takes; wide: how many the terminal has
+                        ^{:tag (slice rune)} line ^int at ^int row ^int col ; row and col: where the terminal's cursor is, from the beginning of that line on
+                        ^{:tag (slice byte)} ahead ^{:tag (slice byte)} out ^{:tag (slice string)} past ^int place ^{:tag (slice rune)} cut ^bool asked ^bool orders ^bool unseen)) ; asked: the key before was a tab too; orders: of vi, the keys are commands; unseen: after stty -echo nothing of the line is shown
+(go/const [aLine iota] [anEnd] [aBreak] [aSignal] [tooLate]) ; how the editing ends: by Enter, by Ctrl-D, by Ctrl-C, by a signal that has a trap, by TMOUT
+(go/const odd_ 0x110000) ; from here on: a byte that is no part of a character
+(go/const [kNone (+ 0x120000 iota)] [kEnd] [kSignal] [kLate] [kUp] [kDown] [kLeft] [kRight] [kHome] [kLast] [kDelete] [kBack] [kForth] [kCutBack] [kCutForth] [kWindow])
+
+(go/func settings_ "settings_ are those of the terminal there, nil when it is none.\n" ^{:tag (* syscall/Termios)} [^int fd]
+  (let [t (addr (lit syscall/Termios))]
+    (when (!= (tty fd syscall/TCGETS (conv unsafe/Pointer t)) 0) (return nil))
+    t))
+(go/func columns ^int [^int fd]
+  (let [^{:tag (array 4 uint16)} w (zero (array 4 uint16))]
+    (when (or (!= (tty fd syscall/TIOCGWINSZ (conv unsafe/Pointer (addr w))) 0) (< (aget w 1) 2)) (return 80))
+    (conv int (aget w 1))))
+(go/func broad "broad is how many columns a character takes.\n" ^int [^rune c]
+  (cond (or (== c 0x200b) (and (>= c 0x300) (< c odd_) (unicode/In c unicode/Mn unicode/Me))) (return 0)
+        (or (and (>= c 0x1100) (<= c 0x115f)) (and (>= c 0x2e80) (<= c 0xa4cf) (!= c 0x303f)) (and (>= c 0xac00) (<= c 0xd7a3)) (and (>= c 0xf900) (<= c 0xfaff)) (and (>= c 0xfe30) (<= c 0xfe6f))
+            (and (>= c 0xff00) (<= c 0xff60)) (and (>= c 0xffe0) (<= c 0xffe6)) (and (>= c 0x1f300) (<= c 0x1f64f)) (and (>= c 0x1f900) (<= c 0x1f9ff)) (and (>= c 0x20000) (<= c 0x3fffd))) (return 2))
+  1)
+(go/func runes_ "runes_ is a text as characters; bytes that are none stay what they are.\n" ^{:tag (slice rune)} [^string t]
+  (let [all (make (slice rune) 0 (+ (len t) 16))]
+    (while (!= t "")
+      (let [(values c n) (utf8/DecodeRuneInString t)]
+        (when (and (== c utf8/RuneError) (== n 1)) (set! c (+ odd_ (conv rune (aget t 0)))))
+        (set! all (append all c))
+        (set! t (subslice t n))))
+    all))
+(go/func unsigned "unsigned is the text again.\n" ^string [^{:tag (slice rune)} all]
+  (let [b (make (slice byte) 0 (len all))]
+    (range [_ c all] (if (>= c odd_) (set! b (append b (conv byte (- c odd_)))) (set! b (utf8/AppendRune b c))))
+    (conv string b)))
+
+;; ---- what is seen
+(go/method write [^{:tag (* editor)} e ^string t] (when (.-unseen e) (return)) (set! (.-out e) (append (.-out e) (spread t))))
+(go/method shown_ "shown_ sends what was written to the terminal.\n" [^{:tag (* editor)} e]
+  (when (> (len (.-out e)) 0) (.put (.-s e) 2 (.-out e)) (set! (.-out e) (subslice (.-out e) _ 0))))
+(go/method upTo "upTo is how many columns there are before the sign N.\n" ^int [^{:tag (* editor)} e ^int n]
+  (let [all (.-margin e)]
+    (range [_ c (subslice (.-line e) _ n)] (set! all + (broad c)))
+    all))
+(go/method goes "goes puts the terminal's cursor on the sign N.\n" [^{:tag (* editor)} e ^int n]
+  (let [all (.upTo e n)
+        (values row col) (values (/ all (.-wide e)) (% all (.-wide e)))]
+    (cond (< row (.-row e)) (.write e (+ "\u001b[" (decimal (- (.-row e) row)) "A"))
+          (> row (.-row e)) (.write e (+ "\u001b[" (decimal (- row (.-row e))) "B")))
+    (when (!= col (.-col e))
+      (.write e "\r")
+      (when (> col 0) (.write e (+ "\u001b[" (decimal col) "C"))))
+    (set! (values (.-row e) (.-col e)) (values row col))))
+(go/method draws "draws shows the line anew from the sign N on, and puts the cursor where it belongs.\n" [^{:tag (* editor)} e ^int n]
+  (.goes e n)
+  (let [all (.upTo e (len (.-line e)))]
+    (range [_ c (subslice (.-line e) n)]
+      (if (or (< c 32) (== c 127) (>= c odd_)) (.write e "?") (.write e (conv string c))))
+    (when (< n (len (.-line e)))
+      (set! (values (.-row e) (.-col e)) (values (/ all (.-wide e)) (% all (.-wide e))))
+      (when (== (.-col e) 0) (.write e "\n"))) ; the cursor of a full line still hangs at its end
+    (.write e "\u001b[J")
+    (.goes e (.-at e))))
+(go/method asks "asks shows the prompt and the line.\n" [^{:tag (* editor)} e ^string prompt]
+  (set! (.-out e) (append (.-out e) (spread prompt)))
+  (set! (.-margin e) (margin prompt))
+  (set! (values (.-row e) (.-col e)) (values (/ (.-margin e) (.-wide e)) (% (.-margin e) (.-wide e))))
+  (.draws e 0))
+(go/method again "again shows the prompt and the line in the place where they stand, the prompt another one perhaps.\n" [^{:tag (* editor)} e ^string prompt]
+  (when (> (.-row e) 0) (.write e (+ "\u001b[" (decimal (.-row e)) "A")))
+  (.write e "\r")
+  (.asks e (subslice prompt (+ (strings/LastIndexByte prompt \newline) 1))))
+(go/func margin "margin is how many columns the last line of a prompt takes. What stands between the bytes 1 and 2 takes none, nor does what begins with an ESC.\n" ^int [^string prompt]
+  (let [(values n hidden) (values 0 false)
+        all (runes_ (subslice prompt (+ (strings/LastIndexByte prompt \newline) 1)))]
+    (for [i 0] (< i (len all)) (inc! i)
+      (let [c (aget all i)]
+        (cond (== c 1) (set! hidden true)
+              (== c 2) (set! hidden false)
+              (and (== c 27) (< (+ i 1) (len all)) (== (aget all (+ i 1)) \[))
+              (do (set! i + 2) (while (and (< i (len all)) (or (< (aget all i) 64) (> (aget all i) 126))) (inc! i)))
+              (or hidden (< c 32)) (continue)
+              :else (set! n + (broad c)))))
+    n))
+
+;; ---- keys
+(go/method byte_ "byte_ is the next byte that is typed, or one of the keys that are none. WAIT: how long at most, below 0 without an end.\n" ^rune [^{:tag (* editor)} e ^time/Duration wait]
+  (when (> (len (.-ahead e)) 0)
+    (let [c (aget (.-ahead e) 0)]
+      (set! (.-ahead e) (subslice (.-ahead e) 1))
+      (return (conv rune c))))
+  (.shown_ e)
+  (let [s (.-s e)
+        all (.-all s)
+        ^uint64 held 0
+        until (time/Now)
+        b (make (slice byte) 1)]
+    (when (> wait 0) (set! until (.Add until wait)))
+    (range [n _ (.-watched all)] (set! held (bit-or held (<< (uint64 1) (conv uint (- n 1))))))
+    (while true
+      (let [was (masked 0)] ; what comes between the question and the waiting is told by the waiting
+        (masked (bit-or was held))
+        (.listen s)
+        (when (> (len (.-pending all)) 0)
+          (masked was)
+          (when (and (== (aget (.-pending all) 0) 28) (not (.trapped s 28))) (set! (.-pending all) (subslice (.-pending all) 1)) (return kWindow))
+          (return kSignal))
+        (let [p (lit pollFd (conv int32 (.-fd e)) 1 0)
+              ^{:tag (* syscall/Timespec)} t nil]
+          (when (>= wait 0)
+            (let [left (syscall/NsecToTimespec (conv int64 (max 0 (time/Until until))))] (set! t (addr left))))
+          (let [(values n _ err) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr p))) 1 (conv uintptr (conv unsafe/Pointer t)) (conv uintptr (conv unsafe/Pointer (addr was))) 8 0)]
+            (masked was)
+            (when (!= err 0) (.flush s) (continue))
+            (when (== n 0) (return kLate))))
+        (let [(values n err) (syscall/Read (.-fd e) b)]
+          (when (== err syscall/EINTR) (continue))
+          (when (<= n 0) (.flush s) (when (> (len (.-pending all)) 0) (return kSignal)) (return kEnd))
+          (return (conv rune (aget b 0))))))))
+(go/const soon (* 50 time/Millisecond)) ; so soon the rest of a key comes that is more than one byte
+(go/method key "key is the next key: a character, or one of the names above.\n" ^rune [^{:tag (* editor)} e]
+  (let [wait (time/Duration -1)]
+    (when [(values v _) (.look (.-s e) "TMOUT")] (> (numbered v) 0) (set! wait (* (conv time/Duration (numbered v)) time/Second)))
+    (let [c (.byte_ e wait)]
+      (when (== c 27) (return (.escaped e)))
+      (when (or (< c 128) (> c 255)) (return c))
+      (let [b (lit (slice byte) (conv byte c))]
+        (while (and (not (utf8/FullRune b)) (< (len b) 4))
+          (let [d (.byte_ e soon)]
+            (when (> d 255) (break))
+            (set! b (append b (conv byte d)))))
+        (let [(values r n) (utf8/DecodeRune b)]
+          (when (or (and (== r utf8/RuneError) (== n 1)) (< n (len b)))
+            (set! (.-ahead e) (append (subslice b 1) (spread (.-ahead e))))
+            (return (+ odd_ c)))
+          r)))))
+(go/method escaped "escaped is the key that begins with an ESC; an ESC alone, when what follows has nothing to do with it.\n" ^rune [^{:tag (* editor)} e]
+  (let [c (.byte_ e soon)]
+    (when (> c 255) (return 27))
+    (when (or (== c \[) (== c \O))
+      (let [given ""]
+        (while true
+          (let [d (.byte_ e soon)]
+            (when (> d 255) (return kNone))
+            (when (and (>= d 64) (<= d 126))
+              (switch d
+                (case [\A] (return kUp))
+                (case [\B] (return kDown))
+                (case [\C] (if (strings/Contains given ";") (return kForth) (return kRight)))
+                (case [\D] (if (strings/Contains given ";") (return kBack) (return kLeft)))
+                (case [\H] (return kHome))
+                (case [\F] (return kLast))
+                (case [\~]
+                  (switch given
+                    (case ["1" "7"] (return kHome))
+                    (case ["4" "8"] (return kLast))
+                    (case ["3"] (return kDelete)))))
+              (return kNone))
+            (set! given + (conv string d))))))
+    (when (not (aget (.-opts (.-s e)) \V))
+      (switch c
+        (case [\b] (return kBack))
+        (case [\f] (return kForth))
+        (case [\d] (return kCutForth))
+        (case [127 8] (return kCutBack))))
+    (set! (.-ahead e) (append (lit (slice byte) (conv byte c)) (spread (.-ahead e))))
+    27))
+
+;; ---- changes
+(go/method puts "puts sets signs in at the cursor.\n" [^{:tag (* editor)} e ^{:tag (slice rune)} what]
+  (let [from (.-at e)
+        new_ (append (append (conv (slice rune) nil) (spread (subslice (.-line e) _ from))) (spread what))]
+    (set! (.-line e) (append new_ (spread (subslice (.-line e) from))))
+    (set! (.-at e) + (len what))
+    (.draws e from)))
+(go/method takes "takes cuts out what stands from one place up to another; it is kept for vi's p.\n" [^{:tag (* editor)} e ^int from ^int to]
+  (when (>= from to) (return))
+  (set! (.-cut e) (append (conv (slice rune) nil) (spread (subslice (.-line e) from to))))
+  (set! (.-line e) (append (append (conv (slice rune) nil) (spread (subslice (.-line e) _ from))) (spread (subslice (.-line e) to))))
+  (set! (.-at e) from)
+  (.draws e from))
+(go/method moves [^{:tag (* editor)} e ^int to]
+  (set! (.-at e) (max 0 (min to (len (.-line e)))))
+  (.goes e (.-at e)))
+(go/method bell [^{:tag (* editor)} e] (.write e "\u0007"))
+(go/method becomes "becomes puts another line in the place of this one.\n" [^{:tag (* editor)} e ^string t ^int at]
+  (set! (.-line e) (runes_ t))
+  (set! (.-at e) 0)
+  (.draws e 0)
+  (.moves e at))
+(go/method turns "turns goes to an earlier line, -1, or to a later one.\n" [^{:tag (* editor)} e ^int by]
+  (let [to (+ (.-place e) by)]
+    (when (or (< to 0) (>= to (len (.-past e)))) (.bell e) (return))
+    (set! (aget (.-past e) (.-place e)) (unsigned (.-line e)))
+    (set! (.-place e) to)
+    (.becomes e (aget (.-past e) to) (pick_ (.-orders e) 0 (utf8/RuneCountInString (aget (.-past e) to))))))
+(go/func pick_ ^int [^bool which ^int a ^int b] (when which (return a)) b)
+(go/func letter_ ^bool [^rune c] (or (unicode/IsLetter c) (unicode/IsDigit c) (== c \_)))
+(go/func alnum ^bool [^rune c] (or (unicode/IsLetter c) (unicode/IsDigit c)))
+(go/func blank_ ^bool [^rune c] (or (== c \space) (== c \tab)))
+(go/method before_ "before_ is where the word of letters before the cursor begins.\n" ^int [^{:tag (* editor)} e]
+  (let [n (.-at e)]
+    (while (and (> n 0) (not (alnum (aget (.-line e) (- n 1))))) (dec! n))
+    (while (and (> n 0) (alnum (aget (.-line e) (- n 1)))) (dec! n))
+    n))
+(go/method behind_ "behind_ is where the next word of letters ends.\n" ^int [^{:tag (* editor)} e]
+  (let [n (.-at e)]
+    (while (and (< n (len (.-line e))) (not (alnum (aget (.-line e) n)))) (inc! n))
+    (while (and (< n (len (.-line e))) (alnum (aget (.-line e) n))) (inc! n))
+    n))
+
+;; ---- vi's keys
+(go/func sort_ "sort_ is what kind of sign it is for vi's w: 0 a blank, 1 of a word, 2 another; with BIG all but blanks are alike.\n" ^int [^rune c ^bool big]
+  (cond (blank_ c) (return 0) (or big (letter_ c)) (return 1))
+  2)
+(go/method motion "motion is where one of vi's motions leads; false when the key is none.\n" [^{:tag (* editor)} e ^rune c] :results [int bool]
+  (let [(values l n end) (values (.-line e) (.-at e) (len (.-line e)))
+        big (or (== c \W) (== c \B) (== c \E))]
+    (switch c
+      (case [\h kLeft 127 8] (return (max 0 (- n 1)) true))
+      (case [\l \space kRight] (return (min end (+ n 1)) true))
+      (case [\0 kHome] (return 0 true))
+      (case [\$ kLast] (return end true))
+      (case [\w \W]
+        (when (< n end)
+          (let [k (sort_ (aget l n) big)] (while (and (< n end) (!= k 0) (== (sort_ (aget l n) big) k)) (inc! n)))
+          (while (and (< n end) (blank_ (aget l n))) (inc! n)))
+        (return n true))
+      (case [\b \B]
+        (while (and (> n 0) (blank_ (aget l (- n 1)))) (dec! n))
+        (when (> n 0) (let [k (sort_ (aget l (- n 1)) big)] (while (and (> n 0) (== (sort_ (aget l (- n 1)) big) k)) (dec! n))))
+        (return n true))
+      (case [\e \E]
+        (when (< n end)
+          (inc! n)
+          (while (and (< n end) (blank_ (aget l n))) (inc! n))
+          (when (< n end) (let [k (sort_ (aget l n) big)] (while (and (< (+ n 1) end) (== (sort_ (aget l (+ n 1)) big) k)) (inc! n)))))
+        (return n true)))
+    (return n false)))
+(go/method order "order does one of vi's commands.\n" [^{:tag (* editor)} e ^rune c]
+  (when [(values to ok) (.motion e c)] ok (.moves e to) (return))
+  (let [end (len (.-line e))]
+    (switch c
+      (case [\j kDown] (.turns e 1))
+      (case [\k kUp] (.turns e -1))
+      (case [\x kDelete] (.takes e (.-at e) (min end (+ (.-at e) 1))))
+      (case [\X] (.takes e (max 0 (- (.-at e) 1)) (.-at e)))
+      (case [\D] (.takes e (.-at e) end))
+      (case [\C] (.takes e (.-at e) end) (set! (.-orders e) false))
+      (case [\i] (set! (.-orders e) false))
+      (case [\I] (.moves e 0) (set! (.-orders e) false))
+      (case [\a] (.moves e (+ (.-at e) 1)) (set! (.-orders e) false))
+      (case [\A] (.moves e end) (set! (.-orders e) false))
+      (case [\p \P]
+        (when (> (len (.-cut e)) 0)
+          (when (== c \p) (.moves e (+ (.-at e) 1)))
+          (.puts e (.-cut e))
+          (.moves e (- (.-at e) 1))))
+      (case [\r]
+        (let [k (.key e)]
+          (when (and (>= k 32) (< k kNone) (!= k 127) (< (.-at e) end))
+            (set! (aget (.-line e) (.-at e)) k)
+            (.draws e (.-at e)))))
+      (case [\d \c]
+        (let [k (.key e)
+              (values from to) (values 0 end)]
+          (when (!= k c)
+            (when (or (>= k 128) (< (strings/IndexByte "wWbBeE0$ " (conv byte k)) 0)) (return))
+            (let [(values other ok) (.motion e k)]
+              (when (not ok) (return))
+              (when (and (or (== k \e) (== k \E)) (< other end)) (inc! other))
+              (when (and (== c \c) (or (== k \w) (== k \W)) (< (.-at e) end) (not (blank_ (aget (.-line e) (.-at e))))) ; the blanks behind the word stay
+                (while (and (> other (.-at e)) (blank_ (aget (.-line e) (- other 1)))) (dec! other)))
+              (set! (values from to) (values (min (.-at e) other) (max (.-at e) other)))))
+          (.takes e from to)
+          (when (== c \c) (set! (.-orders e) false)))))))
+
+;; ---- looking for an earlier line
+(go/method seek "seek is Ctrl-R: the latest earlier line in which the signs typed stand. The key that ends it.\n" ^rune [^{:tag (* editor)} e]
+  (let [(values what found) (values "" (unsigned (.-line e)))
+        at (.-place e)
+        show (fn []
+               (set! (.-line e) (runes_ found))
+               (set! (.-at e) (utf8/RuneCountInString (subslice found _ (max 0 (strings/Index found what)))))
+               (.again e (+ "(reverse-i-search)'" what "': ")))
+        last (fn ^rune [^rune k] (.again e (.-prompt e)) k)]
+    (set! (aget (.-past e) (.-place e)) found)
+    (show)
+    (while true
+      (let [k (.key e)
+            (values to from) (values what at)]
+        (cond (== k 18) (dec! from)
+              (or (== k 127) (== k 8)) (do (when (!= what "") (set! what (unsigned (subslice (runes_ what) _ (- (len (runes_ what)) 1))))) (show) (continue))
+              (or (== k 27) (== k 7)) (return (last kNone))
+              (or (< k 32) (>= k odd_)) (return (last k))
+              :else (set! to + (conv string k)))
+        (while (and (>= from 0) (not (strings/Contains (aget (.-past e) from) to))) (dec! from))
+        (if (< from 0) (.bell e)
+          (do (set! (values what at found) (values to from (aget (.-past e) from)))
+              (set! (.-place e) at)))
+        (show)))))
+
+;; ---- completing a name
+(go/const special_ " \t\"'$&*;<>?[]^`{|}()#~!\\=") ; these need a \ before them
+(go/method completes "completes the name before the cursor as far as there is no choice; the second time it shows what there is.\n" [^{:tag (* editor)} e]
+  (let [text (unsigned (subslice (.-line e) _ (.-at e)))
+        (values from quote) (values 0 (byte 0))
+        (values first before) (values true "")
+        ^{:tag (slice byte)} word nil]
+    (for [i 0] (< i (len text)) (inc! i) ; the word it stands in, without its quotes; whether that is a command's place; the command
+      (let [c (aget text i)]
+        (cond (and (== c \\) (!= quote \') (< (+ i 1) (len text))) (do (inc! i) (set! word (append word (aget text i))))
+              (and (!= quote 0) (== c quote)) (set! quote 0)
+              (!= quote 0) (set! word (append word c))
+              (or (== c \') (== c \")) (set! quote c)
+              (>= (strings/IndexByte " \t;|&()<>`=" c) 0)
+              (do (cond (or (== c \<) (== c \>)) (set! first false)
+                        (and (>= (strings/IndexByte " \t" c) 0) (> (len word) 0) first) (when (not (strings/HasSuffix (subslice text _ i) "=")) (set! (values first before) (values false (conv string word))))
+                        (>= (strings/IndexByte ";|&(`" c) 0) (set! (values first before) (values true ""))
+                        (and (== c \=) first) (set! before "="))
+                  (when (and (== before "=") (>= (strings/IndexByte " \t" c) 0)) (set! (values first before) (values true "")))
+                  (set! word nil)
+                  (set! from (+ i 1)))
+              :else (set! word (append word c)))))
+    (let [w (conv string word)
+          all (.candidates e w first (== before "cd"))]
+      (when (== (len all) 0) (.bell e) (return))
+      (let [same (aget all 0)]
+        (range [_ one all] (while (not (strings/HasPrefix one same)) (set! same (subslice same _ (- (len same) 1)))))
+        (while (and (!= same "") (not (utf8/ValidString same)) (utf8/ValidString (aget all 0))) (set! same (subslice same _ (- (len same) 1))))
+        (when (== (len all) 1) (when (not (strings/HasSuffix same "/")) (set! same + " ")))
+        (if (strings/HasPrefix same w)
+          (let [b (make (slice byte) 0 16)
+                more (subslice same (len w))]
+            (for [i 0] (< i (len more)) (inc! i)
+              (when (and (== quote 0) (>= (strings/IndexByte special_ (aget more i)) 0) (not (and (== (len all) 1) (== i (- (len more) 1)))) (not (and (== (aget more i) \~) (== i 0) (== w "")))) (set! b (append b \\)))
+              (set! b (append b (aget more i))))
+            (when (> (len b) 0) (.puts e (runes_ (conv string b))))
+            (when (== (len all) 1) (set! (.-asked e) false) (return)))
+          (do (set! _ from) (.bell e) (return)))
+        (when (not (.-asked e)) (.bell e) (set! (.-asked e) true) (return))
+        (.lists e all)))))
+(go/method candidates "candidates are the names that begin with W: of commands where one is to stand, else of files; a directory has a / behind it.\n" ^{:tag (slice string)} [^{:tag (* editor)} e ^string w ^bool command ^bool folders]
+  (let [found (make (map string bool))
+        cut (+ (strings/LastIndexByte w \/) 1)
+        (values dir name) (values (subslice w _ cut) (subslice w cut))
+        real dir
+        kind (fn ^byte [^string at] (let [(values row err) (look/File at true)] (when (!= err nil) (return \?)) (when (== (look/Kind (aget row look/Mode)) \d) (return \d)) (when (!= (bit-and (aget row look/Mode) 0111) 0) (return \x)) \-))]
+    (when (and (strings/HasPrefix w "~") (== cut 0))
+      (let [(values all err) (look/Text "/etc/passwd")]
+        (when (== err nil) (range [_ l (strings/Split all "\n")] (let [(values who _ ok) (strings/Cut l ":")] (when (and ok (strings/HasPrefix (+ "~" who) w)) (set! (aget found (+ "~" who "/")) true)))))))
+    (when (strings/HasPrefix dir "~")
+      (let [(values who rest _) (strings/Cut (subslice dir 1) "/")
+            (values home ok) (.look (.-s e) "HOME")]
+        (when (!= who "") (set! (values home ok) (.home (.-s e) who)))
+        (when ok (set! real (+ home "/" rest)))))
+    (when (and command (== cut 0) (!= w ""))
+      (range [one _ builtins] (when (strings/HasPrefix one w) (set! (aget found one) true)))
+      (let [(values path _) (.look (.-s e) "PATH")]
+        (range [_ at (strings/Split path ":")]
+          (let [(values names _) (look/Names (+ at "/"))]
+            (when (== at "") (continue))
+            (range [_ one names] (when (and (strings/HasPrefix one w) (== (kind (+ at "/" one)) \x)) (set! (aget found one) true)))))))
+    (when (not (and command (== w "")))
+      (let [(values names _) (look/Names (+ real (if2 (== real "") "." "")))]
+        (when (strings/HasPrefix name ".") (set! names (append names "." "..")))
+        (range [_ one names]
+          (when (not (strings/HasPrefix one name)) (continue))
+          (let [k (kind (+ real one))]
+            (when (and (!= k \d) (or folders (and command (or (== cut 0) (!= k \x))))) (continue))
+            (if (== k \d) (set! (aget found (+ dir one "/")) true) (set! (aget found (+ dir one)) true))))))
+    (let [all (make (slice string) 0 (len found))]
+      (range [one _ found] (set! all (append all one)))
+      (sort/Strings all)
+      all)))
+(go/func if2 ^string [^bool which ^string a ^string b] (when which (return a)) b)
+(go/method lists "lists shows names in columns, and the line again below them.\n" [^{:tag (* editor)} e ^{:tag (slice string)} all]
+  (let [(values most names) (values 0 (make (slice string) (len all)))
+        size (fn ^int [^string t] (let [n 0] (range [_ c (runes_ t)] (set! n + (broad c))) n))]
+    (range [i one all]
+      (set! (aget names i) (subslice one (+ (strings/LastIndexByte (strings/TrimSuffix one "/") \/) 1)))
+      (set! most (max most (size (aget names i)))))
+    (let [across (max 1 (/ (.-wide e) (+ most 2)))
+          down (/ (+ (len names) (- across 1)) across)
+          at (.-at e)]
+      (.goes e (len (.-line e)))
+      (.write e "\n")
+      (for [y 0] (< y down) (inc! y)
+        (for [x y] (< x (len names)) (set! x + down)
+          (.write e (aget names x))
+          (when (< (+ x down) (len names)) (.write e (strings/Repeat " " (- (+ most 2) (size (aget names x)))))))
+        (.write e "\n"))
+      (set! (.-at e) at)
+      (.asks e (.-prompt e)))))
+
+;; ---- a line
+(go/method edit "edit lets a person type a line behind the prompt; the line, and how that ended; it is kept among the earlier ones, if it was to be seen. The terminal is afterwards as it was before, however this is left.\n" [^{:tag (* Shell)} s ^string prompt] :results [string int]
+  (let [fd (.real s (.at s 0))
+        was (settings_ fd)
+        all (.-all s)
+        e (addr (lit editor :s s :fd fd :prompt prompt :wide (columns fd) :place (len (.-past all)) :unseen (== (bit-and (.-Lflag was) (bit-or syscall/ECHO syscall/ICANON)) syscall/ICANON)))]
+    (let [raw @was]
+      (set! (.-Lflag raw) (bit-and-not (.-Lflag raw) (bit-or syscall/ICANON syscall/ECHO syscall/ECHONL syscall/ISIG)))
+      (set! (values (aget (.-Cc raw) syscall/VMIN) (aget (.-Cc raw) syscall/VTIME)) (values 1 0))
+      (tty fd 0x5403 (conv unsafe/Pointer (addr raw)))) ; TCSETSW
+    (defer (tty fd 0x5403 (conv unsafe/Pointer was)))
+    (defer (.shown_ e))
+    (set! (.-past e) (append (append (conv (slice string) nil) (spread (.-past all))) ""))
+    (.asks e prompt)
+    (let [^rune k kNone]
+      (while true
+        (if (== k 18) (set! k (.seek e)) (set! k (.key e)))
+        (when [w (columns fd)] (!= w (.-wide e))
+          (set! (.-wide e) w)
+          (let [n (.upTo e (.-at e))] (set! (.-row e) (/ n w)))
+          (.again e (.-prompt e)))
+        (let [end (len (.-line e))
+              done (fn [] (.goes e (len (.-line e))) (when (or (> (.-col e) 0) (== (.-row e) 0)) (.write e "\n")))]
+          (when (!= k 9) (set! (.-asked e) false))
+          (switch k
+            (case [\newline \return] (done) (when (not (.-unseen e)) (.remember s (unsigned (.-line e)))) (return (unsigned (.-line e)) aLine))
+            (case [3] (.write e "^C\n") (return "" aBreak))
+            (case [kSignal] (done) (return "" aSignal))
+            (case [kLate] (return "" tooLate))
+            (case [kEnd] (return (unsigned (.-line e)) anEnd))
+            (case [4] (when (== end 0) (return "" anEnd)) (.takes e (.-at e) (min end (+ (.-at e) 1))) (continue))
+            (case [12] (.write e "\u001b[H\u001b[J") (.asks e (.-prompt e)) (continue))
+            (case [18 kWindow] (continue)))
+          (when (.-orders e) (.order e k) (continue))
+          (switch k
+            (case [27] (when (aget (.-opts s) \V) (set! (.-orders e) true) (.moves e (- (.-at e) 1))))
+            (case [1 kHome] (.moves e 0))
+            (case [5 kLast] (.moves e end))
+            (case [2 kLeft] (.moves e (- (.-at e) 1)))
+            (case [6 kRight] (.moves e (+ (.-at e) 1)))
+            (case [kBack] (.moves e (.before_ e)))
+            (case [kForth] (.moves e (.behind_ e)))
+            (case [kDelete] (.takes e (.-at e) (min end (+ (.-at e) 1))))
+            (case [8 127] (.takes e (max 0 (- (.-at e) 1)) (.-at e)))
+            (case [11] (.takes e (.-at e) end))
+            (case [21] (.takes e 0 (.-at e)))
+            (case [23] (let [n (.-at e)]
+                         (while (and (> n 0) (blank_ (aget (.-line e) (- n 1)))) (dec! n))
+                         (while (and (> n 0) (not (blank_ (aget (.-line e) (- n 1))))) (dec! n))
+                         (.takes e n (.-at e))))
+            (case [kCutBack] (.takes e (.before_ e) (.-at e)))
+            (case [kCutForth] (.takes e (.-at e) (.behind_ e)))
+            (case [16 kUp] (.turns e -1))
+            (case [14 kDown] (.turns e 1))
+            (case [9] (.completes e))
+            (default (when (and (>= k 32) (< k kNone)) (.puts e (lit (slice rune) k))))))))))
+
+;; ---- the lines typed before
+(go/method remembers "remembers reads the lines of earlier sessions.\n" [^{:tag (* Shell)} s]
+  (let [all (.-all s)
+        (values file there) (.look s "HISTFILE")
+        (values size _) (.look s "HISTSIZE")
+        (values home _) (.look s "HOME")]
+    (set! (.-pastMost all) 8192)
+    (when (>= (numbered size) 0) (set! (.-pastMost all) (numbered size)))
+    (when (and (not there) (!= home "")) (set! file (+ home "/.ash_history")))
+    (when (== file "") (return))
+    (set! (.-pastFile all) file)
+    (let [(values t err) (look/Text file)]
+      (when (!= err nil) (return))
+      (let [lines (strings/Split (strings/TrimSuffix t "\n") "\n")]
+        (when (== t "") (return))
+        (set! (.-past all) (subslice lines (max 0 (- (len lines) (.-pastMost all)))))
+        (when (> (len lines) (* 4 (.-pastMost all))) ; the file begins anew with them
+          (let [other (+ file "." (decimal (.-pid all)))]
+            (when (and (== (os/WriteFile other (conv (slice byte) (+ (strings/Join (.-past all) "\n") "\n")) 0600) nil) (!= (syscall/Rename other file) nil)) (syscall/Unlink other))))))))
+(go/method remember "remember keeps a line, in memory and behind the file's others.\n" [^{:tag (* Shell)} s ^string line]
+  (let [all (.-all s)
+        n (len (.-past all))]
+    (when (or (== line "") (== (.-pastMost all) 0) (and (> n 0) (== (aget (.-past all) (- n 1)) line))) (return))
+    (set! (.-past all) (append (.-past all) line))
+    (when (> (+ n 1) (.-pastMost all)) (set! (.-past all) (subslice (.-past all) 1)))
+    (when (!= (.-pastFile all) "")
+      (let [(values fd err) (syscall/Open (.-pastFile all) (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_APPEND syscall/O_CLOEXEC) 0600)]
+        (when (!= err nil) (return))
+        (syscall/Write fd (conv (slice byte) (+ line "\n")))
+        (syscall/Close fd)))))
+(go/func history ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (range [i line (.-past (.-all s))] (let [n (decimal i)] (.WriteString (addr b) (+ (strings/Repeat " " (max 0 (- 4 (len n)))) n " " line "\n"))))
+    (.tell s (.String (addr b)))))

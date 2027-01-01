@@ -1,0 +1,14 @@
+# What bin/pack lets through, PART and the words with which it begins; each for a reason. Everything else that names a place or a key is refused (pack/go/seek/main.ae).
+# Arbace's executable, as its own release has it, in public since 1 January 2027 (github.com/arbace/arbace, build-aa89b045): the names of the directories where its authors' Go stands, in
+# explanations and defaults; a worktree that an explanation names; an address that a comment of Rust's library gives.
+arbace.img /root/tamago-go
+arbace.img /root/arbace/.tmp/worktrees/cpp-cx2/..., so 9 files of g++.d
+arbace.img arbace/.tmp/worktrees/cpp-cx2/..., so 9 files of g++.d
+arbace.img /home/turon/re-deriv.pdf
+# and the public roots of the web's certificates, OpenJDK's and Go's lists, each twice or so, as it lies in the program
+arbace.img certificates 230
+# the one machine's disk: its user's home, in /etc/passwd; and the folder where Alpine's builder made libpsl, in Alpine's own package
+first-disk /home/lisp:/bin/bash
+first-disk /home/buildozer/aports/main/libpsl/
+# and, on every machine's disk, the place of a home in adduser's own help (cmd/go/lispm/text/table.ae): USER is that word, nobody's name
+first-disk /home/USER; -H: none is made

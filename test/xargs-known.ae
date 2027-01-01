@@ -1,0 +1,9 @@
+;; What our xargs does otherwise than Alpine's and is meant to; as test/shell-known.ae.
+[{:name "how it is called is told by other words"
+  :when (fn [c a b] (let [f #(first (str/split-lines (:err %)))] (and (= (dissoc a :err) (dissoc b :err)) (str/includes? (:err a) "Usage:") (str/includes? (:err b) "Usage:") (= (f a) (f b)))))}
+ {:name "--help is its own"
+  :when (fn [c a b] (and (str/includes? (:script c) "xargs --help") (= (:status a) (:status b))))}
+ {:name "-I with an empty MARK puts nothing anywhere; Alpine's ends by a fault"
+  :when (fn [c a b] (str/includes? (:script c) "-I ''"))}
+ {:name "without a standard output it gives /dev/null to what it starts, by Go's runtime, and can't know that what is written is lost"
+  :when (fn [c a b] (and (str/includes? (:script c) ">&-") (str/includes? (:err a) "write error: Bad file descriptor")))}]

@@ -1,6 +1,7 @@
 (in-ns 'go.lispm.text)
 (go/file "number.go" :imports [[math "math"] [strconv "strconv"] [strings "strings"]])
 
+(go/func numeral ^string [^int n] (strconv/Itoa n))
 (go/func digits "digits is how many of S's first bytes are digits.\n" ^int [^string s]
   (range [i c (conv (slice byte) s)] (when (or (< c \0) (> c \9)) (return i)))
   (len s))
@@ -64,3 +65,9 @@
 
 (go/func padded "padded is S with blanks before it, WIDTH wide.\n" ^string [^string s ^int width]
   (+ (strings/Repeat " " (max 0 (- width (len s)))) s))
+(go/method numbered "numbered reads the number of a process; false when S is none, which it has told.\n" [^{:tag (* Call)} c ^string s] :results [int64 bool]
+  (let [(values n err) (strconv/ParseInt s 10 32)]
+    (when (or (!= err nil) (!= (digits s) (len s))) (.fail c (+ "invalid number '" s "'")) (return 0 false))
+    (return n true)))
+
+;; ---- pstree

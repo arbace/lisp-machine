@@ -1,9 +1,9 @@
-;; The control of test/commands-test: arbace test/commands-faults.ae DIR SET puts one fault into each command of the SET, in a copy of cmd/go/lispm/text at DIR. The text a fault takes the place of must be there exactly once.
+;; The control of test/commands-test: arbace test/commands-faults.ae DIR SET [NAME] puts one fault into each command of the SET, or that of NAME alone, in a copy of cmd/go/lispm/text at DIR. The text a fault takes the place of must be there exactly once.
 (def faults
  {"each"
   {"cat" ["cat.ae" "(when (or (not filled) (> (len line) 0)) (count \"\\t\"))" "(count \"\\t\")"]
    "tee" ["cat.ae" "(set! how bit-or syscall/O_APPEND)" "(set! how bit-or syscall/O_TRUNC)"]
-   "head" ["part.ae" "(set! piece (subslice piece _ (min left (len piece))))" "(set! piece (subslice piece _ (min (+ left 1) (len piece))))"]
+   "head" ["part.ae" "(when (> (len piece) left) (set! (.-at in) - (- (len piece) left)) (set! piece (subslice piece _ left)))" "(when (> (len piece) (+ left 1)) (set! piece (subslice piece _ (+ left 1))))"]
    "tail" ["part.ae" "(for [left (- (.-n p) 1)] (> left 0) _" "(for [left (.-n p)] (> left 0) _"]
    "wc" ["wc.ae" "(set! width (+ (bit-or width 7) 1))" "(inc! width)"]
    "sort" ["sort.ae" "(when (.-reverse o) (set! n (- n)))" ""]
@@ -83,13 +83,185 @@
    "xxd" ["hex.ae" "(.blanks out \\space (+ (- all used) 2))" "(.blanks out \\space (+ (- all used) 1))"]
    "hexdump" ["hex.ae" "(if (== n size) (set! starred false) (set! past end))" "(if (== n size) (do) (set! past end))"]
    "diff" ["diff.ae" "(when (<= y (.-two (aget steps held))) (continue))" "(when (< y (.-two (aget steps held))) (continue))"]}
+  ;; those of test/commands-awk, planted one by one; before the colon the kind of its cases that must tell
+  "awk"
+  {"numbers: digits" ["awkdo.ae" "\\g 6 64" "\\g 7 64"]
+   "numbers: OFMT for CONVFMT" ["awkdo.ae" "(.shown e (.-n d) (.-conv e))" "(.shown e (.-n d) (.-ofmt e))"]
+   "numbers: a power of a power" ["awkread.ae" "(.node g opPower (.single g t) (.single g (.signed g)))" "(.node g opPower (.single g t) (.single g (.behind g)))"]
+   "numbers: 010" ["awkread.ae" "(and (== c \\0) (== eight n))" "(and (== c \\0) (== eight n) (< n 3))"]
+   "comparison: a blank behind a number" ["awkdo.ae" "(when (and (!= (aget s used) \\space) (!= (aget s used) \\tab)) (return 0 false))" "(return 0 false)"]
+   "comparison: a key is text" ["awkdo.ae" "(worded key))\n          (let" "(lit datum :kind isRead :s key))\n          (let"]
+   "comparison: a field that is not there" ["awkdo.ae" "(return (lit datum :kind isRead))) ;" "(return (lit datum))) ;"]
+   "formats: %c of a field" ["awkdo.ae" "(cond (numberHere d)" "(cond (== (.-kind d) isNumber)"]
+   "formats: 32 bits" ["awkdo.ae" "(set! v (bit-and v 0xffffffff))" "(set! v (bit-and v 0xffffffffffffffff))"]
+   "formats: a width below 0" ["awkdo.ae" "(set! (.-left s) true) (set! (.-width s) (- (.-width s)))" "(set! (.-width s) (- (.-width s)))"]
+   "formats: no value left" ["awkdo.ae" "(when (== (len left) 0) (return (lit datum)))" "(when (== (len left) 0) (return (worded \"0\")))"]
+   "fields: FS for the line that is there" ["awkdo.ae" "(case [vFS] (when (not (.-split e)) (.cutUp e))" "(case [vFS]"]
+   "fields: a changed field" ["awkdo.ae" "(aset (.-fields e) (- i 1) d)\n  (set! (.-joined e) false)" "(aset (.-fields e) (- i 1) d)"]
+   "fields: NF given a value" ["awkdo.ae" "(set! (.-v (aget (.-globals e) vNF)) (numbered1 (conv float64 n)))\n  (set! (.-joined e) false)" "(set! (.-v (aget (.-globals e) vNF)) (numbered1 (conv float64 n)))"]
+   "fields: OFS of its time" ["awkdo.ae" "(when (not (.-joined e)) (.whole e)) (set! (.-ofs e) s)" "(set! (.-ofs e) s)"]
+   "records: empty lines at the front" ["awk.ae" "(while (and (< (.-at s) (.-end s)) (== (aget (.-block s) (.-at s)) \\newline)) (inc! (.-at s)))" ""]
+   "records: a line of a paragraph divides" ["awkdo.ae" "(and (== (.-mode (.-rs e)) \\e) (!=" "(and (== (.-mode (.-rs e)) \\z) (!="]
+   "records: FNR" ["awk.ae" "(set! @(.var1 e vFNR) (numbered1 0))" ""]
+   "text: before the text" ["awkdo.ae" "(max 1 (clipped (.number e (aget list 1))))" "(clipped (.number e (aget list 1)))"]
+   "text: nothing behind a match" ["awkdo.ae" "(and (== from to) (== from last))" "(and (== from to) (== from last) false)"]
+   "text: a backslash before a backslash" ["awkdo.ae" "(or (== d \\&) (== d \\\\))" "(== d \\&)"]
+   "text: the place is given its text" ["awkdo.ae" "(when (== (.-c t) nil)\n" "(when (and (> n 0) (== (.-c t) nil))\n"]
+   "expressions: a byte by its number" ["awkread.ae" "(and (>= c \\0) (<= c \\7)) (while (and (< n 4)" "(and (>= c \\0) (<= c \\7)) (while (and (< n 3)"]
+   "expressions: a range on one line" ["awk.ae" "(set! (.-on c) (not (.so e (.-till c))))" "(set! (.-on c) (or (not (.-on c)) (not (.so e (.-till c)))))"]
+   "grammar: an array of the caller" ["awkdo.ae" "(set! (.-from (aget mine i)) c)" "(do)"]
+   "grammar: the place before the value" ["awkdo.ae" "(let [at (.spotOf e (.-a t)) d (.worth e (.-b t))]" "(let [d (.worth e (.-b t)) at (.spotOf e (.-a t))]"]
+   "grammar: exit in a function" ["awkdo.ae" "(and (>= how toNext) (<= how toExit)) (panic" "(and (>= how toNext) (< how toExit)) (panic"]
+   "expressions: / behind a value" ["awkread.ae" "\" ) ] $ ++ -- \"" "\" ) ] $ \""]
+   "options: the escapes of -v" ["awk.ae" "(plainText (subslice s (+ n 1)))" "(subslice s (+ n 1))"]
+   "records: VAR=TEXT among the files" ["awk.ae" "(when (or (== name \"\") (.operand e name)) (continue))" "(when (== name \"\") (continue))"]
+   "streams: >>" ["awk.ae" "(when (== (.-slot t) 2) (set! mode syscall/O_APPEND))" ""]
+   "streams: a program that is closed" ["awk.ae" "(when (!= (.-partner s) nil) (set! status (.ended (.-partner s) (.-c e))))" "(when (!= (.-partner s) nil) (.ended (.-partner s) (.-c e)))"]
+   "streams: the order of what is written" ["awk.ae" "(go/method system ^int [^{:tag (* engine)} e ^string text]\n  (.flush e)" "(go/method system ^int [^{:tag (* engine)} e ^string text]"]
+   "time: mktime" ["awk.ae" "(conv time/Month (aget v 1))" "(conv time/Month (+ (aget v 1) 1))"]}
+  ;; those of test/commands-diff, planted one by one
+  "diff"
+  {"the better ends of a line that occurs often" ["diff.ae" "(set! before (aget last (- n 1)))" "(set! before (aget last n))"]
+   "lines alike at the front and at the end" ["diff.ae" "(while (and (> n before) (> m before) (alike" "(while (and (> n 0) (> m 0) (alike"]
+   "hunks that touch" ["diff.ae" "(* 2 (.-context d))" "(+ 1 (* 2 (.-context d)))"]
+   "two hashes alike" ["diff.ae" "(when (bytes/Equal line other) (return n))" "(when (== (len line) (len other)) (return n))"]}
+  ;; those of vi in test/commands-screen, planted one by one
+  "vi"
+  {"E over an empty line" ["vimove.ae" "(== lines 2)" "(== lines 3)"]
+   "what is seen after a long way" ["vi.ae" "(< far (/ rows 2))" "(< far (* rows 2))"]
+   "a text that could not be written counts as written" ["viline.ae" "(when (!= err nil) (.trouble e name err) (return false))" "(when (!= err nil) (.trouble e name err))"]
+   "another file overwritten unasked" ["viline.ae" "(when (and (not own) (not force))" "(when (and (not own) (== b nil))"]}
+  ;; that of test/commands-full
+  "full" {"written over before there is room" ["viline.ae" "(set! old (min (conv int (.-Size st)) (len b)))" "(set! old 0)"]}
+  ;; those of test/commands-archive with SET=archive
+  "archive"
+  {"gzip" ["pack.ae" "(set! (.-size g) + (conv uint32 (len b)))" "(inc! (.-size g))"]
+   "gunzip" ["pack.ae" "(== name \"zcat\") (lit (slice string) \".gz\" \"\" \".tgz\" \".tar\"" "(== name \"zcat\") (lit (slice string) \".gz\" \"\" \".tgz\" \"\""]
+   "zcat" ["pack.ae" "(when (== (.-Name c) \"zcat\") (set! kind (looksLike first)))" ""]
+   "bunzip2" ["pack.ae" "(== name \"bzcat\") (lit (slice string) \".bz2\"" "(== name \"bzcat\") (lit (slice string) \".bz3\""]
+   "bzip2" ["bzip.ae" "(.say z 24 0x314159)" "(.say z 24 0x314158)"]
+   "bzcat" ["pack.ae" "(== name \"bzcat\")" "false"]
+   "unxz" ["pack.ae" "\".xz\" \"\"" "\".xy\" \"\""]
+   "xzcat" ["pack.ae" "(== name \"xzcat\")" "false"]
+   "unlzma" ["pack.ae" "\".lzma\" \"\"" "\".lzmb\" \"\""]
+   "lzcat" ["pack.ae" "(== name \"lzcat\")" "false"]
+   "lzma" ["pack.ae" "(and (== (.-Name c) \"lzma\") (not (.Has c \\d)) (not (.Has c \\t)))" "false"]
+   "tar" ["tar.ae" "(case [\\2] (set! (.-kind e) \\l))" "(case [\\2] (set! (.-kind e) \\h))"]
+   "cpio" ["cpio.ae" " blocks\\n" " block\\n"]
+   "unzip" ["zip.ae" "\"  inflating: \"" "\" inflating: \""]}
+  ;; those of test/commands-archive with SET=disk
+  "disk"
+  {"dd" ["disk.ae" "\" records in\\n\"" "\" records read\\n\""]
+   "sync" ["disk.ae" "(when (and (.Has c \\d) (.Has c \\f)) (return (.wrong c \"\")))" ""]
+   "fsync" ["table.ae" ":Name \"fsync\" :Options \"d\"" ":Name \"fsync\" :Options \"\""]
+   "truncate" ["disk.ae" "(when (not (.Has c \\c)) (set! how bit-or syscall/O_CREAT))" "(set! how bit-or syscall/O_CREAT)"]
+   "shred" ["disk.ae" "(when (.Has c \\z) (inc! times))" ""]
+   "install" ["files.ae" "(.Last c \\m \"755\")" "(.Last c \\m \"644\")"]
+   "dos2unix" ["files.ae" "(cond (.Has c \\u) (set! adds false) (.Has c \\d) (set! adds true))" "(when (.Has c \\u) (set! adds false))"]
+   "unix2dos" ["files.ae" "(== (.-Name c) \"unix2dos\")" "false"]
+   "tree" ["files.ae" "(slices/Sort names)" "(slices/Reverse names)"]
+   "pwdx" ["files.ae" "(when (== err syscall/ENOENT) (set! err syscall/ESRCH))" ""]
+   "uuidgen" ["files.ae" "(bit-and (aget b 6) 0x0f) 0x40)" "(bit-and (aget b 6) 0x0f) 0x50)"]
+   "getopt" ["words.ae" "(put \"--\")" "(put \"-\")"]
+   "ipcalc" ["words.ae" "(< (>> ip 24) 192)" "(< (>> ip 24) 193)"]
+   "makemime" ["mail.ae" "(.Last c \\C \"us-ascii\")" "(.Last c \\C \"ascii\")"]
+   "reformime" ["mail.ae" "(set! name (subslice name (+ (strings/LastIndexByte name \\/) 1)))" ""]}
+  ;; those of test/commands-archive with SET=calc
+  "calc"
+  {"bc" ["bc.ae" "(case [\\{] (return (oneOrNone (<= k 0))))" "(case [\\{] (return (oneOrNone (< k 0))))"]
+   "dc" ["dc.ae" "(integral (len (.-all d)))" "(integral (+ (len (.-all d)) 1))"]}
+  ;; those of test/commands-machine; dmesg and who are judged by test/commands-machine-guest
+  "machine"
+  {"pstree" ["running.ae" "(when (.-on b) (return))\n                     (when (== (.-owner b) whose)" "(when (.-on b) (return))\n                     (when (!= (.-owner b) whose)"]
+   "pidof" ["running.ae" "(for [i (- (len all) 1)] (>= i 0) (dec! i)\n        (let [p (addr (aget all i))]" "(for [i (- (len all) 1)] (> i 0) (dec! i)\n        (let [p (addr (aget all i))]"]
+   "pgrep" ["running.ae" "(set! fits (.Has pattern text false))" "(set! fits false)"]
+   "pmap" ["running.ae" "(set! (aget sum i) + v)" "(set! (aget sum i) v)"]
+   "lsof" ["running.ae" "\"\\t\" n \"\\t\" to" "\"\\t\" to \"\\t\" n"]
+   "fuser" ["running.ae" "\"cwd\" \"exe\" \"root\"" "\"cwd\" \"exe\""]
+   "mountpoint" ["devices.ae" "(if is (return 0) (return 1))" "(return 0)"]
+   "lsmod" ["devices.ae" "(strings/TrimSuffix (aget f 3) \",\")" "(aget f 3)"]
+   "lsblk" ["devices.ae" "(set! most 10000)" "(set! most 1000)"]
+   "blkid" ["devices.ae" "(!= (bit-and (bits 1116) 4) 0)" "(!= (bit-and (bits 1116) 8) 0)"]
+   "last" ["devices.ae" "(!= user \"reboot\")" "(== user \"reboot\")"]
+   "sysctl" ["devices.ae" "(and (>= first 0) (== (aget name first) \\.))" "(>= first 0)"]
+   "iostat" ["counters.ae" "(when (and (.Has c \\z) (== made 0)) (continue))" "(when (== made 0) (continue))"]
+   "mpstat" ["counters.ae" "(- (aget d machine/User) (aget d machine/Guest))" "(aget d machine/User)"]
+   "vmstat" ["counters.ae" "(- (one has \"SwapTotal\") (one has \"SwapFree\"))" "(one has \"SwapTotal\")"]
+   "route" ["network.ae" "\"UGHRDM\"" "\"UHGRDM\""]
+   "netstat" ["network.ae" "(set! far (!= (aget row net/State) 10))" "(set! far true)"]
+   "arp" ["network.ae" "(set! more (append more \"PUP\"))" "(set! more (append more \"PERM\"))"]}
+  ;; those of test/commands-screen
+  "screen"
+  {"less" ["less.ae" "(set! ok (.backward l times))" "(set! ok (.backward l (+ times 1)))"]
+   "more" ["console.ae" "(case [10 13 \\j keyDown] (do (set! (.-next s) 1)" "(case [10 13 \\j keyDown] (do (set! (.-next s) 2)"]
+   "top" ["top.ae" "(case [\\q \\Q 3 4 gone] (return (ended 0)))" "(case [\\q \\Q 3 4 gone] (return (ended 1)))"]
+   "clear" ["console.ae" "(.Say (.-Out c) \"\\u001b[H\\u001b[J\") 0)" "(.Say (.-Out c) \"\\u001b[H\") 0)"]
+   "reset" ["console.ae" "(sane (addr t))\n    (set 0 (addr t))" "(sane (addr t))"]
+   "resize" ["console.ae" ";LINES=" ";ROWS="]
+   "ttysize" ["console.ae" "(+ (numeral columns) \" \" (numeral rows))" "(+ (numeral rows) \" \" (numeral columns))"]
+   "stty" ["console.ae" "(case [\"cooked\" \"-raw\"]" "(case [\"-raw\"]"]
+   "watch" ["steer.ae" "(max 0 (- columns 1 (len at)))" "(max 0 (- columns (len at)))"]
+   "nice" ["steer.ae" "by \"10\"" "by \"9\""]
+   "ionice" ["steer.ae" "(<< class 13)" "(<< class 12)"]
+   "renice" ["steer.ae" "(set! to + now)" "(set! to now)"]
+   "nohup" ["steer.ae" "(ignore syscall/SIGHUP)" ""]
+   "setsid" ["steer.ae" "(== (syscall/Getpgrp) (syscall/Getpid))" "(!= (syscall/Getpgrp) (syscall/Getpid))"]
+   "flock" ["steer.ae" "(== err syscall/EWOULDBLOCK) (return 1)" "(== err syscall/EWOULDBLOCK) (return 0)"]
+   "taskset" ["share.ae" "(< (- j i) 2)" "(< (- j i) 1)"]
+   "chrt" ["share.ae" "(== (.-rule s) batched)))" "(== (.-rule s) whenIdle)))"]
+   "xargs" ["xargs.ae" "(return (and (!= said \"\")" "(return (or (!= said \"\")"]
+   "timeout" ["start.ae" "(do (syscall/Kill pid s)" "(do (syscall/Kill pid syscall/SIGKILL)"]
+   "kill" ["steer.ae" "(case [\"IOT\"] (return 6))" "(case [\"IOT\"] (return 5))"]}
+  ;; those of test/commands-archive with SET=rest
+  "rest"
+  {"link" ["nodes.ae" "(!= (len (.-Args c)) 2) (return" "(< (len (.-Args c)) 2) (return"]
+   "unlink" ["nodes.ae" "(syscall/Unlink name)" "(syscall/Rmdir name)"]
+   "mkfifo" ["nodes.ae" "(remoded words 0666 (heldBack) false)" "(remoded words 0777 (heldBack) false)"]
+   "chgrp" ["nodes.ae" "(set! (.-group o) group)" "(set! (.-group o) (+ group 1))"]
+   "fallocate" ["nodes.ae" "(syscall/Fallocate fd 0 " "(syscall/Fallocate fd 1 "]
+   "readahead" ["nodes.ae" "(when (!= e 0) (set! (.-status c) (.-Bad c)))" "(when (!= e 0) (set! (.-status c) 0))"]
+   "volname" ["nodes.ae" "32808" "32809"]
+   "hostid" ["little.ae" "\"00000000\\n\"" "\"0000000\\n\""]
+   "linux32" ["little.ae" "(== (.-Name c) \"linux32\")" "(!= (.-Name c) \"linux32\")"]
+   "linux64" ["little.ae" "(if (== err syscall/ENOENT) (return 127) (return 126))" "(return 126)"]
+   "run-parts" ["little.ae" "\"_-.\" r" "\"_-\" r"]
+   "time" ["little.ae" "(case [\\x] (set! said (strconv/Itoa status)))" "(case [\\x] (set! said \"0\"))"]
+   "pipe_progress" ["little.ae" "(>= (time/Since last) time/Second)" "(>= (time/Since last) (* 4 time/Second))"]
+   "logger" ["little.ae" "(when (> (len line) 0) (one (conv string line)))" "(one (conv string line))"]
+   "cryptpw" ["crypt.ae" "(max 1000 (conv int v))" "(max 1001 (conv int v))"]
+   "mkpasswd" ["crypt.ae" "(when (== n 32) (set! by 2))" "(when (== n 32) (set! by 1))"]}
+  ;; those of test/commands-root
+  "root"
+  {"mknod" ["nodes.ae" "(<< large 8)" "(<< large 9)"]
+   "chattr" ["attrs.ae" "(bit-or (bit-and-not (conv uint32 v) (.-off m)) (.-on m))" "(bit-or (conv uint32 v) (.-on m))"]
+   "lsattr" ["attrs.ae" "\\d 0x40 \"No_Dump\") (lit _ \\A 0x80 \"No_Atime\")" "\\A 0x80 \"No_Atime\") (lit _ \\d 0x40 \"No_Dump\")"]
+   "fatattr" ["attrs.ae" "\"rhsvda\"" "\"rhsvad\""]
+   "blockdev" ["attrs.ae" "\"getsz\" 0x80081272 \\g 8 512" "\"getsz\" 0x80081272 \\g 8 1024"]
+   "blkdiscard" ["attrs.ae" "(- size (aget part 0))" "size"]
+   "findfs" ["attrs.ae" "(strings/EqualFold number wanted)" "(== number wanted)"]
+   "ipcs" ["shared.ae" "(+ (longOf (aget f \"size\")) 4095)" "(longOf (aget f \"size\"))"]
+   "ipcrm" ["shared.ae" "(when key (set! base 0))" ""]
+   "dnsdomainname" ["little.ae" "(lit _ \\d \"\")" "(lit _ \\f \"\")"]
+   "logger" ["little.ae" "(* (facilityOf of) 8)" "(* (facilityOf of) 16)"]
+   "nologin" ["little.ae" "\"This account is not available\\n\"" "\"This account is available\\n\""]
+   "add-shell" ["little.ae" "(not (slices/Contains before name))" "(or true (not (slices/Contains before name)))"]
+   "remove-shell" ["little.ae" "(or adds (not (slices/Contains (.-Args c) line)))" "(or adds (slices/Contains (.-Args c) line))"]
+   "killall5" ["little.ae" "(slices/Contains spared pid)" "false"]
+   "adduser" ["accounts.ae" "02755" "0755"]
+   "addgroup" ["accounts.ae" "(values 100 999)" "(values 101 999)"]
+   "deluser" ["accounts.ae" "(.drop g name)" ""]
+   "delgroup" ["accounts.ae" "\"' still has '\"" "\"' has '\""]
+   "chpasswd" ["accounts.ae" "\"missing new password\"" "\"missing password\""]
+   "passwd" ["accounts.ae" "(* 2 k)" "(* 3 k)"]
+   "su" ["enter.ae" "(set! path \"/sbin:/usr/sbin:/bin:/usr/bin\")" ""]
+   "login" ["enter.ae" "\"Login incorrect\\n\"" "\"Login wrong\\n\""]}
   ;; these show only in lines with a zero byte, and in lists with parts that overlap
   "narrow"
   {"uniq" ["uniq.ae" "(.Write out held)" "(.Write out (bytes/ReplaceAll held (lit (slice byte) 0) nil))"]
    "cut" ["cut.ae" "(set! (.-to last) (max (.-to last) (.-to s)))" "(set! (.-to last) (.-to s))"]}})
-(let [[dir set] *command-line-args*]
+(let [[dir set name] *command-line-args*]
   (when (= dir "--names") (prn (vec (sort (keys (faults set))))) (System/exit 0))
-  (doseq [[command [file old new]] (faults set)]
+  (doseq [[command [file old new]] (if name (select-keys (faults set) [name]) (faults set))]
     (let [f (str dir "/" file), s (slurp f), n (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote old)) s))]
       (when (not= n 1) (println (str "commands-faults: " command ": its text is there " n " times in " file)) (System/exit 1))
       (spit f (arbace.string/replace s old new)))))

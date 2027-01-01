@@ -1,0 +1,109 @@
+;; bin/pack: the parts of a machine brought together, the two programs of the download built from their forms, and the sources that go beside it (bin/pack's head says how it is asked; plan/PACK.md).
+;; The download itself is pack.ae's, which takes the parts and the two programs.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/steps.ae"))
+(ns packing (:require [arbace.string :as str] [host] [steps]))
+
+(def repo host/repo)
+(def arbace "Arbace's checkout." (steps/env "ARBACE"))
+(def store (steps/env "LISPM_STORE"))
+(def work (steps/env "LISPM_WORK"))
+(def exe "Arbace: it prints the forms, and is the one on the machine's disk." (steps/env "ARBACE_EXE" (str arbace "/target/seed/amd64/arbace")))
+(def forms "The two programs' forms; PACK_FORMS has others, for the controls of bin/stranger." (steps/env "PACK_FORMS" (str repo "/pack/go")))
+(def go (steps/env "LISPM_GO"))
+(defn- out [& words] (str/trim (apply host/out-of {} words)))
+
+;; ---- the two programs
+(defn- print! "pack/go/NAME.ae as Go in DIR, a module. A program doesn't tell where it was built: its lines are those of pack/go." [name dir]
+  (steps/make-directory! dir)
+  (steps/must "repr-go" {:in arbace :env {"ARBACE_GOROOT" (.getParent (.getParentFile (host/file go))) "ARBACE_HOST_EXE" exe} :said (str dir ".log") :or (str name " could not be printed as Go")}
+              "bin/repr-go" "print" "--layout" "lines" "--line-file" (str forms "/" name ".ae") dir)
+  (host/write! (str dir "/go.mod") (str "module " name "\n\ngo 1.27\n"))
+  (doseq [f (steps/names-in dir #"\.go$") :let [f (str dir "/" f)]] (host/write! f (str/replace-first (host/text f) #"^//line .*/" (str "//line pack/go/" name "/")))))
+(defn- go! [dir & args] (apply steps/must-go {:in dir :os "linux" :arch "amd64"} args))
+(defn- key-of "What the program is made of." [name]
+  (let [printer (str arbace "/arbace/repr/go")]
+    (subs (host/sha256 (host/latin-bytes (str (steps/digest-lines forms (cons (str name ".ae") (map #(str name "/" %) (steps/names-in (str forms "/" name) #"^[^.].*\.ae$"))))
+                                             (steps/digest-lines printer (steps/names-in printer #"^[^.].*\.ae$")) (out go "env" "GOVERSION")))) 0 16)))
+(defn- built "The program NAME, in the store by what it is made of: its path." [name]
+  (let [file (str store "/vmm-bin/" name "-" (key-of name))]
+    (when-not (.canExecute (host/file file))
+      (steps/in-scratch [t "pack"]
+        (print! name (str t "/" name)) (steps/make-directory! (str store "/vmm-bin"))
+        (go! (str t "/" name) "build" "-trimpath" "-buildvcs=false" "-ldflags=-s -w -buildid=" "-o" (str t "/made") ".")
+        (steps/place! (str t "/made") file)))
+    file))
+(defn- tried! [args] (steps/in-scratch [t "pack"] (doseq [name ["start" "seek"] :let [dir (str t "/" name)]] (print! name dir) (go! dir "vet" ".") (apply go! dir "test" (concat args ["."])))))
+
+;; ---- the parts
+(def boot-claude (str repo "/bin/boot-claude"))
+(def boot-user (str repo "/bin/boot-user"))
+(defn- put! "The file FROM as TO, with the rights MODE." [from to mode] (when-not (.isFile (host/file from)) (steps/fail "no file" from)) (steps/copy! from to) (steps/must "chmod" {} "chmod" mode to))
+(defn- monitor! "The monitor that bin/kdvmm builds when it is asked with HOW, as TO." [to how] (put! (first (str/split (out (str repo "/bin/kdvmm") how) #" ")) to "755"))
+(def exe-image "Arbace's disk, which every machine of this host shares: made only where it is missing."
+  (delay (let [f (host/file (host/real exe))] (str work "/user/arbace-" (.length f) "-" (quot (.lastModified f) 1000) ".img"))))
+(def with-exe {:aside true :env {"ARBACE_EXE" exe}})
+(defn- there? [path] (.isFile (host/file path)))
+(defn- again! "The link PATH to TARGET, in place of one that is there." [path target] (.delete (host/file path)) (steps/link-to! path target))
+
+(defn- alone! "Arbace alone: b4c's kernel and disk." [at]
+  (monitor! (at "monitor") "--build")
+  (apply steps/must "bin/boot-user image" (update with-exe :env assoc "KERNEL" "b4c" "DIR" (at "made")) boot-user "image" (when-not (there? @exe-image) ["exe-disk"]))
+  (put! (str work "/b4c/a/out/arch/x86/boot/bzImage") (at "kernel") "644")
+  (steps/place! (at "made/prompt.img") (at "first-disk")) (host/tree! (at "made"))
+  (again! (at "arbace.img") @exe-image))
+(defn- kernel-of-one "GUEST_KERNEL, a bzImage; without one the one machine's own, else gcc's. Its record lies beside it." []
+  (let [asked (steps/env "GUEST_KERNEL" "one")]
+    (or (first (filter there? (if (str/includes? asked "/") [asked] (map #(str store "/" % "/arch/x86/boot/bzImage") ["own/one-own" (str "work/" (steps/env "LISPM_VERSION") "/one/a/out")]))))
+        (steps/fail "no kernel of the one machine (bin/own-kernel, bin/gcc-kernel one config build)"))))
+(defn- one! "The one machine (plan/ONE.md)." [at]
+  (let [kernel (kernel-of-one)]
+    (monitor! (at "monitor") "--build")
+    (monitor! (at "monitor-outside") "--outside")
+    (steps/copy! (str repo "/vmm/outside.names") (at "outside.names")) (steps/copy! (str repo "/pack/claude.session") (at "claude.session"))
+    (doseq [end ["" ".record.edn" ".files.tsv"]] (put! (str kernel end) (at (str "one" end)) "644"))
+    (when-not (there? @exe-image) (steps/must "bin/boot-user exe-disk" with-exe boot-user "exe-disk"))
+    (again! (at "arbace.img") @exe-image)
+    (doseq [f ["first-disk" "first-disk.packages"]] (.delete (host/file (at f))))
+    (steps/must "the disk" {:aside true :env {"DISK_TIME" (steps/env "DISK_TIME" (out "git" "-C" repo "log" "-1" "--format=%ct"))}} boot-claude "disk" (at "first-disk"))
+    (steps/make-directory! (at "made"))
+    (steps/must "the first files" {:aside true :env {"GUEST_KERNEL" kernel}} boot-claude "parts" (at "made"))
+    (steps/place! (at "made/claude.cpio") (at "claude.cpio")) (host/tree! (at "made"))))
+(defn- licences "Whose work the parts are, with the texts." [name packages]
+  (str (str/replace (host/text (str repo "/pack/LICENSES-" name ".txt")) "@ARBACE_RELEASE@" (steps/env "ARBACE_RELEASE" "(NOT NAMED: this package is a trial, and is not to be given to anybody)"))
+       (when (there? packages)
+         (str "\n==== Alpine Linux's packages on the disk: name, version, licence\n\n" (str/join (for [l (host/lines (host/text packages))] (str (str/join "\t" (take 3 (str/split l #"\t"))) "\n")))))
+       "\n" (host/text (str repo "/LICENSE.md")) "\n\n==== The GNU General Public License, version 2, as Linux has it\n\n"
+       (str/join (map #(host/text (str (steps/env "LISPM_TREE") "/" %)) ["COPYING" "LICENSES/preferred/GPL-2.0" "LICENSES/exceptions/Linux-syscall-note"]))))
+(defn- parts! [name dir]
+  (let [dir (host/real (steps/make-directory! dir)), at #(str dir "/" %)]
+    (case name "b4c" (alone! at) "one" (one! at) (steps/end-with 2 "no parts of a machine called" (str name ": one, b4c")))
+    (host/write! (at "LICENSES.txt") (licences name (at "first-disk.packages")))
+    (steps/copy! (str arbace "/LICENSE.md") (at "arbace-LICENSE.md"))
+    (steps/copy! (str repo "/pack/" name ".edn") (at "machine.edn"))))
+
+;; ---- the sources
+(defn- sources! "What the GPL asks for beside the download: Linux's archive and Alpine's recipe by their pins, and this repository as it is committed." [to]
+  (when-not (= "" (out "git" "-C" repo "status" "--porcelain")) (steps/fail "the sources are those of a commit, and here something isn't committed"))
+  (let [to (host/real (steps/make-directory! to)), linux (read-string (host/text (str repo "/pin/linux.edn"))), aports (:aports (read-string (host/text (str repo "/pin/alpine.edn")))), git (partial out "git" "-C" repo)]
+    (steps/in-scratch [t "pack"]
+      (let [dir (steps/make-directory! (str t "/lisp-machine-sources")), tar (str t "/own.tar")]
+        (doseq [[file sum] [[(:file linux) (:sha256 linux)] [(str "aports-linux-lts-" (:commit aports) ".tar.gz") (:sha256 aports)]] :let [from (str store "/src/" file)]]
+          (when-not (and (there? from) sum (= sum (steps/digest from))) (steps/fail file "isn't the pin's: bin/fetch"))
+          (steps/link-to! (str dir "/" file) (host/real from)))
+        (git "archive" "--format=tar" "--prefix=lisp-machine/" "-o" tar "HEAD")
+        (steps/must "xz" {:to (str dir "/lisp-machine-" (git "rev-parse" "--short=12" "HEAD") ".tar.xz")} "xz" "-T1" "-6" "-c" tar)
+        (steps/copy! (str repo "/pack/SOURCES.txt") (str dir "/README.txt"))
+        (steps/must "tar" {} "tar" "-C" t "--sort=name" "--owner=0" "--group=0" "--numeric-owner" "--mode=a+rX,u+w,go-w" (str "--mtime=@" (git "log" "-1" "--format=%ct")) "-chf" (str to "/lisp-machine-sources.tar") "lisp-machine-sources")))
+    (host/say (str/trim-newline (steps/digest-lines to ["lisp-machine-sources.tar"])))))
+
+(steps/tool "pack"
+  (fn [& [a b c :as words]]
+    (case a
+      (nil "-h" "--help") (host/usage "pack")
+      "--test" (tried! (rest words))
+      "--build" (run! #(host/say (built %)) ["start" "seek"])
+      "parts" (if c (parts! b c) (steps/end-with 2 "parts NAME DIR"))
+      "sources" (if b (sources! b) (steps/end-with 2 "sources OUT"))
+      (if-not b (steps/end-with 2 "DIR OUT")
+        (steps/step {:env {"PACK_BLOCKS" (steps/env "PACK_BLOCKS" (str repo "/.tmp/pack-blocks"))}} (str repo "/bin/lib/tool") "pack" a b (built "start") (built "seek")))))
+  *command-line-args*)

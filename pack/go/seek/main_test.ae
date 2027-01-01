@@ -1,0 +1,32 @@
+(in-ns 'go.seek)
+
+(go/file "main_test.go"
+  :imports [[bytes "bytes"] [gzip "compress/gzip"] [hex "encoding/hex"] [strings "strings"] [testing "testing"]])
+
+(go/func TestPlanted "Each thing that is planted is told, in the open and packed; nothing is told of what has none, and an allowed path passes in its own file alone.\n" [^{:tag (* testing/T)} t]
+  (let [around (strings/Repeat "nothing of anybody's stands here, \u0000 and /rooted or /homely is no path. " 50)
+      zipped (fn ^string [^string x] (let [^bytes/Buffer b (zero bytes/Buffer) w (gzip/NewWriter (addr b))] (.Write w (conv (slice byte) x)) (.Close w) (.String b)))
+      der (fn ^string [^string x] (let [(values b _) (hex/DecodeString x)] (conv string b)))
+      kernel (fn ^string [^string x] (let [b (make (slice byte) 0x264)] (copy (subslice b 0x202) "HdrS") (+ (conv string b) x)))]
+    (range [_ c (lit (slice (struct ^string what ^string text ^string want))
+                   (lit _ "nothing" around "")
+                   (lit _ "nothing, packed" (zipped around) "")
+                   (lit _ "a host's name" (+ around "box-77.example") "a word of this host's")
+                   (lit _ "a host's name, packed twice" (+ "x" (zipped (+ around (zipped (+ around "box-77.example" around))))) "a word of this host's")
+                   (lit _ "a host's name of two bytes a letter" (+ around (conv string (wide "box-77.example"))) "a word of this host's")
+                   (lit _ "a path" (+ around "built in /root/secret/x.c") "a path of somebody's")
+                   (lit _ "an allowed path" (+ around "/root/known/x.c") "")
+                   (lit _ "a key as a text" (+ around "-----BEGIN RSA PRIVATE KEY-----\nMIIE") "a private key")
+                   (lit _ "the words alone, as a program that reads keys has them" (+ around "PRIVATE KEY-----\u0000") "")
+                   (lit _ "a key in PKCS 8" (+ around (der "308204be020100300d06092a864886f70d0101010500")) "a private key")
+                   (lit _ "a key in PKCS 1" (+ around (der "308204a40201000282010100c0")) "a private key")
+                   (lit _ "a certificate" (+ around (der "308205933082037ba003020102021425")) "1 certificates, and 0")
+                   (lit _ "a kernel with a certificate" (kernel (zipped (+ (strings/Repeat "vmlinux " 200000) (der "308205933082037ba003020102021425")))) "1 certificates, and 0")
+                   (lit _ "a kernel" (kernel (zipped (strings/Repeat "vmlinux " 200000))) "")
+                   (lit _ "a kernel packed otherwise" (kernel (strings/Repeat "?" 5000)) "nobody has looked into it"))]
+      (let [s (addr (lit seeker :words (lit (slice string) "box-77.example") :seen (lit (map string bool)) :certificates (lit (map string int)) :allowed (lit (map string (slice string)) ["part" (lit (slice string) "/root/known/")] ["other" (lit (slice string) "/root/")])))]
+        (.look s "part" (conv (slice byte) (.-text c)) 0)
+        (.counted s "part")
+        (let [all (strings/Join (.-found s) "\n")]
+          (when (or (!= (== all "") (== (.-want c) "")) (not (strings/Contains all (.-want c))))
+            (.Errorf t "%s: %q" (.-what c) all)))))))

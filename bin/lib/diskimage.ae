@@ -1,0 +1,62 @@
+;; bin/diskimage, which says what it is: the first program of B4's reference boots, its archive and its disk, by gcc and mke2fs at their pins or, with MAKER=arbace, by Arbace alone.
+;; Either way the disk holds the same: the files, their inodes, owners and times, and as many blocks and inodes. mke2fs keeps 16 blocks aside besides, for a disk that is to grow, and names
+;; three features that nothing here uses (extended attributes, that growing, an index of large directories).
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["toolchain" "../../init/cpio" "../../init/disk"]] (load-file (str lib "/" f ".ae"))))
+(ns diskimage (:require [arbace.string :as str] [host] [toolchain] [cpio] [disk]))
+
+(def uuid "6b64656d-6f00-4000-8000-000000000004")
+(def seed "6b64656d-6f00-4000-8000-000000000005")
+(def hello "a file of the disk\n")
+(def large (str/join (map #(str % "\n") (range 1 60001))))
+(def link "../hello")
+(defn- must [exit] (when-not (zero? exit) (host/end exit)))
+
+;; ---- by gcc, ld and mke2fs
+(defn- program-by-gcc [dir gcc]
+  (must (host/pass {:in (str host/repo "/init")} gcc "-Wall" "-Wextra" "-Werror" "-O1" "-ffreestanding" "-fno-pic" "-fno-pie" "-fno-stack-protector" "-fcf-protection=none"
+                   "-fno-asynchronous-unwind-tables" "-fno-ident" "-mgeneral-regs-only" "-c" "-o" (str dir "/init.o") "init4.c"))
+  (must (host/pass {} "ld" "-static" "-nostdlib" "--build-id=none" "-z" "noexecstack" "-s" "-o" (str dir "/init") (str dir "/init.o")))
+  (.delete (host/file dir "/init.o")))
+
+(defn- set-to! "The mode of PATH, unless it is a link, and its times: the beginning of 1970." [path mode]
+  (let [p (.toPath (host/file path)), t (java.nio.file.attribute.FileTime/fromMillis 0)]
+    (when mode (java.nio.file.Files/setPosixFilePermissions p (java.nio.file.attribute.PosixFilePermissions/fromString mode)))
+    (.setTimes ^java.nio.file.attribute.BasicFileAttributeView
+               (java.nio.file.Files/getFileAttributeView p java.nio.file.attribute.BasicFileAttributeView (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS])) t t nil)))
+(defn- disk-by-mke2fs [dir]
+  (let [tree (str dir "/tree"), in (fn [& path] (apply str tree path)), image (str dir "/disk.img")]
+    (host/tree! tree) (.delete (host/file image)) (.mkdirs (host/file (in "/d")))
+    (host/write! (in "/hello") hello) (host/write! (in "/d/large") large)
+    (java.nio.file.Files/createSymbolicLink (.toPath (host/file (in "/d/link"))) (.toPath (host/file link)) (make-array java.nio.file.attribute.FileAttribute 0))
+    (doseq [[path mode] [["/hello" "rw-r--r--"] ["/d/large" "rw-r--r--"] ["/d/link" nil] ["/d" "rwxr-xr-x"] ["" "rwxr-xr-x"]]] (set-to! (in path) mode)) ; (a directory's times last: what is made in it changes them)
+    (must (host/pass {:with {"SOURCE_DATE_EPOCH" "0"}} "mke2fs" "-q" "-t" "ext2" "-b" "1024" "-I" "256" "-m" "0" "-L" "b4" "-U" uuid
+                     "-E" (str "hash_seed=" seed ",root_owner=0:0,lazy_itable_init=0") "-d" tree image "4096"))
+    (host/tree! tree)))
+
+;; ---- by Arbace
+(defn- program-by-arbace [dir]
+  (let [arbace (System/getenv "ARBACE"), t (str dir "/made"), log (str t "/log"), wanted (str dir "/init")
+        step (fn [& words] (when-not (zero? (apply host/pass {:in arbace :log log :more true} words)) (doseq [l (take-last 5 (host/lines (host/text log)))] (host/warn l)) (host/die (str "diskimage: the program isn't made (" log ")"))))]
+    (host/tree! t) (.mkdirs (host/file t)) (.delete (host/file wanted))
+    (host/write! (str t "/list") (str "init4\t" host/repo "/init/init4.c\t-std=gnu11 -ffreestanding\n"))
+    (step (str arbace "/bin/core-kernel") "native-obj" (str t "/list") t "--skip-rax-setup")
+    (step (str arbace "/bin/repr-asm") "gld" "-T" (str host/repo "/init/first.lds") "-o" wanted (str t "/init4.o"))
+    (when-not (host/there? wanted) (host/die (str "diskimage: the program isn't made (" log ")")))
+    (host/tree! t)))
+(defn- disk-by-arbace [dir]
+  (let [text #(disk/bytes-file (host/latin-bytes %))]
+    (disk/make (str dir "/disk.img") (disk/dir {"hello" (text hello) "d" (disk/dir {"large" (text large) "link" (disk/link-to link)})})
+               {:size 4194304 :block-size 1024 :inodes 1024 :label "b4" :uuid uuid :hash-seed seed :time 0})))
+
+(let [[given] *command-line-args*, dir (host/real (or (not-empty given) (str (System/getenv "LISPM_WORK") "/b4/init"))), maker (host/said-of "MAKER" "gcc")]
+  (when-not (#{"gcc" "arbace"} maker) (host/usage "diskimage"))
+  (.mkdirs (host/file dir))
+  (if (= maker "arbace") (program-by-arbace dir)
+      (let [lost (toolchain/missing "disktools.edn")]
+        (doseq [p lost] (host/warn (str "lisp-machine: " p " (pin/disktools.edn) is not installed")))
+        (when (seq lost) (host/end 1))
+        (program-by-gcc dir (toolchain/gcc))))
+  (cpio/alone (str dir "/init") (str dir "/initramfs.cpio"))
+  (if (= maker "arbace") (disk-by-arbace dir) (disk-by-mke2fs dir))
+  (doseq [f ["init" "initramfs.cpio" "disk.img"]] (host/say (str (host/digest dir "/" f) "  " f)))
+  (host/end 0))

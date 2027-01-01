@@ -1,0 +1,87 @@
+;; The first program (plan/USER.md): it mounts the disk that holds Arbace's executable alone, /dev/vdb, and becomes it, with the words the kernel was
+;; given for it. /dev/vda is an ext4's when the kernel has that (it takes an ext2 as well), else an ext2's. On a kernel whose disk is a module it is in the initramfs, beside /m/1.ko and so on to /m/9.
+;; C held as Arbace's C forms, not Lisp: init/machine.ae has Arbace print it as C, then its native back end and linker make the program: no libc. To read it as C: Arbace's bin/repr-c print init/first.c.ae
+(in-ns 'c.first) (c/file "first.c" :std :gnu11 :args ["-std=gnu11"])
+
+
+;; A Linux system call on x86-64 with up to five arguments, for a program without a C library. The answer is rax's: from -4095 to -1 it is
+;; an error's number, negated.
+(c/defn ^:static sys ^long [^long n ^long a ^long b ^long c ^long d ^long e]
+
+  (let [^:register ^long ^{:c/asm-label "__asm__(\"r10\")"} fourth d
+      ^:register ^long ^{:c/asm-label "__asm__(\"r8\")"} fifth e
+      (c/var ^long answer)]
+
+    ^:volatile (c/asm "syscall" :outputs [["=a"
+          answer]] :inputs [["a"
+          n] ["D" a] ["S" b] ["d" c] ["r" fourth] ["r" fifth]] :clobbers ["rcx" "r11" "memory"])
+
+    (return answer)))
+
+
+(c/defn ^:static say ^void [^{:tag (* (const char))} s]
+
+  (let [^long n 0]
+    ^:c/bare (while (aget s n)
+      (inc! n))
+    (sys 1 1 (conv long s) n 0 0)))
+
+
+(c/defn ^:static need ^void [^long r ^{:tag (* (const char))} what]
+
+  ^:c/bare (when (>= r 0)
+    (return))
+  (say "first: failed: ")
+  (say what)
+  (say "\n")
+  ^:c/bare (for [] _ _
+    (sys 34 0 0 0 0 0)))
+
+
+(c/var ^:static ^{:tag (array char)} ko "/m/1.ko")
+
+;; the initramfs of a kernel whose disk is a module: its modules, then its disk in the initramfs's place
+(c/defn ^:static modules ^void [^long fd]
+
+  (let [(c/var ^long r)]
+
+    (for [] _ _
+      (need (sys 313 fd (conv long "") 0 0 0) ko)
+      (sys 3 fd 0 0 0 0)
+      ^:c/bare (when (or (> (pre-inc! (aget ko 3)) \9) (== ^:c/paren (set! fd (sys 2 (conv long ko) 0 0 0 0)) -2))
+        (break))
+      (need fd ko))
+
+    (need (sys 165 (conv long "dev") (conv long "/dev") (conv long "devtmpfs") 0 0) "/dev")
+    (set! r (sys 165 (conv long "/dev/vda") (conv long "/new") (conv long "ext4") 0 0))
+    ^:c/bare (when (== r -19)
+      (set! r (sys 165 (conv long "/dev/vda") (conv long "/new") (conv long "ext2") 0 0)))
+    (need r "the disk")
+    (need (sys 80 (conv long "/new") 0 0 0 0) "/new")
+    (need (sys 165 (conv long ".") (conv long "/") 0 8192 0) "the move of the root")
+    (need (sys 161 (conv long ".") 0 0 0 0) "the root")
+    (aset ko 4 0)
+    (dec! (aget ko 3))
+    (say "first: ")
+    (say (+ ko 3))
+    (say " modules in, the disk mounted\n")))
+
+
+(c/defn first ^void [^{:tag (* long)} sp]
+
+  (let [^{:tag (* (* char))} argv (conv (* (* char)) ^:c/paren (+ sp 1)) ^:c/grouped ^{:tag (* (* char))} envp (+ argv (aget sp 0) 1)
+      ^long r (sys 2 (conv long ko) 0 0 0 0)]
+    ^:c/bare (when (>= r 0)
+      (modules r))
+    ;; the executable is on a disk of its own, only read (1), and stands at /arbace as if it were on this one (4096, a bind)
+    (set! r (sys 165 (conv long "dev") (conv long "/dev") (conv long "devtmpfs") 0 0))
+    (need (? (== r -16) 0 r) "/dev")
+    (need (sys 165 (conv long "/dev/vdb") (conv long "/exe") (conv long "ext2") 1 0) "the executable's disk")
+    (need (sys 165 (conv long "/exe/arbace") (conv long "/arbace") 0 4096 0) "/arbace")
+    ^:c/bare (when (not r)
+      (sys 166 (conv long "/dev") 0 0 0 0))
+    (aset argv 0 "/arbace")
+    (need (sys 59 (conv long "/arbace") (conv long argv) (conv long envp) 0 0) "/arbace")))
+
+
+(c/asm ".globl _start\n_start:\n\tmovq %rsp, %rdi\n\tandq $-16, %rsp\n\tcall first\n")

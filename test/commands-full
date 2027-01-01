@@ -1,0 +1,42 @@
+#!/bin/bash
+# test/commands-full [--controls]: vi of cmd/ on a disk that is really full, an ext4 of 8 MiB in a machine of its own: what can't be written is said, the old file stays whole, the text stays in the editor, and is written once there is room again
+# (the cases: full in test/commands-screen-vi.ae; the machine's script: test/commands-full-guest; the terminal: test/pictures). Nothing of this host is in the machine but copies, in its memory: no disk of it, no network. 1 GiB, a minute; by hand, in no check.
+# The kernel is the one installed here, or KERNEL=FILE, with the modules of its own build in MODULES=DIR. --controls: with a vi that writes over the old text before it knows that there is room, which must be told.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} want=default fault="written over before there is room"
+case ${1:-} in --controls) want=faults ;; '') ;; *) echo "commands-full: $1: no such word" >&2; exit 2 ;; esac
+kernel=${KERNEL:-/boot/vmlinuz-virt} modules=${MODULES:-/lib/modules/$(edn_str "$repo/pin/linux.edn" version)-0-virt}
+for f in "$kernel" "$modules/kernel/fs/ext4/ext4.ko.gz" /sbin/mke2fs; do [ -f "$f" ] || { echo "commands-full: no $f here" >&2; exit 1; }; done
+w=$(mktemp -d "$TMPDIR/commands-full.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" full "$fault"
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=$("$repo/bin/commands" --build); fi
+t=$w/t; mkdir -p "$t"/{bin,lib,proc,dev,sys,tmp,m,t,one}
+cp /bin/busybox "$t/bin/"; cp "$ours" "$t/bin/commands"; cp /lib/ld-musl-x86_64.so.1 "$t/lib/"; ln -s /bin/commands "$t/one/vi"; for c in sh cat rm sync dd wc head cmp echo; do ln -s busybox "$t/bin/$c"; done
+ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" -o "$t/bin/pictures" "$repo/test/pictures"
+printf '%s\n' '#!/bin/sh' 'for i in 1 2 3; do cat /dev/zero; dd if=/dev/zero bs=1k; sync; done >> /t/z 2> /dev/null' > "$t/bin/fill" # in small pieces too, for a large one that finds no room leaves what there is; written out between, for the disk keeps some back until then
+printf '%s\n' '#!/bin/sh' 'rm /t/z; sync' > "$t/bin/room"; chmod 755 "$t/bin/fill" "$t/bin/room"
+"$exe" "$repo/test/commands-screen-vi.ae" full "$t/cases"
+i=0; for m in drivers/block/loop fs/mbcache lib/crc/crc16 fs/jbd2/jbd2 fs/ext4/ext4; do i=$((i + 1)); [ ! -f "$modules/kernel/$m.ko.gz" ] || gzip -dc "$modules/kernel/$m.ko.gz" > "$t/m/$i.ko"; done
+: > "$t/disk"; truncate -s 8M "$t/disk"; /sbin/mke2fs -q -t ext4 "$t/disk"
+cp "$repo/test/commands-full-guest" "$t/guest"; : > "$t/init.ae"
+cat > "$t/init" <<'END'
+#!/bin/busybox sh
+b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sys /sys; $b mount -t devtmpfs dev /dev; $b mkdir -p /dev/pts; $b mount -t devpts pts /dev/pts
+$b sh /guest /bin/commands; $b poweroff -f
+END
+chmod 755 "$t/init"; "$repo/bin/lib/tool" archive tree "$t" "$w/root.cpio"
+"$repo/bin/kdvmm" -mem 1024 -acpi full -irq -timeout 300s -initrd "$w/root.cpio" -cmdline "console=ttyS0 quiet commands-full-guest" "$kernel" 2> "$w/err" | tr -d '\r' > "$w/out" || true
+[ -z "${KEEP:-}" ] || cp "$w/out" "$w/err" "$KEEP/"
+grep -q '^guest: ended 0$' "$w/out" || { echo "FAIL: the machine did not come to its end"; tail -c 3000 "$w/out" "$w/err"; exit 1; }
+"$exe" "$repo/test/commands-screen-vi.ae" judge "$w/out" full > "$w/judged" || true
+read -r _ all lost < <(grep '^own ' "$w/judged") || true
+if [ "$want" = faults ]; then
+  [ "${lost:-0}" != 0 ] && echo "ok: control: $fault: told by $lost of $all cases" || { echo "FAIL: control: $fault: not told"; exit 1; }
+elif [ "${lost:-x}" = 0 ]; then echo "ok: vi on a full disk: $all cases, no text lost"
+else cat "$w/judged"; echo "FAIL: vi on a full disk: ${lost:-all} of ${all:-the} cases"; exit 1; fi

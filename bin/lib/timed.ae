@@ -1,0 +1,30 @@
+;; One program's time, as Go forms, for bin/lib/first-impression.ae: from just before its start until it has ended, as whoever typed it waits for it. The files are open before the clock is asked.
+(ns go.timed (:require [arbace.go :as go]))
+(go/file "timed.go" :imports [[strings "strings"] [syscall "syscall"] [time "time"]])
+
+(go/func Run
+  "Run starts the program at path, called by the words in args, in the directory at (this program itself goes there for it, and back: the user may have no way to it), as the user and group (below 0: as this one's), reads in and writes out and errs: nanoseconds, its status (128 and more: a signal's),
+   microseconds of processor. Words and the environment's lines have a zero byte between them. Below 0 in the place of the status: it couldn't be started.\n"
+  ^{:tag (slice int)} [^string path ^string args ^string environment ^string at ^int user ^string in ^string out ^string errs]
+  (let [(values i e0) (syscall/Open in syscall/O_RDONLY 0)
+        (values o e1) (syscall/Open out (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC) 8r600)
+        (values x e2) (syscall/Open errs (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC) 8r600)
+        (values here e5) (syscall/Open "." (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)
+        sys (addr (lit syscall/SysProcAttr))]
+    (defer (syscall/Close i)) (defer (syscall/Close o)) (defer (syscall/Close x))
+    (defer (syscall/Close here)) (defer (syscall/Fchdir here))
+    (when (or (!= e0 nil) (!= e1 nil) (!= e2 nil) (!= e5 nil) (!= (syscall/Chdir at) nil)) (return (lit (slice int) 0 -2 0)))
+    (when (>= user 0) (set! (.-Credential sys) (addr (lit syscall/Credential :Uid (conv uint32 user) :Gid (conv uint32 user)))))
+    (let [ws (addr (lit (array 1 syscall/WaitStatus)))
+          used (addr (lit syscall/Rusage))
+          attr (addr (lit syscall/ProcAttr :Env (strings/Split environment "\u0000") :Files (lit (slice uintptr) (conv uintptr i) (conv uintptr o) (conv uintptr x)) :Sys sys))
+          argv (strings/Split args "\u0000")
+          from (time/Now)
+          (values pid e3) (syscall/ForkExec path argv attr)]
+      (when (!= e3 nil) (return (lit (slice int) 0 -1 0)))
+      (while true
+        (let [(values _ e4) (syscall/Wait4 pid (addr (aget ws 0)) 0 used)] (when (!= e4 syscall/EINTR) (break))))
+      (let [took (conv int (.Nanoseconds (time/Since from)))
+            status (.ExitStatus (aget ws 0))]
+        (when (.Signaled (aget ws 0)) (set! status (+ 128 (conv int (.Signal (aget ws 0))))))
+        (return (lit (slice int) took status (conv int (+ (* 1000000 (+ (.-Sec (.-Utime used)) (.-Sec (.-Stime used)))) (+ (.-Usec (.-Utime used)) (.-Usec (.-Stime used)))))))))))

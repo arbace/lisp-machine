@@ -1,0 +1,88 @@
+;; test/vmm64-forms-test's program: copies of this checkout, whose bin/ is real and the rest links, with a stand-in for Go; what bin/vmm64 does in them when a step fails, and the same with a fault in its forms.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/steps.ae"))
+(ns vmm64-forms (:require [arbace.string :as str] [host] [steps]))
+
+(def stand-in "Go's place: PLAY says what goes wrong. It takes no build whose settings could be the host's, and the program that it `builds` says its number, its words and ends with 9."
+  "#!/bin/bash
+[ \"$1\" != env ] || { echo go0; exit; }
+[ \"$GOENV$GOFLAGS$CGO_ENABLED$GOPROXY\" = off0off ] || { echo 'settings of the host' >&2; exit 5; }
+case $1-$PLAY in vet-fails) echo 'the vet says no' >&2; exit 7 ;; vet-waits) echo $$ > \"$SEEN\"; exec sleep 300 ;; esac
+while [ $# -gt 0 ]; do [ \"$1\" != -o ] || out=$2; shift; done
+[ -n \"$out\" ] || exit 0
+[ \"$PLAY\" != half ] || { echo half > \"$out\"; exit 6; }
+{ echo '#!/bin/bash'; [ \"$PLAY\" != open ] || echo '# newOutside'; echo 'echo \"$$: $#: $1|$2|$3\"; exit 9'; } > \"$out\"; chmod +x \"$out\"\n")
+
+(defn- tree! "A checkout in DIR, with the texts of CHANGES, {FILE [OLD NEW]}, put into its copies." [dir changes]
+  (steps/make-directory! dir)
+  (doseq [n ["init" "pin" "plan" "vmm"]] (steps/link-to! (str dir "/" n) (str host/repo "/" n)))
+  (steps/must "cp" {} "cp" "-r" (str host/repo "/bin") (str dir "/bin"))
+  (doseq [[file [old new]] changes :let [path (str dir "/bin/lib/" file), text (host/text path)]]
+    (when-not (= 2 (count (str/split text (re-pattern (java.util.regex.Pattern/quote old)) -1))) (steps/fail (str file " has not once: " old)))
+    (host/write! path (str/replace text old new))))
+
+(defn- asked "bin/vmm64 of the checkout at DIR with WORDS, PLAY played: {:exit :out :err :left}, the last what it leaves in its scratch place and in its own folder." [dir play & words]
+  (doseq [n ["/tmp" "/w"]] (steps/must "rm" {} "rm" "-rf" (str dir n)) (steps/make-directory! (str dir n)))
+  (let [said (apply host/run {:in (str dir "/w")} "env" (str "PLAY=" play) (str "SEEN=" dir "/seen") (str "LISPM_GO=" dir "/go") (str "LISPM_STORE=" dir "/store") (str "TMPDIR=" dir "/tmp") words)]
+    (assoc said :left (into (vec (steps/names-in (str dir "/tmp") #"")) (steps/names-in (str dir "/w") #"")))))
+(defn- programs "What the store has of programs." [dir] (vec (steps/names-in (steps/make-directory! (str dir "/store/vmm-bin")) #"")))
+(defn- clean "The store without programs." [dir] (doseq [n (programs dir)] (.delete (host/file dir "/store/vmm-bin/" n))))
+(defn- is "Whether the answer has the status, its errors the last line LINE, and nothing was left." [{:keys [exit err left]} status line] (and (= exit status) (= line (peek (host/lines err))) (empty? left)))
+
+(defn- vmm64 [dir] (str dir "/bin/vmm64"))
+(defn- waits-for "Whether F comes true within ten seconds." [f] (loop [n 0] (cond (f) true (= n 200) false :else (do (Thread/sleep 50) (recur (inc n))))))
+(defn- signalled "--sham, sent the signal SIGNAL while Go is at work: [its status, whether all it had started and made is gone]." [dir signal]
+  (.delete (host/file dir "/seen"))
+  (let [{:keys [exit left]} (asked dir "waits" "bash" "-c" (str "\"$@\" & p=$!; for ((i = 0; i < 600; i++)); do [ ! -s \"$SEEN\" ] || break; sleep 0.05; done; kill -" signal " $p; wait $p") "x" (vmm64 dir) "--sham" "out")
+        pid (str/trim (host/text (str dir "/seen"))), gone? (waits-for #(not (.exists (host/file "/proc/" pid))))]
+    (when-not gone? (host/run {} "kill" pid))
+    [exit (and gone? (empty? left))]))
+
+(def trials "[WHAT, whether it is so in the checkout at DIR, the fault that must be told: [FILE OLD NEW]]"
+  [["a step that fails is named, its status given on, its scratch folder gone"
+    (fn [dir] (is (asked dir "fails" (vmm64 dir) "--sham" "out") 7 "vmm64: go vet: status 7"))
+    ["steps.ae" "(finally (gone! ~dir))" "(finally nil)"]]
+   ["a build that fails half way leaves no program under its name"
+    (fn [dir] (clean dir) (and (= 6 (:exit (asked dir "half" (vmm64 dir) "--build"))) (empty? (programs dir))))
+    ["steps.ae" "(try (f beside) (place! beside path) (finally (.delete (host/file beside))))" "(f path)"]]
+   ["a closed build with the code of the way out is refused"
+    (fn [dir] (clean dir) (and (is (asked dir "open" (vmm64 dir) "--build") 1 "vmm64: a program without the way out has its code") (empty? (programs dir))))
+    ["vmm64.ae" "(when (and has (empty? tags))" "(when (and nil (empty? tags))"]]
+   ["and an open one without it"
+    (fn [dir] (clean dir) (and (is (asked dir "" (vmm64 dir) "--outside") 1 "vmm64: the program with the way out lacks its code") (empty? (programs dir))))
+    ["vmm64.ae" "(when (and (not has) (seq tags))" "(when (and nil (seq tags))"]]
+   ["the monitor is the process that was started, has its words as they were typed, and its status is the answer"
+    (fn [dir] (clean dir)
+      (let [{:keys [exit out left]} (asked dir "" "bash" "-c" "echo $$; exec \"$@\"" "x" (vmm64 dir) "-a b" "" "$c*"), [pid said] (host/lines out)] (and (= exit 9) (= said (str pid ": 3: -a b||$c*")) (empty? left))))
+    ["steps.ae" "(sc/Exec (first words) (go-text/Split (str/join \"\\u0000\" words) \"\\u0000\") (sc/Environ))" "(end-with (apply step {} words))"]]
+   ["Go is given no settings of the host's"
+    (fn [dir] (clean dir) (zero? (:exit (asked dir "" "env" "GOFLAGS=-tags=x" (vmm64 dir) "--build"))))
+    ["steps.ae" "GOFLAGS= " ""]]
+   ["a request to end, Ctrl-C and a hang-up end what was started, and the scratch folder goes"
+    (fn [dir] (= [[143 true] [129 true]] (mapv #(signalled dir %) ["TERM" "HUP"])))
+    ["steps.ae" "(run! vanish! (into folders @host/scratches))" ""]]
+   ["an archive for which there is no room isn't there by half"
+    (fn [dir] (let [{:keys [exit left]} (asked dir "" "bash" "-c" "trap '' XFSZ; ulimit -f 200; exec \"$@\"" "x" (vmm64 dir) "--initramfs" "/bin/busybox" "out")] (and (= exit 1) (empty? left))))
+    ["vmm64-linux.ae" "(steps/made! out #(cpio/tree (disk/dir entries) %))" "(cpio/tree (disk/dir entries) out)"]]
+   ["an archive that could not be made isn't called done"
+    (fn [dir] (= 1 (:exit (asked dir "" "bash" "-c" "trap '' XFSZ; ulimit -f 200; exec \"$@\"" "x" (vmm64 dir) "--initramfs" "/bin/busybox" "out"))))
+    ["vmm64-linux.ae" "(steps/made! out #(cpio/tree (disk/dir entries) %))" "(try (steps/made! out #(cpio/tree (disk/dir entries) %)) (catch Exception _ nil))"]]
+   ["what was made without the forms' newest text isn't taken for it"
+    (fn [dir] (let [before (do (clean dir) (asked dir "" (vmm64 dir) "--build") (programs dir)), sources (str host/repo "/vmm/arm64/go/vmm64")]
+                (.delete (host/file dir "/vmm")) (steps/must "cp" {} "cp" "-r" (str host/repo "/vmm") (str dir "/vmm"))
+                (every? (fn [f] (let [path (str dir "/vmm/" f), text (host/text path)] (clean dir) (host/write! path (str text "\n")) (asked dir "" (vmm64 dir) "--build") (host/write! path text) (not= before (programs dir))))
+                        ["arm64/go/vmm64.ae" "arm64/go/vmm64/wall.ae" "arm64/go/vmm64/hvflib_darwin_arm64.s" "arm64/go.mod" "go/kdvmm/policy.ae"])))
+    ["vmm64.ae" "(steps/digest-lines theirs shared)" "\"\""]]])
+
+(def refusals "[WORDS STATUS LINE]: what is asked for wrongly, and the answer." ; (the words of the shell that stood here before)
+  [[["--outside" "x"] 2 "--outside, or --outside --mac OUT"] [["--outside" "--mac"] 1 "--mac OUT"] [["--mac"] 1 "--mac OUT"] [["--mac" "a" "b"] 1 "--mac OUT"] [["--sham"] 1 "--sham OUT"] [["--go"] 1 "--go DIR: a directory that isn't there yet"]
+   [["--go" "."] 1 "--go DIR: a directory that isn't there yet"] [["--initramfs" "a"] 1 "--initramfs EXE OUT"] [["--initramfs" "/nowhere" "out"] 1 "no file /nowhere"] [["--guests"] 1 "--guests DIR [MORE.s...]"]])
+
+(defn- tried [t]
+  (let [n (atom 0), dir! (fn [changes] (let [dir (str t "/" (swap! n inc))] (tree! dir changes) (steps/make-directory! (str dir "/store")) (steps/link-to! (str dir "/store/vmm64") (steps/make-directory! (str t "/printed"))) (host/write! (str dir "/go") stand-in) (steps/must "chmod" {} "chmod" "+x" (str dir "/go")) dir)), right (dir! {})]
+    (doseq [[words status line] refusals] (when-not (is (apply asked right "" (vmm64 right) words) status (str "vmm64: " line)) (steps/fail (str "not refused as it should be: " (str/join " " words)))))
+    (doseq [[what so? [file old new]] trials]
+      (when-not (so? right) (steps/fail (str "FAIL: " what)))
+      (when (so? (dir! {file [old new]})) (steps/fail (str "FAIL: the planted fault isn't told: " what)))
+      (host/say (str "told: " what)))
+    (host/say (str "vmm64-forms-test: ok: " (count refusals) " wrong questions refused in their words, and " (count trials) " things that go wrong leave nothing half made, nothing running and a true word; " (count trials) " of " (count trials) " planted faults told"))))
+(steps/tool "vmm64-forms-test" (fn [] (steps/in-scratch [t "vmm64-forms-test"] (tried t)) 0) *command-line-args*)

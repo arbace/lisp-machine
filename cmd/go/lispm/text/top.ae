@@ -1,0 +1,200 @@
+(in-ns 'go.lispm.text)
+(go/file "top.go" :imports [[bytes "bytes"] [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [look "lispm/look"] [machine "lispm/machine"]])
+
+;; What keeps the machine busy, or its memory full, again and again: top. Each look reads one small file of a process; only for the rows that fit it asks who a process belongs to and what it was begun with.
+
+(go/type busy "A process or thread at one look. taken: the processor's time since the look before; row: its columns of memory, in KiB.\n"
+  (struct ^string at ^int64 number ^int64 parent ^string name ^string state ^int64 cpu ^int64 kib ^int64 ticks ^int64 taken ^{:tag (array 8 int64)} row))
+(go/type watch "What top knows from one look to the next. by: the key whose order holds; column: memory's.\n"
+  (struct (* Call) ^{:tag (* terminal)} on ^bool live ^bool batch ^int width ^int height ^people users ^{:tag (map int64 int64)} before ^{:tag (slice (slice int64))} processors ^{:tag (slice (slice int64))} gone
+          ^{:tag (slice busy)} all ^int64 passed ^byte by ^bool backward ^bool threads ^bool each ^bool memory ^int column ^{:tag (slice byte)} room))
+
+(go/func inFive "inFive is a number of KiB in five characters: 99999, 97.6m, 9765m, 34.6g; what is over is cut, not rounded.\n" ^string [^int64 v]
+  (when (< v 100000) (return (padded (decimal v) 5)))
+  (range [_ unit "mgtp"]
+    (let [whole (/ v 1024)]
+      (cond (< whole 100) (return (+ (padded (+ (decimal whole) "." (decimal (/ (* (% v 1024) 10) 1024))) 4) (conv string unit)))
+            (< whole 10000) (return (+ (padded (decimal whole) 4) (conv string unit))))
+      (set! v whole)))
+  "*****")
+(go/func share "share is how many hundredths A is of ALL, rounded.\n" ^int64 [^int64 a ^int64 all] (when (<= all 0) (return 0)) (/ (+ (* a 100) (/ all 2)) all))
+
+(go/method one "one reads the process at AT; false when it is gone.\n" ^bool [^{:tag (* watch)} w ^string at ^int64 number]
+  (let [(values fd err) (syscall/Open (+ at "/stat") (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (return false))
+    (let [(values n _) (syscall/Read fd (.-room w))
+          text (subslice (.-room w) _ (max n 0))
+          open (bytes/IndexByte text \() close (bytes/LastIndexByte text \))]
+      (syscall/Close fd)
+      (when (or (< open 0) (< close open) (< (len text) (+ close 4))) (return false))
+      (let [^{:tag (array 40 int64)} f (zero (array 40 int64))
+            (values place sign) (values 1 (conv int64 1)) ; 0 is the letter
+            p (lit busy :at at :number number :name (conv string (subslice text (+ open 1) (min close (+ open 16)))))]
+        (for [i (+ close 4)] (and (< i (len text)) (< place 40)) (inc! i)
+          (let [c (aget text i)]
+            (cond (== c \space) (do (inc! place) (set! sign 1))
+                  (== c \-) (set! sign -1)
+                  (and (>= c \0) (<= c \9)) (set! (aget f place) (+ (* (aget f place) 10) (* sign (conv int64 (- c \0))))))))
+        (let [nice (aget f 16) letter (conv string (subslice text (+ close 2) (+ close 3)))]
+          (when (and (== (aget f 20) 0) (!= letter "Z")) (set! letter + "W"))
+          (cond (< nice 0) (set! letter + "<") (> nice 0) (set! letter + "N"))
+          (set! (values (.-state p) (.-parent p) (.-cpu p) (.-kib p) (.-ticks p)) (values letter (aget f 1) (aget f 36) (* (aget f 21) (conv int64 (/ (syscall/Getpagesize) 1024))) (+ (aget f 11) (aget f 12)))))
+        (set! (.-all w) (append (.-all w) p)))))
+  true)
+(go/func takeLook "takeLook is a look at all there is.\n" [^{:tag (* watch)} w]
+  (let [before (.-before w)]
+    (set! (.-all w) (subslice (.-all w) _ 0))
+    (range [_ n (look/Processes "/proc")]
+      (let [at (+ "/proc/" (decimal n))]
+        (if (or (.-memory w) (not (.-threads w))) (.one w at n) ; threads share their memory
+          (range [_ t (look/Processes (+ at "/task"))] (.one w (+ at "/task/" (decimal t)) t)))))
+    (let [(values lines _) (machine/Lines "/proc/stat")
+          (values _ rows) (processors lines)]
+      (set! (values (.-gone w) (.-processors w)) (values (.-processors w) rows)))
+    (when (.-memory w) (weighAll w) (arrangeAll w) (return))
+    (set! (.-before w) (make (map int64 int64) (len (.-all w))))
+    (range [i _ (.-all w)]
+      (let [p (addr (aget (.-all w) i))
+            (values was known) (aget before (.-number p))]
+        (when known (set! (.-taken p) (max 0 (- (.-ticks p) was))))
+        (set! (aget (.-before w) (.-number p)) (.-ticks p)))))
+  (arrangeAll w))
+(go/func weighAll "weighAll reads what memory each process has; those of which it isn't to be known aren't shown.\n" [^{:tag (* watch)} w]
+  (let [^{:tag (slice busy)} kept (subslice (.-all w) _ 0)]
+    (range [_ p (.-all w)]
+      (let [(values text err) (look/Text (+ (.-at p) "/smaps"))
+            kib (fn ^int64 [^string line] (let [(values n _) (strconv/ParseInt (aget (strings/Fields (+ line " 0")) 0) 10 64)] (return n)))
+            ^{:tag (array 8 int64)} row (zero (array 8 int64))]
+        (when (or (!= err nil) (== text "")) (continue))
+        (while (!= text "")
+          (let [(values line rest _) (strings/Cut text "\n")
+                (values head value named) (strings/Cut line ":")]
+            (set! text rest)
+            (when (or (not named) (strings/Contains head " ") (strings/Contains head "-"))
+              (let [f (strings/Fields line)]
+                (when (< (len f) 2) (continue))
+                (let [(values from to _) (strings/Cut (aget f 0) "-")
+                      (values a _) (strconv/ParseUint from 16 64)
+                      (values b _) (strconv/ParseUint to 16 64)
+                      size (conv int64 (>> (- b a) 10))]
+                  (set! (aget row 0) + size)
+                  (when (strings/Contains (aget f 1) "w") (set! (aget row 1) + size))
+                  (when (== (aget f (- (len f) 1)) "[stack]") (set! (aget row 6) + size))))
+              (continue))
+            (switch head
+              (case ["Shared_Clean"] (let [n (kib value)] (set! (aget row 2) + n) (set! (aget row 3) + n)))
+              (case ["Shared_Dirty"] (let [n (kib value)] (set! (aget row 2) + n) (set! (aget row 3) + n) (set! (aget row 4) + n) (set! (aget row 5) + n)))
+              (case ["Private_Clean"] (set! (aget row 2) + (kib value)))
+              (case ["Private_Dirty"] (let [n (kib value)] (set! (aget row 2) + n) (set! (aget row 4) + n))))))
+        (set! (.-row p) row)
+        (set! kept (append kept p))))
+    (set! (.-all w) kept)))
+(go/func arrangeAll "arrangeAll puts them into the order asked for.\n" [^{:tag (* watch)} w]
+  (let [all (.-all w)
+        first (fn ^int [& ^{:tag (slice int64)} d] (range [_ v d] (cond (> v 0) (return 1) (< v 0) (return -1))) (return 0))
+        order (fn ^int [^busy a ^busy b]
+                (let [(values number ticks kib taken) (values (- (.-number a) (.-number b)) (- (.-ticks a) (.-ticks b)) (- (.-kib a) (.-kib b)) (- (.-taken a) (.-taken b)))]
+                  (when (.-memory w) (return (first (- (aget (.-row a) (.-column w)) (aget (.-row b) (.-column w))) (- (aget (.-row a) 4) (aget (.-row b) 4)) number)))
+                  (switch (.-by w)
+                    (case [\n] (return (first number)))
+                    (case [\m] (return (first kib taken ticks number)))
+                    (case [\t] (return (first ticks kib taken number))))
+                  (return (first taken kib ticks number))))]
+    (slices/SortStableFunc all (fn ^int [^busy a ^busy b] (if (.-backward w) (return (order a b)) (return (order b a)))))))
+
+(go/method say "say writes a line as far as it fits.\n" [^{:tag (* watch)} w ^string line ^bool head ^bool last]
+  (let [out (.-Out (.-Call w))]
+    (when (.-batch w) (.Say out (+ line "\n")) (return))
+    (let [n 0]
+      (range [i r line]
+        (set! n + (breadth r))
+        (when (>= n (.-width w)) (set! line (subslice line _ i)) (break))))
+    (when head (set! line (+ "\u001b[7m" line "\u001b[m")))
+    (.Say out (+ line "\u001b[K"))
+    (when (not last) (.Say out "\r\n"))))
+(go/func showLook "showLook writes the last look.\n" [^{:tag (* watch)} w]
+  (let [out (.-Out (.-Call w))
+        (values memory _) (machine/Lines "/proc/meminfo")
+        has (fn ^string [^string name] (return (decimal (aget (machine/First memory name 1) 0))))
+        kib (fn ^int64 [^string name] (return (aget (machine/First memory name 1) 0)))
+        ^{:tag (slice string)} lines nil
+        total (kib "MemTotal")]
+    (if (.-memory w)
+      (let [head (conv (slice byte) "  PID   VSZ VSZRW   RSS (SHR) DIRTY (SHR) STACK COMMAND") at (+ 5 (* 6 (.-column w))) mark (conv byte \^)]
+        (when (.-backward w) (set! mark \_))
+        (range [i c (subslice head at (+ at 7))] (when (== c \space) (set! (aget head (+ at i)) mark)))
+        (set! lines (append lines (+ "Mem total:" (decimal total) " anon:" (has "AnonPages") " map:" (has "Mapped") " free:" (has "MemFree"))
+                            (+ " slab:" (has "Slab") " buf:" (has "Buffers") " cache:" (has "Cached") " dirty:" (has "Dirty") " write:" (has "Writeback"))
+                            (+ "Swap total:" (has "SwapTotal") " free:" (has "SwapFree")) (conv string head))))
+      (let [(values loads _) (look/Text "/proc/loadavg")]
+        (set! lines (append lines (+ "Mem: " (decimal (- total (kib "MemFree"))) "K used, " (has "MemFree") "K free, " (has "Shmem") "K shrd, " (has "Buffers") "K buff, " (has "Cached") "K cached")))
+        (range [i now (.-processors w)]
+          (let [^{:tag (slice int64)} was now]
+            (when (< i (len (.-gone w))) (set! was (aget (.-gone w) i)))
+            (let [d (since now was) all (conv int64 (ticks d)) said "CPU"]
+              (when (== i 0) (set! (.-passed w) all))
+              (when (== (.-each w) (== i 0)) (continue))
+              (when (.-each w) (set! said + (numeral (max 0 (- i 1)))))
+              (set! said + ":")
+              (range [k name (lit (slice string) "usr" "sys" "nic" "idle" "io" "irq" "sirq")]
+                (let [v (aget d (aget (lit (slice int) machine/User machine/System machine/Nice machine/Idle machine/Waiting machine/Interrupts machine/Later) k))]
+                  (set! said + (+ (padded (decimal (/ (* v 100) (max 1 all))) 4) "% " name))))
+              (set! lines (append lines said)))))
+        (set! lines (append lines (+ "Load average: " (strings/TrimSpace loads)) "  PID  PPID USER     STAT   RSS %RSS CPU %CPU COMMAND"))))
+    (let [heads (len lines)
+          room (- (.-height w) heads)]
+      (when (.-batch w) (set! room (len (.-all w))))
+      (range [i p (.-all w)]
+        (when (>= i room) (break))
+        (let [line (padded (decimal (.-number p)) 5)]
+          (if (.-memory w) (range [_ v (subslice (.-row p) _ 7)] (set! line + (+ " " (inFive v))))
+            (let [who (decimal (look/Owner (.-at p)))
+                  (values id _) (strconv/ParseInt who 10 64)]
+              (set! who (.of (addr (.-users w)) id who))
+              (set! who (subslice who _ (min (len who) 8)))
+              (set! line + (+ " " (padded (decimal (.-parent p)) 5) " " who (strings/Repeat " " (- 8 (len who))) " " (.-state p) (strings/Repeat " " (- 5 (len (.-state p)))) (inFive (.-kib p)) " " (padded (decimal (min 99 (share (.-kib p) total))) 3) "% "
+                              (padded (decimal (.-cpu p)) 3) " " (padded (decimal (share (.-taken p) (.-passed w))) 3) "%"))))
+          (set! lines (append lines (+ line " " (.words (addr (lit running :at (.-at p) :number (.-number p) :name (.-name p)))))))))
+      (when (not (.-batch w))
+        (.Say out "\u001b[H")
+        (when (> (len lines) (.-height w)) (set! lines (subslice lines _ (.-height w)))))
+      (range [i line lines] (.say w line (== i (- heads 1)) (== i (- (len lines) 1))))
+      (when (not (.-batch w)) (.Say out "\u001b[J\r"))
+      (flush out))))
+
+(go/func top ^int [^{:tag (* Call)} c]
+  (let [out (.-Out c)
+        w (addr (lit watch :Call c :batch (.Has c \b) :threads (.Has c \H) :memory (.Has c \m) :users (lit people :file "/etc/passwd") :room (make (slice byte) 4096) :width 80 :height 24))
+        (values times bad) (strconv/ParseInt (.Last c \n "-1") 10 64)
+        (values every ok) (.seconds c (.Last c \d "5"))]
+    (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+    (when (!= bad nil) (return (.fail c (+ "invalid number '" (.Last c \n "") "'"))))
+    (when (not ok) (return 1))
+    (when (< (.-fd out) 0) (set! (.-batch w) true) (when (< times 0) (set! times 1))) ; a text at the prompt: one look
+    (when (and (not (.-batch w)) (isTerminal (.-fd (.-In c))))
+      (set! (.-on w) (take (.-fd (.-In c)) out))
+      (set! (.-live w) (!= (.-on w) nil)))
+    (let [sized (fn []
+                  (if (.-live w) (set! (values (.-height w) (.-width w)) (values (.-rows (.-on w)) (.-columns (.-on w))))
+                    (let [(values rows columns) (sizeOf (.-fd out))] (when (and (> rows 0) (> columns 0)) (set! (values (.-height w) (.-width w)) (values rows columns))))))
+          ended (fn ^int [^int status] (when (.-live w) (.Say out "\r\n") (setBack (.-on w))) (return status))]
+      (takeLook w)
+      (pause 100000000) ; the first answer is of a tenth of a second
+      (for [turn (conv int64 0)] (or (< times 0) (< turn times)) (inc! turn)
+        (sized)
+        (takeLook w)
+        (showLook w)
+        (when (and (>= times 0) (>= (+ turn 1) times)) (break))
+        (if (not (.-live w)) (sleepFor every)
+          (switch (.key (.-on w) (conv int (* 1000 (min every 2000000))))
+            (case [\q \Q 3 4 gone] (return (ended 0)))
+            (case [\n \N] (set! (values (.-by w) (.-memory w)) (values \n false)))
+            (case [\m \M] (set! (values (.-by w) (.-memory w)) (values \m false)))
+            (case [\p \P] (set! (values (.-by w) (.-memory w)) (values \p false)))
+            (case [\t \T] (set! (values (.-by w) (.-memory w)) (values \t false)))
+            (case [\s] (do (set! (.-memory w) true) (set! (.-column w) (% (+ (.-column w) 1) 7))))
+            (case [\S] (do (set! (.-memory w) true) (set! (.-column w) (% (+ (.-column w) 6) 7))))
+            (case [\r \R] (set! (.-backward w) (not (.-backward w))))
+            (case [\h \H] (set! (.-threads w) (not (.-threads w))))
+            (case [\1] (set! (.-each w) (not (.-each w)))))))
+      (ended 0))))

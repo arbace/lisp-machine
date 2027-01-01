@@ -1,14 +1,21 @@
 #!/bin/bash
-# bin/commands [--build | --key | --install DIR | --forms DIR | NAME [ARG...]]: Alpine's commands in Arbace's forms (cmd/, plan/COMMANDS.md): built when their forms changed, then run.
+# bin/commands [--usual | --other] [--build | --key | --names | --install DIR | --forms DIR | NAME [ARG...]]: Alpine's commands in Arbace's forms (cmd/, plan/COMMANDS.md): built when their forms changed, then run.
 # Built by Arbace's bin/build-go: it prints the forms, TamaGo's go1.27.1 (LISPM_GO, never the host's go) compiles them, with six declarations of its runtime
 # replaced by those of cmd/overlay (the only program that has them: test/commands-runtime-test). The executable goes into the store's commands/KEY, KEY the digest of cmd/ and the toolchain's version.
 # --key: nothing is built; the key of these forms, as it stands in the program's name on a disk (commands-KEY) and in init/claude/published.
-# --build: build only, and print the executable's path. --install DIR: a copy of it in DIR, commands-KEY, KEY of its forms, and a link to it for each name but find, which starts programs: whether that may be with this runtime isn't decided yet (plan/COMMANDS.md).
+# --build: build only, and print the executable's path. --install DIR: a copy of it in DIR, commands-KEY, KEY of its forms, and a link to it for each name but these: those that start or replace themselves by another program, timeout, watch and their like (for find, xargs, awk and vi it is decided that they may with this runtime, for these not yet); su, login and passwd, which are root's with a mark that no file here has; those that on Alpine also set what they show, which ours refuse: ip, sysctl and their like; and killall5, which signals every process and was not tried as a machine's own (plan/COMMANDS.md).
+# --names: those names, a line each; a disk of Claude's machine is made by them too (bin/lib/claude-files.ae).
+# Our shell (plan/SHELL.md) is there as lispsh, by a link of its own, for it isn't in the program's list of names: sh and ash, by which it is called too, stay busybox's until it has done a machine's work for a while.
+# -checklinkname=0: the shell names one variable of Go's runtime (noted, cmd/go/lispm/shell/signal.ae), which the linker refuses otherwise.
+# --usual, before all else: the same with Go's own runtime, in a place of its own, KEY-usual: to try the shell (plan/SHELL.md) with either.
+# --other, before all else, with --build: for the other kind of machine, arm64 on x86-64 and the other way round; it isn't run here (test/commands-runtime-test).
 # --forms DIR: nothing is built; the forms themselves in DIR with init/commands.ae beside them, for the word (commands) of a machine's prompt (init/user.ae). init/machine.ae has the same list.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+usual=; [ "${1:-}" != --usual ] || { usual=-usual; shift; }
+other=; [ "${1:-}" != --other ] || { other=1; shift; [ "${1:-}" = --build ] || { echo "commands: --other --build: what is for another machine isn't run here" >&2; exit 2; }; }
 if [ "${1:-}" = --forms ]; then
-  d=${2:?commands --forms DIR}; mkdir -p "$d"/{regex,text}; install -m 644 "$repo/init/commands.ae" "$repo"/cmd/go/lispm/{look,regex}.ae "$d/"
+  d=${2:?commands --forms DIR}; mkdir -p "$d"/{regex,text}; install -m 644 "$repo/init/commands.ae" "$repo"/cmd/go/lispm/{look,regex,machine,net}.ae "$d/"
   for f in regex text; do install -m 644 "$repo/cmd/go/lispm/$f"/*.ae "$d/$f/"; done; exit
 fi
 . "$repo/bin/lib/store.bash"
@@ -18,19 +25,22 @@ if [ "${1:-}" = --key ]; then key amd64; exit; fi # (the program for x86-64, on 
 [ -x "$LISPM_GO" ] || { echo "commands: no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)" >&2; exit 1; }
 arb=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
 [ -x "$arb" ] || { echo "commands: no Arbace at $arb (ARBACE_EXE)" >&2; exit 1; }
-case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac # (build-go takes amd64 when nothing is said)
-key=$(key $arch)
+case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac; [ -z "$other" ] || case $arch in amd64) arch=arm64 ;; *) arch=amd64 ;; esac # (build-go takes amd64 when nothing is said)
+key=$(key $arch)$usual
 exe=$LISPM_STORE/commands/$key/commands
 if [ ! -x "$exe" ]; then
   t=$LISPM_STORE/commands/.$key.$$; mkdir -p "$t/overlay"; trap 'rm -rf "${t:?}"' EXIT
-  { env -u ARBACE_PATH "$arb" "$repo/cmd/overlay.ae" "$goroot" "$t/overlay" &&
-    ARBACE_GOROOT=$goroot ARBACE_HOST_EXE=$arb "$ARBACE/bin/build-go" --arch $arch --overlay "$t/overlay/overlay.json" --go-flag "-ldflags=-s -w -buildid=" -o "$t/commands" "$repo/cmd"; } > "$t/log" 2>&1 \
+  overlay=(--overlay "$t/overlay/overlay.json"); [ -z "$usual" ] || overlay=()
+  { { [ -n "$usual" ] || env -u ARBACE_PATH "$arb" "$repo/cmd/overlay.ae" "$goroot" "$t/overlay"; } &&
+    ARBACE_GOROOT=$goroot ARBACE_HOST_EXE=$arb "$ARBACE/bin/build-go" --arch $arch "${overlay[@]}" --go-flag "-ldflags=-s -w -buildid= -checklinkname=0" -o "$t/commands" "$repo/cmd"; } > "$t/log" 2>&1 \
     || { cat "$t/log" >&2; echo "commands: not built" >&2; exit 1; }
   rm -rf "$t/overlay"; mv -T "$t" "$LISPM_STORE/commands/$key" 2>/dev/null || [ -x "$exe" ] # another start may have made it meanwhile
   trap - EXIT
 fi
+kept_out='killall5|linux32|linux64|login|passwd|run-parts|su|time|chrt|taskset|flock|ionice|nice|nohup|setsid|timeout|watch|arp|dmesg|fuser|ifconfig|ip|ip(addr|link|neigh|route|rule)|route|sysctl'
 case ${1:-} in
   --build) echo "$exe" ;;
-  --install) d=${2:?commands --install DIR}; mkdir -p "$d"; install -m 755 "$exe" "$d/commands-$key"; for n in $("$exe" | grep -vx find); do ln -sfn "commands-$key" "$d/$n"; done ;;
+  --names) "$exe" | grep -vxE "$kept_out"; echo lispsh ;;
+  --install) d=${2:?commands --install DIR}; mkdir -p "$d"; install -m 755 "$exe" "$d/commands-$key"; for n in $("$0" --names); do ln -sfn "commands-$key" "$d/$n"; done ;;
   *) exec "$exe" "$@" ;;
 esac

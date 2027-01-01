@@ -1,0 +1,117 @@
+;; The judge of our shell at a prompt (plan/SHELL.md), for test/shell-prompt, beside the busybox installed here: each session of test/shell-prompt-made.ae is typed to both, each at a pseudo-terminal of its own, and what the screen shows
+;; after every step must be the same, and the cursor at the same place. When ours has ended, its terminal must have the settings it was found with.
+;; arbace test/shell-prompt.ae DIR [FAULTS] [only TITLE]: DIR has the two jails. FAULTS: told, where ours has planted faults that must be told; or survived, where it has some that it must live through.
+(doseq [f ["bin/lib/host" "init/look" "init/pty"]] (load-file (str (.getParent (.getParentFile (.getAbsoluteFile (java.io.File. ^String *file*)))) "/" f ".ae")))
+(ns go.modes (:require [arbace.go :as go]))
+(go/file "modes.go" :imports [[syscall "syscall"] [fmt "fmt"] [unsafe "unsafe"]])
+(go/func Modes "Modes is the terminal's settings at fd as a text.\n" ^string [^int fd]
+  (let [t (addr (lit syscall/Termios))]
+    (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer t)))
+    (return (fmt/Sprint (.-Iflag t) " " (.-Oflag t) " " (.-Cflag t) " " (.-Lflag t) " " (.-Cc t)))))
+(ns shell-prompt (:require [arbace.string :as str] [host] [go.terminal :as terminal] [go.modes :as modes]) (:import (java.io File)))
+(def folder (.getParent (File. ^String *file*)))
+(defn forms-of [name] (read-string (str "[" (slurp (str folder "/" name)) "]")))
+(defn now [] (System/currentTimeMillis))
+
+;; ---- the screen: rows of characters, and what a program writes there. A wide character has nil in its second column; :full: the last column is written, and the next character begins a row
+(defn screen [lines columns] {:lines lines :columns columns :rows (vec (repeat lines (vec (repeat columns \space)))) :y 0 :x 0 :full false :rest "" :answer ""})
+(defn down [{:keys [y lines columns rows] :as s}] (if (= y (dec lines)) (assoc s :rows (conj (subvec rows 1) (vec (repeat columns \space)))) (update s :y inc)))
+(defn blank [{:keys [columns] :as s} y from] (update-in s [:rows y] #(into (subvec % 0 from) (repeat (- columns from) \space))))
+(defn wide? [n] (or (<= 0x1100 n 0x115f) (<= 0x2e80 n 0xa4cf) (<= 0xac00 n 0xd7a3) (<= 0xf900 n 0xfaff) (<= 0xfe30 n 0xfe6f) (<= 0xff00 n 0xff60)))
+(defn put [s c]
+  (let [{:keys [y x columns] :as s} (if (:full s) (assoc (down s) :x 0 :full false) s), w (if (wide? (int c)) 2 1)
+        s (cond-> (assoc-in s [:rows y x] c) (and (= w 2) (< (inc x) columns)) (assoc-in [:rows y (inc x)] nil))]
+    (if (>= x (- columns w)) (assoc s :full true) (assoc s :x (+ x w)))))
+(defn order [{:keys [y x lines columns] :as s} given kind]
+  (let [n (or (parse-long given) 1), s (if (#{\A \B \C \D \H} kind) (assoc s :full false) s)]
+    (case kind
+      \A (assoc s :y (max 0 (- y n))) \B (assoc s :y (min (dec lines) (+ y n))) \C (assoc s :x (min (dec columns) (+ x n))) \D (assoc s :x (max 0 (- x n)))
+      \H (assoc s :y 0 :x 0)
+      \K (blank s y x)
+      \J (reduce #(blank %1 %2 0) (blank s y x) (range (inc y) lines))
+      \n (update s :answer str "\u001b[" (inc y) ";" (inc x) "R") ; where the cursor is: busybox asks
+      s)))
+(defn shows "The screen after TEXT, whose characters are bytes; what is only half there waits." [s text]
+  (loop [s (assoc s :rest ""), t (str (:rest s) text)]
+    (if (= t "") s
+      (let [c (first t), n (int c), more (subs t 1)]
+        (cond (= n 27) (if-let [[all given kind] (re-find #"^\u001b\[([?0-9;]*)([@-~])" t)] (recur (order s given (first kind)) (subs t (count all)))
+                         (if (or (< (count t) 2) (= (nth t 1) \[)) (assoc s :rest t) (recur s (subs t 2))))
+              (= c \return) (recur (assoc s :x 0 :full false) more)
+              (= c \newline) (recur (down s) more)
+              (= n 8) (recur (assoc s :x (max 0 (dec (:x s))) :full false) more)
+              (= n 9) (recur (assoc s :x (min (dec (:columns s)) (* 8 (inc (quot (:x s) 8))))) more)
+              (< n 32) (recur s more)
+              (< n 128) (recur (put s c) more)
+              :else (let [size (cond (< n 0xe0) 2 (< n 0xf0) 3 :else 4)]
+                      (if (< (count t) size) (assoc s :rest t)
+                        (let [one (String. (host/latin-bytes (subs t 0 size)) "UTF-8")] (recur (if (= 1 (count one)) (put s (first one)) s) (subs t size))))))))))
+(defn picture [{:keys [rows y x]}]
+  {:at [y x] :shown (->> rows (map #(str/trimr (apply str %))) reverse (drop-while #{""}) reverse vec)})
+
+;; ---- a session: a title, a map of what is special, and its steps: keys (^C is Ctrl-C, ^[ Escape, ^? the key that takes away), a number of milliseconds to wait, or [lines columns] that the window has from now on
+(defn keys-of [s] (host/latin (.getBytes ^String (str/replace s #"\^([@-_?])" #(str (char (if (= (% 1) "?") 127 (- (int (first (% 1))) 64))))) "UTF-8")))
+(defn sessions [] (map-indexed (fn [i [title & more]] (let [[how steps] (if (map? (first more)) [(first more) (rest more)] [{} more])] (assoc how :title title :steps (vec steps) :number i))) (forms-of "shell-prompt-made.ae")))
+(defn begin "Starts one of the shells for a session, as the user 65534 in its jail." [dir who {:keys [number size args held prompt] :or {size [40 60] args "" prompt "$ "} :as session} quiet]
+  (let [[ours its] (or (terminal/Open (size 0) (size 1)) (host/die "shell-prompt: no pseudo-terminal here")), at (str "/t/" number "-" quiet)
+        shell (str "sh " args), made (str "[ -f /this-is-the-jail ] || exit 3; cp -r /s " at " && cd " at " && HOME=" at " && export HOME; ulimit -c 0; ulimit -v 6000000; ulimit -u 4000; ulimit -f 4000; ")]
+    (terminal/Given its 65534 5)
+    (let [before (modes/Modes its)
+          words ["/usr/sbin/chroot" "--userspec=65534:65534" "--groups=" (str dir "/" who) "/bin/busybox" "sh" "-c" (str made (if held (str shell "; echo \"left $?\"; read x; echo \"has $x\"") (str "exec " shell)))]
+          pid (terminal/Start its (str/join "\u0000" words) (str/join "\u0000" ["PATH=/bin" "TERM=xterm" "LANG=C.UTF-8" (str "PS1=" prompt)]))]
+      (when (neg? pid) (host/die "shell-prompt: chroot can't be started"))
+      {:who who :session session :ours ours :its its :pid pid :before before :screen (apply screen size) :steps (:steps session) :pictures [] :since (now) :from (now) :quiet quiet :status nil})))
+(defn finish [{:keys [ours its pid status before who] :as run}]
+  (let [status (or status (let [s (terminal/Ended pid)] (when (>= s 0) s))), after (modes/Modes its)]
+    (when-not status (terminal/Kill pid))
+    (terminal/Close ours) (terminal/Close its)
+    (when-not status (while (neg? (terminal/Ended pid)) (Thread/sleep 5)))
+    (assoc run :done true :status status :as-found (or (nil? status) (:stty (:session run)) (= before after)))))
+(defn goes-on "What one shell's session does next: it hears; when all has been quiet for a while, the picture is kept and the next step done." [{:keys [ours pid steps since from quiet screen status done] :as run}]
+  (if done run
+    (let [s (terminal/Hear ours), t (now)]
+      (cond (and (not= s "") (not= s "\u0100"))
+            (let [next (shows screen s)] (when (not= "" (:answer next)) (terminal/Say ours (:answer next))) (assoc run :screen (assoc next :answer "") :since t))
+            (and (< (- t since) quiet) (< (- t from) 8000)) run
+            (and (number? (first steps)) (not (:waited run))) (if (< (- t from) (+ quiet (first steps))) run (assoc run :waited true :since t))
+            :else
+            (let [run (update run :pictures conj (picture screen)), run (if (:typed run) run (assoc run :typed true)), status (or status (let [e (terminal/Ended pid)] (when (>= e 0) e)))
+                  run (assoc run :status status), step (first steps)]
+              (cond (or status (empty? steps)) (finish run)
+                    (number? step) (assoc run :steps (rest steps) :since t :from t :waited false)
+                    :else (let [run (assoc run :steps (rest steps) :since t :from t)]
+                            (if (string? step) (do (terminal/Say ours (keys-of step)) run)
+                              (let [[l c] step, all (:rows screen), rows (mapv #(vec (take c (concat % (repeat \space)))) (take l (concat all (repeat (vec (repeat c \space))))))]
+                                (terminal/Sized ours l c)
+                                (assoc run :screen (assoc screen :lines l :columns c :rows rows :y (min (:y screen) (dec l)) :x (min (:x screen) (dec c)))))))))))))
+(defn judged "Both shells' runs of the sessions, MOST at a time." [dir all quiet most]
+  (loop [waiting all, going [], done []]
+    (if (and (empty? waiting) (empty? going)) done
+      (let [n (min (count waiting) (max 0 (- most (quot (count going) 2))))
+            going (into going (mapcat (fn [s] [(begin dir "theirs" s quiet) (begin dir "ours" s quiet)]) (take n waiting)))
+            going (mapv goes-on going), pairs (partition 2 going), over? (fn [[a b]] (and (:done a) (:done b)))]
+        (Thread/sleep 2)
+        (recur (drop n waiting) (vec (mapcat identity (remove over? pairs))) (into done (filter over? pairs)))))))
+(defn told "What differs in a session: nil when nothing does." [[a b]]
+  (let [{:keys [ours]} (:session b), steps (cons "the start" (:steps (:session b))), last-of #(str/join "\n" (:shown (peek (:pictures %))))]
+    (cond (not (:as-found b)) "the terminal isn't as it was found"
+          ours (when-let [no (first (remove #(str/includes? (last-of b) %) ours))] (str "ours doesn't show " (pr-str no) " but\n" (last-of b)))
+          :else (or (first (keep (fn [[step p q]] (when (not= p q) (let [same (count (take-while true? (map = (:shown p) (:shown q)))), from (max 0 (dec same))]
+                                                                    (str "after " (pr-str step) "\n  Alpine's, at " (:at p) "\n    |" (str/join "\n    |" (drop from (:shown p))) "\n  ours, at " (:at q) "\n    |" (str/join "\n    |" (drop from (:shown q)))))))
+                                 (map vector steps (:pictures a) (:pictures b))))
+                    (when (not= (:status a) (:status b)) (str "Alpine's ended " (pr-str (:status a)) ", ours " (pr-str (:status b))))))))
+
+(let [[dir & words] *command-line-args*, faults (#{"told" "survived"} (first words)), only (second (drop-while #(not= "only" %) words)), planted (when (= faults "told") (:told (first (forms-of "shell-prompt-faults.ae"))))
+      all (filter #(cond only (= only (:title %)) (= faults "survived") (:survives %) planted ((set (map :told planted)) (:title %)) :else (not (:survives %))) (sessions))
+      bad (fn [pairs] (filter told pairs)), first-time (judged dir all 200 12)
+      again (judged dir (map #(:session (second %)) (bad first-time)) 700 4)] ; what differs is asked once more, with more time: a busy host is no fault of a shell
+  (when (empty? all) (host/die "shell-prompt: no such session"))
+  (if planted
+    (let [why (into {} (map (fn [p] [(:title (:session (second p))) (told p)]) again)), ok? #(str/includes? (or (why (:told %)) "") (:says %))]
+      (doseq [f planted] (println (if (ok? f) "ok: planted fault told:" "FAIL: planted fault not told:") (:what f)) (when-not (ok? f) (println (why (:told f)))))
+      (host/end (if (every? ok? planted) 0 1)))
+    (do (doseq [p (bad again)] (println "DIFFERENT:" (:title (:session (second p)))) (println (str "  " (told p))))
+        (when only (doseq [q (:pictures (second (first first-time)))] (println "----" (:at q)) (println (str/join "\n" (:shown q)))))
+        (println (if (empty? (bad again)) "ok:" "FAIL:") (- (count all) (count (bad again))) "of" (count all) (if faults "sessions go on after a fault of the shell itself" "sessions at a prompt look as Alpine's, and the terminal is as it was found")
+                 (str "(" (count (bad first-time)) " asked twice)"))
+        (host/end (if (empty? (bad again)) 0 1)))))

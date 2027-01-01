@@ -43,20 +43,61 @@
 (defn say "A line to the caller, a byte a char." [& words] (say-on System/out words))
 (defn warn "A line to standard error." [& words] (say-on System/err words))
 (defn end "Ends the program." [status] (flush) (shutdown-agents) (System/exit status))
+(defn not-run "The end of a check, NAME, that can't run here, and why: status 3, which bin/check counts neither as passed nor as failed." [name & why] (say (apply str name ": not run: " why)) (end 3))
 (defn die "Says why on standard error, and ends with status 1." [& words] (apply warn words) (end 1))
 
+;; ---- a command of bin/ whose work is done here
+(defn said-of "The value of the variable NAME of the environment; nil when it is unset or empty, or OTHER." [name & [other]] (or (not-empty (System/getenv name)) other))
+(defn usage "What bin/NAME says of itself, its comment, on standard error; the end, with status 2." [name]
+  (doseq [l (take-while #(str/starts-with? % "#") (rest (lines (text (str repo "/bin/" name)))))] (warn (str/replace-first l #"^# ?" "")))
+  (end 2))
+(defn there? [& path] (.exists (apply file path)))
+(defn digest "The SHA-256 of a file of any size, read a MiB at a time." [& path]
+  (let [d (java.security.MessageDigest/getInstance "SHA-256"), b (byte-array 1048576)]
+    (with-open [in (Files/newInputStream (.toPath (apply file path)) (make-array java.nio.file.OpenOption 0))] (loop [] (let [n (.read in b)] (when (pos? n) (.update d b 0 n) (recur)))))
+    (hex (.digest d))))
+(defn pinned "The string behind the first KEY in PATH, a file of this repository: KEY as it stands there, :version or \"a name\"." [path key]
+  (or (second (re-find (re-pattern (str "\\Q" key "\\E \"([^\"]*)\"")) (text (str repo "/" path)))) (die (str path " has no " key))))
+(defn words "The words of a command that a variable of the environment holds, OWN_CMD for one." [s] (vec (remove str/blank? (str/split (str s) #"\s+"))))
+(defn tree! "Takes away the file or directory PATH with all that is in it; a link itself, not what it leads to." [path]
+  (let [f (file path)]
+    (when (and (.isDirectory f) (not (Files/isSymbolicLink (.toPath f)))) (doseq [g (.listFiles f)] (tree! g)))
+    (Files/deleteIfExists (.toPath f))))
+(def exe "The Arbace that runs, for one more of it." (said-of "ARBACE_EXE" (str (System/getenv "ARBACE") "/target/seed/" (if (= "aarch64" (System/getProperty "os.arch")) "arm64" "amd64") "/arbace")))
+(def scratches "The folders of `scratch`, for steps.ae's end by a signal." (atom #{}))
+(defn scratch "A new directory NAME.* in PARENT, when none is given in TMPDIR, and without one in this checkout's .tmp, taken away when the program ends; when a signal ends it, from the first `pass` on (watched!)." [name & [parent]]
+  (let [parent (file (or parent (not-empty (System/getenv "TMPDIR")) (str repo "/.tmp"))), _ (.mkdirs parent), d (str (Files/createTempDirectory (.toPath parent) (str name ".") (make-array java.nio.file.attribute.FileAttribute 0)))]
+    (swap! scratches conj d) (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn [] (tree! d))))
+    d))
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(defn files-under "The regular files below the directory DIR, no link followed, as paths from there." [dir]
+  (let [at (inc (count dir))]
+    (for [^Path p (iterator-seq (.iterator (Files/walk (.toPath (file dir)) (make-array java.nio.file.FileVisitOption 0)))) :when (Files/isRegularFile p no-follow)] (subs (str p) at))))
+(defn copy-tree! "The regular files below FROM at TO, each with its right to run." [from to]
+  (doseq [f (files-under from) :let [a (file from "/" f), b (file to "/" f)]] (copy! a b) (when (.canExecute a) (.setExecutable b true))))
+(defn made-of! "Changes the text of PATH by F; ends the program where that changes nothing: a planted fault must be one." [path f]
+  (let [was (text path), now (f was)] (when (= was now) (die (str "FAIL: nothing was planted in " path))) (write! path now)))
+
 ;; ---- the host's programs
+(defn watched! "From now on a hang-up, Ctrl-C or a request to end ends what `pass` started, then the scratch folders, then this program: bin/lib/steps.ae, which is loaded for it, above a second." []
+  (locking scratches (when-not (find-ns 'steps) (binding [*ns* *ns*] (load-file (str repo "/bin/lib/steps.ae"))))) ((ns-resolve 'steps 'watch!)))
+(defn pass
+  "Runs WORDS to their end; what they say is said here, or goes into the file :log, both streams, behind what it holds when :more is asked for. In the directory :in; the variables :with are set beside the others, one that is nil there is taken away.
+  Gives the status. A signal that ends this program ends that one first (watched!)."
+  [{:keys [in with log more]} & words]
+  (watched!) (apply (ns-resolve 'steps 'step) {:in in :env with :said log :more more} words))
 (defn run
-  "Runs WORDS to their end, in the directory :in where it is given: {:exit :out :err}, both as text, :out as its bytes where :raw is asked for, or in the file :to."
-  [{:keys [in raw to]} & words]
-  (let [pb (ProcessBuilder. ^java.util.List (vec words))
+  "Runs WORDS to their end, in the directory :in where it is given, with the variables :env and no others where they are: {:exit :out :err}, both as text, :out as its bytes where :raw is asked for, or in the file :to. That one is a guest's: a signal ends it first, as with `pass`."
+  [{:keys [in env raw to]} & words]
+  (let [pb (ProcessBuilder. ^java.util.List (vec words)), held (fn [word p] (when to ((ns-resolve 'steps word) p)))
         _ (when in (.directory pb (file in)))
-        _ (when to (.redirectOutput pb (file to)))
-        p (.start pb)
+        _ (when to (watched!) (.redirectOutput pb (file to)))
+        _ (when env (doto (.environment pb) (.clear) (.putAll env)))
+        p (.start pb), _ (held 'at-work! p)
         all (fn [^java.io.InputStream s] (let [o (ByteArrayOutputStream.)] (.transferTo s o) (.toByteArray o)))
         err (future (all (.getErrorStream p)))]
     (.close (.getOutputStream p))
-    (let [out (all (.getInputStream p))] {:exit (.waitFor p) :out (if raw out (latin out)) :err (latin @err)})))
+    (let [out (all (.getInputStream p)), status (.waitFor p)] (held 'done! p) {:exit status :out (if raw out (latin out)) :err (latin @err)})))
 (defn out-of "What the program WORDS prints; one that fails ends this one too." [opts & words]
   (let [{:keys [exit out err]} (apply run opts words)]
     (if (zero? exit) out (die (str (str/join " " words) ": exit " exit "\n" err)))))

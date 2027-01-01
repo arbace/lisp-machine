@@ -1,0 +1,119 @@
+;; What the disk and the first root of Claude's machine are made of (bin/boot-claude, plan/CLAUDE.md), as {PATH NODE}, the nodes of init/disk.ae: this repository's own files, all that is not the packages' on a
+;; new disk, and the first root in memory, which brings an older disk the newer files (init/claude/update). And what the machines of the two processors have apart: `here`. Loaded by boot-claude.ae and test/older-disk.ae.
+(let [lib (.getParent (java.io.File. ^String *file*))] (when-not (find-ns 'host) (load-file (str lib "/host.ae"))) (when-not (find-ns 'disk) (load-file (str lib "/../../init/disk.ae"))) (when-not (find-ns 'cpio) (load-file (str lib "/../../init/cpio.ae"))))
+(ns claude-files (:require [arbace.string :as str] [host] [disk] [cpio]) (:import (java.nio.file Files LinkOption) (java.nio.file.attribute FileAttribute PosixFilePermissions)))
+
+(defn fail "Ends the step, its reason said." [& why] (throw (ex-info (apply str "boot-claude: " why) {:step-failed true})))
+(defn refuse "The command was asked for what there isn't: status 2." [& why] (host/warn (apply str "boot-claude: " why)) (host/end 2))
+(defn- env [name & [other]] (host/said-of name other))
+(defn- repo [& path] (apply str host/repo "/" path))
+(defn stamp "A file's size and time, as the names of what is made from it have them." [path] (let [f (host/file path)] (str (.length f) "-" (quot (.lastModified f) 1000))))
+
+;; ---- the two machines
+(def arm? (= "aarch64" (str/trim (host/out-of {} "uname" "-m"))))
+(def one "GUEST_KERNEL: the one machine's kernel in the place of Alpine's (init/one.edn), or a file of that configuration; :none where nothing was asked."
+  (let [asked (env "GUEST_KERNEL")]
+    (if (or arm? (nil? asked)) :none
+        (let [{:keys [kernels mem-mib monitor]} (when (host/there? (repo "init/one.edn")) (read-string (host/text (repo "init/one.edn"))))
+              may (if (= asked "one") (map #(str (env "LISPM_STORE") "/" (str/replace % "VERSION" (env "LISPM_VERSION"))) kernels) (when (str/includes? asked "/") [asked])), file (first (filter #(.isFile (host/file %)) may))]
+          (when-not file (host/die (str "boot-claude: GUEST_KERNEL=" asked ": no such kernel (bin/gcc-kernel one config build; or a file's name with a / in it)")))
+          (when (and (empty? monitor) (not= "1" (env "CPUS" "1"))) (host/die "boot-claude: GUEST_KERNEL: that kernel has one processor (CPUS)"))
+          {:image file :may may :mem mem-mib :options (vec monitor)}))))
+(def here "What the machine of this host's processor is: the C library's loader, the console, the kernel, the monitor and its words, the modules of disk and network card, Arbace's own disk."
+  (let [store (env "LISPM_STORE"), work (env "LISPM_WORK")]
+    (if arm?
+      (let [k (env "VMM64_MODULES" ""), mem (parse-long (env "USER_MEM" "2048")), exe (env "VMM64_ARBACE" (str (env "ARBACE") "/target/seed/arm64/arbace"))]
+        {:libc "ld-musl-aarch64.so.1" :console "ttyAMA0" :image (env "VMM64_LINUX" "") :mem mem :over #"(?m)^vmm64: SYSTEM_OFF;"
+         :modules (map #(str k "/" % ".ko") ["lib/crc/crc16" "fs/mbcache" "fs/jbd2/jbd2" "fs/ext4/ext4" "drivers/virtio/virtio_mmio" "drivers/block/virtio_blk"]) ; (its ext4 serves ext2 too)
+         :cards (map #(str k "/" % ".ko") ["net/core/failover" "drivers/net/net_failover" "drivers/net/virtio_net"])
+         ;; (for Arbace: what it has not collected yet stays under it, as in bin/boot-user64; its own file, 934 MB, wants the rest)
+         :limit (str "GOMEMLIMIT=" (quot (* mem 6) 10) "MiB ") :monitor [(repo "bin/vmm64")]
+         :options ["-idregs" (env "VMM64_IDS" (repo "vmm/arm64/idregs-apple-m2max.txt")) "-clock" (str (quot (System/currentTimeMillis) 1000))] :exe exe :exe-img (str store "/vmm64/arbace-" (stamp exe) ".img")})
+      (let [m (str work "/alp/disk/modules/"), a (str work "/alp/a/out/")]
+        (merge {:libc "ld-musl-x86_64.so.1" :console "ttyS0" :limit "" :image (str a "arch/x86/boot/bzImage") :mem (parse-long (env "USER_MEM" "4096")) :over #"(?m)^kdvmm: (system halted|powered off);"
+                :modules [(str m "crc16.ko") (str a "fs/mbcache.ko") (str m "jbd2/jbd2.ko") (str m "ext4/ext4.ko") (str a "fs/ext2/ext2.ko") (str a "drivers/block/virtio_blk.ko")]
+                :cards (map #(str work "/alp/net/modules/" % ".ko") ["failover" "net_failover" "virtio_net"]) :monitor [(repo "bin/kdvmm")] :options ["-cpus" (env "CPUS" "1") "-acpi" "full"]
+                :exe-img (str work "/user/arbace-" (stamp host/exe) ".img")}
+               ;; all that Alpine's kernel has as modules is in that one; without ACPI its end is a halt
+               (when (map? one) {:image (:image one) :may (:may one) :options (:options one) :modules [] :cards [] :mem (parse-long (env "USER_MEM" (str (or (:mem one) 4096))))}))))))
+
+;; ---- nodes
+(defn- text [s & [mode]] (disk/bytes-file (host/latin-bytes s) :mode (or mode 0644)))
+(defn- of-init "A file of init/." [name & [mode]] (disk/host-file (repo "init/" name) :mode (or mode 0644)))
+(defn- bytes-in "All that a file's node holds." ^bytes [{:keys [content]}] (let [o (java.io.ByteArrayOutputStream.)] (content (fn [b off len] (.write o ^bytes b (int off) (int len)))) (.toByteArray o)))
+(defn- nested "The directory of FILES, {PATH NODE}, the directories on the way 0755." [files]
+  (let [put (fn put [dir [n & more] node] (assoc dir n (if more (let [d (or (dir n) (disk/dir {}))] (assoc d :entries (put (:entries d) more node))) node)))]
+    (disk/dir (reduce (fn [d [p node]] (put d (str/split p #"/") node)) {} (sort-by key files)))))
+
+(defn ours "This repository's files on such a disk, all but the person's own ~/.profile. A new disk is made with them, an older one gets them at its next start (init/claude/update)." []
+  (into {"etc/inittab" (text (str/replace (host/text (repo "init/claude/inittab")) #"(?m)^ttyS0:" (str (:console here) ":"))) "etc/start" (of-init "claude/start" 0755) "etc/console" (of-init "claude/console" 0755)
+         "usr/bin/arbace" (of-init "claude/arbace" 0755) "usr/lib/lispm/init.ae" (of-init "user.ae") "usr/lib/lispm/reach" (of-init "claude/reach" 0755) "usr/lib/lispm/path" (of-init "claude/path")}
+        (for [f ["look" "words" "editor" "prompt" "program" "pty" "who" "serve" "net"]] [(str "usr/lib/lispm/" f ".ae") (of-init (str f ".ae"))])))
+(defn commands "Alpine's commands in Arbace's forms, in a folder of their own that a person's PATH has first (plan/COMMANDS.md); no file of Alpine's gives way to them. Not on arm64's disk yet (plan/CLAUDE.md)." []
+  (when-not arm?
+    (let [exe (str/trim (host/out-of {} (repo "bin/commands") "--build")), program (str "commands-" (.getName (.getParentFile (host/file exe))))]
+      (into {(str "usr/lib/lispm/bin/" program) (disk/host-file exe :mode 0755)} (for [n (host/lines (host/out-of {} (repo "bin/commands") "--names"))] [(str "usr/lib/lispm/bin/" n) (disk/link-to program)])))))
+
+(defn own "All that is not the packages' on a new disk; PACKAGES is the tree that has the packages' files, PROGRAM a file of Claude Code's." [packages program]
+  (let [console (:console here), lisp {:uid 1000 :gid 1000}, home "home/lisp/", kept? #(Files/exists (.toPath (host/file packages "/" %)) (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))]
+    (merge (into {} (for [p (host/lines (host/out-of {} (str packages "/lib/" (:libc here)) (str packages "/bin/busybox") "--list-full")) :when (not (kept? p))] [p (disk/link-to "/bin/busybox")]))
+           ;; ours: two accounts, neither with a password; the root's is locked
+           {"etc/passwd" (text "root:x:0:0:root:/root:/bin/sh\nlisp:x:1000:1000:lisp:/home/lisp:/bin/bash\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n") "etc/shadow" (text "root:*::0:::::\nlisp:*::0:::::\nnobody:*::0:::::\n" 0640)
+            "etc/group" (text "root:x:0:\ntty:x:5:\nlisp:x:1000:\nnobody:x:65534:\n") "etc/hostname" (text "lispm\n") "etc/hosts" (text "127.0.0.1\tlocalhost lispm\n") "etc/resolv.conf" (text "nameserver 10.0.2.3\n")
+            "etc/securetty" (text (str console "\n")) "etc/fstab" (text "/dev/vda\t/\text4\trw\t0 0\n") "etc/shells" (text "/bin/sh\n/bin/bash\n")
+            "exe" (disk/dir {}) "arbace" (disk/link-to "/exe/arbace") "home/lisp" (disk/dir {} :mode 0700) "home/lisp/.local/bin" (disk/dir {}) "home/lisp/.local/share" (disk/dir {}) "home/lisp/.profile" (of-init "claude/profile")}
+           (ours) (commands)
+           ;; and as forms, for the prompt's word (commands). Not among ours: a disk of before has each of them as a program, and goes without the word
+           (when-not arm? (let [t (host/scratch "claude-forms")] (host/out-of {} (repo "bin/commands") "--forms" t) (into {} (for [f (host/files-under t)] [(str "usr/lib/lispm/commands/" f) (text (host/text (str t "/" f)))]))))
+           (when program (let [n (.getName (host/file program))]
+                           {(str home ".local/share/claude/versions/" n) (disk/host-file program :mode (if (.canExecute (host/file program)) 0755 0644)) (str home ".local/bin/claude") (disk/link-to (str "/" home ".local/share/claude/versions/" n))})))))
+
+(defn mode! "PATH's permissions, whatever umask the one who starts this has." [path mode]
+  (Files/setPosixFilePermissions (.toPath (host/file path)) (PosixFilePermissions/fromString (str/join (for [i (range 8 -1 -1)] (if (bit-test mode i) (nth "rwx" (- 2 (mod i 3))) "-"))))))
+(defn lay-out! "FILES in the host's directory T: a directory that is there keeps its mode, a new one is 0755; the home and all in it are the user's. Run as root." [files t]
+  (let [none (make-array FileAttribute 0), at #(host/file t "/" %)
+        dirs! (fn dirs! [^java.io.File d] (when-not (.isDirectory d) (dirs! (.getParentFile d)) (.mkdir d) (mode! (str d) 0755)))]
+    (doseq [[p {:keys [type mode target] :as node}] (sort-by key files) :let [f (at p)]]
+      (if (= type :dir) (do (dirs! f) (mode! (str f) mode))
+          (do (dirs! (.getParentFile f)) (Files/deleteIfExists (.toPath f))
+              (if (= type :link) (Files/createSymbolicLink (.toPath f) (.toPath (host/file target)) none)
+                  (do (with-open [o (java.io.FileOutputStream. f)] ((:content node) (fn [b off len] (.write o ^bytes b (int off) (int len))))) (mode! (str f) mode))))))
+    (when (host/there? t "/home/lisp") (host/out-of {} "chown" "-hR" "1000:1000" (str t "/home/lisp")))))
+
+;; ---- the first root in memory
+(defn given "The keys of the commands' programs that were given out, by the lines of the file PUBLISHED, a line each." [published]
+  (str/join (map #(str % "\n") (sort (distinct (for [l (host/lines (host/text published)) :when (not (str/starts-with? l "#")) :let [[_ k] (re-find #".* commands=([0-9a-f]{16})(?: .*)?$" l)] :when k] k))))))
+(defn- packed! "OUT: busybox, its libc, the modules, init/claude/initrd, and what an older disk gets." [out modules]
+  (let [t (host/scratch "claude-root" (str (env "LISPM_STORE") "/tmp")), p (str t "/packages"), new (merge (ours) (commands))]
+    (doseq [m modules] (when-not (.isFile (host/file m)) (fail "no " m " (bin/gcc-kernel alp disk-modules, net-modules; on arm64 VMM64_MODULES)")))
+    (let [stripped (into {} (map-indexed (fn [i m] (let [n (str (+ 10 i) "-" (.getName (host/file m))), to (str t "/" n)] (host/out-of {} "strip" "-g" "-o" to m) [(str "m/" n) (disk/host-file to)])) modules))]
+      (host/out-of {} (repo "bin/lib/tool") "alpine-root" p "busybox" "musl")
+      (cpio/tree
+        (nested (merge {"new" (disk/dir {}) "proc" (disk/dir {}) "sys" (disk/dir {}) "dev" (disk/dir {}) "m" (disk/dir {}) "bin/busybox" (disk/host-file (str p "/bin/busybox") :mode 0755) "bin/sh" (disk/link-to "/bin/busybox")
+                        (str "lib/" (:libc here)) (disk/host-file (str p "/lib/" (:libc here)) :mode 0755) "init" (of-init "claude/initrd" 0755)
+                        "update/update" (of-init "claude/update" 0755) "update/older" (of-init "claude/older")
+                        ;; the keys of the commands' programs that were given out
+                        "update/given" (text (given (repo "init/claude/published")))
+                        "update/sums" (text (str/join (for [[f node] (sort-by key new) :when (= :file (:type node))] (str (host/sha256 (bytes-in node)) "  ./" f "\n"))))}
+                       stripped (into {} (for [[f node] new] [(str "update/new/" f) node]))))
+        out))))
+(defn- made-from "One digest of all that the first root is made from: these forms and the tools, our files, the commands', the modules, this host's packages, the Arbace and the Go that make the commands' program." [modules]
+  (let [files (sort (concat [(repo "bin/boot-claude") (repo "bin/commands")] (for [d ["bin/lib" "init" "cmd"], f (host/files-under (repo d))] (repo d "/" f))))
+        others ["/bin/busybox" (str "/lib/" (:libc here)) "/lib/apk/db/installed" (str (.getParent (.getParentFile (host/file (env "LISPM_GO" "/none/bin/go")))) "/VERSION")]]
+    (subs (host/sha256 (host/latin-bytes (str/join "\n" (list* (:console here) (stamp host/exe) (for [f (concat files others modules)] (str f " " (if (.isFile (host/file f)) (host/digest f) "-"))))))) 0 32)))
+(defn kept-root! "That root as a file of the store's first-root/, its digest beside it as .sum. Made when something in it is other than before, or the kept one isn't what its digest says." [modules]
+  (let [dir (host/file (env "LISPM_STORE") "/first-root"), at (str dir "/" (made-from modules)), sum (str at ".sum"), kept (str at ".cpio")]
+    (when-not (and (host/there? kept) (host/there? sum) (= (str/trim (host/text sum)) (host/digest kept)))
+      (.mkdirs dir)
+      (let [new (str at "." (.pid (java.lang.ProcessHandle/current)))]
+        (try (packed! new modules) (host/write! sum (str (host/digest new) "\n")) (when-not (.renameTo (host/file new) (host/file kept)) (fail "no " kept)) (finally (.delete (host/file new)))))
+      (doseq [^java.io.File f (drop 8 (sort-by #(- (.lastModified ^java.io.File %)) (filter #(str/ends-with? (.getName ^java.io.File %) ".cpio") (.listFiles dir))))] (.delete f) (.delete (host/file (str/replace (str f) #"cpio$" "sum"))))) ; (the eight last ones stay)
+    kept))
+(defn first-root! "A copy of it as the file OUT, for its owner alone." [out modules] (let [kept (kept-root! modules)] (.delete (host/file out)) (host/write! out "") (mode! out 0600) (host/copy! kept out)))
+
+(defn exe-disk! "arm64's: Arbace on an ext2 of its own, by our own forms (x86-64's is made by bin/boot-user)." [image]
+  (when (and arm? (not (host/there? image)))
+    (let [new (str image "." (.pid (java.lang.ProcessHandle/current))), {:keys [exe]} here]
+      (.mkdirs (.getParentFile (host/file image)))
+      (disk/make new (disk/dir {"arbace" (disk/host-file exe :mode 0755)}) {:size (* 1048576 (+ 16 (quot (.length (host/file exe)) 1048576))) :block-size 4096 :inodes 64 :label "arbace" :time 0})
+      (mode! new 0444) (.renameTo (host/file new) (host/file image)))))

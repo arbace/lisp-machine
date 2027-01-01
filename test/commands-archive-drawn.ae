@@ -1,0 +1,33 @@
+;; The cases that test/commands-archive.ae draws (see there): lines for the shell, and archives with bytes changed.
+(in-ns 'commands-archive)
+(def dirs ["." "a" "a/b" "c" "c/sp ace"])
+(defn tree "Commands that make some files; names, sizes, modes and times as they come." []
+  (str "mkdir -p a/b 'c/sp ace'; "
+       (apply str (for [i (range (inc (n< 7)))]
+                    (let [f (str "'" (one dirs) "/" (one ["f" "g.txt" "long name" "x" "h_h" "-m"]) i "'")]
+                      (str (case (n< 8) 0 (str "ln -s " (one ["f0" "nowhere" "b/f1"]) " " f) 1 (str "[ -e \"$O\" ] && ln \"$O\" " f " || : > " f) 2 (str "mkdir " f) (str "text " (one [0 1 5 99 100 2000]) " > " f "; O=" f)) "; "
+                           (maybe 3 (str "[ -L " f " ] || chmod " (one ["600" "755" "444" "4755"]) " " f "; ")) "touch -h -d @" (one ["1600000000" "1700000001" "0" "4000000000"]) " " f "; "))))
+       "find . -type d -exec touch -d @1500000000 {} +; "))
+(def drawn
+  {"gzip" (fn [] (str "text " (n< 3000) " > a; % gzip -" (inc (n< 9)) "c a | gzip -d | cmp - a"))
+   "gunzip" (fn [] (str "(text " (n< 3000) "; head -c " (n< 200000) " /bin/busybox | tail -c " (n< 100000) ") > a; gzip -" (inc (n< 9)) "c a | % gunzip | cmp - a"))
+   "bzip2" (fn [] (str "(text " (n< 2000) "; head -c " (n< 200000) " /bin/busybox | tail -c " (n< 100000) "; head -c " (n< 3000) " /bin/busybox | tr '\\0-\\" (one ["177" "377"]) "' '" (one ["ab" "aaaaab" "\\0"]) "') > a; % bzip2 -" (inc (n< 9)) "c a | bzip2 -d | cmp - a"))
+   "bunzip2" (fn [] (str "(text " (n< 2000) "; head -c " (n< 150000) " /bin/busybox | tail -c " (n< 100000) ") > a; bzip2 -" (inc (n< 9)) "c a | % bunzip2 | cmp - a"))
+   "tar" (fn [] (let [made (str "% tar c" (maybe 4 "h") "f ../k.tar " (maybe 4 (str "--exclude '" (one ["*.txt" "b" "a/*" "f0" "?0"]) "'")) " " (one ["." "a c" "a/" "./c a" "c/sp* ." "*"])) ]
+                  (if (zero? (n< 2)) (str (tree) made "; cksum < ../k.tar; rm ../k.tar")
+                    (str (tree) (subs made 2) "; mkdir x; cd x; % tar x" (maybe 2 "v") (maybe 5 "m") (maybe 5 "k") (maybe 6 "O") "f ../../k.tar " (maybe 4 (str "--strip-components " (n< 3))) " " (maybe 4 (str "--exclude '" (one ["*.txt" "a/b" "a/*" "f0"]) "'")) " " (maybe 4 (one ["a" "./a" "'*b*'" "c"])) "; rm ../../k.tar"))))
+   "cpio" (fn [] (if (zero? (n< 2)) (str (tree) "find " (one ["a" "." "c a"]) " | sort | % cpio -o" (maybe 4 "L") "H newc --renumber-inodes --ignore-devno | cksum")
+                   (str (tree) "find . | sort | cpio -oH newc > ../k.cpio; mkdir x; cd x; % cpio -i" (one ["d" "d" "du" "dm" ""]) (maybe 2 "v") " < ../../k.cpio " (maybe 4 (one ["a" "a/b" "'*b*'" "'c*'"])) "; rm ../../k.cpio")))})
+(defn spoilt "The Ith archive of the kit with some bytes changed, cut or doubled; of tar's the sums are made right again, one time in two." [i]
+  (let [all (vec (sort (remove #(re-find #"huge|many" (key %)) (commands-archive.kit/all)))) [name bytes] (one all) n (count bytes) b (StringBuilder. ^String bytes)]
+    (when (pos? n)
+      (dotimes [_ (inc (n< 4))]
+        (let [at (if (and (str/ends-with? name ".tar") (pos? (n< 3))) (+ (* 512 (n< (inc (quot (dec n) 512)))) (n< 360)) (n< n))]
+          (when (< at (.length b)) (.setCharAt b at (char (one [0 255 46 47 48 49 50 53 55 128 (n< 256)]))))))
+      (let [s (str b) s (if (zero? (n< 5)) (subs s 0 (n< n)) s)
+            s (if (and (str/ends-with? name ".tar") (pos? (n< 2)))
+                (apply str (map #(let [h (apply str %)] (if (and (= 512 (count h)) (re-find #"^[^\u0000][\s\S]{256}ustar" h)) (str (subs h 0 148) (format "%06o" (+ 256 (- (reduce + (map int h)) (reduce + (map int (subs h 148 156)))))) "\u0000 " (subs h 156)) h)) (partition-all 512 s))) s)
+            f (str "/arc/spoilt" i)]
+        (cond (str/ends-with? name ".tar") ["tar" s (str "% tar tvf " f " > ../o; rm ../o; % tar x" (one ["" "k" "m" " --overwrite"]) " -f " f "; % tar xf " f)]
+              (str/ends-with? name ".cpio") ["cpio" s (str "% cpio -tv < " f " > ../o; rm ../o; % cpio -id" (one ["" "u" "m"]) " < " f "; % cpio -idu < " f)]
+              :else ["unzip" s (str "% unzip -l " f " > ../o; rm ../o; % unzip -o " f "; % unzip -o " f)])))))

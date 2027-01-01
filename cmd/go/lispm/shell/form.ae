@@ -1,0 +1,149 @@
+(in-ns 'go.lispm.shell)
+(go/file "form.go" :doc "Package shell is Alpine's sh: a script is read into forms, they are walked, and they can be printed as a script again: plan/SHELL.md.\n" :imports [[strconv "strconv"] [strings "strings"] [utf8 "unicode/utf8"]])
+
+(go/type Kind uint8)
+(go/type Form "Form is a piece of a script. What its text and its parts are, its kind says (kinds, below).\n"
+  (struct ^Kind Kind ^string Text ^{:tag (slice (* Form))} Parts ^int Line))
+
+(go/const [^{:tag Kind} Lit iota] [Word] [Raw] [Quote] [Esc] [Ansi] [Var] [Param] [Bad] [Out] [Math] [From] [Into] [Set] [To] [Here] [HereRaw]
+  [Cmd] [Pipe] [Not] [And] [Or] [Later] [List] [Sub] [Group] [If] [Elif] [Else] [While] [Until] [For] [In] [Case] [On] [Pats] [Fn] [With] [Note] [Aside])
+(go/type kind (struct ^string name ^bool text)) ; text: the first thing in the form is its text
+(go/var ^{:tag (slice kind) :doc "kinds are the names of the kinds, in their order, and what each holds.\n"} kinds
+  (lit (slice kind)
+    (lit _ "lit" true)      ; a text without quotes; written as a mere string
+    (lit _ "w" false)       ; a word of several pieces
+    (lit _ "raw" true)      ; '...'
+    (lit _ "q" false)       ; "..." and its pieces
+    (lit _ "esc" true)      ; \c
+    (lit _ "ansi" true)     ; $'...', the escapes as they stand
+    (lit _ "var" true)      ; $x
+    (lit _ "param" true)    ; ${x:-word}: the name; the sign, the words behind it
+    (lit _ "bad" true)      ; ${...} that is none, told when it is asked for
+    (lit _ "out" false)     ; $(...), a list
+    (lit _ "math" false)    ; $((...)), pieces
+    (lit _ "from" false)    ; <(...)
+    (lit _ "into" false)    ; >(...)
+    (lit _ "set" true)      ; x=word
+    (lit _ "to" true)       ; a redirection: 2> and the word, << and a here
+    (lit _ "here" true)     ; the end's word, the pieces
+    (lit _ "here-raw" true) ; the same with the end's word quoted: one text
+    (lit _ "cmd" false)     ; sets, words, redirections
+    (lit _ "pipe" false)
+    (lit _ "not" false)
+    (lit _ "and" false)
+    (lit _ "or" false)
+    (lit _ "bg" false)      ; a &
+    (lit _ "list" false)
+    (lit _ "sub" false)     ; ( list )
+    (lit _ "group" false)   ; { list; }
+    (lit _ "if" false)      ; list, list, elifs, else
+    (lit _ "elif" false)
+    (lit _ "else" false)
+    (lit _ "while" false)
+    (lit _ "until" false)
+    (lit _ "for" true)      ; the name; its words, an in, if there are any; the list
+    (lit _ "in" false)
+    (lit _ "case" false)    ; the word; ons
+    (lit _ "on" false)      ; pats, list
+    (lit _ "pats" false)
+    (lit _ "fn" true)       ; the name; a command
+    (lit _ "with" false)    ; a compound command, redirections
+    (lit _ "note" true)     ; a comment on a line of its own; an empty text: an empty line
+    (lit _ "aside" true)))  ; a comment behind a command
+
+(go/func form ^{:tag (* Form)} [^Kind k ^string text & ^{:tag (slice (* Form))} parts] (addr (lit Form :Kind k :Text text :Parts parts)))
+(go/method at "at is the form itself, now with its line.\n" ^{:tag (* Form)} [^{:tag (* Form)} f ^int line] (set! (.-Line f) line) f)
+
+(go/func quoted "quoted is S as a string of Arbace's.\n" [^{:tag (* strings/Builder)} to ^string s]
+  (.WriteByte to \")
+  (for [i 0] (< i (len s)) (inc! i)
+    (let [c (aget s i)]
+      (cond (== c \") (.WriteString to "\\\"")
+            (== c \\) (.WriteString to "\\\\")
+            (== c \newline) (.WriteString to "\\n")
+            (== c \tab) (.WriteString to "\\t")
+            (or (< c \space) (== c 127)) (.WriteString to (+ "\\u00" (subslice (strconv/FormatInt (conv int64 (+ (conv int c) 256)) 16) 1)))
+            :else (.WriteByte to c))))
+  (.WriteByte to \"))
+
+(go/method Forms "Forms writes the form as Arbace reads it. With LINES each command says its line; WIDE: each command of a list begins a line.\n" [^{:tag (* Form)} f ^{:tag (* strings/Builder)} to ^bool lines ^bool wide ^int deep]
+  (let [k (aget kinds (.-Kind f))]
+    (when (== (.-Kind f) Lit) (quoted to (.-Text f)) (return))
+    (when (and lines (> (.-Line f) 0)) (.WriteString to (+ "^{:line " (strconv/Itoa (.-Line f)) "} ")))
+    (.WriteString to (+ "(" (.-name k)))
+    (when (.-text k) (.WriteByte to \space) (quoted to (.-Text f)))
+    (range [_ p (.-Parts f)]
+      (if (and wide (or (== (.-Kind f) List) (== (.-Kind p) List) (== (.-Kind p) Elif) (== (.-Kind p) Else) (== (.-Kind p) On)))
+        (.WriteString to (+ "\n" (strings/Repeat " " (+ deep 2))))
+        (.WriteByte to \space))
+      (.Forms p to lines wide (+ deep 2)))
+    (.WriteByte to \))))
+
+(go/type formReader (struct ^string s ^int at ^bool wrong))
+(go/method blanks [^{:tag (* formReader)} r]
+  (while (< (.-at r) (len (.-s r)))
+    (let [c (aget (.-s r) (.-at r))]
+      (cond (== c \;) (while (and (< (.-at r) (len (.-s r))) (!= (aget (.-s r) (.-at r)) \newline)) (inc! (.-at r)))
+            (or (== c \space) (== c \newline) (== c \tab) (== c \,)) (inc! (.-at r))
+            :else (return)))))
+(go/method symbol ^string [^{:tag (* formReader)} r]
+  (let [from (.-at r)]
+    (while (and (< (.-at r) (len (.-s r))) (not (strings/Contains " \n\t,()\"" (subslice (.-s r) (.-at r) (+ (.-at r) 1))))) (inc! (.-at r)))
+    (subslice (.-s r) from (.-at r))))
+(go/method string ^string [^{:tag (* formReader)} r]
+  (let [b (make (slice byte) 0 16)]
+    (inc! (.-at r))
+    (while (and (< (.-at r) (len (.-s r))) (!= (aget (.-s r) (.-at r)) \"))
+      (let [c (aget (.-s r) (.-at r))]
+        (inc! (.-at r))
+        (when (and (== c \\) (< (.-at r) (len (.-s r))))
+          (set! c (aget (.-s r) (.-at r)))
+          (inc! (.-at r))
+          (cond (== c \n) (set! c \newline)
+                (== c \t) (set! c \tab)
+                (== c \r) (set! c \return)
+                (== c \u)
+                (let [(values v _) (strconv/ParseUint (subslice (.-s r) (.-at r) (min (len (.-s r)) (+ (.-at r) 4))) 16 32)]
+                  (set! (.-at r) (min (len (.-s r)) (+ (.-at r) 4)))
+                  (set! b (utf8/AppendRune b (conv rune v)))
+                  (continue))))
+        (set! b (append b c))))
+    (if (< (.-at r) (len (.-s r))) (inc! (.-at r)) (set! (.-wrong r) true))
+    (conv string b)))
+(go/method form ^{:tag (* Form)} [^{:tag (* formReader)} r]
+  (.blanks r)
+  (let [line 0
+        none (form Lit "")]
+    (when (strings/HasPrefix (subslice (.-s r) (.-at r)) "^{:line ")
+      (set! (.-at r) + 8)
+      (let [n (strings/IndexByte (subslice (.-s r) (.-at r)) \})]
+        (when (< n 0) (set! (.-wrong r) true) (return none))
+        (set! (values line _) (strconv/Atoi (strings/TrimSpace (subslice (.-s r) (.-at r) (+ (.-at r) n)))))
+        (set! (.-at r) + (+ n 1)))
+      (.blanks r))
+    (when (>= (.-at r) (len (.-s r))) (set! (.-wrong r) true) (return none))
+    (let [c (aget (.-s r) (.-at r))]
+      (when (== c \") (return (.at (form Lit (.string r)) line)))
+      (when (!= c \() (set! (.-wrong r) true) (return none))
+      (inc! (.-at r))
+      (.blanks r)
+      (let [name (.symbol r)
+            f (addr (lit Form :Line line))
+            known false]
+        (range [i k kinds] (when (== (.-name k) name) (set! (.-Kind f) (conv Kind i)) (set! known true)))
+        (when (not known) (set! (.-wrong r) true) (return none))
+        (.blanks r)
+        (when (.-text (aget kinds (.-Kind f)))
+          (when (or (>= (.-at r) (len (.-s r))) (!= (aget (.-s r) (.-at r)) \")) (set! (.-wrong r) true) (return none))
+          (set! (.-Text f) (.string r)))
+        (while (not (.-wrong r))
+          (.blanks r)
+          (when (>= (.-at r) (len (.-s r))) (set! (.-wrong r) true) (return none))
+          (when (== (aget (.-s r) (.-at r)) \)) (inc! (.-at r)) (return f))
+          (set! (.-Parts f) (append (.-Parts f) (.form r))))
+        f))))
+(go/func FromForms "FromForms reads what Forms wrote; false when it is no script's form.\n" [^string s] :results [(* Form) bool]
+  (let [r (addr (lit formReader :s s))
+        f (.form r)]
+    (.blanks r)
+    (return f (and (not (.-wrong r)) (== (.-at r) (len s))))))

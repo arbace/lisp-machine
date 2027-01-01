@@ -1,0 +1,27 @@
+;; What our shell does otherwise than Alpine's and is meant to: a name that says the reason, and whether a case C, whose answers are A (Alpine's) and B (ours), is one of these.
+[{:name "the line of a mistake in a script with a here-document, above all one that never ends, is another one"
+  :when (fn [c a b] (and (= (dissoc a :err) (dissoc b :err)) (str/includes? (:script c) "<<") (let [f #(str/replace (:err %) #": line \d+:" ":")] (and (not= "" (f a)) (= (f a) (f b))))))}
+ {:name "sh -n: of a quote and a ${ that are both open at the script's end, the other one is told"
+  :when (fn [c a b] (and (= :read (:how c)) (= (:status a) (:status b)) (let [f #(str/replace % #"line \d+: syntax error: (missing '\}'|unterminated quoted string)" "MISSING")] (and (str/includes? (f (:err a)) "MISSING") (= (f (:err a)) (f (:err b)))))))}
+ {:name "sh -n: a here-document whose end is a word of several lines, which no line can be, goes to the script's end"
+  :when (fn [c a b] (and (= :read (:how c)) (re-find #"<<-? *\S*('[^'\n]*\n|\"[^\"\n]*\n)" (:script c))))}
+ {:name "arithmetic: what is wrong with an expression is told by other words"
+  :when (fn [c a b] (let [f #(str/replace (:err %) #"(malformed \?: operator|arithmetic syntax error|expression recursion loop detected|divide by zero)" "WRONG")] (and (= (dissoc a :err) (dissoc b :err)) (= (f a) (f b)))))}
+ {:name "arithmetic: && and || leave out their right side when the left one decides; Alpine's does it all the same, a division by 0 too"
+  :when (fn [c a b] (re-find #"(?s)\$\(\(.*(&&|\|\|)" (:script c)))}
+ {:name "arithmetic: ?: may have a ++ behind a name in the part that it passes over"
+  :when (fn [c a b] (and (re-find #"(?s)\$\(\(.*\?.*\w(\+\+|--)" (:script c)) (str/includes? (:err a) "arithmetic syntax error")))}
+ {:name "${x/p/r}: a pattern that is nothing, or that fits nothing at all, changes nothing; Alpine's loses what comes behind it in the word"
+  :when (fn [c a b] (re-find #"\$\{\w+//?(\$|\"\$|/|\}|\*)" (:script c)))}
+ {:name "${@/p/r}: done for each word; Alpine's ends at the first that changes"
+  :when (fn [c a b] (re-find #"\$\{[@*]/" (:script c)))}
+ {:name "${x:n:m} and ${x/?/r} count characters, Alpine's bytes"
+  :when (fn [c a b] (and (re-find #"[^\x00-\x7f]" (:script c)) (re-find #"\$\{\w+(:[ $\d]|//?)" (:script c))))}
+ {:name "read without -r: a blank behind a \\ at the line's end, and one behind a first sign that had a \\, is kept, or parts"
+  :when (fn [c a b] (and (= (dissoc a :out) (dissoc b :out)) (re-find #"read (x|y|;)" (:script c)) (str/includes? (:script c) "\\") (= (count (str/split-lines (:out a))) (count (str/split-lines (:out b))))))}
+ {:name "a command of ours that is started without a standard output has /dev/null there, by Go's runtime, and can't know that what it writes is lost"
+  :when (fn [c a b] (and (str/includes? (:script c) ">&-") (str/includes? (:err a) "write error: Bad file descriptor")))}
+ {:name "the EXIT trap of a subshell writes where the subshell did; within { } > f, or a function called with > f, Alpine's writes it to the output before that"
+  :when (fn [c a b] (and (re-find #"trap .*EXIT" (:script c)) (re-find #"[})fg] *[^|;]*>" (:script c)) (= (:status a) (:status b))))}
+ {:name "programs that run at the same time, of a pipeline or with &, tell what is wrong in the order in which they get there, here and there another one"
+  :when (fn [c a b] (let [f #(sort (str/split (:err %) #"(?=/s/\d+: )"))] (and (= (dissoc a :err) (dissoc b :err)) (re-find #"[^|]\|[^|]|[^&]&[^&]" (:script c)) (= (f a) (f b)))))}]

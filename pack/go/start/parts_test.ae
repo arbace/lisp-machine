@@ -1,0 +1,96 @@
+(in-ns 'go.start)
+
+(go/file "parts_test.go"
+  :imports [[bytes "bytes"] [sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [os "os"] [strings "strings"] [testing "testing"]])
+
+(go/func download "download is a small one in the folder DIR: a part of three blocks with zeros between them, and one of zeros alone. Its list, its file, and the first part.\n"
+  [^{:tag (* testing/T)} t ^string dir] :results [(* list) string (slice byte)]
+  (let [whole (make (slice byte) 900000)
+      ^bytes/Buffer file (zero bytes/Buffer)
+      ^strings/Builder text (zero strings/Builder)]
+    (.Write file (make (slice byte) headSize))
+    (fmt/Fprintf (addr text) "lisp-machine 1\nid abc\nfrom file:///none\ndisk b\nway start\nrun a\narg -mem\narg 64\nsay A line  with blanks\nsay \nway more\nask Well?\nroom 7\npart a %d\n" (len whole))
+    (range [i to (lit (slice int) 0 300000 800000)]
+      (let [piece (bytes/Repeat (lit (slice byte) (conv byte (+ 65 i)) 1 2 3 0) 20000)
+          in (packed t piece "--check=crc32" "--lzma2=preset=6")]
+        (copy (subslice whole to) piece)
+        (fmt/Fprintf (addr text) "block %d %d %d %d %x\n" (.Len file) (len in) to (len piece) (sha256/Sum256 piece))
+        (.Write file in)))
+    (fmt/Fprintf (addr text) "part b 1000000\nneeds %d 64 2\nend\n" (.Len file))
+    (let [(values l err) (parseList (.String text))
+        name (+ dir "/whole")]
+      (when (!= err nil)
+        (.Fatal t err))
+      (when [err (os/WriteFile name (.Bytes file) 8r600)] (!= err nil)
+        (.Fatal t err))
+      (return l name whole))))
+
+(go/func TestParts "The parts come out as they were, the zeros as holes; the list says what it was told.\n" [^{:tag (* testing/T)} t]
+  (let [dir (.TempDir t)
+      (values l file whole) (download t dir)]
+    (when (or (!= (.-id l) "abc") (!= (.-disk l) "b") (!= (len (.-ways l)) 2) (!= (strings/Join (.-args (.way l "start")) " ") "-mem 64") (!= (strings/Join (.-say (.way l "start")) "|") "A line  with blanks|")
+              (!= (strings/Join (.-ask (.way l "more")) "|") "Well?") (!= (.-room (.way l "more")) 7) (!= (len (.-parts l)) 2))
+      (.Fatalf t "the list: %+v" l))
+    (when [err (bring l (+ dir "/machine") file "" false)] (!= err nil)
+      (.Fatal t err))
+    (let [(values a _) (os/ReadFile (+ dir "/machine/a"))
+        (values b _) (os/ReadFile (+ dir "/machine/b"))]
+      (when (or (not (bytes/Equal a whole)) (not (bytes/Equal b (make (slice byte) 1000000))))
+        (.Error t "the parts are others")))
+    (when [err (copyDisk (+ dir "/machine/a") (+ dir "/disk"))] (!= err nil)
+      (.Fatal t err))
+    (when [(values d _) (os/ReadFile (+ dir "/disk"))] (not (bytes/Equal d whole))
+      (.Error t "the copy is another"))))
+
+(go/func TestTurned "A byte turned in a block is told, and nothing of a folder is left; so is a download that ends before its end.\n" [^{:tag (* testing/T)} t]
+  (let [dir (.TempDir t)
+      (values l file _) (download t dir)
+      (values b _) (os/ReadFile file)
+      second (aget (.-blocks (aget (.-parts l) 0)) 1)
+      try (fn ^error [^{:tag (slice byte)} x]
+            (os/WriteFile file x 8r600)
+            (let [(values f err) (os/Open file)
+                s (addr (lit source :f f :over (make (chan (struct)))))]
+              (when (!= err nil)
+                (.Fatal t err))
+              (close (.-over s))
+              (set! err (unpack s l (+ dir "/machine")))
+              (.Close f)
+              (when (or (there (+ dir "/machine")) (there (+ dir "/machine.part")))
+                (.Error t "half a folder is left"))
+              err))
+      turned (bytes/Clone b)
+      ^{:tag (* damaged)} d nil
+      ^{:tag (* stopped)} c nil]
+    (set! (aget turned (+ (.-at second) 70)) bit-xor 1)
+    (when [err (try turned)] (or (not (errors/As err (addr d))) (!= (.-at d) (.-at second)))
+      (.Errorf t "a byte turned in the second block: %v" err))
+    (when [err (try (subslice b _ (- (len b) 1)))] (not (errors/As err (addr c)))
+      (.Errorf t "a byte less: %v" err))))
+
+(go/func TestDisk "Only a disk of the same size that is marked closed takes the disk's place; any other is put aside.\n" [^{:tag (* testing/T)} t]
+  (let [disk (+ (.TempDir t) "/disk")
+      made (fn ^{:tag (slice byte)} [^int size ^byte state]
+             (let [b (make (slice byte) size)]
+               (aset b 1080 0x53)
+               (aset b 1081 0xef)
+               (aset b 1082 state)
+               b))]
+    (range [_ c (lit (slice (struct ^int size ^byte state ^string want)) (lit _ 8192 1 "") (lit _ 8192 0 "closed") (lit _ 4096 1 "cut short"))]
+      (os/WriteFile disk (make (slice byte) 8192) 8r600)
+      (os/WriteFile (+ disk ".after") (made (.-size c) (.-state c)) 8r600)
+      (let [(values why err) (taken disk)
+          (values now _) (os/ReadFile disk)]
+        (when (or (!= err nil) (!= (== why "") (== (.-want c) "")) (not (strings/Contains why (.-want c))) (!= (== (aget now 1080) 0x53) (== (.-want c) "")) (there (+ disk ".after")))
+          (.Errorf t "%d bytes, state %d: %q, %v" (.-size c) (.-state c) why err))))))
+
+(go/func TestFilled [^{:tag (* testing/T)} t]
+  (let [got (filled (lit (slice string) "{machine}/kernel" "{taken}" "cols={cols} term={term}") "/a b/it's" "/m" "/a b/disk" "/a b/reached" 30 90)]
+    (.Setenv t "TERM" "x y")
+    (when (or (!= (aget got 0) "/m/kernel") (!= (aget got 1) "'/a b/it'\\''s' taken '/a b/disk'") (not (strings/HasPrefix (aget got 2) "cols=90 term=")) (!= (word (os/Getenv "TERM")) "dumb"))
+      (.Errorf t "%q" got))))
+
+(go/func TestWrap "A line is broken between words, and stays as it is where it fits or can't be broken.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (array 2 string)) (lit (array 2 string) "one two three" "one two\nthree") (lit (array 2 string) "  one two three" "  one\n  two\n  three") (lit (array 2 string) "onetwothree a" "onetwothree a") (lit (array 2 string) "" ""))]
+    (when [got (wrap (aget c 0) 7)] (!= got (aget c 1))
+      (.Errorf t "%q: %q" (aget c 0) got))))

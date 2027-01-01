@@ -1,0 +1,186 @@
+(in-ns 'go.lispm.shell)
+(go/file "main.go" :imports [[look "lispm/look"] [os "os"] [strings "strings"] [syscall "syscall"] [text "lispm/text"]])
+
+(go/func Known "Known says whether PATH, a name perhaps, is the shell's.\n" ^bool [^string path]
+  (let [name (strings/TrimPrefix (subslice path (+ (strings/LastIndexByte path \/) 1)) "-")] ; a - before it: where a person logs in
+    (or (== name "sh") (== name "ash") (== name "lispsh")))) ; the last is its name beside Alpine's
+
+(go/func ansiText "ansiText is what the text of a $'...' means.\n" ^string [^string s]
+  (let [b (make (slice byte) 0 (len s))]
+    (while (!= s "")
+      (let [n 1
+            c (aget s 0)]
+        (when (and (== c \\) (> (len s) 1))
+          (let [d (aget s 1)
+                (values base from most) (values (rune 8) 1 3)]
+            (cond (>= (strings/IndexByte "abfnrtv\\" d) 0) (do (set! b (append b (aget "\u0007\u0008\u000c\n\r\t\u000b\\" (strings/IndexByte "abfnrtv\\" d)))) (set! s (subslice s 2)) (continue))
+                  (or (== d \') (== d \") (== d \?)) (do (when (== d \?) (set! b (append b \\))) (set! b (append b d)) (set! s (subslice s 2)) (continue))
+                  (== d \x) (set! (values base from most) (values 16 2 2)))
+            (let [^rune v 0]
+              (set! n from)
+              (while (and (< n (len s)) (< (- n from) most))
+                (let [x (strings/IndexByte "0123456789abcdef" (bit-or (aget s n) 0x20))]
+                  (when (or (< x 0) (>= (conv rune x) base)) (break))
+                  (set! v (+ (* v base) (conv rune x)))
+                  (inc! n)))
+              (cond (== n from) (do (set! n 1) (set! b (append b \\)))
+                    (!= (bit-and v 255) 0) (set! b (append b (conv byte v)))))
+            (set! s (subslice s n))
+            (continue)))
+        (set! b (append b c))
+        (set! s (subslice s 1))))
+    (conv string b)))
+
+(go/func Main "Main is the shell with its words, the first of them its name; the status.\n" ^int [^{:tag (slice string)} args]
+  (when (and (== (len args) 3) (or (== (aget args 1) "--forms") (== (aget args 1) "--text") (== (aget args 1) "--script"))) (return (forms (aget args 1) (aget args 2) (text/To 2))))
+  (unwatched)
+  (hush)
+  (prepared)
+  (let [s (begun args)]
+    (defer ((fn []
+              (when [e (recover)] (!= e nil) ; a fault in these forms, not in the script
+                (syscall/Write 2 (conv (slice byte) (+ (.-called (.-all s)) ": line " (decimal (.-line s)) ": a fault of the shell itself: " (said_ e) "\n")))
+                (.uncontrol s)
+                (syscall/Exit 2)))))
+    (when [(values at there) (syscall/Getenv handed)] there (return (.goesOn s at)))
+    (.whole s (fn [^{:tag (* Shell)} s] (.main s (subslice args 1))))
+    (.uncontrol s)
+    (bit-and (.-status s) 255)))
+(go/method goesOn "goesOn does what another process of ours has left to this one.\n" ^int [^{:tag (* Shell)} s ^string at]
+  (let [fd (numbered at)
+        (values all ok) (FromForms (slurp fd))]
+    (syscall/Close fd)
+    (when (not ok) (return 2))
+    (let [f (.adopt s all)]
+      (.whole s (fn [^{:tag (* Shell)} s] (.walk s f))))
+    (bit-and (.-status s) 255)))
+(go/func slurp "slurp is all that is still to be read there.\n" ^string [^int fd]
+  (let [b (make (slice byte) 0 65536)]
+    (while true
+      (when (== (len b) (cap b)) (set! b (subslice (append b 0) _ (len b))))
+      (let [(values n err) (syscall/Read fd (subslice b (len b) (cap b)))]
+        (when (== err syscall/EINTR) (continue))
+        (when (<= n 0) (return (conv string b)))
+        (set! b (subslice b _ (+ (len b) n)))))))
+
+(go/method furnish "furnish gives the shell the variables it begins with: those of the environment and its own.\n" [^{:tag (* Shell)} s]
+  (range [_ one (syscall/Environ)]
+    (let [(values name value _) (strings/Cut one "=")]
+      (if (isName name) (set! (aget (.-vars s) name) (lit variable value exported)) (set! (.-odd (.-all s)) (append (.-odd (.-all s)) one)))))
+  (let [own (fn [^string name ^string value ^mark marks] (set! (aget (.-vars s) name) (lit variable value marks)))
+        first (fn [^string name ^string value] (when [(values _ there) (aget (.-vars s) name)] (not there) (own name value 0)))
+        (values level _) (.look s "SHLVL")]
+    (own "IFS" " \t\n" 0)
+    (own "OPTIND" "1" 0)
+    (own "LINENO" "" moving)
+    (own "RANDOM" "" moving)
+    (own "FUNCNAME" "" 0)
+    (own "PPID" (decimal (.-parent (.-all s))) 0)
+    (own "BB_ASH_VERSION" "1.38.0" 0) ; by this scripts know what they may expect
+    (own "SHLVL" (decimal (+ (max (numbered level) 0) 1)) exported)
+    (first "PATH" "/sbin:/usr/sbin:/bin:/usr/bin")
+    (first "PS1" "\\w \\$ ")
+    (first "PS2" "> ")
+    (first "PS4" "+ ")
+    (when [(values name err) (os/Hostname)] (== err nil) (first "HOSTNAME" name))
+    (let [(values pwd _) (.look s "PWD")
+          (values a err) (look/File "." true)]
+      (set! (.-dir s) pwd)
+      (when [(values b err2) (look/File pwd true)] (or (not (strings/HasPrefix pwd "/")) (!= err nil) (!= err2 nil) (!= (aget a look/On) (aget b look/On)) (!= (aget a look/Number) (aget b look/Number)))
+        (set! (.-dir s) (.there s)))
+      (own "PWD" (.-dir s) exported))))
+(go/method main "main reads the words of the shell and does the script they name.\n" [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given login) (values false (strings/HasPrefix (aget (.-words (.-all s)) 0) "-"))]
+    (.furnish s)
+    (set! (.-name s) (.-called (.-all s)))
+    (while (and (> (len args) 0) (> (len (aget args 0)) 0) (or (== (aget (aget args 0) 0) \-) (== (aget (aget args 0) 0) \+)))
+      (let [w (aget args 0)
+            on_ (== (aget w 0) \-)]
+        (set! args (subslice args 1))
+        (when (or (== w "-") (== w "--")) (break))
+        (when (== w "--help") (.say s 1 usage) (return))
+        (when (strings/HasPrefix w "--") (.remark s (+ "bad option '" w "'")) (.leave s 2))
+        (for [i 1] (< i (len w)) (inc! i)
+          (let [c (aget w i)]
+            (switch c
+              (case [\c] (set! given on_) (set! (aget (.-opts s) \c) on_))
+              (case [\s \i] (set! (aget (.-opts s) c) on_))
+              (case [\l] (set! login on_))
+              (case [\o]
+                (when (== (len args) 0) (.settings s on_) (continue))
+                (when (not (.set s 0 (aget args 0) on_)) (.remark s (+ "illegal option " (subslice w _ 1) "o " (aget args 0))))
+                (set! args (subslice args 1)))
+              (default (when (not (.set s c "" on_)) (.remark s (+ "illegal option " (subslice w _ 1) (subslice w i (+ i 1)))) (.leave s 2))))))))
+    (when (and given (== (len args) 0)) (.remark s "-c requires an argument") (.leave s 2))
+    (when (and (not given) (or (aget (.-opts s) \s) (== (len args) 0)) (terminal 0) (terminal 1)) (set! (aget (.-opts s) \i) true))
+    (when (aget (.-opts s) \i)
+      (set! (.-interactive (.-all s)) (and (not given) (or (aget (.-opts s) \s) (== (len args) 0))))
+      (set! (aget (.-opts s) \m) true)
+      (when (.-interactive (.-all s)) (.attentive s)))
+    (.control s)
+    (let [script ""
+          fd 0]
+      (cond given (do (set! script (aget args 0))
+                      (set! args (subslice args 1))
+                      (when (> (len args) 0) (set! (.-name s) (aget args 0)) (set! args (subslice args 1))))
+            (and (not (aget (.-opts s) \s)) (> (len args) 0))
+            (let [(values n err) (syscall/Open (aget args 0) (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+              (when (!= err nil) (.fatal s (.unopened s (aget args 0) err)))
+              (set! fd (.-fd (opened n)))
+              (set! (.-name s) (aget args 0))
+              (set! args (subslice args 1)))
+            :else (set! (aget (.-opts s) \s) true))
+      (set! (.-args s) args)
+      (when login
+        (.profile s "/etc/profile")
+        (let [(values home _) (.look s "HOME")] (.profile s (+ home "/.profile"))))
+      (when given
+        (let [r (Read script 0)]
+          (set! (.-alone s) true)
+          (.follow s r)
+          (return)))
+      (when (.-interactive (.-all s)) (.converse s) (return))
+      (let [r (Read "" 1)]
+        (set! (.-More r)
+          (fn [] :results [string bool]
+            (let [b (make (slice byte) 65536)]
+              (while true
+                (let [(values n err) (syscall/Read fd b)]
+                  (when (== err syscall/EINTR) (continue))
+                  (when (<= n 0) (return "" false))
+                  (return (conv string (subslice b _ n)) true))))))
+        (set! (.-Echo r) true)
+        (.follow s r)))))
+(go/method profile [^{:tag (* Shell)} s ^string path]
+  (let [(values t err) (look/Text path)]
+    (when (== err nil)
+      (let [(values name line) (values (.-name s) (.-line s))]
+        (inc! (.-filed s))
+        (.follow s (Read t 1))
+        (dec! (.-filed s))
+        (set! (.-skip s) on)
+        (set! (values (.-name s) (.-line s)) (values name line))))))
+(go/const usage "Usage: sh [-il] [-|+Cabefmnuvx] [-|+o OPT]... [-c 'SCRIPT' [ARG0 ARGS] | FILE ARGS | -s ARGS]\n\nAlpine's shell in Arbace's forms.\n\n\tsh --forms FILE\tthe script as forms\n\tsh --text FILE\tthe script printed anew\n\tsh --script FILE\ta script out of its forms\n")
+(go/func forms "forms shows a script as what it is asked for: --forms, --text, and --script of what --forms wrote.\n" ^int [^string what ^string file ^{:tag (* text/Out)} err]
+  (let [(values s why) (look/Text file)
+        out (text/To 1)
+        ^{:tag (* Form)} f nil]
+    (defer (text/Flush err))
+    (when (!= why nil) (.Say err (+ "sh: " file ": " (.Error why) "\n")) (return 2))
+    (if (== what "--script")
+      (let [(values g ok) (FromForms s)]
+        (when (not ok) (.Say err (+ "sh: " file ": no forms of a script\n")) (return 2))
+        (set! f g))
+      (let [r (Read s 1)]
+        (set! (.-Keep r) true)
+        (let [(values g bad) (.All r)]
+          (when (!= bad nil) (.Say err (+ file ": line " (decimal (.-Line bad)) ": syntax error: " (.-Why bad) "\n")) (return 2))
+          (set! f g))))
+    (switch what
+      (case ["--forms"]
+        (let [b (addr (lit strings/Builder))]
+          (.Forms f b false true 0)
+          (.Say out (+ (.String b) "\n"))))
+      (case ["--text" "--script"] (.Say out (.Script f))))
+    (text/Flush out)
+    0))

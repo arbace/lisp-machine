@@ -1,0 +1,113 @@
+;; What the makers of bin/ do alike (bin/vmm64; the packages): a program run by its words, a file made beside its place and then named, a scratch folder that goes whatever happens, and an end
+;; that says which step failed. A program is a vector of words, never a shell's line. (load-file ".../steps.ae") by the one that needs it; it loads host.ae.
+(when-not (find-ns 'host) (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae")))
+(ns steps
+  (:require [arbace.string :as str] [host] [go.strings :as go-text] [go.syscall :as sc])
+  (:import (java.io File) (java.nio.file CopyOption Files LinkOption StandardCopyOption) (java.nio.file.attribute FileAttribute PosixFilePermission)))
+
+(def env "The variable NAME of the environment, or OTHER." host/said-of) ; (this, digest and files-below are host.ae's, by the names that they had here first)
+
+;; ---- the end
+(defn end-with "Ends the tool with STATUS; WORDS, when there are any, are said on standard error, the tool's name before them." [status & words]
+  (throw (ex-info (str/join " " words) {:status status})))
+(defn fail "The tool can't go on: WORDS, and status 1." [& words] (apply end-with 1 words))
+
+(def ^:private in-hand "What an end by a signal has to put away: {:folders #{PATH} :programs #{Process}}, and :ending once one has come." (atom {:folders #{} :programs #{}}))
+(defn- delete! "A folder of ours with all in it; no link is followed. What can't be deleted stays, and nothing else is said of it." [dir] (try (host/tree! dir) (catch java.io.IOException _ nil)))
+
+(defn tool
+  "The whole of the tool NAME: F of the words ARGS, whose number is the exit status (anything else: 0). What `fail` and `end-with` say is said here, and every scratch folder is gone by then."
+  [name f args]
+  (host/end (try (let [s (apply f args)] (if (integer? s) s 0))
+                 (catch Exception e
+                   (let [status (:status (ex-data e)), host's? (instance? java.io.IOException e)] ; (a file that isn't there, a disk that is full)
+                     (when-not (or status host's?) (throw e))
+                     (when-not (str/blank? (ex-message e)) (host/warn (str name ": " (when host's? (str (.getSimpleName (class e)) ": ")) (ex-message e))))
+                     (or status 1))))))
+
+;; ---- a scratch folder
+(defn- vanish! "delete! while the tool may still write there: under another name first, so that nothing new comes into it, and again where something did." [dir]
+  (let [away (str dir ".gone")] (.renameTo (host/file dir) (host/file away)) (doseq [d [away dir], _ (range 3) :when (.exists (host/file d))] (delete! d))))
+(def ^:private watched "Once: a hang-up, Ctrl-C or a request to end ends the programs at work, then the folders, then this one, with 128 and the signal's number."
+  (delay (load-file (str host/repo "/bin/lib/ended.ae"))
+         (let [await (resolve 'go.ended/Await), ready (resolve 'go.ended/Ready)]
+           (ready)
+           (doto (Thread. (fn [] (let [n (await), {:keys [folders programs]} (swap! in-hand assoc :ending true)] (run! #(.destroy ^Process %) programs) (run! #(.waitFor ^Process %) programs) (run! vanish! (into folders @host/scratches)) (.halt (Runtime/getRuntime) (int (+ 128 n))))))
+             (.setDaemon true) (.start)))))
+(defn- end-of "The status of the program P, which has come to its end. Where a signal came, no step goes on: the tool's end is the signal's. Ctrl-C goes to both, and P may have ended by it before the tool has heard of its own: that is waited for, a second at most." [^Process p]
+  (let [s (.exitValue p)]
+    (when (and (realized? watched) (#{129 130 143} s)) (loop [i 0] (when (and (< i 100) (not (:ending @in-hand))) (Thread/sleep 10) (recur (inc i)))))
+    (when (:ending @in-hand) @(promise)) s))
+(defn at-work! "The program P is ended with this one; done!: it has come to its end. Where a signal came the tool's end is the signal's: no step goes on." [p] (swap! in-hand update :programs conj p) p)
+(defn done! [p] (end-of p) (swap! in-hand update :programs disj p))
+(defn watch! "From now on: what host/pass and host/scratch leave to a signal's end, too." [] @watched nil)
+(defn scratch! "A new folder in TMPDIR, without one in the checkout's .tmp, for this user alone, whose name begins with NAME." [name]
+  (let [dir (str (Files/createTempDirectory (.toPath (host/file (or (env "TMPDIR") (let [own (host/file (host/real host/repo) "/.tmp")] (.mkdirs own) own)))) (str name ".") (make-array FileAttribute 0)))]
+    @watched (swap! in-hand update :folders conj dir) dir))
+(defn gone! "The folder that scratch! made, deleted." [dir] (delete! dir) (swap! in-hand update :folders disj dir))
+(defmacro in-scratch "BODY with DIR bound to a scratch folder, which is gone when BODY ends, however it ends." [[dir name] & body] `(let [~dir (scratch! ~name)] (try ~@body (finally (gone! ~dir)))))
+
+;; ---- a program
+(defn- through! "What IN has, on OUT, as it comes." [^java.io.InputStream in ^java.io.OutputStream out] (let [b (byte-array 8192)] (loop [] (let [n (.read in b)] (when (pos? n) (.write out b 0 n) (.flush out) (recur))))))
+(defn step
+  "Runs WORDS to their end: the status. What it says goes where the tool's own does, but for these:
+  :in DIR, the directory it runs in; :env {NAME VALUE}, more of the environment (nil: without that one);
+  :to FILE, its output; :said FILE, its output and its errors, behind what it holds with :more; :errors FILE, its errors; :aside true, its output to where errors go."
+  [{:keys [in env to said more errors aside]} & words]
+  (let [inherit java.lang.ProcessBuilder$Redirect/INHERIT
+        pb (doto (ProcessBuilder. ^java.util.List (mapv str words)) (.redirectInput inherit) (.redirectOutput inherit) (.redirectError inherit))]
+    (when in (.directory pb (host/file in)))
+    (doseq [[k v] env] (if (nil? v) (.remove (.environment pb) k) (.put (.environment pb) k (str v))))
+    (when to (.redirectOutput pb (host/file to)))
+    (when errors (.redirectError pb (host/file errors)))
+    (when said (.redirectErrorStream pb true) (.redirectOutput pb (if more (java.lang.ProcessBuilder$Redirect/appendTo (host/file said)) (java.lang.ProcessBuilder$Redirect/to (host/file said)))))
+    (when aside (.redirectOutput pb java.lang.ProcessBuilder$Redirect/PIPE))
+    (flush)
+    (let [p (try (.start pb) (catch java.io.IOException e (end-with 127 (ex-message e))))]
+      (swap! in-hand update :programs conj p)
+      (try (when aside (through! (.getInputStream p) System/err)) (.waitFor p) (end-of p)
+           (finally (swap! in-hand update :programs disj p))))))
+(defn must
+  "`step`, and when it fails the tool ends: what it said into :said is shown, then :or is the reason and the status 1, or without it WHAT, its status, which is the tool's too."
+  [what opts & words]
+  (let [s (apply step opts words)]
+    (when-not (zero? s)
+      (when-let [f (:said opts)] (.write System/err (host/bytes-of f)) (.flush System/err))
+      (if-let [why (:or opts)] (fail why) (end-with s (str what ": status " s))))))
+(defn become! "The program WORDS, its first a path, in this one's place: the same process, its terminal and its open files. It doesn't come back."
+  [& words]
+  (flush)
+  (sc/Exec (first words) (go-text/Split (str/join "\u0000" words) "\u0000") (sc/Environ)))
+
+(defn go-settings "What Go is told in every build here: no file of the user's settings is read, which could give flags of its own; nothing is fetched." []
+  (into {"GOCACHE" (str (env "LISPM_STORE") "/gocache")} (map #(str/split % #"=" 2) (str/split "CGO_ENABLED=0 GOENV=off GOFLAGS= GOWORK=off GOPROXY=off GOTOOLCHAIN=local" #" "))))
+(defn golang "The words ARGS for Go (LISPM_GO) in the directory :in, for the system :os and the processor :arch; the other OPTS are step's. The status." [{:keys [os arch] :as opts} & args]
+  (apply step (update opts :env #(merge (go-settings) (when os {"GOOS" os}) (when arch {"GOARCH" arch}) %)) (env "LISPM_GO") args))
+(defn must-go "`golang`, and when it fails the tool ends, with its status." [opts & args]
+  (let [s (apply golang opts args)] (when-not (zero? s) (end-with s (str "go " (first args) ": status " s)))))
+
+;; ---- files
+(def ^:private no-links (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(defn directory? "Whether PATH is a directory itself, and no link to one." [path] (Files/isDirectory (.toPath (host/file path)) no-links))
+(defn make-directory! [path] (.mkdirs (host/file path)) (when-not (.isDirectory (host/file path)) (fail (str path " can't be made a directory"))) path)
+(defn link-to! "The symbolic link PATH to TARGET." [path target] (Files/createSymbolicLink (.toPath (host/file path)) (.toPath (host/file target)) (make-array FileAttribute 0)))
+(defn copy! "The file FROM, its permissions too, as TO, or in the directory TO by its own name." [from to]
+  (let [to (if (.isDirectory (host/file to)) (str to "/" (.getName (host/file from))) to)]
+    (Files/copy (.toPath (host/file from)) (.toPath (host/file to)) (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))
+    (Files/setPosixFilePermissions (.toPath (host/file to)) (Files/getPosixFilePermissions (.toPath (host/file from)) (make-array LinkOption 0))) to))
+(defn names-in "The names in the directory DIR that match RE, in the order of their bytes." [dir re] (sort (filter #(re-find re %) (.list (host/file dir)))))
+(defn files-below "The paths of all files below DIR." [dir] (map #(str dir "/" %) (host/files-under dir)))
+(defn place!
+  "The file FROM, whole, at TO: where they are on two file systems it is copied beside TO first. So TO is never there by half."
+  [from to]
+  (when (.isDirectory (host/file to)) (fail (str to " is a directory")))
+  (let [[from to] (map #(.toPath (.getAbsoluteFile (host/file %))) [from to]), named #(Files/move % to (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))]
+    (if (= (Files/getFileStore from) (Files/getFileStore (.getParent to)))
+      (named from)
+      (let [beside (host/file to "." (sc/Getpid))] (try (copy! from beside) (named (.toPath beside)) (finally (.delete beside))) (.delete (.toFile from))))))
+(defn made! "The file PATH, made by F, which is given a place beside it; it has its name only when F comes back. PATH." [path f]
+  (let [beside (str path "." (sc/Getpid))] (try (f beside) (place! beside path) (finally (.delete (host/file beside)))) path))
+(def digest "The SHA-256 of a file of any size, as sha256sum has it." host/digest)
+(defn digest-lines "The lines of sha256sum for the files NAMES as they are named from DIR." [dir names]
+  (str/join (for [n names] (str (digest (if (str/starts-with? n "/") n (str dir "/" n))) "  " n "\n"))))
+(defn has? "Whether the file has the bytes of the text WORD in it." [path word] (str/includes? (host/text path) word))

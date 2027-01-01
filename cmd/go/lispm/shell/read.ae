@@ -1,0 +1,692 @@
+(in-ns 'go.lispm.shell)
+(go/file "read.go" :imports [[strings "strings"]])
+
+(go/type token (struct ^byte kind ^string text ^{:tag (* Form)} word ^bool plain ^int line ^int from)) ; w a word (text: what it is when it has no quotes), o a sign, r a redirection, n a line's end, e the end
+(go/type splice (struct ^string name ^int end ^bool goes)) ; the text of an alias that is being read, and where it ends; goes: it ends with a blank, so the word behind it may be an alias too
+(go/type wanted (struct ^{:tag (* Form)} to ^string end ^bool quoted ^bool strip)) ; a here-document whose text is still to come
+(go/type Reader "Reader reads a script, command by command.\n"
+  (struct ^string src ^int at ^int Line ^int Before
+          ^{:tag (func [] [string bool])} More ; gives more text when there is none left, false at the end; nil: there is no more
+          ^{:tag (map string string)} Aliases ^{:tag (slice splice)} spliced ^int gone ; gone: how much text is no longer in src
+          ^bool Keep ; comments and empty lines
+          ^bool Typed ; line by line, each with a prompt: it is not asked for more than the command needs
+          ^bool Echo ; with -v its text is written out as it is read
+          ^int mark ^string passed ; where the text began that Seen gives, and what of it src has let go
+          ^{:tag (slice string)} notes ^{:tag (slice wanted)} heres ^token tok ^bool have ^bool here)) ; here: it is the text of a here-document
+(go/type Mistake "Mistake is what is wrong with a script's text, and where.\n" (struct ^string Why ^int Line))
+
+(go/func Read ^{:tag (* Reader)} [^string s ^int line] (addr (lit Reader :src s :Line line)))
+
+(go/method wrong [^{:tag (* Reader)} r ^string why] (panic (lit Mistake why (.-Line r))))
+(go/func said ^string [^token t]
+  (switch (.-kind t)
+    (case [\e] (return "end of file"))
+    (case [\n] (return "newline"))
+    (case [\r] (return "redirection"))
+    (case [\w] (when (and (.-plain t) (reserved (.-text t))) (return (+ "\"" (.-text t) "\""))) (return "word")))
+  (+ "\"" (.-text t) "\""))
+(go/method unexpected "unexpected tells of the next token; WANT is what should have stood there, when that is one thing.\n" [^{:tag (* Reader)} r ^string want]
+  (let [why (+ "unexpected " (said (.peek r)))]
+    (cond (== want "a word") (set! why + " (expecting word)")
+          (!= want "") (set! why + (+ " (expecting \"" want "\")")))
+    (.wrong r why)))
+
+(go/method unexpectedWord "unexpectedWord is the same where a word like fi is a word like any.\n" [^{:tag (* Reader)} r ^string want]
+  (let [t (.peek r)]
+    (when (== (.-kind t) \w) (set! (.-text (.-tok r)) ""))
+    (.unexpected r want)))
+
+(go/func nameStart ^bool [^int c] (or (== c \_) (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+(go/func digit ^bool [^int c] (and (>= c \0) (<= c \9)))
+(go/func nameByte ^bool [^int c] (or (nameStart c) (digit c)))
+(go/func nameEnd "nameEnd is how many bytes at the beginning of S are a name.\n" ^int [^string s]
+  (when (or (== s "") (not (nameStart (conv int (aget s 0))))) (return 0))
+  (for [i 1] (< i (len s)) (inc! i) (when (not (nameByte (conv int (aget s i)))) (return i)))
+  (len s))
+(go/func isName ^bool [^string s] (and (!= s "") (== (nameEnd s) (len s))))
+(go/func reserved ^bool [^string s]
+  (switch s (case ["!" "{" "}" "case" "do" "done" "elif" "else" "esac" "fi" "for" "function" "if" "in" "then" "until" "while"] (return true)))
+  false)
+
+;; ---- bytes
+(go/method peekAt "peekAt is the byte N behind the next one, -1 behind the end.\n" ^int [^{:tag (* Reader)} r ^int n]
+  (while (>= (+ (.-at r) n) (len (.-src r)))
+    (when (== (.-More r) nil) (return -1))
+    (let [(values s ok) ((.-More r))]
+      (when (not ok) (set! (.-More r) nil) (return -1))
+      (set! (values (.-passed r) (.-mark r)) (values (+ (.-passed r) (subslice (.-src r) (min (.-mark r) (.-at r)) (.-at r))) 0))
+      (set! (.-src r) (+ (subslice (.-src r) (.-at r)) s)) ; what was read is let go
+      (range [i (.-spliced r)] (set! (.-end (aget (.-spliced r) i)) - (.-at r)))
+      (set! (.-gone r) + (.-at r))
+      (set! (.-at r) 0)))
+  (conv int (aget (.-src r) (+ (.-at r) n))))
+(go/method Seen "Seen is the text read since it was asked for last.\n" ^string [^{:tag (* Reader)} r]
+  (let [t (+ (.-passed r) (subslice (.-src r) (min (.-mark r) (.-at r)) (.-at r)))]
+    (set! (values (.-passed r) (.-mark r)) (values "" (.-at r)))
+    t))
+(go/method Over "Over says whether only blanks are left.\n" ^bool [^{:tag (* Reader)} r]
+  (and (== (.-More r) nil) (or (not (.-have r)) (== (.-kind (.-tok r)) \e)) (== (strings/Trim (subslice (.-src r) (.-at r)) " \t\n") "")))
+(go/method idle "idle says whether all that was given has been read.\n" ^bool [^{:tag (* Reader)} r] (and (not (.-have r)) (== (strings/Trim (subslice (.-src r) (.-at r)) " \t\n") "")))
+(go/method sees "sees says whether S comes next.\n" ^bool [^{:tag (* Reader)} r ^string s]
+  (for [i 0] (< i (len s)) (inc! i) (when (!= (.peekAt r i) (conv int (aget s i))) (return false)))
+  true)
+(go/method joined "joined passes over the ends of lines that a backslash takes away.\n" [^{:tag (* Reader)} r]
+  (while (and (== (.peekAt r 0) \\) (== (.peekAt r 1) \newline)) (set! (.-at r) + 2) (inc! (.-Line r))))
+
+;; ---- words
+(go/type mode byte)
+(go/const [^{:tag mode} inWord iota] [inQuote] [inParam] [inParamQuoted] [inPattern] [inPatternQuoted] [inMath] [inOffset] [inHere])
+
+(go/type pieces (struct ^{:tag (slice (* Form))} all ^{:tag (slice byte)} lit))
+(go/method plain [^{:tag (* pieces)} p] ; what was gathered without quotes becomes a piece
+  (when (> (len (.-lit p)) 0)
+    (set! (.-all p) (append (.-all p) (form Lit (conv string (.-lit p)))))
+    (set! (.-lit p) (subslice (.-lit p) _ 0))))
+(go/method add [^{:tag (* pieces)} p ^{:tag (* Form)} f] (.plain p) (set! (.-all p) (append (.-all p) f)))
+
+(go/func wordOf "wordOf is one piece itself, several as a word.\n" ^{:tag (* Form)} [^{:tag (slice (* Form))} all]
+  (when (== (len all) 1) (return (aget all 0)))
+  (addr (lit Form :Kind Word :Parts all)))
+
+(go/method pieces "pieces reads the pieces of a word up to what ends it in that MODE; a closing quote or parenthesis is taken, a } or what parts a pattern isn't.\n" ^{:tag (slice (* Form))} [^{:tag (* Reader)} r ^mode m & ^{:tag (slice bool)} length]
+  (let [p (lit pieces)
+        last (and (> (len length) 0) (aget length 0)) ; the length in ${x:1:2}, behind which no : comes
+        depth 0
+        quoted (or (== m inQuote) (== m inHere) (== m inMath) (== m inParamQuoted) (== m inPatternQuoted))]
+    (while true
+      (let [c (.peekAt r 0)]
+        (when (< c 0)
+          (when (and (!= m inWord) (!= m inHere))
+            (cond (== m inMath) (.missing r "missing '))'")
+                  (and (or (== m inQuote) quoted) (not (.-here r))) (.wrong r "unterminated quoted string")
+                  :else (.missing r "missing '}'")))
+          (.plain (addr p))
+          (return (.-all p)))
+        ;; what ends it
+        (switch m
+          (case [inWord]
+            (switch c (case [\space \tab \newline \| \& \; \( \) \< \>] (.plain (addr p)) (return (.-all p)))))
+          (case [inQuote] (when (== c \") (inc! (.-at r)) (.plain (addr p)) (return (.-all p))))
+          (case [inParam inParamQuoted] (when (== c \}) (.plain (addr p)) (return (.-all p))))
+          (case [inPattern inPatternQuoted]
+            (when (or (== c \}) (and (== c \/) (or (> (len (.-all p)) 0) (> (len (.-lit p)) 0)))) (.plain (addr p)) (return (.-all p))))
+          (case [inMath inOffset]
+            (when (and (== m inOffset) (or (== c \}) (and (== c \:) (== depth 0) (not last)))) (.plain (addr p)) (return (.-all p)))
+            (when (== c \() (inc! depth))
+            (when (== c \))
+              (when (and (== depth 0) (== m inMath) (== (.peekAt r 1) \)))
+                (set! (.-at r) + 2)
+                (.plain (addr p))
+                (return (.-all p)))
+              (when (> depth 0) (dec! depth)))))
+        (cond
+          (== c \\)
+          (let [d (.peekAt r 1)]
+            (cond (== d \newline) (do (set! (.-at r) + 2) (inc! (.-Line r)) (continue))
+                  (< d 0) (do (inc! (.-at r)) (if quoted (set! (.-lit p) (append (.-lit p) \\)) (.add (addr p) (form Esc "\\"))))
+                  (or (not quoted) (== d \$) (== d \`) (== d \\) (and (== d \") (!= m inHere)) (and (== d \}) (or (== m inParamQuoted) (== m inPatternQuoted))) (and (== d \/) (== m inPatternQuoted)))
+                  (do (set! (.-at r) + 2) (.add (addr p) (form Esc (conv string (lit (slice byte) (conv byte d))))))
+                  :else (do (set! (.-at r) + 2) (set! (.-lit p) (append (.-lit p) \\ (conv byte d)))))
+            (continue))
+          (and (== c \') (or (not quoted) (== m inPatternQuoted)))
+          (do (.add (addr p) (form Raw (.raw r))) (continue))
+          (and (== c \") (!= m inHere) (!= m inMath))
+          (do (inc! (.-at r))
+              (.add (addr p) (addr (lit Form :Kind Quote :Parts (.pieces r inQuote))))
+              (continue))
+          (== c \$)
+          (do (when [f (.dollar r quoted m)] (!= f nil) (.add (addr p) f) (continue))
+              (inc! (.-at r))
+              (if (== (.peekAt r 0) \`) (.add (addr p) (form Esc "$")) (set! (.-lit p) (append (.-lit p) \$))) ; else it would be printed as $$(
+              (continue))
+          (== c \`) (do (.add (addr p) (.backquoted r quoted)) (continue))
+          (== c \newline) (inc! (.-Line r)))
+        (set! (.-lit p) (append (.-lit p) (conv byte c)))
+        (inc! (.-at r))))
+    (return nil)))
+(go/method missing "missing tells that the end came first; Alpine's has the line behind a here-document for what is missing in it.\n" [^{:tag (* Reader)} r ^string why]
+  (when (.-here r) (inc! (.-Line r)))
+  (.wrong r why))
+
+(go/method raw "raw is the text of '...', whose first quote comes next.\n" ^string [^{:tag (* Reader)} r]
+  (let [b (make (slice byte) 0 16)]
+    (inc! (.-at r))
+    (while true
+      (let [c (.peekAt r 0)]
+        (when (< c 0) (.wrong r "unterminated quoted string"))
+        (inc! (.-at r))
+        (when (== c \') (return (conv string b)))
+        (when (== c \newline) (inc! (.-Line r)))
+        (set! b (append b (conv byte c)))))))
+(go/method ansi "ansi is the text of $'...' as it stands.\n" ^string [^{:tag (* Reader)} r]
+  (let [b (make (slice byte) 0 16)]
+    (set! (.-at r) + 2)
+    (while true
+      (let [c (.peekAt r 0)]
+        (when (< c 0) (.wrong r "unterminated quoted string"))
+        (inc! (.-at r))
+        (when (== c \') (return (conv string b)))
+        (when (== c \newline) (inc! (.-Line r)))
+        (set! b (append b (conv byte c)))
+        (when (and (== c \\) (>= (.peekAt r 0) 0))
+          (set! b (append b (conv byte (.peekAt r 0))))
+          (when (== (.peekAt r 0) \newline) (inc! (.-Line r)))
+          (inc! (.-at r)))))))
+
+(go/type kept (struct ^token tok ^bool have ^{:tag (slice wanted)} heres ^{:tag (slice string)} notes))
+(go/method inner "inner reads the list of a $( ), of which the first parenthesis is taken, up to the last.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [k (lit kept (.-tok r) (.-have r) (.-heres r) (.-notes r))]
+    (set! (values (.-have r) (.-heres r) (.-notes r)) (values false nil nil))
+    (let [list (.list r)]
+      (when (not (.is r ")")) (.unexpected r ")"))
+      (range [_ h (.-heres r)] (set! (.-Parts (.-to h)) (lit (slice (* Form)) (form Here (.-end h))))) ; its line didn't end: an empty text
+      (set! (values (.-tok r) (.-have r) (.-heres r) (.-notes r)) (values (.-tok k) (.-have k) (.-heres k) (.-notes k)))
+      list)))
+(go/method dollar "dollar reads what begins with a $; nil when it is only that sign.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r ^bool quoted ^mode m]
+  (let [d (.peekAt r 1)]
+    (cond
+      (== d \()
+      (do (when (== (.peekAt r 2) \()
+            (set! (.-at r) + 3)
+            (return (addr (lit Form :Kind Math :Parts (.pieces r inMath)))))
+          (set! (.-at r) + 2)
+          (return (form Out "" (.inner r))))
+      (== d \{) (return (.param r quoted))
+      (and (== d \') (not quoted)) (return (form Ansi (.ansi r)))
+      (nameStart d)
+      (let [n 2]
+        (while (nameByte (.peekAt r n)) (inc! n))
+        (let [name (subslice (.-src r) (+ (.-at r) 1) (+ (.-at r) n))]
+          (set! (.-at r) + n)
+          (return (form Var name))))
+      (or (digit d) (special d))
+      (do (set! (.-at r) + 2)
+          (return (form Var (conv string (lit (slice byte) (conv byte d)))))))
+    nil))
+(go/func special ^bool [^int c] (or (== c \@) (== c \*) (== c \#) (== c \?) (== c \-) (== c \$) (== c \!)))
+
+(go/method paramName "paramName is the name that comes N behind; empty when none does.\n" ^string [^{:tag (* Reader)} r ^int n]
+  (let [c (.peekAt r n)
+        to n]
+    (cond (nameStart c) (while (nameByte (.peekAt r to)) (inc! to))
+          (digit c) (while (digit (.peekAt r to)) (inc! to))
+          (special c) (inc! to))
+    (subslice (.-src r) (+ (.-at r) n) (+ (.-at r) to))))
+(go/method param "param reads ${...}.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r ^bool quoted]
+  (let [(values word pattern) (values inParam inPattern)]
+    (when quoted (set! (values word pattern) (values inParamQuoted inPatternQuoted)))
+    (when (== (.peekAt r 2) \#)
+      (let [name (.paramName r 3)]
+        (when (and (!= name "") (== (.peekAt r (+ 3 (len name))) \})) (set! (.-at r) + (+ 4 (len name))) (return (form Param name (form Lit "#"))))))
+    (let [name (.paramName r 2)
+          from (+ 2 (len name))
+          c (.peekAt r from)
+          d -1]
+      (when (and (>= c 0) (!= c \})) (set! d (.peekAt r (+ from 1))))
+      (when (and (!= name "") (== c \})) (set! (.-at r) + (+ from 1)) (return (form Var name)))
+      (let [sign ""]
+        (cond (== name "")
+              (do)
+              (== c \:)
+              (cond (or (== d \-) (== d \=) (== d \?) (== d \+)) (set! sign (+ ":" (conv string (lit (slice byte) (conv byte d)))))
+                    (== d \}) (.wrong r "missing '}'")
+                    :else (set! sign ":"))
+              (or (== c \-) (== c \=) (== c \?) (== c \+)) (set! sign (conv string (lit (slice byte) (conv byte c))))
+              (or (== c \%) (== c \#) (== c \/))
+              (do (set! sign (conv string (lit (slice byte) (conv byte c))))
+                  (when (== d c) (set! sign + sign))))
+        (when (== sign "") (return (.bad r quoted from word)))
+        (set! (.-at r) + (+ from (len sign)))
+        (let [f (form Param name (form Lit sign))]
+          (cond (== sign ":")
+                (do (set! (.-Parts f) (append (.-Parts f) (addr (lit Form :Kind Math :Parts (.pieces r inOffset false)))))
+                    (when (== (.peekAt r 0) \:)
+                      (inc! (.-at r))
+                      (set! (.-Parts f) (append (.-Parts f) (addr (lit Form :Kind Math :Parts (.pieces r inOffset true)))))))
+                (== (aget sign 0) \/)
+                (do (set! (.-Parts f) (append (.-Parts f) (wordOf (.pieces r pattern))))
+                    (when (== (.peekAt r 0) \/)
+                      (inc! (.-at r))
+                      (when quoted (set! word inPatternQuoted))
+                      (set! (.-Parts f) (append (.-Parts f) (wordOf (.toBrace r word))))))
+                (or (== (aget sign 0) \%) (== (aget sign 0) \#))
+                (do (when quoted (set! word inPatternQuoted))
+                    (set! (.-Parts f) (append (.-Parts f) (wordOf (.toBrace r word)))))
+                :else (set! (.-Parts f) (append (.-Parts f) (wordOf (.pieces r word)))))
+          (when (!= (.peekAt r 0) \}) (.wrong r "missing '}'"))
+          (inc! (.-at r))
+          f)))))
+(go/method toBrace "toBrace is the pieces of a pattern that no / ends.\n" ^{:tag (slice (* Form))} [^{:tag (* Reader)} r ^mode m]
+  (let [all (.pieces r m)]
+    (while (and (== m inPatternQuoted) (== (.peekAt r 0) \/))
+      (inc! (.-at r))
+      (let [n (len all)
+            more (.pieces r m)]
+        (if (and (> n 0) (== (.-Kind (aget all (- n 1))) Lit)) (set! (.-Text (aget all (- n 1))) + "/") (set! all (append all (form Lit "/"))))
+        (when (and (> (len more) 0) (== (.-Kind (aget more 0)) Lit))
+          (set! (.-Text (aget all (- (len all) 1))) + (.-Text (aget more 0)))
+          (set! more (subslice more 1)))
+        (set! all (append all (spread more)))))
+    all))
+(go/method bad "bad passes over a ${...} that is none, as over any other: that is told only when it is asked for. N is how far its first wrong sign is.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r ^bool quoted ^int n ^mode m]
+  (let [c (.peekAt r n)
+        from (+ (.-gone r) (.-at r) 2)]
+    (set! (.-at r) + n)
+    (when (== c \newline) (inc! (.-Line r)))
+    (when (and (>= c 0) (!= c \})) (inc! (.-at r)) (.toBrace r m))
+    (when (!= (.peekAt r 0) \}) (if quoted (.wrong r "unterminated quoted string") (.missing r "missing '}'")))
+    (inc! (.-at r))
+    (form Bad (subslice (.-src r) (max 0 (- from (.-gone r))) (- (.-at r) 1)))))
+(go/method backquoted ^{:tag (* Form)} [^{:tag (* Reader)} r ^bool quoted]
+  (let [b (make (slice byte) 0 64)]
+    (inc! (.-at r))
+    (while true
+      (let [c (.peekAt r 0)]
+        (when (< c 0) (.wrong r "EOF in backquote substitution"))
+        (inc! (.-at r))
+        (when (== c \`) (break))
+        (when (== c \newline) (inc! (.-Line r)))
+        (when (== c \\)
+          (let [d (.peekAt r 0)]
+            (when (or (== d \$) (== d \`) (== d \\) (and quoted (== d \")))
+              (set! c d)
+              (inc! (.-at r)))))
+        (set! b (append b (conv byte c)))))
+    (let [sub (Read (conv string b) (.-Before r))] ; its lines are counted on from that of the command that was done last
+      (set! (values (.-Aliases sub) (.-Keep sub) (.-Before sub)) (values (.-Aliases r) (.-Keep r) (.-Before r)))
+      (return (form Out "" (.list sub)))))) ; what can't go on a list ends it here, as in Alpine's, and the rest is passed over
+
+;; ---- tokens
+(go/method peek ^token [^{:tag (* Reader)} r]
+  (when (not (.-have r)) (set! (.-tok r) (.scan r)) (set! (.-have r) true))
+  (.-tok r))
+(go/method take ^token [^{:tag (* Reader)} r] (let [t (.peek r)] (set! (.-have r) false) t))
+(go/method follows "follows says whether the word stands behind an alias that ends with a blank; once.\n" ^bool [^{:tag (* Reader)} r ^token t]
+  (let [yes false]
+    (range [i s (.-spliced r)]
+      (when (and (.-goes s) (<= (+ (.-gone r) (.-end s)) (.-from t))) (set! (.-goes (aget (.-spliced r) i)) false) (set! yes true)))
+    yes))
+(go/method is "is says whether the sign or the unquoted word S comes next.\n" ^bool [^{:tag (* Reader)} r ^string s]
+  (let [t (.peek r)] (and (== (.-text t) s) (or (== (.-kind t) \o) (and (== (.-kind t) \w) (.-plain t))))))
+(go/method expect [^{:tag (* Reader)} r ^string s] (when (not (.is r s)) (.unexpected r s)) (.take r))
+
+(go/method scan ^token [^{:tag (* Reader)} r]
+  (while true
+    (.joined r)
+    (let [c (.peekAt r 0)
+          line (.-Line r)]
+      (cond
+        (< c 0) (do (.hereTexts r) (return (lit token :kind \e :line line)))
+        (or (== c \space) (== c \tab)) (do (inc! (.-at r)) (continue))
+        (== c \#)
+        (let [b (make (slice byte) 0 32)]
+          (while (and (>= (.peekAt r 0) 0) (!= (.peekAt r 0) \newline)) (when (.-Keep r) (set! b (append b (conv byte (.peekAt r 0))))) (inc! (.-at r)))
+          (when (.-Keep r) (set! (.-notes r) (append (.-notes r) (strings/TrimRight (conv string b) " \t"))))
+          (continue))
+        (== c \newline) (do (inc! (.-at r)) (inc! (.-Line r)) (.hereTexts r) (return (lit token :kind \n :text "\n" :line line)))
+        (and (or (== c \<) (== c \>)) (== (.peekAt r 1) \()) (return (.word r line))
+        (or (== c \<) (== c \>)) (return (.redirection r "" line))
+        (.sees r "&>") (do (set! (.-at r) + 2) (return (lit token :kind \r :text "&>" :line line))))
+      (range [_ s signs]
+        (when (.sees r s) (set! (.-at r) + (len s)) (return (lit token :kind \o :text s :line line))))
+      (return (.word r line)))))
+(go/var signs (lit (slice string) "&&" "||" ";;" "&" "|" ";" "(" ")"))
+(go/var redirections (lit (slice string) "<<<" "<<-" "<<" "<&" "<>" "<" ">>" ">&" ">|" ">"))
+(go/method redirection ^token [^{:tag (* Reader)} r ^string number ^int line]
+  (range [_ s redirections]
+    (when (.sees r s) (set! (.-at r) + (len s)) (return (lit token :kind \r :text (+ number s) :line line))))
+  (return (lit token)))
+(go/method word ^token [^{:tag (* Reader)} r ^int line]
+  (let [c (.peekAt r 0)
+        from (+ (.-gone r) (.-at r))
+        ^{:tag (slice (* Form))} all (zero (slice (* Form)))]
+    (when (or (== c \<) (== c \>))
+      (let [k From]
+        (when (== c \>) (set! k Into))
+        (set! (.-at r) + 2)
+        (set! all (append all (form k "" (.inner r))))))
+    (set! all (append all (spread (.pieces r inWord))))
+    (let [t (lit token :kind \w :word (wordOf all) :line line :from from)]
+      (when (== (.-Kind (.-word t)) Lit)
+        (set! (values (.-plain t) (.-text t)) (values true (.-Text (.-word t))))
+        (let [d (.peekAt r 0)]
+          (when (and (or (== d \<) (== d \>)) (== (len (strings/Trim (.-text t) "0123456789")) 0)) (return (.redirection r (.-text t) line)))))
+      (set! (.-Line (.-word t)) 0)
+      t)))
+
+(go/func unquoted "unquoted is a word's text without its quotes, nothing in it expanded; and whether there were any.\n" [^{:tag (* Form)} w] :results [^string s ^bool quoted]
+  (switch (.-Kind w)
+    (case [Lit] (return (.-Text w) false))
+    (case [Raw Esc] (return (.-Text w) true))
+    (case [Ansi] (return (ansiText (.-Text w)) true))
+    (case [Var] (return (+ "$" (.-Text w)) false)))
+  (range [_ p (.-Parts w)] (let [(values t q) (unquoted p)] (set! s + t) (set! quoted (or quoted q))))
+  (return s (or quoted (== (.-Kind w) Quote))))
+
+(go/method hereTexts "hereTexts reads the here-documents that the line just ended has asked for.\n" [^{:tag (* Reader)} r]
+  (let [all (.-heres r)]
+    (set! (.-heres r) nil)
+    (range [_ h all]
+      (let [b (make (slice byte) 0 256)
+            line (.-Line r)]
+        (while (>= (.peekAt r 0) 0)
+          (let [from (len b)]
+            (when (.-strip h) (while (== (.peekAt r 0) \tab) (inc! (.-at r))))
+            (let [ended false]
+              (while (not ended)
+                (let [c (.peekAt r 0)]
+                  (cond (< c 0) (set! ended true)
+                        (and (== c \\) (not (.-quoted h)) (== (.peekAt r 1) \newline)) (do (set! (.-at r) + 2) (inc! (.-Line r)))
+                        (and (== c \\) (not (.-quoted h)) (>= (.peekAt r 1) 0)) (do (set! b (append b \\ (conv byte (.peekAt r 1)))) (set! (.-at r) + 2))
+                        :else (do (inc! (.-at r))
+                                  (when (== c \newline) (inc! (.-Line r)) (set! ended true))
+                                  (set! b (append b (conv byte c)))))))
+              (when (== (strings/TrimSuffix (conv string (subslice b from)) "\n") (.-end h))
+                (when (not (strings/HasSuffix (conv string (subslice b from)) "\n")) (inc! (.-Line r)))
+                (set! b (subslice b _ from))
+                (break)))))
+        (if (.-quoted h)
+          (set! (.-Parts (.-to h)) (lit (slice (* Form)) (form HereRaw (.-end h) (form Lit (conv string b)))))
+          (let [sub (Read (conv string b) line)
+                f (form Here (.-end h))]
+            (set! (values (.-Aliases sub) (.-Keep sub)) (values (.-Aliases r) (.-Keep r)))
+            (set! (.-here sub) true)
+            (set! (.-Parts f) (.pieces sub inHere))
+            (set! (.-Parts (.-to h)) (lit (slice (* Form)) f))))))))
+
+;; ---- commands
+(go/method Next "Next reads the commands up to the end of a line; nil at the end of the script.\n" [^{:tag (* Reader)} r] :results [^{:tag (* Form)} f ^{:tag (* Mistake)} bad]
+  (defer (mistaken (addr bad)))
+  (while (== (.-kind (.peek r)) \n) (.take r))
+  (when (== (.-kind (.peek r)) \e) (return nil nil))
+  (let [list (lit Form :Kind List)]
+    (while true
+      (let [more (.item r (addr list))
+            k (.-kind (.peek r))]
+        (when (== k \n) (.take r) (break))
+        (when (== k \e) (break))
+        (when (or (not more) (.ends r)) (.unexpected r ""))))
+    (when (== (len (.-Parts list)) 1) (return (aget (.-Parts list) 0) nil))
+    (return (addr list) nil)))
+(go/func mistaken [^{:tag (* (* Mistake))} bad]
+  (when [e (recover)] (!= e nil)
+    (let [(values m ok) (assert Mistake e)]
+      (when (not ok) (panic e))
+      (set! @bad (addr m)))))
+(go/method All "All is the whole script as one list.\n" [^{:tag (* Reader)} r] :results [^{:tag (* Form)} f ^{:tag (* Mistake)} bad]
+  (defer (mistaken (addr bad)))
+  (return (.Whole r) nil))
+(go/method Whole ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [f (.list r)]
+    (when (!= (.-kind (.peek r)) \e) (.unexpected r ""))
+    f))
+
+(go/method ends "ends says whether what comes next can only end a list.\n" ^bool [^{:tag (* Reader)} r]
+  (let [t (.peek r)]
+    (switch (.-kind t)
+      (case [\e] (return true))
+      (case [\o] (return (or (== (.-text t) ")") (== (.-text t) ";;"))))
+      (case [\w] (when (.-plain t) (switch (.-text t) (case ["then" "else" "elif" "fi" "do" "done" "esac" "}"] (return true))))))
+    false))
+(go/method lines "lines passes over the ends of lines; what is kept of comments and empty ones goes into the list. N is how many have just ended.\n" [^{:tag (* Reader)} r ^{:tag (* Form)} into ^int n]
+  (.peek r)
+  (while true
+    (when (> (len (.-notes r)) 0)
+      (when (and (> n 1) (.-Keep r)) (set! (.-Parts into) (append (.-Parts into) (form Note ""))))
+      (range [_ s (.-notes r)] (set! (.-Parts into) (append (.-Parts into) (form Note s))))
+      (set! (values (.-notes r) n) (values nil 0)))
+    (when (!= (.-kind (.peek r)) \n) (break))
+    (.take r)
+    (inc! n)
+    (.peek r))
+  (when (and (> n 1) (.-Keep r) (not (.ends r))) (set! (.-Parts into) (append (.-Parts into) (form Note "")))))
+(go/method list "list reads commands up to what can't begin one, which is left.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [f (addr (lit Form :Kind List))
+        n 0]
+    (when (and (== (.-at r) 0) (== (.-Line r) 1)) (set! n 1))
+    (while true
+      (.lines r f n)
+      (set! n 0)
+      (when (.ends r) (return f))
+      (when (not (.item r f)) (return f))
+      (when (and (!= (.-kind (.peek r)) \n) (.ends r)) (return f)))
+    (return f)))
+(go/method item "item reads one command with && and || and what ends it, and puts it into the list; false when something stands behind it that can't.\n" ^bool [^{:tag (* Reader)} r ^{:tag (* Form)} into]
+  (let [f (.andOr r)
+        t (.peek r)
+        parted true]
+    (cond (and (== (.-kind t) \o) (== (.-text t) "&")) (do (.take r) (set! f (.at (form Later "" f) (.-Line f))))
+          (and (== (.-kind t) \o) (== (.-text t) ";")) (.take r)
+          :else (set! parted false))
+    (set! (.-Parts into) (append (.-Parts into) f))
+    (set! t (.peek r))
+    (when (> (len (.-notes r)) 0)
+      (set! (.-Parts into) (append (.-Parts into) (form Aside (strings/Join (.-notes r) " "))))
+      (set! (.-notes r) nil))
+    (or parted (== (.-kind t) \n) (.ends r))))
+(go/method andOr ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [f (.pipeline r)]
+    (while (or (.is r "&&") (.is r "||"))
+      (let [k And]
+        (when (== (.-text (.take r)) "||") (set! k Or))
+        (.pass r)
+        (let [g (.pipeline r)]
+          (if (== (.-Kind f) k) (set! (.-Parts f) (append (.-Parts f) g)) (set! f (.at (form k "" f g) (.-Line f)))))))
+    f))
+(go/method pass "pass passes over the ends of lines.\n" [^{:tag (* Reader)} r] (while (== (.-kind (.peek r)) \n) (.take r)))
+(go/method pipeline ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [not_ (.is r "!")
+        line (.-line (.peek r))]
+    (when not_ (.take r))
+    (let [f (.command r)]
+      (when (.is r "|")
+        (set! f (.at (form Pipe "" f) (.-Line f)))
+        (while (.is r "|")
+          (.take r)
+          (.pass r)
+          (set! (.-Parts f) (append (.-Parts f) (.command r)))))
+      (when not_ (set! f (.at (form Not "" f) line)))
+      f)))
+
+(go/method aliased "aliased puts the text of an alias in the place of its name, when one comes next.\n" [^{:tag (* Reader)} r]
+  (while (> (len (.-Aliases r)) 0)
+    (let [t (.peek r)]
+      (when (or (!= (.-kind t) \w) (not (.-plain t))) (return))
+      (let [(values text there) (aget (.-Aliases r) (.-text t))
+            ^{:tag (slice splice)} still (zero (slice splice))]
+        (when (not there) (return))
+        (range [_ s (.-spliced r)]
+          (when (< (- (.-at r) 1) (.-end s)) ; the name stood in it
+            (when (== (.-name s) (.-text t)) (return))
+            (set! (.-end s) + (len text))
+            (set! still (append still s))))
+        (set! (.-spliced r) (append still (lit splice (.-text t) (+ (.-at r) (len text)) (and (!= text "") (or (== (aget text (- (len text) 1)) \space) (== (aget text (- (len text) 1)) \tab))))))
+        (set! (.-src r) (+ (subslice (.-src r) _ (.-at r)) text (subslice (.-src r) (.-at r))))
+        (set! (.-have r) false)))))
+
+(go/method command ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (.aliased r)
+  (let [t (.peek r)
+        ^{:tag (* Form)} f nil]
+    (cond
+      (and (== (.-kind t) \w) (.-plain t))
+      (switch (.-text t)
+        (case ["if"] (.take r) (set! f (.if_ r)))
+        (case ["while" "until"]
+          (.take r)
+          (let [k While]
+            (when (== (.-text t) "until") (set! k Until))
+            (let [test (.filled r "do")]
+              (.expect r "do")
+              (set! f (form k "" test (.filled r "done")))
+              (.expect r "done"))))
+        (case ["for"] (.take r) (set! f (.for_ r)))
+        (case ["case"] (.take r) (set! f (.case_ r)))
+        (case ["{"] (.take r) (set! f (form Group "" (.filled r "}"))) (.expect r "}"))
+        (case ["function"]
+          (.take r)
+          (when (not (.-plain (.peek r))) (.unexpected r "a word"))
+          (let [name (.-text (.take r))]
+            (when (.is r "(") (.take r) (.expect r ")"))
+            (.pass r)
+            (return (.at (form Fn name (.command r)) (.-line t)))))
+        (case ["then" "else" "elif" "fi" "do" "done" "esac" "}" "!" "in"] (.unexpected r "")))
+      (.is r "(") (do (.take r) (set! f (form Sub "" (.filled r ")"))) (.expect r ")")))
+    (when (== f nil) (return (.simple r)))
+    (set! (.-Line f) (.-line t))
+    (when (== (.-kind (.peek r)) \r)
+      (set! f (.at (form With "" f) (.-line t)))
+      (while (== (.-kind (.peek r)) \r) (set! (.-Parts f) (append (.-Parts f) (.to r)))))
+    f))
+(go/method filled "filled is a list that may not be empty; END is what should come behind it.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r ^string end]
+  (let [f (.list r)]
+    (range [_ p (.-Parts f)] (when (and (!= (.-Kind p) Note) (!= (.-Kind p) Aside)) (return f)))
+    (if (== (.-kind (.peek r)) \e) (.unexpected r end) (.unexpected r ""))
+    f))
+(go/method if_ ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [f (form If "" (.filled r "then"))]
+    (.expect r "then")
+    (set! (.-Parts f) (append (.-Parts f) (.filled r "fi")))
+    (while (.is r "elif")
+      (.take r)
+      (let [g (form Elif "" (.filled r "then"))]
+        (.expect r "then")
+        (set! (.-Parts g) (append (.-Parts g) (.filled r "fi")))
+        (set! (.-Parts f) (append (.-Parts f) g))))
+    (when (.is r "else") (.take r) (set! (.-Parts f) (append (.-Parts f) (form Else "" (.filled r "fi")))))
+    (.expect r "fi")
+    f))
+(go/method for_ ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [t (.peek r)]
+    (when (or (!= (.-kind t) \w) (not (.-plain t)) (not (isName (.-text t)))) (.wrong r "bad for loop variable"))
+    (.take r)
+    (let [f (form For (.-text t))]
+      (.pass r)
+      (cond (.is r "in")
+            (let [in (form In "")]
+              (.take r)
+              (while (== (.-kind (.peek r)) \w) (set! (.-Parts in) (append (.-Parts in) (.-word (.take r)))))
+              (when (and (!= (.-kind (.peek r)) \n) (not (.is r ";"))) (.unexpected r ""))
+              (.take r)
+              (set! (.-Parts f) (append (.-Parts f) in)))
+            (.is r ";") (.take r))
+      (.pass r)
+      (.expect r "do")
+      (set! (.-Parts f) (append (.-Parts f) (.filled r "done")))
+      (.expect r "done")
+      f)))
+(go/method case_ ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (when (!= (.-kind (.peek r)) \w) (.unexpected r "a word"))
+  (let [f (form Case "" (.-word (.take r)))]
+    (.pass r)
+    (.expect r "in")
+    (while true
+      (.lines r f 0)
+      (when (.is r "esac") (.take r) (return f))
+      (when (.is r "(") (.take r))
+      (let [pats (form Pats "")]
+        (while true
+          (let [t (.take r)] ; Alpine's takes any sign for a pattern, and the one behind it is wrong
+            (when (== (.-kind t) \e) (.unexpected r ")"))
+            (when (!= (.-kind t) \w) (set! (.-word t) (form Raw "")))
+            (set! (.-Parts pats) (append (.-Parts pats) (.-word t))))
+          (when (not (.is r "|")) (break))
+          (.take r))
+        (when (not (.is r ")")) (.unexpectedWord r ")"))
+        (.take r)
+        (set! (.-Parts f) (append (.-Parts f) (form On "" pats (.list r)))))
+      (cond (.is r ";;") (.take r)
+            (not (.is r "esac")) (.unexpected r ";;")))
+    (return f)))
+
+(go/method to "to reads a redirection.\n" ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [t (.take r)
+        f (form To (.-text t))]
+    (when (or (strings/HasSuffix (.-text t) "<<-") (and (strings/HasSuffix (.-text t) "<<") (not (strings/HasSuffix (.-text t) "<<<"))))
+      (let [(values end quoted ok) (.hereEnd r)]
+        (when (not ok) (.unexpected r ""))
+        (set! (.-Text f) (strings/TrimSuffix (.-text t) "-"))
+        (set! (.-heres r) (append (.-heres r) (lit wanted f end quoted (strings/HasSuffix (.-text t) "-"))))
+        (return f)))
+    (let [w (.peek r)]
+      (when (!= (.-kind w) \w) (.unexpected r ""))
+      (.take r)
+      (set! (.-Parts f) (lit (slice (* Form)) (.-word w)))
+      f)))
+(go/method hereEnd "hereEnd reads the word that ends a here-document: its quotes are taken off, and a $ or a ` in it is only a sign.\n" [^{:tag (* Reader)} r] :results [^string end ^bool quoted ^bool ok]
+  (let [b (make (slice byte) 0 16)]
+    (.joined r)
+    (while (or (== (.peekAt r 0) \space) (== (.peekAt r 0) \tab)) (inc! (.-at r)) (.joined r))
+    (when (== (.peekAt r 0) \#) (return "" false false))
+    (while true
+      (.joined r)
+      (let [c (.peekAt r 0)]
+        (when (or (< c 0) (>= (strings/IndexByte " \t\n|&;()<>" (conv byte c)) 0)) (break))
+        (set! ok true)
+        (when (and (== c \$) (== (.peekAt r 1) \')) (set! b (append b (spread (ansiText (.ansi r))))) (set! quoted true) (continue))
+        (inc! (.-at r))
+        (cond (or (== c \') (== c \"))
+              (do (set! quoted true)
+                  (while (!= (.peekAt r 0) c)
+                    (let [d (.peekAt r 0)]
+                      (when (< d 0) (.wrong r "unterminated quoted string"))
+                      (inc! (.-at r))
+                      (when (== d \newline) (inc! (.-Line r)))
+                      (when (and (== c \") (== d \\) (>= (.peekAt r 0) 0) (>= (strings/IndexByte "\"$`\\" (conv byte (.peekAt r 0))) 0))
+                        (set! d (.peekAt r 0))
+                        (inc! (.-at r)))
+                      (set! b (append b (conv byte d)))))
+                  (inc! (.-at r)))
+              (and (== c \\) (>= (.peekAt r 0) 0)) (do (set! quoted true) (set! b (append b (conv byte (.peekAt r 0)))) (inc! (.-at r)))
+              :else (set! b (append b (conv byte c))))))
+    (return (conv string b) quoted ok)))
+(go/func assignment "assignment is a word as x=word, nil when it is none.\n" ^{:tag (* Form)} [^{:tag (* Form)} w]
+  (let [first w
+        ^{:tag (slice (* Form))} rest (zero (slice (* Form)))]
+    (when (and (== (.-Kind w) Word) (> (len (.-Parts w)) 0)) (set! (values first rest) (values (aget (.-Parts w) 0) (subslice (.-Parts w) 1))))
+    (when (!= (.-Kind first) Lit) (return nil))
+    (let [s (.-Text first)
+          end (nameEnd s)]
+      (when (or (== end 0) (not (strings/HasPrefix (subslice s end) "="))) (return nil))
+      (let [^{:tag (slice (* Form))} value (zero (slice (* Form)))]
+        (when (!= (subslice s (+ end 1)) "") (set! value (append value (form Lit (subslice s (+ end 1))))))
+        (return (form Set (subslice s _ end) (wordOf (append value (spread rest)))))))))
+(go/method simple ^{:tag (* Form)} [^{:tag (* Reader)} r]
+  (let [f (addr (lit Form :Kind Cmd))
+        words 0
+        double false] ; within [[ ]], where && and || are words
+    (while true
+      (let [t (.peek r)]
+        (when (== (.-Line f) 0) (set! (.-Line f) (.-Line r))) ; the line its first word ends in
+        (when (and double (== (.-kind t) \o) (or (== (.-text t) "&&") (== (.-text t) "||")))
+          (set! (values (.-kind t) (.-word t)) (values \w (form Lit (.-text t)))))
+        (cond
+          (== (.-kind t) \r) (set! (.-Parts f) (append (.-Parts f) (.to r)))
+          (== (.-kind t) \w)
+          (do (when [was (.follows r t)] (or was (== words 0))
+                (do
+                  (when (or was (> (len (.-Parts f)) 0))
+                    (.aliased r)
+                    (when (or (!= (.-kind (.peek r)) \w) (!= (.-word (.peek r)) (.-word t))) (continue)))))
+              (.take r)
+              (when (== words 0)
+                (when [s (assignment (.-word t))] (!= s nil) (set! (.-Parts f) (append (.-Parts f) s)) (continue))
+                (when (and (== (len (.-Parts f)) 0) (.is r "("))
+                  (.take r)
+                  (when (not (.is r ")")) (.unexpectedWord r ")"))
+                  (.take r)
+                  (.pass r)
+                  (let [(values name _) (unquoted (.-word t))]
+                    (return (.at (form Fn name (.command r)) (.-line t))))))
+              (inc! words)
+              (when (.-plain t) (cond (== (.-text t) "[[") (set! double (== words 1)) (== (.-text t) "]]") (set! double false)))
+              (set! (.-Parts f) (append (.-Parts f) (.-word t))))
+          :else (break))))
+    (when (== (len (.-Parts f)) 0) (.unexpected r ""))
+    f))
+
+(go/func Pieces "Pieces reads a text as that of a here-document is read.\n" [^string t] :results [^{:tag (slice (* Form))} all ^{:tag (* Mistake)} bad]
+  (defer (mistaken (addr bad)))
+  (let [r (Read t 1)]
+    (set! (.-here r) true)
+    (return (.pieces r inHere) nil)))

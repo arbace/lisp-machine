@@ -384,3 +384,22 @@
               (set! path next))))))
     (when (== path "") (set! path "/"))
     (return path nil)))
+
+(go/func beside "beside makes a new file at PLACE; when something is there, in the same directory under a name that nobody has, so that the old one stays until the new one is whole.\n" [^string place ^uint32 mode] :results [int string error]
+  (ignore syscall/SIGXFSZ) ; a file that may not grow so large is an error like a full disk, after which the new one goes
+  (let [(values at _) (room_ place)
+        name place]
+    (for [i 0] (< i 100) (inc! i)
+      (let [(values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_EXCL syscall/O_CLOEXEC) (bit-and mode 0700))]
+        (when (!= err syscall/EEXIST) (return fd name err)))
+      (set! name (within at (+ "." (decimal (conv int64 (syscall/Getpid))) "-" (decimal (conv int64 i)) ".part"))))
+    (return -1 "" syscall/EEXIST)))
+(go/func pour "pour gives all of IN to TO; what went wrong, if anything did.\n" ^error [^{:tag (* In)} in ^{:tag (* Out)} to]
+  (while true
+    (let [b (.Piece in)]
+      (when (== (len b) 0) (break))
+      (.Write to b)
+      (when (!= (.-Err to) nil) (return (.-Err to)))))
+  (flush to)
+  (when (!= (.-Err in) nil) (return (.-Err in)))
+  (.-Err to))

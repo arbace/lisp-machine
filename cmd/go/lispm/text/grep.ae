@@ -1,11 +1,6 @@
 (in-ns 'go.lispm.text)
 (go/file "grep.go" :imports [[look "lispm/look"] [regex "lispm/regex"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
 
-(go/func byBytes "byBytes says whether a character is a byte: in the locale C, or POSIX; Alpine's C library takes every other for UTF-8.\n" ^bool []
-  (range [_ name (lit (slice string) "LC_ALL" "LC_CTYPE" "LANG")]
-    (let [(values v _) (syscall/Getenv name)]
-      (when (!= v "") (return (or (== v "C") (== v "POSIX"))))))
-  false)
 (go/func text "text is B as a string without a copy: it must not outlive what B holds.\n" ^string [^{:tag (slice byte)} b]
   (when (== (len b) 0) (return ""))
   (unsafe/String (addr (aget b 0)) (len b)))
@@ -47,7 +42,7 @@
                 (let [(values line _ ok) (.Line in \newline)]
                   (when (not ok) (break))
                   (set! wanted (append wanted (conv string line)))))
-              (.Close in)
+              (shut in)
               (set! given true))))))
     (when (not given)
       (when (== (len names) 0) (return (.wrong c "")))
@@ -79,11 +74,11 @@
           (.-found g) (return 0))
     1))
 
-(go/method tell "tell says why something below a directory can't be read; as with Alpine's, the status doesn't.\n" [^{:tag (* searcher)} g ^string at ^error err]
+(go/method tell "tell says why something below a directory can't be read. As with Alpine's the status tells only of a file that couldn't be opened, not of a directory or a link that leads nowhere.\n" [^{:tag (* searcher)} g ^string at ^error err]
   (when (not (.Has g \s))
-    (.Flush (.-Out g))
+    (flush (.-Out g))
     (.Say (.-Err g) (+ (.-Name g) ": " at ": " (reason err) "\n"))
-    (.Flush (.-Err g))))
+    (flush (.-Err g))))
 (go/method below "below searches the files in a directory and in those in it; ABOVE: the rows of the directories it is in.\n" [^{:tag (* searcher)} g ^string at ^{:tag (slice (slice int64))} above]
   (let [(values row _) (look/File at true)
         (values names err) (look/Names at)]
@@ -100,7 +95,7 @@
         (when (!= err nil) (.tell g (+ at name) err) (continue))
         (switch (look/Kind (aget row look/Mode))
           (case [\d] (when (or (not link) (.Has g \R)) (.below g (+ at name) above)))
-          (case [\-] (when [err (.file g (+ at name))] (!= err nil) (.tell g (+ at name) err))))))))
+          (case [\-] (when [err (.file g (+ at name))] (!= err nil) (.tell g (+ at name) err) (set! (.-status g) (.-Bad g)))))))))
 
 (go/method file "file searches one file.\n" ^error [^{:tag (* searcher)} g ^string name]
   (let [(values in err) (.open (.-Call g) name)]
@@ -140,7 +135,7 @@
       (when (and (.-without g) (== hits 0))
         (.Say (.-Out g) (+ name "\n"))
         (set! (.-found g) true)))
-    (.Close in)
+    (shut in)
     nil))
 
 (go/method line "line writes a line, or a part of one, behind what is to be told of it.\n" [^{:tag (* searcher)} g ^string name ^string line ^int number ^byte sign]

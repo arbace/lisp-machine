@@ -1,0 +1,35 @@
+;; test/trials-test's program: the words that the tests in forms have in common (trials.ae), by themselves.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(ns trials-own (:require [arbace.string :as str] [host] [trials :refer :all]))
+(def shared "test/trials.ae")
+(def text "The shared words as the trial has them: as they are, or with the fault." (atom (host/text (here shared))))
+(swap! planters assoc shared (let [plant (planter 'trials)] (fn [faulty whole f] (reset! text faulty) (try (plant faulty whole f) (finally (reset! text whole))))))
+
+(defn links "link! has the target first and then the name, as ln has." []
+  (link! (at "one/target") (at "two/name"))
+  (is "the name and the target are the other way round" (and (= (at "one/target") (leads-to (at "two/name"))) (not (link? (at "one/target")))))
+  (link! "../beside" (at "two/there")) (is "the target isn't as it was written" (= "../beside" (leads-to (at "two/there"))))
+  (is "a link whose name is no whole one is made" (:trials/failed (try (link! "x" (str (str/join (repeat 40 "../")) (subs (at "two/away") 1))) (catch Throwable e (ex-data e))))))
+(defn files []
+  (put! (at "a/b/f") "x\n" 0640) (is "its mode is another" (and (= 0640 (mode (at "a/b/f"))) (holds? (at "a/b/f") "x")))
+  (folder! (at "c/d") (at "e")) (is "a folder is missing" (= ["a" "c" "e"] (names (at)))) (is "no path of this checkout" (= (str checkout "/a/b") (here "a/" "b"))))
+(defn fails "must is heard of." []
+  (let [said (try (must {} "sh" "-c" "exit 7") "nothing" (catch Throwable e (ex-message e)))] (is (str "a program that fails is passed over: " said) (= "sh -c exit 7: exit 7" said)))
+  (is "the folder isn't the program's" (do (must {:dir (at) :out (at "pwd")} "pwd") (= (host/real (at)) (str/trim (host/text (at "pwd")))))))
+(defn ends "A program that has these words leaves nothing when it ends, whatever names it made, and its status is the test's." []
+  (doseq [f ["host" "steps" "ended"]] (put! (at "co/bin/lib/" f ".ae") (host/text (here "bin/lib/" f ".ae")))) (put! (at "co/test/trials.ae") @text) (folder! (at "tmp"))
+  (doseq [[body status] [["true" 0] ["(= 1 2)" 1] ["(must {} \"false\")" 1]]]
+    (put! (at "co/test/it.ae") (str "(load-file " (pr-str (at "co/test/trials.ae")) ")\n(ns it (:require [trials :refer :all]))\n(must {:dir (at)} \"sh\" \"-c\" \"mkdir shut; : > \\\"shut/$(printf 'a\\\\377b')\\\"; chmod 0 shut\")\n(put! " (pr-str (at "went")) " \"x\")\n(end! " body ")\n"))
+    (let [st (ran {:out (at "said") :both true :with {"TMPDIR" (at "tmp")}} host/exe (at "co/test/it.ae") "it-test")]
+      (is (str "it didn't come to its end: " (host/text (at "said"))) (there? (at "went"))) (gone! (at "went"))
+      (is (str "its folder stays behind " body) (= [] (names (at "tmp")))) (is (str body " ends with " st) (= status st)))))
+
+(def faults [
+  ['links "link! takes the name first" shared "[target path]" "[path target]" "the name and the target are the other way round"]
+  ['links "a name that is no whole one is taken" shared "(when-not (str/starts-with? (str path) \"/\")" "(when false" "a link whose name is no whole one is made"]
+  ['files "put! forgets the mode" shared "(put! path text) (chmod! mode path)" "(put! path text)" "its mode is another"]
+  ['fails "must passes over a failure" shared "(when-not (zero? st) (throw (ex-info (str (str/join \" \" (take 6 words))" "(when false (throw (ex-info (str (str/join \" \" (take 6 words))" "a program that fails is passed over: nothing"]
+  ['ends "the folder is left" shared "(ran {} \"rm\" \"-rf\" \"--\" d)" "nil" "its folder stays"]
+  ['ends "a test that isn't fine ends well" shared "(if (false? (do ~@body)) 1 0)" "(do ~@body 0)" "(= 1 2) ends with 0"]])
+(judge "trials-test" '{links "a link, its target first", files "files and folders", fails "a program that must end well", ends "the end of a test"} faults
+  "the words that the tests in forms share: link! has the target first, put! the mode, must is heard of, and nothing of a test stays")

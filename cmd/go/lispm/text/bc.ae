@@ -1,0 +1,595 @@
+(in-ns 'go.lispm.text)
+(go/file "bc.go" :doc "bc, the calculator of POSIX with its own small language: read one statement after the other into a tree, and done. Beside POSIX's: longer names, print, else, &&, || and !, halt, read, last, and arrays and functions as Alpine's has them.\n" :imports [[big "math/big"] [strings "strings"]])
+
+(go/type lane "An array; only the near places lie in one piece.\n" (struct ^{:tag (slice num)} near ^{:tag (map int num)} far))
+(go/type holder "A variable. kind: \\v one of the script's, \\s scale, \\i ibase, \\o obase, \\l last; \\a an array.\n" (struct ^num v ^{:tag (* lane)} all ^byte kind))
+(go/type node
+  "A part of a program. op: for what has a value \\n a number, \\v a variable, \\[ a place of an array, \\= an assignment (by: with what, 0 none), \\+ \\- \\* \\/ \\% \\^, \\~ negative, \\! not, \\& and, \\| or, \\< \\> \\{ <= \\} >= \\: == \\# !=, \\( brackets, \\1 ++ or -- before and \\2 behind, \\c a call, \\a an array given to one, \\r sqrt, \\g length, \\d scale of, \\i read; for statements \\E a value, \\T a text, \\P print, \\I if, \\W while (and for, with each), \\B break, \\C continue, \\R return, \\H halt, \\; several.\n"
+  (struct ^byte op ^byte by ^{:tag (* node)} a ^{:tag (* node)} b ^{:tag (* node)} c ^{:tag (* node)} each ^{:tag (slice (* node))} list ^{:tag (* holder)} at ^string text ^num v ^int base))
+(go/type recipe "A function: its parameters and its own variables.\n"
+  (struct ^string name ^{:tag (slice (* holder))} own ^{:tag (slice bool)} ref ^int given ^bool nothing ^{:tag (* node)} body ^{:tag (func [(slice num) int] [num])} ready))
+(go/type bench "One run of bc.\n"
+  (struct (* ruler) ^{:tag (* Call)} c ^{:tag (* feed)} from ^{:tag (* feed)} std
+          ^string line ^int pos ^int start ^byte kind ^string word ; the line, where in it, and the token: kind \n a number, \a a name, \k a keyword, \s a text, \o a sign, \; the line's end, 0 the end
+          ^{:tag (map string (* holder))} names ^{:tag (map string (* recipe))} does
+          ^int scale ^int in ^int base ^num last ^num result ^int deep ^int nested
+          ^bool inside ^bool strict ^bool warns ^int compared))
+
+(go/func bc ^int [^{:tag (* Call)} c]
+  (let [p (addr (lit bench :ruler (ruled c "BC_LINE_LENGTH" 2) :c c :std (addr (lit feed :in (.-In c))) :in 10 :base 10
+                     :names (make (map string (* holder))) :does (make (map string (* recipe)))
+                     :strict (.Has c \s) :warns (.Has c \w)))]
+    (range [_ name (lit (slice string) "scale" "ibase" "obase" "last")] (set! (aget (.-names p) name) (addr (lit holder :kind (aget name 0)))))
+    (set! (.-last p) (integral 0))
+    (when (.Has c \l)
+      (set! (.-scale p) 20)
+      (let [one_ (fn [^string name ^{:tag (func [num int] [num])} f]
+                   (set! (aget (.-does p) name) (addr (lit recipe :name name :given 1 :ready (fn ^num [^{:tag (slice num)} given ^int s] (f (aget given 0) s))))))]
+        (one_ "e" exponential) (one_ "l" logarithm) (one_ "a" arctangent)
+        (one_ "s" (fn ^num [^num x ^int s] (sine x s false)))
+        (one_ "c" (fn ^num [^num x ^int s] (sine x s true)))
+        (set! (aget (.-does p) "j") (addr (lit recipe :name "j" :given 2 :ready (fn ^num [^{:tag (slice num)} given ^int s] (bessel (aget given 0) (aget given 1) s)))))))
+    (range [_ name (.-Args c)]
+      (let [shown_ name]
+        (when (== name "-") (set! name "./-")) ; the input has no name here
+        (let [(values in err) (.open c name)]
+          (when (!= err nil) (.closed c shown_ err) (return 1))
+          (let [(values status over) (.run p (addr (lit feed :in in :name name)))]
+            (shut in)
+            (when over (return status))))))
+    (let [(values status _) (.run p (.-std p))] status)))
+
+(go/method run "run does what F holds; over says that it was the end: a fault, quit or halt.\n" [^{:tag (* bench)} p ^{:tag (* feed)} f] :results [^int status ^bool over]
+  (set! (.-from p) f)
+  (defer ((fn []
+            (let [r (recover)]
+              (when (!= r nil)
+                (let [(values _ ended) (assert (* leaving) r)]
+                  (if ended (set! (values status over) (values 0 true)) (set! (values status over) (values (stopped (.-c p) f r) true)))))))))
+  (set! (values (.-line p) (.-pos p)) (values "" 0))
+  (.token p)
+  (while (!= (.-kind p) 0)
+    (if (or (== (.-kind p) \;) (.is p ";")) (.token p)
+      (let [n (if2node (.word_ p "define") p)]
+        (when (and (!= (.-kind p) \;) (!= (.-kind p) 0) (not (.is p ";"))) (.bad p "bad statement terminator"))
+        (when (!= n nil)
+          (when (== (.do_ p n) \H) (panic (addr (lit leaving)))))
+        (when (!= (.-kind p) 0) (.token p)))))
+  (return 0 false))
+(go/type leaving "That quit or halt was met.\n" (struct ^bool now))
+(go/func if2node "if2node reads a definition, which leaves nothing to do, or a statement.\n" ^{:tag (* node)} [^bool define ^{:tag (* bench)} p]
+  (when define (.define p) (return nil))
+  (.statement p))
+
+;; ---- the tokens
+(go/method bad "bad tells what is wrong, and with what it begins.\n" [^{:tag (* bench)} p ^string what]
+  (giveUp (+ what " at '" (strings/TrimRight (subslice (.-line p) (.-start p) _) "\n") "'")))
+(go/method posix "posix tells that POSIX doesn't have it: the end with -s, a warning with -w.\n" [^{:tag (* bench)} p ^string what]
+  (cond (.-strict p) (giveUp (+ "POSIX " what))
+        (.-warns p) (do (.complain (.-c p) (+ "POSIX " what)) (set! (.-status (.-c p)) 0))))
+(go/method is "is says whether the token is that sign.\n" ^bool [^{:tag (* bench)} p ^string sign] (and (== (.-kind p) \o) (== (.-word p) sign)))
+(go/method word_ ^bool [^{:tag (* bench)} p ^string word] (and (== (.-kind p) \k) (== (.-word p) word)))
+(go/method must "must takes the sign, which has to stand here.\n" [^{:tag (* bench)} p ^string sign ^string else_]
+  (when (not (.is p sign)) (.bad p else_))
+  (.token p))
+(go/func keyword ^bool [^string word]
+  (switch word
+    (case ["auto" "break" "continue" "define" "else" "for" "halt" "if" "length" "limits" "print" "quit" "read" "return" "sqrt" "while"] (return true)))
+  false)
+(go/method token "token reads the next one.\n" [^{:tag (* bench)} p]
+  (while true
+    (when (>= (.-pos p) (len (.-line p)))
+      (let [(values line ok) (.next (.-from p))]
+        (when (not ok) (set! (values (.-line p) (.-pos p) (.-start p) (.-kind p) (.-word p)) (values "" 0 0 0 "")) (return))
+        (set! (values (.-line p) (.-pos p)) (values line 0))))
+    (let [line (.-line p)
+          at (.-pos p)
+          c (aget line at)
+          take (fn [^byte kind ^int n] (set! (values (.-start p) (.-kind p) (.-word p) (.-pos p)) (values at kind (subslice line at (+ at n)) (+ at n))))
+          then (fn ^bool [^byte x] (and (< (+ at 1) (len line)) (== (aget line (+ at 1)) x)))
+          n (numberAt line at \Z)]
+      (cond
+        (== c \newline) (do (take \; 1) (return))
+        (or (<= c 13) (== c \space)) (do (inc! (.-pos p)) (continue))
+        (== c \#) (do (.posix p "does not allow '#' script comments") (set! (.-pos p) (+ at (strings/IndexByte (+ (subslice line at _) "\n") \newline))) (continue))
+        (> n 0) (do (take \n n) (return))
+        (and (>= c \a) (<= c \z))
+        (let [to (+ at 1)]
+          (while (and (< to (len line)) (or (== (aget line to) \_) (and (letterOrDigit (aget line to)) (not (and (>= (aget line to) \A) (<= (aget line to) \Z)))))) (inc! to))
+          (if (keyword (subslice line at to)) (take \k (- to at)) (take \a (- to at)))
+          (.allowed p)
+          (return))
+        (== c \") (do (.string p) (return))
+        (and (== c \/) (then \*)) (do (.comment p) (continue))
+        (== c \.) (do (take \o 1) (return))
+        (and (== c \&) (then \&)) (do (take \o 2) (.posix p "does not allow boolean operators; this is bad: &&") (return))
+        (and (== c \|) (then \|)) (do (take \o 2) (.posix p "does not allow boolean operators; this is bad: ||") (return))
+        (and (strings/ContainsRune "+-*/%^<>=!" (conv rune c)) (then \=)) (do (take \o 2) (return))
+        (and (== c \+) (then \+)) (do (take \o 2) (return))
+        (and (== c \-) (then \-)) (do (take \o 2) (return))
+        (== c \!) (do (take \o 1) (.posix p "does not allow boolean operators; this is bad: !") (return))
+        (strings/ContainsRune "+-*/%^<>=()[]{},;" (conv rune c)) (do (take \o 1) (return))
+        :else (giveUp (+ "bad character '" (subslice line at (+ at 1)) "'"))))))
+(go/method allowed "allowed asks whether POSIX has the word.\n" [^{:tag (* bench)} p]
+  (switch (.-word p)
+    (case ["continue" "halt" "limits" "print" "read" "else"] (.posix p (+ "does not allow the '" (.-word p) "' keyword")) (return))
+    (case ["last"] (.posix p "does not allow the 'last' keyword") (return))
+    (case ["scale" "ibase" "obase"] (return)))
+  (when (and (== (.-kind p) \a) (> (len (.-word p)) 1))
+    (.posix p (+ "only allows one character names; this is bad: '" (strings/TrimRight (subslice (.-line p) (.-start p) _) "\n") "'"))))
+(go/method string "string reads a text, over as many lines as it takes.\n" [^{:tag (* bench)} p]
+  (let [all ""
+        from (+ (.-pos p) 1)]
+    (set! (.-start p) (.-pos p))
+    (while true
+      (let [i (strings/IndexByte (subslice (.-line p) from _) \")]
+        (when (>= i 0)
+          (set! (values (.-kind p) (.-word p) (.-pos p)) (values \s (+ all (subslice (.-line p) from (+ from i))) (+ from i 1)))
+          (return))
+        (set! all + (subslice (.-line p) from _))
+        (let [(values line ok) (.next (.-from p))]
+          (when (not ok) (giveUp "unterminated string"))
+          (set! (values (.-line p) from (.-start p)) (values line 0 0)))))))
+(go/method comment [^{:tag (* bench)} p]
+  (let [from (+ (.-pos p) 2)]
+    (while true
+      (let [i (strings/Index (subslice (.-line p) from _) "*/")]
+        (when (>= i 0) (set! (.-pos p) (+ from i 2)) (return))
+        (let [(values line ok) (.next (.-from p))]
+          (when (not ok) (giveUp "unterminated comment"))
+          (set! (values (.-line p) from) (values line 0)))))))
+
+;; ---- what it says: statements
+(go/method lines_ "lines_ goes over the ends of lines.\n" [^{:tag (* bench)} p] (while (== (.-kind p) \;) (.token p)))
+(go/method deeper "deeper counts how deep one thing stands in another; what it gives takes it back.\n" [^{:tag (* bench)} p ^int n]
+  (set! (.-nested p) + n)
+  (when (> (.-nested p) 10000) (giveUp "one thing stands in another too deep")))
+(go/method value_ "value_ reads what has a value and ends before something that isn't its own.\n" ^{:tag (* node)} [^{:tag (* bench)} p]
+  (set! (.-compared p) 0)
+  (let [n (.both p)]
+    (when (or (== (.-kind p) \n) (== (.-kind p) \a) (== (.-kind p) \s) (== (.-kind p) \k) (.is p ".") (.is p "!"))
+      (when (not (.word_ p "else")) (.bad p "bad expression")))
+    n))
+(go/method condition ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [n (.value_ p)] (when (> (.-compared p) 1) (.posix p "requires exactly one comparison operator per condition")) n))
+(go/method statement ^{:tag (* node)} [^{:tag (* bench)} p]
+  (.deeper p 1)
+  (let [n (.statement_ p)] (.deeper p -1) n))
+(go/method body_ "body_ is what an if or a loop does; it may stand in a line of its own.\n" ^{:tag (* node)} [^{:tag (* bench)} p]
+  (.lines_ p)
+  (if (.is p ";") (return (addr (lit node :op \;))))
+  (.statement p))
+(go/method statement_ ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [n (addr (lit node))]
+    (cond
+      (== (.-kind p) \s) (do (set! (values (.-op n) (.-text n)) (values \T (.-word p))) (.token p))
+      (.is p "{")
+      (do (set! (.-op n) \;)
+          (.token p)
+          (set! (.-list n) (.block p)))
+      (.word_ p "if")
+      (do (set! (.-op n) \I)
+          (.token p) (.must p "(" "bad token")
+          (set! (.-a n) (.condition p))
+          (.must p ")" "bad token")
+          (set! (.-b n) (.body_ p))
+          (when (.word_ p "else") (.token p) (set! (.-c n) (.body_ p))))
+      (.word_ p "while")
+      (do (set! (.-op n) \W)
+          (.token p) (.must p "(" "bad token")
+          (set! (.-a n) (.condition p))
+          (.must p ")" "bad token")
+          (.loop p n))
+      (.word_ p "for")
+      (let [all (addr (lit node :op \;))]
+        (set! (.-op n) \W)
+        (.token p) (.must p "(" "bad token")
+        (if (.is p ";") (.posix p "does not allow an empty init expression in 'for()'") (set! (.-list all) (append (.-list all) (addr (lit node :op \E :by 1 :a (.value_ p))))))
+        (.must p ";" "bad token")
+        (if (.is p ";") (.posix p "does not allow an empty condition expression in 'for()'") (set! (.-a n) (.condition p)))
+        (.must p ";" "bad token")
+        (if (.is p ")") (.posix p "does not allow an empty update expression in 'for()'") (set! (.-each n) (addr (lit node :op \E :by 1 :a (.value_ p)))))
+        (.must p ")" "bad token")
+        (.loop p n)
+        (set! (.-list all) (append (.-list all) n))
+        (return all))
+      (and (or (.word_ p "break") (.word_ p "continue")) (> (.-deep p) 0))
+      (do (if (.word_ p "break") (set! (.-op n) \B) (set! (.-op n) \C)) (.token p))
+      (.word_ p "return")
+      (do (when (not (.-inside p)) (giveUp "'return' not in a function"))
+          (set! (.-op n) \R)
+          (.token p)
+          (when (not (or (== (.-kind p) \;) (== (.-kind p) 0) (.is p ";") (.is p "}")))
+            (let [bare (not (.is p "("))]
+              (set! (.-a n) (.value_ p))
+              (when (or bare (!= (.-op (.-a n)) \()) (.posix p "requires parentheses around return expressions")))))
+      (.word_ p "halt") (do (set! (.-op n) \H) (.token p))
+      (.word_ p "quit") (panic (addr (lit leaving)))
+      (.word_ p "limits")
+      (do (.text p "BC_BASE_MAX     = 999\nBC_DIM_MAX      = 2147483647\nBC_SCALE_MAX    = 4294967295\nBC_STRING_MAX   = 4294967294\nMAX Exponent    = 999999999\nNumber of vars  = 999999999\n")
+          (set! (.-op n) \;) (.token p))
+      (.word_ p "print")
+      (do (set! (.-op n) \P)
+          (.token p)
+          (while true
+            (if (== (.-kind p) \s) (do (set! (.-list n) (append (.-list n) (addr (lit node :op \T :text (signs (.-word p)))))) (.token p))
+              (set! (.-list n) (append (.-list n) (.value_ p))))
+            (when (not (.is p ",")) (break))
+            (.token p)))
+      (not (.begins p)) (.bad p "bad token")
+      :else
+      (do (set! (values (.-op n) (.-a n)) (values \E (.value_ p)))
+          (when (> (.-compared p) 0) (.posix p "does not allow comparison operators outside if or loops"))))
+    n))
+(go/method block "block reads statements up to the }.\n" ^{:tag (slice (* node))} [^{:tag (* bench)} p]
+  (let [^{:tag (slice (* node))} all (zero (slice (* node)))]
+    (while true
+      (while (or (== (.-kind p) \;) (.is p ";")) (.token p))
+      (when (.is p "}") (.token p) (return all))
+      (set! all (append all (.statement p)))
+      (when (not (or (== (.-kind p) \;) (.is p ";") (.is p "}")))
+        (if (== (.-kind p) 0) (.bad p "bad token") (.bad p "bad statement terminator"))))))
+(go/method loop [^{:tag (* bench)} p ^{:tag (* node)} n] (inc! (.-deep p)) (set! (.-b n) (.body_ p)) (dec! (.-deep p)))
+(go/func signs "signs puts what print means by its \\ signs.\n" ^string [^string s]
+  (when (not (strings/Contains s "\\")) (return s))
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (for [i 0] (< i (len s)) (inc! i)
+      (if (or (!= (aget s i) \\) (== (+ i 1) (len s))) (set! b (append b (aget s i)))
+        (let [k (strings/IndexByte "abefnrt\\" (aget s (+ i 1)))]
+          (inc! i)
+          (if (< k 0) (set! b (append b \\ (aget s i))) (set! b (append b (aget "\u0007\b\\\f\n\r\t\\" k)))))))
+    (conv string b)))
+
+(go/method named "named is the variable of that name, or the array.\n" ^{:tag (* holder)} [^{:tag (* bench)} p ^string name ^bool array]
+  (when array (set! name + "[]"))
+  (let [v (aget (.-names p) name)]
+    (when (== v nil)
+      (set! v (addr (lit holder :kind \v :v (integral 0))))
+      (when array (set! (values (.-kind v) (.-all v)) (values \a (addr (lit lane)))))
+      (set! (aget (.-names p) name) v))
+    v))
+(go/method define "define reads a function; nothing of it is done until it is called.\n" [^{:tag (* bench)} p]
+  (let [f (addr (lit recipe))
+        wrong "bad function definition"]
+    (.token p)
+    (when (and (== (.-kind p) \a) (== (.-word p) "void"))
+      (.token p)
+      (if (.is p "(") (set! (.-name f) "void") (set! (.-nothing f) true)))
+    (when (== (.-name f) "")
+      (when (!= (.-kind p) \a) (.bad p wrong))
+      (set! (.-name f) (.-word p))
+      (.token p))
+    (.must p "(" wrong)
+    (let [variable (fn [^bool given ^string wrong]
+                     (let [ref (and given (.is p "*"))]
+                       (when ref (.token p) (.posix p "does not allow references"))
+                       (when (or (!= (.-kind p) \a) (!= (.-kind (.named p (.-word p) false)) \v)) (.bad p wrong))
+                       (let [name (.-word p)
+                             array false]
+                         (.token p)
+                         (when (.is p "[") (.token p) (.must p "]" wrong) (set! array true))
+                         (when (and ref (not array)) (.bad p wrong))
+                         (let [v (.named p name array)]
+                           (range [_ o (.-own f)] (when (== o v) (giveUp "duplicate function parameter or auto name")))
+                           (set! (values (.-own f) (.-ref f)) (values (append (.-own f) v) (append (.-ref f) ref)))))))]
+      (while (not (.is p ")"))
+        (variable true wrong)
+        (if (.is p ",") (.token p) (when (not (.is p ")")) (.bad p wrong))))
+      (.token p)
+      (set! (.-given f) (len (.-own f)))
+      (when (== (.-kind p) \;) (.posix p "requires the left brace be on the same line as the function header"))
+      (.lines_ p)
+      (when (not (.is p "{")) (giveUp "function { body } expected"))
+      (.token p)
+      (.lines_ p)
+      (when (.word_ p "auto")
+        (.token p)
+        (while true
+          (variable false "bad 'auto' syntax")
+          (when (not (.is p ",")) (break))
+          (.token p))
+        (when (not (or (== (.-kind p) \;) (.is p ";") (.is p "}"))) (.bad p "bad 'auto' syntax"))))
+    (set! (.-inside p) true)
+    (set! (.-body f) (addr (lit node :op \; :list (.block p))))
+    (set! (.-inside p) false)
+    (set! (aget (.-does p) (.-name f)) f)))
+
+;; ---- what it says: values. From what binds least: && and ||, comparisons, assignments, + -, * / %, ^, - and ! and ++
+(go/method begins "begins says whether a value can begin here.\n" ^bool [^{:tag (* bench)} p]
+  (switch (.-kind p)
+    (case [\n \a] (return true))
+    (case [\k] (return (or (== (.-word p) "sqrt") (== (.-word p) "length") (== (.-word p) "read"))))
+    (case [\o] (switch (.-word p) (case ["(" "-" "!" "++" "--" "."] (return true)))))
+  false)
+(go/method both ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.compare p)]
+    (while (or (.is p "&&") (.is p "||"))
+      (let [op (aget (.-word p) 0)]
+        (.token p)
+        (set! a (addr (lit node :op op :a a :b (.compare p))))))
+    a))
+(go/method compare ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.assign p)]
+    (while (== (.-kind p) \o)
+      (let [i (strings/Index "< > <= >= == != " (+ (.-word p) " "))]
+        (when (or (< i 0) (== (.-word p) "=")) (break))
+        (inc! (.-compared p))
+        (.token p)
+        (set! a (addr (lit node :op (aget "<_>_{__}__:__#__" i) :a a :b (.assign p))))))
+    a))
+(go/func takes "takes says whether N is something that a value can be put into.\n" ^bool [^{:tag (* node)} n] (or (== (.-op n) \v) (== (.-op n) \[)))
+(go/method assign ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.sum p)
+        shown_ false] ; (x) = 3 writes what it is, x = 3 doesn't
+    (when (and (== (.-kind p) \o) (strings/HasSuffix (.-word p) "=") (strings/Contains " = += -= *= /= %= ^= " (+ " " (.-word p) " ")))
+      (when (and (== (.-op a) \() (takes (.-a a))) (set! (values a shown_) (values (.-a a) true)))
+      (when (not (takes a)) (.bad p "bad assignment: left side must be variable or array element"))
+      (let [by (conv byte 0)]
+        (when (== (len (.-word p)) 2) (set! by (aget (.-word p) 0)))
+        (.token p)
+        (.deeper p 1)
+        (let [b (.assign p)]
+          (.deeper p -1)
+          (let [n (addr (lit node :op \= :by by :a a :b b))]
+            (when shown_ (return (addr (lit node :op \( :a n))))
+            (return n)))))
+    a))
+(go/method sum ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.product p)]
+    (while (or (.is p "+") (.is p "-"))
+      (let [op (aget (.-word p) 0)] (.token p) (set! a (addr (lit node :op op :a a :b (.product p))))))
+    a))
+(go/method product ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.raised p)]
+    (while (or (.is p "*") (.is p "/") (.is p "%"))
+      (let [op (aget (.-word p) 0)] (.token p) (set! a (addr (lit node :op op :a a :b (.raised p))))))
+    a))
+(go/method raised ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [a (.unary p)]
+    (when (.is p "^")
+      (.token p)
+      (.deeper p 1)
+      (let [b (.raised p)] (.deeper p -1) (return (addr (lit node :op \^ :a a :b b)))))
+    a))
+(go/method unary ^{:tag (* node)} [^{:tag (* bench)} p]
+  (cond
+    (or (.is p "-") (.is p "!"))
+    (let [op (conv byte \~)]
+      (when (.is p "!") (set! op \!))
+      (.token p)
+      (.deeper p 1)
+      (let [a (.unary p)] (.deeper p -1) (return (addr (lit node :op op :a a)))))
+    (or (.is p "++") (.is p "--"))
+    (let [by (aget (.-word p) 0)]
+      (.token p)
+      (when (not (or (== (.-kind p) \a) (.is p "."))) (.bad p "bad token"))
+      (let [a (.atom p)]
+        (when (or (not (takes a)) (.is p "++") (.is p "--")) (.bad p "bad assignment: left side must be variable or array element"))
+        (return (addr (lit node :op \1 :by by :a a))))))
+  (let [a (.atom p)]
+    (when (or (.is p "++") (.is p "--"))
+      (let [by (aget (.-word p) 0)]
+        (.token p)
+        (when (not (takes a)) (.bad p "bad token"))
+        (return (addr (lit node :op \2 :by by :a a)))))
+    a))
+(go/method atom ^{:tag (* node)} [^{:tag (* bench)} p]
+  (let [wrong "bad expression"
+        word (.-word p)
+        kind (.-kind p)]
+    (cond
+      (== kind \n) (do (.token p) (return (addr (lit node :op \n :text word))))
+      (.is p ".") (do (.posix p "does not allow '.' as 'last'") (.token p) (return (addr (lit node :op \v :at (.named p "last" false)))))
+      (.is p "(")
+      (do (.token p)
+          (.deeper p 1)
+          (let [a (.both p)]
+            (.deeper p -1)
+            (.must p ")" wrong)
+            (return (addr (lit node :op \( :a a)))))
+      (or (== kind \k) (and (== kind \a) (== word "scale")))
+      (let [n (addr (lit node))]
+        (switch word
+          (case ["sqrt"] (set! (.-op n) \r))
+          (case ["length"] (set! (.-op n) \g))
+          (case ["read"] (set! (.-op n) \i))
+          (case ["scale"] (set! (.-op n) \d))
+          (default (.bad p wrong)))
+        (.token p)
+        (when (and (== word "scale") (not (.is p "("))) (return (addr (lit node :op \v :at (.named p word false)))))
+        (.must p "(" "bad token")
+        (when (!= word "read")
+          (set! (.-a n) (.given_ p (== word "length"))))
+        (.must p ")" "bad token")
+        (return n))
+      (== kind \a)
+      (do (.token p)
+          (cond
+            (.is p "[")
+            (do (.token p)
+                (.deeper p 1)
+                (let [i (.both p)]
+                  (.deeper p -1)
+                  (.must p "]" wrong)
+                  (return (addr (lit node :op \[ :at (.named p word true) :a i)))))
+            (.is p "(")
+            (let [n (addr (lit node :op \c :text word))]
+              (.token p)
+              (when (not (.is p ")"))
+                (while true
+                  (set! (.-list n) (append (.-list n) (.given_ p true)))
+                  (when (not (.is p ",")) (break))
+                  (.token p)))
+              (.must p ")" wrong)
+              (return n)))
+          (return (addr (lit node :op \v :at (.named p word false))))))
+    (.bad p wrong)
+    nil))
+(go/method given_ "given_ reads what is given to a function: a value, or NAME[], a whole array.\n" ^{:tag (* node)} [^{:tag (* bench)} p ^bool array]
+  (when (and array (== (.-kind p) \a))
+    (let [rest (strings/TrimLeft (subslice (.-line p) (.-pos p) _) " \t")]
+      (when (and (strings/HasPrefix rest "[") (strings/HasPrefix (strings/TrimLeft (subslice rest 1 _) " \t") "]"))
+        (let [name (.-word p)]
+          (.token p) (.token p) (.token p)
+          (return (addr (lit node :op \a :at (.named p name true))))))))
+  (.deeper p 1)
+  (let [n (.both p)] (.deeper p -1) n))
+
+;; ---- what it does
+(go/method do_ "do_ does a statement; 0, or the op of the one that leads out of it: \\B \\C \\R \\H.\n" ^byte [^{:tag (* bench)} p ^{:tag (* node)} n]
+  (switch (.-op n)
+    (case [\E]
+      (let [v (.value p (.-a n))]
+        (when (or (== (.-by n) 1) (== (.-op (.-a n)) \=) (and (== (.-op (.-a n)) \c) (== (.-n v) nil))) (return 0))
+        (.number (.-ruler p) (.shown v (.-base p)))
+        (.text (.-ruler p) "\n")
+        (set! (.-last p) v)))
+    (case [\T] (.text (.-ruler p) (.-text n)))
+    (case [\P]
+      (range [_ one (.-list n)]
+        (if (== (.-op one) \T) (.text (.-ruler p) (.-text one))
+          (let [v (.number_ p one)]
+            (.number (.-ruler p) (.shown v (.-base p)))
+            (set! (.-last p) v)))))
+    (case [\;]
+      (range [_ one (.-list n)] (let [out (.do_ p one)] (when (!= out 0) (return out)))))
+    (case [\I]
+      (cond (.so p (.-a n)) (return (.do_ p (.-b n)))
+            (!= (.-c n) nil) (return (.do_ p (.-c n)))))
+    (case [\W]
+      (while (or (== (.-a n) nil) (.so p (.-a n)))
+        (let [out (.do_ p (.-b n))]
+          (cond (== out \B) (break)
+                (or (== out \R) (== out \H)) (return out)))
+        (when (!= (.-each n) nil) (.do_ p (.-each n)))))
+    (case [\R]
+      (set! (.-result p) (integral 0))
+      (when (!= (.-a n) nil) (set! (.-result p) (.number_ p (.-a n))))
+      (return \R))
+    (default (return (.-op n))))
+  0)
+(go/method so ^bool [^{:tag (* bench)} p ^{:tag (* node)} n] (!= (.Sign (.-n (.number_ p n))) 0))
+(go/method number_ "number_ is a value; 0 where a function gives none.\n" ^num [^{:tag (* bench)} p ^{:tag (* node)} n]
+  (let [v (.value p n)] (when (== (.-n v) nil) (return (integral 0))) v))
+(go/method spot "spot is the place of an array that N names.\n" ^int [^{:tag (* bench)} p ^{:tag (* node)} n] (.size (.number_ p (.-a n)) 2147483646 "array too long; must be [1,2147483647]"))
+(go/method get ^num [^{:tag (* bench)} p ^{:tag (* holder)} v ^int i]
+  (switch (.-kind v)
+    (case [\v] (return (.-v v)))
+    (case [\a]
+      (let [all (.-all v)]
+        (when (< i (len (.-near all))) (return (aget (.-near all) i)))
+        (let [(values x ok) (aget (.-far all) i)] (when ok (return x))))
+      (return (integral 0)))
+    (case [\s] (return (integral (.-scale p))))
+    (case [\i] (return (integral (.-in p))))
+    (case [\o] (return (integral (.-base p)))))
+  (.-last p))
+(go/method put [^{:tag (* bench)} p ^{:tag (* holder)} v ^int i ^num x]
+  (switch (.-kind v)
+    (case [\v] (set! (.-v v) x))
+    (case [\a]
+      (let [all (.-all v)]
+        (cond (< i (len (.-near all))) (set! (aget (.-near all) i) x)
+              (and (== i (len (.-near all))) (== (.-far all) nil)) (set! (.-near all) (append (.-near all) x))
+              (and (< i 4096) (== (.-far all) nil)) (do (while (< (len (.-near all)) i) (set! (.-near all) (append (.-near all) (integral 0)))) (set! (.-near all) (append (.-near all) x)))
+              :else (do (when (== (.-far all) nil) (set! (.-far all) (make (map int num)))) (set! (aget (.-far all) i) x)))))
+    (case [\s] (set! (.-scale p) (.size x 4294967295 "bad scale; must be [0,4294967295]")))
+    (case [\i] (set! (.-in p) (baseOf x 16 "ibase")))
+    (case [\o] (set! (.-base p) (baseOf x 999 "obase")))
+    (default (set! (.-last p) x))))
+(go/method work "work is A OP B.\n" ^num [^{:tag (* bench)} p ^byte op ^num a ^num b]
+  (switch op
+    (case [\+] (return (.plus a b)))
+    (case [\-] (return (.minus a b)))
+    (case [\*] (return (.times a b (.-scale p))))
+    (case [\/] (return (.over a b (.-scale p))))
+    (case [\%] (return (.rest a b (.-scale p))))
+    (case [\^] (return (.power a b (.-scale p)))))
+  (let [k (.against a b)]
+    (switch op
+      (case [\<] (return (oneOrNone (< k 0))))
+      (case [\>] (return (oneOrNone (> k 0))))
+      (case [\{] (return (oneOrNone (<= k 0))))
+      (case [\}] (return (oneOrNone (>= k 0))))
+      (case [\:] (return (oneOrNone (== k 0))))))
+  (oneOrNone (!= (.against a b) 0)))
+(go/method value "value is what N comes to; without a number for a function that gives none.\n" ^num [^{:tag (* bench)} p ^{:tag (* node)} n]
+  (switch (.-op n)
+    (case [\n] (when (!= (.-base n) (.-in p)) (set! (values (.-base n) (.-v n)) (values (.-in p) (ofDigits (.-text n) (.-in p))))) (return (.-v n)))
+    (case [\v] (return (.get p (.-at n) 0)))
+    (case [\[] (return (.get p (.-at n) (.spot p n))))
+    (case [\(] (return (.number_ p (.-a n))))
+    (case [\~] (return (.negative (.number_ p (.-a n)))))
+    (case [\!] (return (oneOrNone (not (.so p (.-a n))))))
+    (case [\& \|]
+      (let [a (.so p (.-a n)) b (.so p (.-b n))] ; both are asked, as in C they wouldn't be
+        (if (== (.-op n) \&) (return (oneOrNone (and a b))) (return (oneOrNone (or a b))))))
+    (case [\= \1 \2]
+      (let [to (.-a n)
+            i 0]
+        (when (== (.-op to) \[) (set! i (.spot p to)))
+        (if (== (.-op n) \=)
+          (let [x (.number_ p (.-b n))]
+            (when (!= (.-by n) 0) (set! x (.work p (.-by n) (.get p (.-at to) i) x)))
+            (.put p (.-at to) i x)
+            (return (.get p (.-at to) i)))
+          (let [old (.get p (.-at to) i)]
+            (.put p (.-at to) i (.work p (.-by n) old (integral 1)))
+            (if (== (.-op n) \2) (return old) (return (.get p (.-at to) i)))))))
+    (case [\r] (return (.root (.number_ p (.-a n)) (.-scale p))))
+    (case [\d] (return (integral (.-s (.number_ p (.-a n))))))
+    (case [\g]
+      (when (== (.-op (.-a n)) \a)
+        (let [all (.-all (.-at (.-a n))) most (- (len (.-near all)) 1)]
+          (range [i _ (.-far all)] (set! most (max most i)))
+          (return (integral (max 1 (+ most 1))))))
+      (return (integral (.length (.number_ p (.-a n))))))
+    (case [\i] (return (.read p)))
+    (case [\c] (return (.call p n))))
+  (let [a (.number_ p (.-a n))] (.work p (.-op n) a (.number_ p (.-b n)))))
+(go/method read "read is the value that the next line of the input says.\n" ^num [^{:tag (* bench)} p]
+  (let [q (deref p)]
+    (flush (.-Out (.-c p)))
+    (let [(values line ok) (.next (.-std p))]
+      (when (not ok) (giveUp "bad expression"))
+      (set! (values (.-line p) (.-pos p) (.-from p)) (values line 0 (.-std p)))
+      (.token p)
+      (let [n (.value_ p)]
+        (when (not (or (== (.-kind p) \;) (== (.-kind p) 0))) (.bad p "bad expression"))
+        (set! (values (.-line p) (.-pos p) (.-start p) (.-kind p) (.-word p) (.-from p)) (values (.-line q) (.-pos q) (.-start q) (.-kind q) (.-word q) (.-from q)))
+        (.number_ p n)))))
+(go/method call "call does a function: its variables keep what they held for whoever called it.\n" ^num [^{:tag (* bench)} p ^{:tag (* node)} n]
+  (let [f (aget (.-does p) (.-text n))]
+    (when (== f nil) (giveUp "undefined function"))
+    (when (!= (len (.-list n)) (.-given f))
+      (giveUp (+ "function has " (.String (big/NewInt (conv int64 (.-given f)))) " parameters, but called with " (.String (big/NewInt (conv int64 (len (.-list n))))))))
+    (when (!= (.-ready f) nil)
+      (let [given (make (slice num) (len (.-list n)))]
+        (range [i one (.-list n)] (when (== (.-op one) \a) (giveUp "variable is wrong type")) (set! (aget given i) (.number_ p one)))
+        (return ((.-ready f) given (.-scale p)))))
+    (inc! (.-nested p))
+    (when (> (.-nested p) 100000) (giveUp "the functions call one another too deep"))
+    (let [now (make (slice holder) (len (.-own f)))]
+      (range [i v (.-own f)]
+        (let [x (lit holder :kind (.-kind v))]
+          (cond (>= i (.-given f)) (if (== (.-kind v) \a) (set! (.-all x) (addr (lit lane))) (set! (.-v x) (integral 0)))
+                (!= (== (.-kind v) \a) (== (.-op (aget (.-list n) i)) \a)) (giveUp "variable is wrong type")
+                (== (.-kind v) \v) (set! (.-v x) (.number_ p (aget (.-list n) i)))
+                :else
+                (let [all (.-all (.-at (aget (.-list n) i)))]
+                  (if (aget (.-ref f) i) (set! (.-all x) all)
+                    (do (set! (.-all x) (addr (lit lane :near (append (subslice (.-near all) 0 0 0) (spread (.-near all))))))
+                        (when (!= (.-far all) nil)
+                          (set! (.-far (.-all x)) (make (map int num)))
+                          (range [k one (.-far all)] (set! (aget (.-far (.-all x)) k) one)))))))
+          (set! (aget now i) x)))
+      (range [i v (.-own f)] (let [old (deref v)] (set! (deref v) (aget now i)) (set! (aget now i) old)))
+      (set! (.-result p) (integral 0))
+      (let [out (.do_ p (.-body f))
+            result (.-result p)]
+        (when (== out \H) (panic (addr (lit leaving))))
+        (when (!= out \R) (set! result (integral 0)))
+        (range [i v (.-own f)] (set! (deref v) (aget now i)))
+        (dec! (.-nested p))
+        (when (.-nothing f) (return (lit num)))
+        result))))

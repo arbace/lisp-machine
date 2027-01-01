@@ -1,0 +1,189 @@
+;; The judge of the commands that show a running machine, pstree to who, for test/commands-machine (plan/COMMANDS.md). arbace test/commands-machine.ae make DIR SEED SYSTEMS N writes DIR/s0, DIR/s1 ...: invented
+;; systems with a /proc, a /sys and an /etc of their own, which both programs are shown in a jail, and for each the script that asks the cases, those by hand and N drawn ones for each command;
+;; further DIR/m0 ...: systems whose counters go on while a command waits (states/0 and states/1). It writes plain files only: the links and owners of a system are left to DIR/sK.settle, which is run inside the
+;; jail, for a link to / means the machine's own root to whoever follows it from outside. judge DIR [faults] compares what both said, and lists what differs as meant (commands-machine-known.ae).
+(ns commands-machine (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn maybe [n x] (if (zero? (n< n)) x []))
+(defn raw [f] (let [g (File. (str f))] (if (.exists g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") "")))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+(defn hex [v n] (let [s (Long/toHexString v)] (str (apply str (repeat (- n (count s)) "0")) s)))
+(defn right [s n] (let [s (str s)] (str (apply str (repeat (- n (count s)) " ")) s)))
+(defn left [s n] (let [s (str s)] (str s (apply str (repeat (- n (count s)) " ")))))
+(defn big "A number of up to N digits; often a small one." [n] (let [d (inc (n< n))] (reduce (fn [v _] (+ (* 10 v) (n< 10))) 0 (range d))))
+(defn letters [n s] (let [p (some-of n (seq s))] (if (empty? p) [] (if (zero? (n< 2)) [(str "-" (apply str p))] (mapv #(str "-" %) p)))))
+
+;; ---- an invented system
+(def names ["sh" "sleep" "cat" "main" "a) (b" "worker" "x" "twelve_chars" "long_name_of_15" "kworker/0:1" "sshd" "sp ace" "getty" "cat" "sh"])
+(def words ["/bin/sh" "-sh" "sleep" "/usr/bin/cat" "main" "x" "./worker" "/opt/a b/prog" "sshd: ann [priv]" "twelve_chars" "/usr/lib/long_name_of_15_and_more" "busybox"])
+(def files ["/files/one" "/files/two" "/files/three" "/files/in/deep" "/files/with space"])
+(defn processes! "The processes of a system: their plain files; gives their numbers and the lines of the script that settles links and owners." [root]
+  (let [n (+ 3 (n< 40)) pids (reduce (fn [v _] (conj v (+ (peek v) 1 (if (zero? (n< 15)) (n< 100000) (n< 20))))) [1] (range n)) settle (StringBuilder.) free (volatile! ["socket:[501]" "socket:[502]" "socket:[901]" "socket:[902]"]) ; a socket is held by one at most: of several each program tells another
+        line! (fn [& ws] (.append settle (str (str/join " " ws) "\n")))]
+    (doseq [[i pid] (map-indexed vector pids)
+            :let [own (str "/proc/" pid), at (str root own), nm (if (zero? i) "init" (one names)), parent (cond (zero? i) 0 (zero? (n< 12)) 0 :else (nth pids (if (zero? (n< 3)) 0 (n< i))))
+                  owner (if (zero? i) 0 (one [0 0 0 1000 1001])) real (if (zero? (n< 6)) (one [0 1000 1001]) owner)
+                  said (cond (zero? i) "/sbin/init\u0000" (zero? (n< 6)) "" :else (apply str (map #(str % "\u0000") (cons (one words) (some-of 3 ["-x" "a b" "/files/one" "sleep" "77"])))))]]
+      (write! (str at "/stat") (str pid " (" nm ") " (one ["S" "R" "D" "Z"]) " " parent " " pid " " (if (zero? (n< 2)) pid (one pids)) " 0 -1 4194560 1 2 3 4 0 0 7 8 20 0 1 0 " (* 10 i) " 1000000 100 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"))
+      (write! (str at "/status") (str "Name:\t" nm "\nUid:\t" real "\t" owner "\t" owner "\t" owner "\nGid:\t0\t0\t0\t0\n"))
+      (write! (str at "/cmdline") said)
+      (write! (str at "/task/" pid "/stat") (raw (str at "/stat"))) (write! (str at "/task/" pid "/cmdline") said)
+      (let [regions (for [j (range (n< 8)) :let [from (+ 1 (* j 100000000) (n< 1000000))]] [(str (hex (* 4096 from) (one [8 12])) "-" (hex (* 4096 (+ from 1 (big 7))) 12) " " (one ["r--p" "r-xp" "rw-p" "---p" "rw-s"])) (one ["" "" "[heap]" "[stack]" "[vdso]" "/dev/zero (deleted)" "/lib/a b.so" "/bin/x"])])
+            line (fn [[head f]] (str head " 00000000 " (if (str/starts-with? f "/") "fd:02 77" "00:00 0") (if (= f "") " " (str "                 " f)) "\n"))]
+        (write! (str at "/maps") (apply str (map line regions)))
+        (write! (str at "/smaps") (apply str (for [r regions] (str (line r) (let [[a b] (map #(Long/parseLong % 16) (str/split (first (str/split (first r) #" ")) #"-"))] (str "Size:           " (right (quot (- b a) 1024) 8) " kB\n")) (apply str (for [k ["KernelPageSize" "Rss" "Pss" "Pss_Dirty" "Shared_Clean" "Shared_Dirty" "Private_Clean" "Private_Dirty" "Referenced" "Swap" "SwapPss"]] (str (left (str k ":") 16) (right (big 7) 8) " kB\n"))) "VmFlags: rd mr \n")))))
+      (.mkdirs (File. (str at "/fd")))
+      (doseq [k (distinct (some-of 6 (range 30)))] (line! "ln -s" (quoted (if (and (seq @free) (zero? (n< 4))) (let [s (peek @free)] (vswap! free pop) s) (one (into ["pipe:[77]" "/files/gone" "/files"] files)))) (str own "/fd/" k)))
+      (line! "ln -s" (quoted (one (into ["/bin/busybox"] files))) (str own "/exe"))
+      (line! "ln -s" (one ["/" "/files" "/files/in"]) (str own "/cwd"))
+      (when (zero? (n< 3)) (line! "ln -s" (one ["/" "/files"]) (str own "/root")))
+      (line! "chown -h" (str owner ":" owner) own (str own "/task") (str own "/task/" pid)))
+    [pids (str settle)]))
+(defn counters "What the kernel has counted; LESS: as it was, when numbers are to grow." [less]
+  (let [cpus (or (:cpus less) (inc (n< 5))), up (+ (or (:up less) (+ 1000 (big 6))) (if less (+ 50 (n< 400)) 0))
+        more (fn [old n] (+ (or old 0) (if (zero? (n< 4)) 0 (big n))))
+        rows (vec (for [c (range cpus)] (let [added (vec (repeatedly 10 #(big (if less 3 5)))) ; what guests had is in the first two already
+                                              added (assoc added 0 (+ (added 0) (added 8)) 1 (+ (added 1) (added 9)))]
+                                          (if less (mapv + (get-in less [:rows c]) added) added))))
+        irqs (or (:irqs less) (vec (for [k (distinct (some-of 6 ["0" "1" "24" "125" "NMI" "LOC" "RES"]))] [k (vec (repeatedly cpus #(big 6)))])))
+        soft (or (:soft less) (vec (for [k (take (inc (n< 10)) ["HI" "TIMER" "NET_TX" "NET_RX" "BLOCK" "IRQ_POLL" "TASKLET" "SCHED" "HRTIMER" "RCU"])] [k (vec (repeatedly cpus #(big 7)))])))
+        grown (fn [t] (if less (mapv (fn [[k v]] [k (mapv #(more % 3) v)]) t) t))
+        disks (if less (mapv (fn [[a b nm r]] [a b nm (mapv #(more % 4) r)]) (:disks less))
+                (vec (for [[a b nm] (take (inc (n< 6)) [[7 0 "loop0"] [253 0 "vda"] [253 1 "vda1"] [253 2 "vda2"] [8 0 "sda"] [259 0 "nvme0n1"]])] [a b nm (if (zero? (n< 4)) (vec (repeat 4 0)) (vec (repeatedly 4 #(big 7))))])))
+        v (if less (mapv #(more % 4) (:v less)) (vec (repeatedly 4 #(big 7))))]
+    {:cpus cpus :up (if (= cpus 1) (apply + (take 8 (first rows))) up) :rows rows :irqs (grown irqs) :soft (grown soft) :disks disks :v v :intr (more (:intr less) (if less 6 8)) :ctxt (more (:ctxt less) (if less 7 8)) :running (inc (n< 30)) :blocked (n< 4)
+     :memory (vec (repeatedly 7 #(big (one [5 6 6 7 8]))))}))
+(defn counted! [at {:keys [cpus up rows irqs soft disks v intr ctxt running blocked memory]}]
+  (let [table (fn [t] (str "           " (str/join " " (for [c (range cpus)] (right (str "CPU" c) 10))) "\n" (apply str (for [[k v] t] (str (right k 4) ": " (str/join " " (map #(right % 10) v)) (when (re-matches #"\d+" k) "   PCI-MSI 1-edge      virtio0") "\n")))))
+        [total free buffers cached swap used slab] memory]
+    (write! (str at "/stat") (str "cpu  " (str/join " " (apply map + rows)) "\n" (apply str (map-indexed (fn [i r] (str "cpu" i " " (str/join " " r) "\n")) rows)) "intr " intr " 1 2\nctxt " ctxt "\nbtime 1700000000\nprocesses 4242\nprocs_running " running "\nprocs_blocked " blocked "\nsoftirq 55 1 2\n"))
+    (write! (str at "/uptime") (str (quot up 100) "." (format "%02d" (mod up 100)) " 2000.00\n"))
+    (write! (str at "/interrupts") (table irqs)) (write! (str at "/softirqs") (table soft))
+    (write! (str at "/diskstats") (apply str (for [[a b nm [r w sr sw]] disks] (str (right a 4) (right b 8) " " nm " " r " 1 " sr " 3 " w " 1 " sw " 7 0 9 1 0 0 0 0 0 0\n"))))
+    (write! (str at "/vmstat") (str "nr_free_pages 1000\npgpgin " (v 0) "\npgpgout " (v 1) "\npswpin " (v 2) "\npswpout " (v 3) "\n"))
+    (write! (str at "/meminfo") (str "MemTotal: " total " kB\nMemFree: " free " kB\nBuffers: " buffers " kB\nCached: " cached " kB\nSwapTotal: " (+ swap used) " kB\nSwapFree: " swap " kB\nSReclaimable: " slab " kB\n"))))
+(def hosts {"10.0.2.2" "own.example" "10.0.2.1" "gate" "10.0.2.3" "a_rather_long_host_name.example.org" "127.0.0.1" "localhost"})
+(defn four [s] (str/upper-case (str/join (map #(hex (parse-long %) 2) (reverse (str/split s #"\."))))))
+(def six {"::" (apply str (repeat 32 "0")) "::1" "00000000000000000000000001000000" "2001:db8::1" "B80D0120000000000000000001000000" "::ffff:10.0.2.2" "0000000000000000FFFF00000202000A" "fe80::1" "000080FE000000000000000001000000"})
+(defn network! [root]
+  (let [head "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" at (str root "/proc/net/") port #(one [22 53 80 443 1234 65535 40000]) H #(str/upper-case (hex %1 %2))
+        line (fn [i a p b q st] (str (right i 4) ": " a ":" (H p 4) " " b ":" (H q 4) " " (H st 2) " " (H (big 5) 8) ":" (H (big 5) 8) " 00:00000000 00000000 " (right (one [0 1000]) 5) "        0 " (one [501 502 503 0]) " 1 0000000000000000 100 0 0 10 0\n"))
+        table (fn [own zero] (apply str head (for [i (range (n< 8))] (if (zero? (n< 3)) (line i (one (conj own zero)) (port) zero 0 10) (line i (one own) (port) (one own) (port) (one [1 2 3 4 5 6 7 8 9 11]))))))
+        pairs (fn [own zero] (apply str head (for [i (range (n< 5))] (if (zero? (n< 2)) (line i (one (conj own zero)) (port) zero 0 7) (line i (one own) (port) (one own) (port) 1)))))
+        fours (mapv four (keys hosts)) sixes (mapv six ["::1" "2001:db8::1" "::ffff:10.0.2.2" "fe80::1"])]
+    (write! (str at "tcp") (table fours "00000000")) (write! (str at "tcp6") (table sixes (six "::"))) (write! (str at "udp") (pairs fours "00000000")) (write! (str at "udp6") (pairs sixes (six "::")))
+    (write! (str at "raw") (apply str head (for [i (range (n< 3))] (line i "00000000" (one [1 17 255]) "00000000" 0 7)))) (write! (str at "raw6") head)
+    (write! (str at "unix") (apply str "Num       RefCount Protocol Flags    Type St Inode Path\n"
+                                   (for [_ (range (n< 12))] (let [open (zero? (n< 3))] (str "0000000000000000: " (hex (n< 20) 8) " 00000000 " (hex (+ (if open 0x10000 0) (one [0 0 0x20000 0x40000])) 8) " " (hex (if open (one [1 5]) (inc (n< 5))) 4) " " (hex (if open 1 (n< 5)) 2) " " (one [901 902 903 493519508 12 1234567]) (one ["" "" " /run/a.sock" " @abstract" " /run/with space"]) "\n")))))
+    (write! (str at "route") (apply str "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+                                    (for [_ (range (n< 8))] (let [[to mask] (one [["00000000" "00000000"] ["0002000A" "00FFFFFF"] ["0102000A" "FFFFFFFF"] ["000010AC" "0000FFFF"]])] (str (one ["eth0" "lo" "long_interface0"]) "\t" to "\t" (one ["00000000" "0102000A"]) "\t" (H (one [0 1 3 5 7 9 0x11 0x21 0x3f]) 4) "\t" (n< 3) "\t" (n< 3) "\t" (big 4) "\t" mask "\t" (one [0 1500]) "\t" (big 3) "\t" (big 3) "\n")))))
+    (write! (str at "ipv6_route") (apply str (for [_ (range (n< 8))] (str (one ["fe800000000000000000000000000000 40" "00000000000000000000000000000000 00" "00000000000000000000000000000001 80" "20010db8000000000000000000000000 20"]) " 00000000000000000000000000000000 00 " (one ["00000000000000000000000000000000" "fe800000000000000000000000000001"]) " " (one ["00000100" "00000400" "ffffffff" "00000000"]) " " (hex (n< 99) 8) " " (hex (big 5) 8) " " (hex (reduce bit-or 0 (some-of 4 [1 2 4 0x200 0x10000 0x40000 0x200000 0x1000000 0x80000000])) 8) " " (right (one ["eth0" "lo" "long_interface0"]) 8) "\n"))))
+    (write! (str at "arp") (apply str "IP address       HW type     Flags       HW address            Mask     Device\n" (for [a (distinct (some-of 4 ["10.0.2.1" "10.0.2.2" "10.0.2.3" "127.0.0.1"]))] (str (left a 17) "0x1         " (left (one ["0x2" "0x0" "0x6" "0xc" "0x4"]) 12) "26:c4:66:0c:5a:c5     *        " (one ["eth0" "eth1"]) "\n"))))))
+(defn le [v n] (apply str (for [i (range n)] (char (bit-and (unsigned-bit-shift-right v (* 8 i)) 255)))))
+(defn bytes-at "N zero bytes with TEXTs put at their places." [n & places] (let [b (StringBuilder. ^String (apply str (repeat n "\u0000")))] (doseq [[at s] (partition 2 places)] (.replace b (int at) (int (+ at (count s))) s)) (str b)))
+(defn some-bytes [n] (apply str (repeatedly n #(char (inc (n< 255))))))
+(defn a-disk []
+  (let [name (one ["" "root" "a label" "sixteen_letters_"]) own (some-bytes 16)]
+    ((one [#(bytes-at 4096 1080 (le 0xef53 2) 1116 (le (one [0 4]) 4) 1120 (le (one [2 6 0x42 0x2c2]) 4) 1124 (le (one [1 3 0x46b]) 4) 1128 own 1144 name)
+           #(bytes-at 4096 4086 "SWAPSPACE2" 1024 (le 1 4) 1036 own 1052 name)
+           #(bytes-at 4096 0 "XFSB" 32 own 108 (subs (left name 12) 0 (min 12 (count name))))
+           #(bytes-at 40000 32768 "\u0001CD001\u0001" 32808 (left (str/upper-case name) 32))
+           #(bytes-at 4096 0 "hsqs" 28 (le 4 2)) #(bytes-at 4096 0 (some-bytes 100)) (constantly "") #(bytes-at 1024)]))))
+(defn user-record [second]
+  (let [[kind line user host] (one [[2 "~" "reboot" "6.1"] [1 "~" "runlevel" "6.1"] [7 "tty1" "root" ""] [7 "pts/0" "ann" "host.example.org"] [7 "pts/12" "a_very_long_user_name" "a.very.long.host.name.example.org"] [8 "pts/0" "" ""] [6 "tty3" "LOGIN" ""] [1 "~" "shutdown" "6.1"] [0 "" "" ""] [5 "x" "init" ""]])]
+    (bytes-at 400 0 (le kind 2) 4 (le 77 4) 8 line 44 user 76 host 344 (le second 8))))
+(defn system! [root]
+  (doseq [d ["bin" "lib" "etc" "files/in"]] (.mkdirs (File. (str root "/" d))))
+  (doseq [f files] (write! (str root f) "x"))
+  (write! (str root "/etc/passwd") "root:x:0:0:root:/:/bin/sh\nann:x:1000:1000::/:/bin/sh\nbob:x:1001:1001::/:/bin/sh\ncarl:x:1002:1002::/:/bin/sh\n")
+  (write! (str root "/etc/hosts") (str "# hosts\n" (apply str (for [[a n] hosts] (str a "\t" n " " n ".too\n"))) "10.0.2.0 net\n172.16.0.0 far-net\n::1 localhost\n2001:db8::1 six.example\n::ffff:10.0.2.2 mapped\nfe80::1 near\n"))
+  (write! (str root "/etc/services") "# services\nssh 22/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp www\nhttps 443/tcp\n")
+  (counted! (str root "/proc") (counters nil))
+  (network! root)
+  (write! (str root "/proc/modules") (apply str (for [_ (range (n< 7))] (str (one ["fat" "overlay" "a_module_with_a_long_name" "x"]) " " (big 9) " " (n< 120) " " (one ["-" "vfat," "a,b,c," "[permanent]," "x,[permanent],"]) " " (one ["Live" "Loading"]) " 0x0000000000000000" (one ["" " (OE)"]) "\n"))))
+  (write! (str root "/proc/sys/kernel/tainted") (str (one [0 1 2 4 3 7 12289 4096]) "\n"))
+  (doseq [[k v] {"kernel/a" "1" "kernel/two" "x\ty" "kernel/lines" "l1\nl2\n\nl4" "net/ipv4/conf/eth0.5/forwarding" "0" "net/ipv4/conf/all/forwarding" "1" "net/a.b" "7" "kernel/sub/z" "9" "vm/x y" "3" "vm/empty" ""}] (write! (str root "/proc/sys/" k) (if (= v "") "" (str v "\n"))))
+  (doseq [[i nm] (map-indexed vector (distinct (some-of 6 ["vda" "sda" "loop0" "loop1" "sr0" "nvme0n1" "mmcblk0" "dm-0"])))]
+    (let [major (one (if (str/starts-with? nm "loop") [7] [8 253 259])) parts (n< 4)
+          put (fn [at minor part] (let [size (str (if (zero? (n< 4)) 0 (big 11)) "\n")] (doseq [d (cond-> [(str "/sys/block/" at) (str "/sys/dev/block/" major ":" minor)] part (conj (str "/sys/dev/block/" major ":" (* 16 i) "/" (last (str/split at #"/")))))] (write! (str root d "/dev") (str major ":" minor "\n")) (write! (str root d "/size") size) (when part (write! (str root d "/partition") "1\n")))))]
+      (put nm (* 16 i) false)
+      (doseq [p (range 1 (inc parts))] (put (str nm "/" nm (when (re-find #"\d$" nm) "p") p) (+ p (* 16 i)) true))))
+  (write! (str root "/proc/self/mountinfo") (apply str (for [k (range (n< 8))] (str k " 1 " (one ["8:0" "8:1" "253:0" "253:1" "253:17" "259:1" "7:0" "0:5"]) " / " (one ["/" "/boot" "/mnt/with\\040space" "/proc" "/home"]) " rw - ext4 /dev/x rw\n"))))
+  (write! (str root "/var/log/wtmp") (apply str (for [k (range (n< 12))] (user-record (+ 1700000000 (* k 86400) (big 6))))))
+  (doseq [k (range 6)] (write! (str root "/disks/d" k) (a-disk))))
+
+;; ---- the cases
+(def made
+  (map #(vec (str/split % #" "))
+       ["pstree" "pstree -p" "pstree ann" "pstree -p bob" "pstree carl" "pstree root" "pstree nobody" "pstree 12x" "pstree 4000000" "pstree 1 2" "pstree -x" "pidof" "pidof sh" "pidof -- -sh" "pidof long_name_of_15" "pidof long_name_of_15_and_more" "pidof /bin/sh" "pidof x x" "pidof -s sh cat"
+        "pidof -o x sh" "pidof -o" "pidof init none" "pgrep" "pgrep ." "pgrep -l ." "pgrep -f ." "pgrep [" "pgrep a b" "pgrep -P 1 a b" "pgrep -P x" "pgrep -u none" "pgrep -x sh" "pgrep -P" "lsof" "lsof x" "fuser" "fuser /files/one" "fuser /files" "fuser -m /files/one" "fuser -s /files/one" "fuser /none" "fuser /files/two /none"
+        "pmap" "pmap 1" "pmap -x 1" "pmap x" "pmap 4000000" "pmap -q 1 4000000" "iostat" "iostat ALL" "iostat -km" "iostat x" "mpstat" "mpstat -A" "mpstat -P 9" "mpstat -P x" "mpstat -I x" "mpstat -u -I ALL" "mpstat 0" "vmstat x" "lsmod" "lsmod x" "lsblk" "last" "last x" "who" "who -H" "who -a" "who x" "blkid /none /disks/d0" "blkid /etc/passwd"
+        "dmesg" "dmesg -s x" "sysctl" "sysctl -a" "sysctl -n -a" "sysctl ." "sysctl kernel" "sysctl net.ipv4" "sysctl net.ipv4.conf.eth0/5.forwarding" "sysctl net/ipv4/conf/eth0.5/forwarding" "sysctl net/a.b" "sysctl net.a/b" "sysctl -e none kernel.a" "sysctl kernel.a none kernel.two" "sysctl -n kernel.a kernel.lines" "sysctl vm"
+        "mountpoint" "mountpoint /" "mountpoint /files" "mountpoint -q /files" "mountpoint -d /files" "mountpoint -d /" "mountpoint /none" "mountpoint /files/one" "mountpoint -x /files/one" "mountpoint / /files" "route" "route -n" "route -e" "route -ne" "route -A inet6" "route -A inet" "route -A x" "route x"
+        "netstat -r" "netstat -rn" "netstat -rne" "netstat -an" "netstat -anp" "netstat -ln" "netstat" "netstat -x" "netstat -xl" "arp" "arp -n" "arp -a" "arp -i eth1" "arp -i none" "arp gate" "arp -a 10.0.2.3" "arp 10.9.9.9" "arp -H ether -n" "arp -H x" "arp -A x" "arp -e"]))
+(def places (into ["/files" "/" "/files/in" "/none"] files))
+(defn random [pids]
+  (let [pid #(one (conj pids 4000000))]
+    {"pstree" #(into ["pstree"] (concat (maybe 2 ["-p"]) [(str (one (conj pids "ann" "bob" "root" "carl")))]))
+     "pidof" #(into ["pidof"] (concat (maybe 3 ["-s"]) (mapcat (fn [p] ["-o" (str p)]) (some-of 2 pids)) ["--"] (some-of 3 (concat names ["-sh" "long_name_of_15_and_more" "busybox" "prog" "one" "deep" "/files/one" "/bin/busybox" "/x/one"]))))
+     "pgrep" #(into ["pgrep"] (concat (letters 3 "lfvx") (maybe 4 ["-u" (one ["ann" "0" "1001" "root"])]) (maybe 5 ["-U" (one ["ann" "0" "1001"])]) (maybe 5 ["-P" (str (pid))]) (maybe 6 ["-s" (str (pid))]) ["--" (one ["sh" "a" "^s" "cat$" "." "x|main" "[0-9]" "slee+p" "(a b)" "long" "/bin" "-x" "" "sh.*77" "s. " "^a\\)"])]))
+     "lsof" #(vector "lsof") "fuser" #(into ["fuser"] (concat (letters 2 "ms46") [(one places)] (some-of 2 places)))
+     "pmap" #(into ["pmap"] (concat (letters 2 "xq") (repeatedly (inc (n< 3)) (comp str pid))))
+     "iostat" #(into ["iostat"] (concat (letters 3 "cdz") (maybe 3 [(one ["-k" "-m"])]) (some-of 3 ["vda" "vda1" "loop0" "ALL" "none" "sda"])))
+     "mpstat" #(into ["mpstat"] (concat (maybe 3 ["-u"]) (maybe 2 ["-I" (one ["SUM" "CPU" "SCPU" "ALL"])]) (maybe 2 ["-P" (one ["0" "ALL" "0,0" "1" "4" "1,0"])])))
+     "vmstat" #(into ["vmstat"] (maybe 2 ["-n"])) "lsmod" #(vector "lsmod") "lsblk" #(vector "lsblk") "last" #(vector "last")
+     "blkid" #(into ["blkid"] (repeatedly (inc (n< 4)) (fn [] (str "/disks/d" (n< 7)))))
+     "sysctl" #(into ["sysctl"] (concat (letters 2 "neq") (some-of 4 ["kernel.a" "kernel" "net" "net.ipv4.conf" "net.ipv4.conf.all.forwarding" "kernel/two" "vm.empty" "vm/x y" "none" "kernel.none" "kernel.sub."])))
+     "mountpoint" #(into ["mountpoint"] (concat (letters 2 "qd") [(one places)]))
+     "route" #(into ["route"] (concat (letters 2 "ne") (maybe 2 ["-A" (one ["inet" "inet6"])]))) "netstat" #(into ["netstat"] (letters 5 "laentuwxpWr"))
+     "arp" #(into ["arp"] (concat (letters 2 "nva") (maybe 3 ["-i" (one ["eth0" "eth1"])]) (maybe 3 [(one ["gate" "10.0.2.2" "10.0.2.1" "localhost"])])))}))
+(defn nameless "Those of the network are asked for numbers alone: for a name they might ask a name server. Names are asked for in test/commands-machine-guest." [[c & more :as words]]
+  (if (and (#{"route" "netstat" "arp"} c) (not-any? #{"-n"} more)) (into [c "-n"] more) words))
+(def waiting ["iostat 1 2" "iostat -dz 1 3" "iostat -ck 1 2" "iostat -dm ALL 1 2" "mpstat 1 2" "mpstat -A 1 1" "mpstat -A 1 2" "mpstat -P 0 -I SUM 1 1" "mpstat -I ALL 1 1" "vmstat 1 2" "vmstat -n 1 3" "vmstat 2 2"])
+
+(defn settled "An answer without the clock that stands in it, and how a command says it is called." [s]
+  (-> s (str/replace #"(?m)^\d\d:\d\d:\d\d(?= )" "<time>") (str/replace #"(?m)^\d\d/\d\d/\d\d \d\d:\d\d:\d\d$" "<date>") (str/replace #"(?s)(BusyBox v|Usage: ).*" "<help>")))
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "make" (let [[seed systems n] (map parse-long more) kept (volatile! [])]
+             (.setSeed chance seed)
+             (doseq [k (range systems) :let [root (str dir "/s" k)]]
+               (system! root)
+               (let [[pids settle] (processes! root) drawn (random pids) cases (mapv nameless (concat (when (< k 2) made) (for [c (sort (keys drawn)) _ (range n)] ((drawn c)))))]
+                 (vswap! kept into (map-indexed (fn [i c] [(str "s" k) i c]) cases))
+                 (write! (str dir "/s" k ".settle") settle)
+                 (write! (str dir "/s" k ".sh") (apply str "r() { n=$1; shift; /bin/busybox timeout -s KILL 10 /bin/$WHOSE \"$@\" > /out/$WHOSE/$n.o 2> /out/$WHOSE/$n.e; echo $? > /out/$WHOSE/$n.s; }\n"
+                                                       (map-indexed (fn [i c] (str "r " i " " (str/join " " (map (comp quoted utf) c)) "\n")) cases)))))
+             (doseq [[k line] (map-indexed vector waiting) :let [root (str dir "/m" k) a (counters nil) b (counters a)]]
+               (system! root)
+               (counted! (str root "/states/0") a) (counted! (str root "/states/1") b) (counted! (str root "/proc") a)
+               (write! (str dir "/m" k ".words") (str line "\n"))
+               (vswap! kept conj [(str "m" k) 0 (vec (str/split line #" "))]))
+             (write! (str dir "/cases") (pr-str @kept))
+             (println (count @kept) "cases in" systems "invented systems, and" (count waiting) "that wait while the counters go on"))
+    "judge" (let [gave (fn [who [place i]] (let [at (str dir "/" place "/out/" who "/" i)] (when (.exists (File. (str at ".s"))) {:out (settled (raw (str at ".o"))) :err (settled (raw (str at ".e"))) :status (str/trim (raw (str at ".s")))})))
+                  known (load-file (str here "/commands-machine-known.ae"))
+                  judged (doall (for [[place i words :as c] (read-string (raw (str dir "/cases"))) :let [theirs (gave "busybox" c) ours (gave "commands" c)]]
+                                  {:place place :i i :words words :theirs theirs :ours ours
+                                   :why (cond (nil? theirs) :fault (= theirs ours) nil :else (or (some (fn [k] (when ((:when k) {:words words :theirs theirs :ours ours :root (str dir "/" place)}) (:name k))) known) :fault))}))
+                  faults (filter #(= :fault (:why %)) judged)
+                  short #(let [s (pr-str %)] (if (> (count s) 500) (str (subs s 0 500) "...") s))]
+              (doseq [{:keys [place i words theirs ours]} (mapcat (fn [[_ fs]] (take (if (= "faults" (first more)) 0 4) fs)) (group-by (comp first :words) faults))]
+                (println "DIFFERENT" place i (pr-str words))
+                (doseq [k [:out :err :status] :when (not= (k theirs) (k ours))]
+                  (let [cut (fn [a b] (let [n (count (take-while true? (map = a b)))] (if (> n 200) (str "..." (subs a (- n 100))) a)))] (println "   Alpine's" k (short (cut (str (k theirs)) (str (k ours))))) (println "   ours    " k (short (cut (str (k ours)) (str (k theirs))))))))
+              (doseq [[cmd js] (sort-by key (group-by (comp first :words) judged))]
+                (println (format "%-10s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (remove #(contains? #{nil :fault} (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (count (filter #(= (:name k) (:why %)) judged)) (:name k))))
+              (if (= "faults" (first more))
+                (let [missed (remove (set (map (comp first :words) faults)) (read-string (second more)))]
+                  (println (if (empty? missed) "ok: control: a fault planted in each command that shows the machine, each told" (str "FAIL: control: not told: " (str/join " " missed))))
+                  (System/exit (if (empty? missed) 0 1)))
+                (do (println (if (empty? faults) "ok:" "FAIL:") (- (count judged) (count faults)) "of" (count judged) "cases of the commands that show the machine as Alpine's, or different as meant")
+                    (System/exit (if (empty? faults) 0 1)))))))

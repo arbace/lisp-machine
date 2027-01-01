@@ -1,0 +1,10 @@
+The sources of the kernel in lisp-machine-x86_64, and how it is built
+
+  linux-7.3.11.tar.xz      Linux as kernel.org gives it
+  aports-....tar.gz        Alpine Linux's recipe for it, with its patches
+  lisp-machine-....tar.xz  this machine's repository at the commit that made the file: the configuration (plan/b4c.config) and the scripts that compile and install the kernel
+
+Unpack the last one. LISPM_STORE=DIR names a folder for the work; the other two files go to DIR/src. Then bin/fetch compares them with their digests and applies the patches in the recipe's order, without a network,
+and bin/gcc-kernel b4c config build compiles the kernel. README.md there says what else has to be on the computer.
+
+The sources of Arbace, the program on the machine's disk, are at its own release; LICENSES.txt in the machine's folder names it.

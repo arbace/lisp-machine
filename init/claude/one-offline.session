@@ -1,0 +1,10 @@
+; the one machine (GUEST_KERNEL=one, GUEST_INIT=arbace) without a network, for a program to read: bin/one-offline types it and takes its facts from the lines that begin with one-
+(println "one-process:" (.pid (java.lang.ProcessHandle/current)) (System/getProperty "arbace.version"))
+(sh "echo one-exe: $(sha256sum < /proc/1/exe)" :as "root")
+(sh "echo one-linux: $(uname -r)")
+(sh "echo one-version: $(cat /proc/version)")
+(sh "for i in /sys/class/net/*; do echo one-net: ${i##*/}; done")
+(sh "echo one-file: $(readlink -f $(command -v claude))")
+(sh "claude --version")
+(* 6 7)
+(halt)

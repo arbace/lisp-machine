@@ -1,0 +1,76 @@
+;; The prompt of bin/boot-user's machine: its session, what it says of its own kernel, the objects it makes. `doing` has the steps. Loaded by boot-user.ae.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [[n f] '[[host "host"] [session "user-session"] [kbuild "kbuild"]]] (when-not (find-ns n) (load-file (str lib "/" f ".ae")))))
+(ns prompt-steps (:require [arbace.string :as str] [host] [kernels] [disks] [user-steps] [session] [kbuild]))
+
+;; ---- its sessions
+(defn- control "Without the reaping the orphan stays in the list of processes, and none was taken: two lines differ, and nothing else." [k]
+  (let [m (session/ended! k "control"), words (StringBuilder.), passes? (binding [session/*kept-words* words] (session/judged? m "control" (session/record m "session") (session/at m "control.session")))]
+    (host/write! (session/at m "control.judge") (str words))
+    (when passes? (session/fail "FAIL: control: without the reaping the session passes"))
+    (let [diff (host/text (session/at m "control.diff")), ls (host/lines diff), as-it-must? (and (= 4 (count (filter #(re-find #"^[<>]" %) ls))) (some #(re-find #"^> .*:state \"Z\".*:status 7" %) ls) (some #{"> []"} ls))]
+      (session/say (if as-it-must? "ok: control: without the reaping the orphan stays, and only that differs:" "FAIL: control: it differs otherwise than by the orphan:"))
+      (doseq [l ls] (session/say l)) (when-not as-it-must? (session/fail)))))
+
+(defn- with-memory "The step's session with each number of MiB: which passed, and when the prompt came." [step]
+  (fn [k sizes]
+    (doseq [mib sizes :let [name (str step mib), m (assoc (session/machine-of k step) :mem mib), words (StringBuilder.), last-of #(last (host/lines (str words)))
+                            ok (binding [session/*kept-words* words] (try (session/dropped! (session/typed! m name)) (or (= step "mem-prompt") (session/judged? m name (session/record m "session") (session/at m name ".session")))
+                                                                       (catch arbace.lang.ExceptionInfo e (session/say (ex-message e)) false)))]]
+      (host/write! (session/at m name ".out") (str words))
+      (host/say (if ok (str "ok: " step " " mib " MiB: the prompt at " (second (re-find #"typed_ms .([0-9]*)" (host/text (session/at m name ".err")))) " ms")
+                    (let [l (str (last-of))] (str "no: " step " " mib " MiB: " (subs l 0 (min 160 (count l))))))))))
+
+;; ---- the prompt that holds its own kernel
+(defn as-gcc's! "What a kernel that isn't the records' answered of itself, held to its own image and then put as the C kernel's record has it, for the judge." [m name]
+  (let [[said session] (map #(session/at m name %) [".said" ".session"]), records (map #(session/record m %) ["kernel" "made"])]
+    (host/copy! session said)
+    (when-not (zero? (apply host/pass {:with {"MADE" (str kernels/work "/" (:conf m) "/user/made")}} (str host/repo "/bin/lib/tool") "usersaid" (session/at m (:disk m) ".edn") said session records)) (host/copy! said session) false)))
+(defn- digests "The SHA-256 that stand in TEXT behind :sha256, of the lines that fit WHICH?." [text which?] (sort (distinct (for [l (host/lines text) :when (which? l), [_ d] (re-seq #":sha256 \"([0-9a-f]*)\"" l)] d))))
+(defn- made-as-the-host's? "The objects made in the machine are those the host made (made-host), and the one with the planted fault is none of them." [m]
+  (let [host-text (host/text (str (:records m) "/made-host.tsv")), theirs (sort (distinct (map #(first (str/split % #"\t")) (remove #(str/starts-with? % ";;") (host/lines host-text))))), said (host/text (session/at m "made.session"))
+        mutant? #(str/includes? % ":mutant"), ours (digests said (complement mutant?)), planted (first (digests said mutant?)), same (and (some #{(str ";; Arbace's commit " disks/rev)} (host/lines host-text)) (seq theirs) (= theirs ours))]
+    (host/say (if same (str "ok: made: the " (count theirs) " objects made in the machine are the host's, byte for byte")
+                  (str/join "\n" (concat ["FAIL: made: the objects aren't the host's:"] (map #(str "< " %) (remove (set ours) theirs)) (map #(str "> " %) (remove (set theirs) ours))))))
+    (let [told (and planted (not-any? #{planted} theirs))]
+      (host/say (if told "ok: made: the object with the planted fault is none of them" "FAIL: made: the planted fault isn't seen")) (and same told))))
+(defn- own-part! "Of look's session what tells of our own init/own.c, look-own.session: the kernel's text stays in the store." [m]
+  (host/write! (session/at m "look-own.session") (str/join (map #(str % "\n") (take-while #(not (str/starts-with? % "user=> (where")) (drop-while #(not (str/starts-with? % "user=> (look \"own\"")) (host/lines (host/text (session/at m "look.session")))))))))
+(defn- look-digest [m] (str (host/digest (session/at m "look.session")) "  look.session\n"))
+(defn- of-the-kernel "kernel, look or made; RECORD?: its session becomes the record." [step record?]
+  (fn [k]
+    (let [m (user-steps/machine k step record?), there? (every? #(host/there? (session/at m "kernel" %)) [".img" ".edn"]), _ (when-not (and (host/said-of "KEEP") there?) (disks/image! m "kernel"))
+          _ (session/dropped! (session/typed! m step)), said (or record? (as-gcc's! m step) nil), said? (not (false? said)), look-record (str (:records m) "/look.sha256")]
+      (case step
+        "kernel" (if record? (session/recorded! m step) (session/all-of! said? (session/judged? m step (session/record m step) (session/at m "kernel.session"))))
+        "made" (do (session/times! m "made" #" ms; the most") (when record? (session/recorded! m step)) (session/all-of! said? (session/judged? m step (session/record m step) (session/at m "made.session")) (made-as-the-host's? m)))
+        "look" (do (own-part! m)
+                   (if record? (do (host/copy! (session/at m "look-own.session") (session/record m "look-own")) (host/write! look-record (look-digest m)))
+                       (session/all-of! said? (session/judged? m "look-own" (session/record m "look-own") (session/at m "look-own.session"))
+                                (let [same (= (look-digest m) (host/text look-record))] (host/say (if same "look.session: OK" "look.session: FAILED")) same))))))))
+
+(defn- made-host "The units' objects that `made` makes in the machine, made on the host from gcc -E's text by the native back end of AT, a checkout of the commit whose sources the disk has." [k]
+  (let [at (host/said-of "AT" disks/arbace), dir (str (:dir k) "/made"), build (kernels/build (:conf k)), out (str (:records k) "/made-host.tsv")
+        _ (when-not (zero? (host/pass {} "git" "-C" at "diff" "--quiet" disks/rev "--" "arbace" "asm" "bin" "test/core" "test/c")) (session/fail "boot-user made-host: AT=" at " isn't " disks/rev))
+        _ (do (host/tree! dir) (.mkdirs (host/file dir)))
+        rows (doall (for [[_ unit] (re-seq #"(?m)^\(made \"([^\"]*)\"\)$" (host/text (str host/repo "/init/made.session")))
+                          :let [name (str/replace unit "/" "__"), text (str dir "/" name ".i"), f (host/file build "/" unit)
+                                recorded (str/replace (second (re-find #"^savedcmd_[^ ]* := (.*)" (host/text (str (.getParent f) "/." (.getName f) ".o.cmd")))) #" ; .*" "")
+                                command (str/replace (str/replace recorded #"-Wp,-MMD,[^ ]* " "") (str " -c -o " unit ".o ") (str " -E -o " text " "))]]
+                      (do (when-not (zero? (host/pass {:in build} "sh" "-c" command)) (session/fail "boot-user made-host: no text of " unit)) ; (a recorded command is a shell's)
+                          (str name "\t" text "\t" (str/join " " kbuild/read-opts) "\n"))))]
+    (host/write! (str dir "/units.tsv") (str/join rows))
+    (when-not (zero? (host/pass {} (str at "/bin/core-kernel") "native-obj" (str dir "/units.tsv") dir "--skip-rax-setup")) (session/fail "boot-user made-host: the objects aren't made"))
+    (host/write! out (str ";; Arbace's commit " disks/rev "\n" (str/join (for [f (sort (.list (host/file dir))) :when (str/ends-with? f ".o")] (str (host/digest dir "/" f) "\t" f "\n")))))
+    (doseq [l (host/lines (host/text out))] (host/say l))))
+
+(def doing
+  {"run"          (fn [k] (let [m (session/ended! k "run")] (session/judge! m "run" (session/record m "session"))))
+   "record"       (fn [k] (let [m (session/ended! k "run" true), to (session/record m "session")] (session/recorded! m "run" to) (doseq [l (host/lines (host/text to))] (host/say l))))
+   "words"        #(session/judged! % "words" false)
+   "words-record" #(session/judged! % "words" true)
+   "control"      control
+   "kernel" (of-the-kernel "kernel" false)  "kernel-record" (of-the-kernel "kernel" true)
+   "look"   (of-the-kernel "look" false)    "look-record"   (of-the-kernel "look" true)
+   "made"   (of-the-kernel "made" false)    "made-record"   (of-the-kernel "made" true)
+   "made-host" made-host})
+(def with-numbers "The steps that take the numbers behind them." {"mem" (with-memory "mem") "mem-prompt" (with-memory "mem-prompt")})

@@ -1,0 +1,9 @@
+;; Drawn scripts for test/shell-test --xargs, in place of test/shell-drawn.ae's: what is read, the options and the program, all harmless.
+(defn- octal [s] (apply str (map #(format "\\%03o" (bit-and 255 %)) (.getBytes ^String s "UTF-8"))))
+(defn- piece [] (one "a" "b" "cc" "ddd" "eeeeeeee" "END" "x" " " " " " " "  " "\n" "\n" "\t" "\u000b" "\r" "\"" "\"" "'" "'" "\\" "\u0000" "{}" "-n" "é" "%" "\"\"" "' '"))
+(defn- given [] (if (one-in 4) (sp (some-of 0 40 #(one "a" "bb" "ccc" "dddd" "END"))) (apply str (some-of 0 14 piece))))
+(defn- option [] (one "-0" "-r" "-t" "-x" "-n1" "-n 2" "-n 3" "-n 7" "-s 9" "-s 12" "-s 20" "-s 31" "-s 60" "-s 1000" "-E END" "-e" "-eEND" "-E x" "-I {}" "-I a" "-i" "-I END" "-P1" "-n1 -t" "-0 -n2" "-rn2" "-E ''"))
+(defn- program [] (one "" "echo" "echo" "echo x" "printf '<%s>'" "printf '<%s>\\n'" "echo {} {}" "printf '[%s]' {} a{}a" "sh -c 'echo $#: $*' x" "sh -c 'echo \"$1\"; exit 1' x" "sh -c 'echo \"$1\"; [ \"$1\" != b ] || exit 255' x" "sh -c '[ \"$1\" != b ] || kill -9 $$' x" "cat" "nosuch" "/etc/passwd" "{}" "sh -c 'read l; echo \"$l $1\"' x"))
+(defn- line [] (let [os (sp (some-of 0 3 option)), zero? (re-find #"-0|-I|-i" os)] ; without one of them a zero in what is read has no sense, and Alpine's loses its place behind it
+  (str "printf '" (octal (if zero? (given) (str/replace (given) "\u0000" ""))) "' | xargs " os " " (program) "; echo \" $?\"\n")))
+(defn drawn [] (apply str (some-of 1 3 line)))

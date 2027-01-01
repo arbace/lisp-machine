@@ -13,7 +13,7 @@
           ^{:tag (func [(* Call)] [int])} Does))
 
 (go/type Call "One run of a command.\n"
-  (struct (* Command) ^{:tag (slice option)} given ^{:tag (slice string)} Args ^{:tag (* In)} In ^{:tag (* Out)} Out ^{:tag (* Out)} Err ^int status
+  (struct (* Command) ^string as ^{:tag (slice option)} given ^{:tag (slice string)} Args ^{:tag (* In)} In ^{:tag (* Out)} Out ^{:tag (* Out)} Err ^int status
           ^{:tag (func [(slice string) (* In) (* Out) (* Out)] [int bool])} here)) ; does a command of this package, for the commands that start others
 (go/type option (struct ^byte letter ^string value))
 
@@ -26,25 +26,27 @@
 (go/func here "here does the command that args name, if there is one here.\n" [^{:tag (slice string)} args ^{:tag (* In)} in ^{:tag (* Out)} out ^{:tag (* Out)} err] :results [int bool]
   (when (not (Known (aget args 0))) (return 0 false))
   (return (Run args in out err) true))
-(go/func Run "Run does the command that args name with those streams; its status.\n"
-  ^int [^{:tag (slice string)} args ^{:tag (* In)} in ^{:tag (* Out)} out ^{:tag (* Out)} err]
-  (defer (.Flush err))
+(go/func Run "Run does the command that args name with those streams; its status.\n" ^int [^{:tag (slice string)} args ^{:tag (* In)} in ^{:tag (* Out)} out ^{:tag (* Out)} err] (runAs "" args in out err))
+(go/func runAs "runAs does it, and tells what is wrong as the command AS, which is its own name when that is empty.\n"
+  ^int [^string as ^{:tag (slice string)} args ^{:tag (* In)} in ^{:tag (* Out)} out ^{:tag (* Out)} err]
+  (defer (flush err))
   (let [cmd (find (aget args 0))]
     (when (== cmd nil)
       (cond (== (len args) 1) (range [_ k Commands] (.Say out (+ (.-Name k) "\n")))
             :else (do (.Say err (+ (aget args 0) ": applet not found\n")) (return 127)))
-      (.Flush out)
+      (flush out)
       (return 0))
-    (let [c (addr (lit Call :Command cmd :Args (subslice args 1) :In in :Out out :Err err :here here))]
+    (let [c (addr (lit Call :Command cmd :as as :Args (subslice args 1) :In in :Out out :Err err :here here))]
       (set! (.-before in) out)
       (when (and (== (len (.-Args c)) 1) (== (aget (.-Args c) 0) "--help") (!= (.-Line cmd) ""))
         (.usage c out)
-        (.Flush out)
+        (flush out)
         (return 0))
       (older c (.-Old cmd))
       (when (not (.options c (.-Options cmd))) (return (.-Bad cmd)))
       (let [status (max ((.-Does c) c) (.-status c))]
-        (.Flush out)
+        (when (!= (.-Name cmd) "awk") (giveBack (.-In c)))
+        (flush out)
         (when (!= (.-Err out) nil) (set! status (.fail c (+ "write error: " (reason (.-Err out))))))
         status))))
 
@@ -55,9 +57,11 @@
   (.usage c (.-Err c))
   (.-Bad c))
 (go/method complain "complain says what is wrong; the command goes on, and its status will tell.\n" [^{:tag (* Call)} c ^string what]
-  (.Flush (.-Out c)) ; so that both, on one terminal, come in their order
-  (.Say (.-Err c) (+ (.-Name c) ": " what "\n"))
-  (.Flush (.-Err c))
+  (flush (.-Out c)) ; so that both, on one terminal, come in their order
+  (let [name (.-as c)]
+    (when (== name "") (set! name (.-Name c)))
+    (.Say (.-Err c) (+ name ": " what "\n")))
+  (flush (.-Err c))
   (set! (.-status c) (.-Bad c)))
 (go/method fail "fail says why the command can't go on; the status.\n" ^int [^{:tag (* Call)} c ^string why]
   (.complain c why)
@@ -79,7 +83,7 @@
           (when (== (aget a 1) \-)
             (let [(values name value has) (strings/Cut (subslice a 2) "=")
                   (values whole sign letter) (.long c name)]
-              (cond (== letter 0) (do (.wrong c (+ whole name)) (return false))
+              (cond (== letter 0) (do (when (and has (strings/HasPrefix whole "unrec")) (set! name (subslice a 2))) (.wrong c (+ whole name)) (return false))
                     (and has (== sign \!)) (do (.wrong c (+ "option does not take an argument: " whole)) (return false))
                     (and (not has) (== sign \?)) (set! value "always")
                     (and (not has) (== sign \~)) (set! value "\u0000")
@@ -125,7 +129,9 @@
   (when (== name "-") (return (.-In c) nil))
   (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
     (when (!= err nil) (return nil err))
-    (return (addr (lit In :Name name :fd fd :before (.-before (.-In c)))) nil)))
+    (let [in (addr (lit In :Name name :fd fd :before (.-before (.-In c))))]
+      (when noting (set! reads (append reads in)))
+      (return in nil))))
 (go/method each
   "each does F with every file named, with standard input when none is; which it is, of how many. What can't be opened or read is told and the others go on.\n"
   [^{:tag (* Call)} c ^{:tag (func [^{:tag (* In)} in ^int i])} f]
@@ -136,7 +142,7 @@
         (when (!= err nil) (.closed c name err) (continue))
         (f in i)
         (.unread c in)
-        (.Close in)))))
+        (shut in)))))
 (go/method closed "closed tells that the file NAME can't be opened.\n" [^{:tag (* Call)} c ^string name ^error err]
   (if (.-Quotes c) (.complain c (+ "can't open '" name "': " (reason err)))
     (.complain c (+ name ": " (reason err)))))

@@ -1,0 +1,122 @@
+;; Tests that start other programs, each by its name (trials.ae); the head of test/NAME says what it does.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(ns more-drive (:require [arbace.string :as str] [host] [trials :refer :all]) (:import (java.io RandomAccessFile) (java.nio.file Files)))
+(defn- same? [a b] (= -1 (Files/mismatch (.toPath (host/file a)) (.toPath (host/file b)))))
+(defn- fail "The test ends; what was said last is shown." [& why] (host/say (str me ": FAIL: " (apply str why))) (when (host/there? (at "said")) (doseq [l (host/lines (host/text (at "said")))] (host/say (str "  " l)))) (host/end 1))
+(defn- said-by "WORDS run, all they say in the file `said`: the status." [opts & words] (apply ran (merge {:out (at "said") :both true} opts) words))
+
+;; ---- test/claude-pack-test
+(defn- boot-claude "The words for one of two steps of bin/boot-claude, by which no machine is started." [step & words] (into [(here "bin/boot-claude") ({:disk "disk" :pack "pack"} step)] words))
+(defn- claude-pack-test []
+  (let [store (at "store"), a #(at "a folder/" %), one (a "one.img"), two (a "two.img"), out (at "out"), it {"LISPM_STORE" store "TMPDIR" (str store "/tmp") "DISK_MIB" "512" "DISK_TIME" "1798675200"}, n (atom 0)
+        mode #(str/trim (host/out-of {} "stat" "-c" "%a" %)), unpack (fn [pieces disk] ["sh" (here "bin/lib/disk-unpack") pieces disk]), pack (fn [disk] (boot-claude :pack disk (at "to/no"))), kept (str store "/kept/claude.img"), sparse! #(must {} "cp" "--sparse=always" %1 %2)
+        refused (fn [what words command & [opts]] ; it fails, says so, and leaves nothing in to/
+                  (when (zero? (apply said-by (merge {:with it} opts) command)) (fail "not refused: " what)) (when-not (re-find (re-pattern words) (host/text (at "said"))) (fail "refused, with other words: " what))
+                  (when-let [left (seq (names (at "to")))] (fail what ": left behind: " (str/join " " left))) (swap! n inc) (host/say (str "refused: " what)))
+        pieces (at "w"), list! #(put! (str pieces ".list") (% (host/text (str out ".list")))), line! (fn [i f] (fn [text] (str/join (map-indexed (fn [k l] (str (if (= i k) (f l) l) "\n")) (host/lines text))))), within {:with (assoc it "PATH" (str (at "bin") ":" (System/getenv "PATH")))}]
+    (folder! (str store "/kept") (str store "/tmp") (at "a folder") (at "bin") (at "to"))
+    ;; (by two umasks, which must not show)
+    (doseq [[mask disk] [["077" one] ["000" two]]] (when-not (zero? (apply said-by {:with it} "sh" "-c" (str "umask " mask "; exec \"$@\"") "x" (boot-claude :disk disk))) (fail "no disk")))
+    (when-not (same? one two) (fail "made twice, the disk is another")) (when-not (= ["one.img" "one.img.packages" "two.img" "two.img.packages"] (names (at "a folder"))) (fail "something else lies beside the disk: " (str/join " " (names (at "a folder")))))
+    ;; (what may be packed is a list that somebody has looked at, one for each processor: init/claude/packages-PROCESSOR)
+    (let [processor (str/trim (host/out-of {} "uname" "-m"))]
+      (if-not (host/there? (here "init/claude/packages-" processor)) (host/not-run me "no list of packages for " processor ", so nothing is packed here; the disk made twice is the same")
+        (do (when-not (zero? (apply said-by {:with it} (boot-claude :pack one out))) (fail "not packed")) (when-not (= ["600" "600"] (map mode [(str out ".gz") (str out ".list")])) (fail "what is packed is open to others"))
+            (when-not (and (zero? (apply said-by {} (unpack out (a "back")))) (same? one (a "back")) (= "600" (mode (a "back")))) (fail "it doesn't come back"))
+            (when-not (< (parse-long (first (host/words (host/out-of {} "du" "-m" (a "back"))))) 100) (fail "it comes back without its holes"))
+            (let [to-x (unpack pieces (at "to/x"))]
+              (must {} "cp" (str out ".gz") (str pieces ".gz"))
+              (list! (line! 3 #(str/replace % #"^([0-9]*) " "$11 "))) (refused "a wrong place" "w.list is not whole" to-x)
+              (list! #(str/join (map (fn [l] (str l "\n")) (butlast (host/lines %))))) (refused "a line less" "w.list is not whole" to-x)
+              (list! (line! 1 #(str/replace-first % " " " 1"))) (refused "another size" "w.list is not whole" to-x)
+              (list! identity) (must {:out (str pieces ".gz")} "head" "-c" "100000" (str out ".gz")) (refused "pieces broken off" "is .*w.gz whole" to-x)
+              (must {:out (str pieces ".gz")} "sh" "-c" "{ head -c 65536 /dev/zero; gunzip -c \"$1\" | tail -c +65537; } | gzip -c" "x" (str out ".gz")) (refused "other pieces" "not what the list says" to-x))
+            (refused "a disk that is there" "is there already" (unpack out (a "back"))) (when-not (same? one (a "back")) (fail "it was written over"))
+            (link! "/nowhere/x" (at "link")) (refused "a link that leads nowhere" "is there already" (unpack out (at "link"))) (when-not (Files/isSymbolicLink (.toPath (host/file (at "link")))) (fail "the link was replaced"))
+            (refused "no room for the pieces" "is there room" (concat ["sh" "-c" "ulimit -f 20000; trap '' XFSZ; exec \"$@\"" "x"] (unpack out (at "to/x"))))
+            (let [tool! #(put! (at "bin/" %1) (str "#!/bin/sh\n" %2 "\n") 0755), command (unpack out (at "to/x"))]
+              (tool! "dd" "case \"$*\" in *notrunc*) echo \"dd: No space left on device\" >&2; exit 1 ;; esac; exec /bin/dd \"$@\"") (refused "no room for the disk" "No space left on device" command within) (.delete (host/file (at "bin/dd")))
+              (tool! "ln" "exit 1") (refused "a volume without second names" "could not be named" command within)
+              (tool! "ln" "echo mine > \"$2\"; exec /bin/ln \"$@\"")
+              (when-not (and (not (zero? (apply said-by within command))) (str/includes? (host/text (at "said")) "came meanwhile") (= "mine\n" (host/text (at "to/x")))) (fail "a disk that came meanwhile")) (.delete (host/file (at "to/x"))) (swap! n inc) (host/say "refused: a disk that came meanwhile"))
+            (sparse! one kept) (refused "the kept disk packed" "is the user's own" (pack kept)) (link! kept (at "a.img")) (refused "the same through a link" "is the user's own" (pack (at "a.img")))
+            (must {} "ln" kept (at "b.img")) (refused "the same by another name" "is the user's own" (pack (at "b.img")))
+            (refused "a disk that a machine runs on" "a machine is running" (concat ["flock" "-n" two] (pack two)))
+            (let [put-at! (fn [place b] (with-open [r (RandomAccessFile. ^String two "rw")] (.seek r (long place)) (.write r ^bytes (host/latin-bytes b)))), table (with-open [r (RandomAccessFile. ^String one "r")] (.seek r (+ 4096 8)) (bit-and 0xffffffff (long (Integer/reverseBytes (.readInt r)))))]
+              (put-at! 1076 "\u0001") (refused "a disk that was started" "was mounted: a machine was started" (pack two))
+              (sparse! one two) (put-at! (+ (* table 4096) 256 16) "alic") (refused "a time on it changed, which the judge doesn't see" "made again from the same files, the disk is another" (pack two)))
+            (host/say (str "claude-pack-test: ok: the disk is the same each time, comes back as it was, and " @n " things are refused")))))))
+
+;; ---- test/check-test
+(defn- check-test []
+  (let [c (at "c"), forms (str c "/bin/lib/check.ae"), n (atom 0)
+        begun (fn [& words] (apply said-by {:with {"LISPM_STORE" (at "store") "ARBACE_EXE" host/exe}} (str c "/bin/check") words)), total #(some-> (re-find #"(?m)^check: ([0-9]+) passed, [0-9]+ not run, 0 failed" (host/text (at "said"))) second parse-long)
+        told (fn [fine & why] (when-not fine (apply fail why)) (swap! n inc))]
+    (folder! (str c "/test")) (must {} "cp" "-r" (here "bin") (here "pin") c)
+    ;; (in the copy each check is a stand-in that says ok)
+    (doseq [f (remove #{"bin/lib/tool"} (distinct (map second (re-seq #"\"((?:test|bin)/[a-z0-9/-]+)\"" (host/text forms)))))] (put! (str c "/" f) "#!/bin/sh\necho \"ok: 1 of 1\"\n" 0755))
+    (let [few (when (zero? (begun)) (total)), _ (told (and few (< 20 few)) "without a word bin/check doesn't begin, or a check fails that is a stand-in"), every (when (zero? (begun "all")) (total))]
+      (told (and every (> every few)) "bin/check all has no more checks than bin/check")
+      (doseq [words [["al"] ["all" "more"] [""]]] (told (and (= 2 (apply begun words)) (str/includes? (host/text (at "said")) "no such word")) "not refused: bin/check " (pr-str words)))
+      (put! (str c "/test/store-test") "#!/bin/sh\necho no; exit 1\n") (told (and (= 1 (begun)) (str/includes? (host/text (at "said")) ", 1 failed")) "a check that fails is not told at the end")
+      (put! (str c "/test/store-test") "#!/bin/sh\necho 'store-test: not run: no such thing here'; exit 3\n")
+      (told (let [st (begun), said (host/text (at "said")), [_ n] (re-find #"(?m)^check: ([0-9]+) passed, [1-9][0-9]* not run, 0 failed" said)] (and (zero? st) n (= (dec few) (parse-long n)) (re-find #"(?m)^\| .* \| not run \| no such thing here \|$" said))) "a check that can't run is not counted as one that wasn't run, with its reason")
+      (put! (str c "/test/store-test") "#!/bin/sh\necho 'no words'; exit 3\n") (told (and (= 1 (begun)) (str/includes? (host/text (at "said")) ", 1 failed")) "a check that ends with 3 and says nothing of it is not told as a failure")
+      (put! (str c "/test/store-test") "#!/bin/sh\necho 'ok: 1 of 1'\n" 0755)
+      ;; the fault that it had: a set that is asked for nil has it, and gives nil
+      (host/made-of! forms #(str/replace % "(contains? #{nil \"all\"} word)" "(#{nil \"all\"} word)")) (told (= 2 (begun)) "the control passes: bin/check that refuses to begin without a word")
+      (host/say (str "check-test: ok: " @n " of " @n ": bin/check begins without a word with " few " checks, with all it has " every ", another word is refused, a check that fails is told, and one that can't run is neither")))))
+
+;; ---- test/store-test
+(def wrong-places "[$repo WHAT IS SAID, THE CODE BEFORE store.bash IS SOURCED]"
+  [["unset" "$repo is unset" ":"] ["empty" "$repo is empty" "repo="] ["relative" "$repo (../..) is not absolute" "repo=../.."] ["the working directory" "$repo (.) is not absolute" "repo=.; cd \"$REPO\""] ["the root" "$repo is / (/)" "repo=/"]
+   ["the root by another name" "$repo is / " "repo=$T/root"] ["a directory that is no checkout" "" "repo=$T/plain"] ["one that is not there" "" "repo=$T/none"] ["a directory of the checkout" "" "repo=$REPO/bin"]])
+(defn- store-test []
+  (let [lib (here "bin/lib/store.bash"), store (at "store"), copy (at "copy/bin/lib/store.bash"), now (at "at/now"), gone! #(when (host/there? %) (host/tree! %)), out #(host/text (at %)), total (count wrong-places)
+        places ["env" "-u" "TMPDIR" "-u" "LISPM_WORK" (str "ARBACE=" (at "arbace")) (str "LISPM_STORE=" store)], sourced (fn [repo] (apply ran {:out (at "out") :err (at "err")} (concat places [(str "repo=" repo) "bash" "-euc" ". \"$repo/bin/lib/store.bash\"; echo \"$LISPM_WORK\""])))
+        refusal (fn [lib words code] ; whether LIB, sourced after CODE, says that one line and leaves no variable and no file
+                  (gone! store) (folder! now)
+                  (apply ran {:dir now :out (at "out") :err (at "err")} (concat ["env" "-u" "repo"] places [(str "LIB=" lib) (str "T=" (at)) (str "REPO=" host/repo) "bash" "-c" (str code "; st=0; . \"$LIB\" || st=$?; echo \"$st ${LISPM_WORK-unset} ${_why-unset}\"")]))
+                  (let [made? (or (host/there? store) (host/there? (at "arbace")) (seq (names now)))] (gone! now) (and (not made?) (= "1 unset unset\n" (out "out")) (= 1 (count (host/lines (out "err")))) (str/includes? (out "err") (str "store.bash: refused: " words)))))
+        stop (fn [& why] (host/say (apply str "store-test: " why)) (host/end 1)), without! (fn [re to] (let [s (host/text lib), t (str/replace s re "")] (when (= s t) (stop "the control: nothing was planted")) (put! to t)))
+        ;; what a checkout with a stand-in for the monitor, and LIB, does with the store
+        stand-in (fn [lib] (let [in (at "in")] (gone! in) (folder! (str in "/bin/lib") (str in "/pin")) (must {} "cp" (here "pin/linux.edn") (here "pin/alpine.edn") (str in "/pin/")) (put! (str in "/bin/kdvmm") "#!/bin/bash\necho \"kdvmm: system halted;\"\n" 0755) (must {} "cp" lib (str in "/bin/lib/store.bash")) (zero? (sourced in))))]
+    (folder! (at "plain") (at "at") (at "copy/bin/lib")) (link! "/" (at "root"))
+    (doseq [[name words code] wrong-places] (when-not (refusal lib words code) (stop "$repo " name ": not refused as it should be: " (out "out") (out "err"))))
+    (sourced host/repo) (when-not (and (str/starts-with? (out "out") (str store "/work/")) (host/there? store "/tmp")) (stop "the checkout's own path: not taken: " (out "out")))
+    ;; the control, a copy that asks nothing: each of the cases must fail with it
+    (without! #"(?m)^if \[ -n \"\$_why\" \].*\n" copy)
+    (doseq [[name words code] wrong-places] (when (refusal copy words code) (stop "the control: $repo " name ": a copy without the refusal passes")) (when-not (host/there? store) (stop "the control: $repo " name ": the copy made nothing, so the test shows nothing")))
+    ;; a stand-in for the monitor: no store that isn't a trial's by its own file. The control: without the refusal it takes one
+    (gone! store) (folder! store) (when (or (stand-in lib) (not (str/includes? (out "err") "is not the monitor but a stand-in")) (seq (names store))) (stop "a stand-in for the monitor is given a store that isn't a trial's"))
+    (without! #"(?ms)^if \[ ! -e \"\$LISPM_STORE/trial\".*?^fi$\n" (at "unasked")) (when-not (stand-in (at "unasked")) (stop "the control: without the refusal the stand-in gets no store either"))
+    (put! (str store "/trial") "") (when-not (stand-in lib) (stop "a trial's own store is refused: " (out "err")))
+    (host/say (str "store-test: " total " of " total " wrong paths refused in one line, nothing made; the right one taken; without the refusal " total " of " total " are told; a stand-in for the monitor gets a trial's store alone"))))
+
+;; ---- test/shared-test
+(defn- shared-test []
+  (let [go (System/getenv "LISPM_GO"), arch (if (= "aarch64" (str/trim (host/out-of {} "uname" "-m"))) "arm64" "amd64"), dir (at "go"), head (here "test/shared/go/shared.ae"), kept (str (System/getenv "LISPM_STORE") "/gocache"), cache (if (host/there? kept) kept (at "gocache")), text (host/text head), stop #(do (host/say (apply str "FAIL: shared-test: " %&)) (host/end 1))
+        go! (fn [os on & words] (apply said-by {:dir dir :with {"CGO_ENABLED" "0" "GOOS" os "GOARCH" on "GOENV" "off" "GOFLAGS" "" "GOWORK" "off" "GOPROXY" "off" "GOCACHE" cache "GOTOOLCHAIN" "local"}} go words)), said #(host/lines (host/text (at "said"))), first-of (fn [n] (str/join "\n" (take n (said))))
+        shared (fn [d] (sort (for [f (names d) :when (and (str/ends-with? f ".ae") (not (re-find #"(?m)^\(in-ns " (host/text (str d "/" f)))))] (str/replace f #"\.ae$" "")))), listed (sort (map second (re-seq #"(?m)^\(load \"\.\./\.\./\.\./vmm/go/kdvmm/(.*)\"\)$" text)))
+        taken (fn [] ; the names that the files lack without their program, for either system
+                (doseq [f ["program.go" "program_test.go"]] (must {} "mv" (str dir "/" f) (at)))
+                (let [lost (doall (mapcat (fn [os] (go! os "arm64" "build" "-gcflags=-e" "-o" (at "none") ".") (keep #(second (re-find #".*: undefined: (.*)" %)) (said))) ["linux" "darwin"]))] (doseq [f ["program.go" "program_test.go"]] (must {} "mv" (at f) dir)) (sort (distinct lost))))]
+    (when-not (.canExecute (host/file go)) (stop "no Go toolchain at " go " (LISPM_GO, ARBACE_GOROOT)"))
+    (when-not (= listed (shared (here "vmm/go/kdvmm"))) (stop "test/shared/go/shared.ae doesn't load the files of vmm/go/kdvmm/ that have no in-ns")) (doseq [f listed] (when-not (str/includes? text (str "\"" f ".go\"")) (stop "test/shared/go/shared.ae doesn't list " f ".go")))
+    (folder! dir)
+    (when-not (zero? (said-by {:dir (System/getenv "ARBACE") :with {"ARBACE_GOROOT" (str (.getParentFile (.getParentFile (host/file go)))) "ARBACE_HOST_EXE" host/exe}} "bin/repr-go" "print" "--layout" "gofmt" head dir)) (stop "not printed as Go: " (str/join "\n" (take-last 3 (said)))))
+    (put! (str dir "/go.mod") "module shared\n\ngo 1.27\n")
+    (doseq [[os on] [["linux" "arm64"] ["linux" "amd64"] ["darwin" "arm64"]]] (when-not (zero? (go! os on "vet" ".")) (stop os "/" on ": " (first-of 5))))
+    (let [lacks (taken), says (some-> (re-find #"take from their program: ([^.]*)\." (host/text (here "plan/MONITOR.md"))) second (str/replace #"[`,]" "") host/words)]
+      (when-not (and (seq lacks) (= lacks says)) (stop "the shared files take from their program: " (str/join " " lacks) "; plan/MONITOR.md says: " (str/join " " says)))
+      (when-not (zero? (go! "linux" arch "test" "-vet=off" "-v" "-timeout" "120s" ".")) (stop (str/join "\n" (take 20 (filter #(re-find #"^--- FAIL|^panic|_test\.go" %) (said))))))
+      (let [n (count (filter #(str/starts-with? % "--- PASS") (said))), of (count (mapcat #(re-seq #"(?m)^func Test" (host/text (str dir "/" %))) (filter #(str/ends-with? % "_test.go") (names dir))))
+            _ (when-not (and (= n of) (< 30 n)) (stop n " of " of " tests pass")), asked (fn [& words] (let [{:keys [exit out err]} (apply host/run {} "env" words)] (if (zero? exit) (str/trim-newline out) (str "exit " exit ": " out err))))
+            ran (asked "-u" "ARBACE_PATH" host/exe "-m" "arbace.go.run" (here "test/shared") "go.shared"), loaded (asked (str "ARBACE_PATH=" (here "test/shared")) host/exe "-e" "(require 'go.shared) (println :loaded)"), c (at "c")]
+        (when-not (= ran "shared: memory to 0x48000000, below it false, in it true") (stop "run by Arbace's interpreter it says: " ran)) (when-not (str/includes? loaded ":loaded") (stop "loaded at Arbace's prompt: " loaded))
+        (folder! c) (doseq [f (names (here "vmm/go/kdvmm")) :when (str/ends-with? f ".ae")] (put! (str c "/" f) (cond-> (host/text (here "vmm/go/kdvmm/" f)) (= f "rtc.ae") (str/replace #"(?m)^\(in-ns .*\n" ""))))
+        (when (= listed (shared c)) (stop "the control passes: a file more that is shared"))
+        (host/write! (str dir "/disk.go") (str (host/text (str dir "/disk.go")) "var _ = diskPlace\n")) (when (= lacks (taken)) (stop "the control passes: a shared file that takes a PC's name"))
+        (host/say (str "shared-test: ok: " (count (remove #(str/includes? % "_test") listed)) " files in a program of its own, from " (str/join " " lacks) "; " n " tests at 0x40000000; vetted for Linux on both machines and macOS on arm64; 2 of 2 controls told"))))))
+
+(end! ((case me "check-test" check-test "claude-pack-test" claude-pack-test "store-test" store-test "shared-test" shared-test)))

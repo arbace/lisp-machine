@@ -1,0 +1,138 @@
+(in-ns 'go.lispm.shell)
+(go/file "prompt.go" :imports [[look "lispm/look"] [os "os"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+;; The shell with a person: a prompt, a line, what it says, and again.
+(go/method converse "converse does what is typed until the person leaves.\n" [^{:tag (* Shell)} s]
+  (.remembers s)
+  (when [(values env there) (.look s "ENV")] (and there (!= env "")) (.guarded s (fn [] (.profile s (.prompt_ s env)))))
+  (let [going true]
+    (while going
+      (set! going false)
+      (let [(values args name) (values (.-args s) (.-name s))]
+        (when (not (.guarded s (fn [] (set! going (.turn s)))))
+          (set! going true)
+          (when (.-gone s) (return))
+          (when (or (> (.-calls s) 0) (> (.-filed s) 0)) (set! (.-args s) args))
+          (set! (.-name s) name)
+          (.afresh s))))))
+(go/method guarded "guarded does WHAT; false when a mistake, Ctrl-C or exit ended it, or a fault in these forms, which is told.\n" [^{:tag (* Shell)} s ^{:tag (func [])} what] :results [^bool well]
+  (defer ((fn []
+            (when [e (recover)] (!= e nil)
+              (syscall/Write 2 (conv (slice byte) (+ (.-called (.-all s)) ": a fault of the shell itself: " (said_ e) "\n")))
+              (syscall/Chdir (.-dir s))
+              (masked 0)
+              (when (> (.-tty (.-all s)) 0) (belongs (.-tty (.-all s)) (syscall/Getpid)))
+              (set! (values (.-status s) well) (values 2 false))))))
+  (return (not (.caught s (fn [^{:tag (* Shell)} _] (what))))))
+(go/func said_ "said_ is what a fault in these forms says.\n" ^string [^any e]
+  (when [(values one ok) (assert error e)] ok (return (.Error one)))
+  (when [(values one ok) (assert string e)] ok (return one))
+  "something is wrong")
+(go/method afresh "afresh lets go what a command had begun when it was broken off.\n" [^{:tag (* Shell)} s]
+  (.back s 0)
+  (.returned_ s 0)
+  (set! (values (.-skip s) (.-skips s) (.-loops s) (.-calls s) (.-tested s) (.-filed s)) (values on 0 0 0 0 0))
+  (set! (values (.-doing s) (.-showing s) (.-joins s) (.-fore s)) (values "" nil -1 false))
+  (set! (.-open (.-all s)) nil))
+
+(go/method turn "turn is one prompt and the command typed at it; false at the end.\n" ^bool [^{:tag (* Shell)} s]
+  (let [all (.-all s)]
+    (.heard s)
+    (.notices s)
+    (when (> (.-warned all) 0) (dec! (.-warned all)))
+    (let [(values line how) (.asked s "PS1")]
+      (switch how
+        (case [aBreak] (set! (.-pending all) (append (.-pending all) 2)) (when (.ignores s 2) (set! (.-pending all) nil)) (return true))
+        (case [aSignal] (return true))
+        (case [tooLate] (.say s 2 "\u0007timed out waiting for input: auto-logout\n") (return false))
+        (case [anEnd]
+          (when (and (aget (.-opts s) \I) (terminal (.real s (.at s 0)))) (.say s 2 "\nUse \"exit\" to leave shell.\n") (return true))
+          (when (.stays s) (return true))
+          (.say s 2 "\n")
+          (return false)))
+      (let [bare (strings/TrimLeft line " \t")
+            (values n first) (values (.-typed all) true)]
+        (inc! (.-typed all))
+        (when (or (== bare "") (== (aget bare 0) \#)) (set! (.-line s) (.-typed all)) (when (aget (.-opts s) \v) (.say s 2 (+ line "\n"))) (return true))
+        (let [r (Read "" (+ n 1))]
+          (set! (values (.-Echo r) (.-Typed r)) (values true true))
+          (set! (.-More r)
+            (fn [] :results [string bool]
+              (when first (set! first false) (return (+ line "\n") true))
+              (let [(values more how2) (.asked s "PS2")]
+                (switch how2
+                  (case [anEnd tooLate] (return "" false))
+                  (case [aBreak aSignal]
+                    (when (and (== how2 aBreak) (not (.ignores s 2))) (set! (.-pending all) (append (.-pending all) 2)))
+                    (.heard s)
+                    (.leave s 130)))
+                (inc! (.-typed all))
+                (return (+ more "\n") true))))
+          (.follow s r)
+          (set! (.-skip s) on)
+          (return true))))))
+(go/method asked "asked shows a prompt and lets a line be typed, or reads one where nobody types.\n" [^{:tag (* Shell)} s ^string name] :results [string int]
+  (let [(values prompt _) (.look s name)
+        fd (.real s (.at s 0))]
+    (set! prompt (.prompted s prompt))
+    (when (!= (settings_ fd) nil)
+      (return (.edit s prompt)))
+    (.say s 2 prompt)
+    (let [(values line b) (values (make (slice byte) 0 64) (make (slice byte) 1))]
+      (while true
+        (let [(values n err) (syscall/Read fd b)]
+          (when (== err syscall/EINTR) (continue))
+          (when (<= n 0) (if (== (len line) 0) (return "" anEnd) (return (conv string line) aLine)))
+          (when (== (aget b 0) \newline) (return (conv string line) aLine))
+          (set! line (append line (aget b 0))))))))
+
+(go/method prompted "prompted is the text of a prompt: first as the shell expands it, then what stands behind a \\.\n" ^string [^{:tag (* Shell)} s ^string t]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (for [i 0] (< i (len t)) (inc! i) ; a \$ is still to be one afterwards
+      (if (and (== (aget t i) \\) (< (+ i 1) (len t)))
+        (do (when (== (aget t (+ i 1)) \$) (.WriteString (addr b) "\\\\"))
+            (.WriteString (addr b) (subslice t i (+ i 2)))
+            (inc! i))
+        (.WriteByte (addr b) (aget t i))))
+    (let [status (.-status s)]
+      (set! t (.prompt_ s (.String (addr b))))
+      (set! (.-status s) status)))
+  (let [b (make (slice byte) 0 (len t))]
+    (while (!= t "")
+      (when (or (!= (aget t 0) \\) (== (len t) 1)) (set! b (append b (aget t 0))) (set! t (subslice t 1)) (continue))
+      (let [c (aget t 1)
+            rest (subslice t 2)
+            (values home ok) (.look s "HOME")
+            place (.-dir s)]
+        (when (and ok (!= home "") (!= home "/") (or (== place home) (strings/HasPrefix place (+ home "/")))) (set! place (+ "~" (subslice place (len home)))))
+        (switch c
+          (case [\h \H]
+            (let [(values name _) (os/Hostname)]
+              (when (== c \h) (let [(values first _ _) (strings/Cut name ".")] (set! name first)))
+              (set! b (append b (spread name)))))
+          (case [\u] (set! b (append b (spread (userName)))))
+          (case [\w] (set! b (append b (spread place))))
+          (case [\W] (when (!= place "/") (set! place (subslice place (+ (strings/LastIndexByte place \/) 1)))) (set! b (append b (spread place))))
+          (case [\$] (if (== (syscall/Geteuid) 0) (set! b (append b \#)) (set! b (append b \$))))
+          (case [\t \T \@ \A] (set! b (append b (spread (clock)))))
+          (case [\[] (set! b (append b 1)))
+          (case [\]] (set! b (append b 2)))
+          (case [\e \E] (set! b (append b 27)))
+          (case [\! \#] (set! b (append b c)))
+          (case [\x \0 \1 \2 \3 \4 \5 \6 \7]
+            (let [n 2]
+              (while (and (< n (len t)) (< n 4) (>= (strings/IndexByte "0123456789abcdefABCDEF" (aget t n)) 0) (or (== c \x) (< (aget t n) \8))) (inc! n))
+              (set! b (append b (spread (ansiText (subslice t _ n)))))
+              (set! rest (subslice t n))))
+          (case [\a \b \f \n \r \v \\] (set! b (append b (spread (ansiText (subslice t _ 2))))))
+          (default (set! b (append b c))))
+        (set! t rest)))
+    (conv string b)))
+(go/func userName ^string []
+  (let [(values all err) (look/Text "/etc/passwd")
+        me (decimal (syscall/Geteuid))]
+    (when (== err nil)
+      (range [_ line (strings/Split all "\n")]
+        (let [f (strings/Split line ":")] (when (and (> (len f) 2) (== (aget f 2) me)) (return (aget f 0))))))
+    "?"))
+(go/func clock ^string [] (.Format (time/Now) "15:04"))

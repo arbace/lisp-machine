@@ -1,0 +1,344 @@
+(in-ns 'go.lispm.text)
+(go/file "console.go" :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+;; The terminal itself: more, clear, reset, resize, ttysize, stty.
+
+;; ---- more
+(go/type showing "A text that more shows.\n" (struct (* terminal) ^{:tag (* Out)} to ^int row ^int column ^bool rest ^bool quit ^bool broken ^int64 size ^int64 at ^int next)) ; rest: without stopping; at: how much was shown; next: how many rows until it stops
+(go/func more ^int [^{:tag (* Call)} c]
+  (let [out (.-Out c) names (.-Args c)]
+    (when (or (not (isTerminal (.-fd out))) (and (== (len names) 0) (isTerminal (.-fd (.-In c))))) ; no screen, or nothing but keys to read: the text as it comes
+      (.each c (fn [^{:tag (* In)} in ^int _] (while true (let [b (.Piece in)] (when (== (len b) 0) (return)) (.Write out b)))))
+      (return 0))
+    (let [keys (keysOf (> (len names) 0))]
+      (when (< keys 0) (return (.fail c "no terminal to take keys from")))
+      (let [t (take keys out)]
+        (when (== t nil) (return (.fail c "the terminal can't be set")))
+        (defer (setBack t))
+        (set! (.-Quotes c) false)
+        (let [s (addr (lit showing :terminal t :to out :next (- (.-rows t) 1)))]
+          (.each c (fn [^{:tag (* In)} in ^int _]
+                     (when (.-quit s) (return))
+                     (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+                       (syscall/Fstat (.-fd in) (addr st))
+                       (set! (values (.-size s) (.-at s) (.-next s)) (values 0 0 (- (.-rows t) 1))) ; each file has a screen of its own
+                       (when (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (set! (.-size s) (.-Size st))))
+                     (while (not (.-quit s))
+                       (let [b (.Piece in)]
+                         (when (== (len b) 0) (return))
+                         (.show s b)))))
+          (set! (.-status c) 0) ; the terminal has shown what went wrong
+          (when (.-broken s) (return 1))
+          0)))))
+(go/method show "show writes B, and stops where the screen is full.\n" [^{:tag (* showing)} s ^{:tag (slice byte)} b]
+  (range [i c b]
+    (let [wide 0 to (.-column s)]
+      (cond (or (== c 10) (== c 13)) (set! to 0)
+            (== c 9) (set! to (* 8 (+ (/ (.-column s) 8) 1)))
+            (== c 8) (set! to (max 0 (- (.-column s) 1)))
+            (or (< c 32) (and (>= c 0x80) (< c 0xc0))) (do) ; not to be seen; or within a character, which its first byte counts
+            :else (let [(values r _) (utf8First (subslice b i))] (set! wide (breadth r)) (set! to + wide)))
+      (when (and (> wide 0) (> to (.-columns s)) (> (.-column s) 0)) (set! to wide) (dec! (.-next s))) ; it goes on in the next row
+      (when (and (not (.-rest s)) (<= (.-next s) 0))
+        (stopThere s)
+        (when (.-quit s) (return)))
+      (set! (.-at s) + 1)
+      (.Byte (.-to s) c)
+      (when (== c 10) (dec! (.-next s)))
+      (set! (.-column s) to))))
+(go/func utf8First "utf8First is the first character of B.\n" [^{:tag (slice byte)} b] :results [rune int]
+  (range [i r (conv string (subslice b _ (min 4 (len b))))] (return r i))
+  (return 0 0))
+(go/func stopThere "stopThere tells how far it is and does what the key says.\n" [^{:tag (* showing)} s]
+  (let [said "--More-- "]
+    (when (> (.-size s) 0) (set! said (+ "--More-- (" (decimal (/ (* 100 (.-at s)) (.-size s))) "% of " (decimal (.-size s)) " bytes)")))
+    (while true
+      (.Say (.-to s) said)
+      (let [k (.key (.-terminal s) -1)]
+        (.Say (.-to s) "\r\u001b[K")
+        (switch k
+          (case [\space \f 6 keyPageDown] (do (set! (.-next s) (- (.-rows s) 1)) (return)))
+          (case [10 13 \j keyDown] (do (set! (.-next s) 1) (return)))
+          (case [\d 4] (do (set! (.-next s) (max 1 (/ (.-rows s) 2))) (return)))
+          (case [\r \R] (do (set! (.-rest s) true) (return)))
+          (case [\q \Q gone] (do (set! (.-quit s) true) (return)))
+          (case [3] (do (.Say (.-to s) (+ said "\n")) (set! (values (.-quit s) (.-broken s)) (values true true)) (return)))
+          (case [resized] (do))
+          (default (do (set! said "(Enter:next line Space:next page Q:quit R:show the rest)")
+                       (when (>= (len said) (.-columns s)) (set! said (subslice said _ (- (.-columns s) 1)))))))))))
+
+;; ---- clear, reset, resize, ttysize
+(go/func emptied ^int [^{:tag (* Call)} c] (.Say (.-Out c) "\u001b[H\u001b[J") 0)
+(go/func reset ^int [^{:tag (* Call)} c]
+  (let [^syscall/Termios t (zero syscall/Termios)]
+    (when (not (isTerminal (.-fd (.-Out c)))) (return 0))
+    (.Say (.-Out c) "\u001bc\u001b(B\u001b[m\u001b[J\u001b[?25h")
+    (flush (.-Out c))
+    (when (not (settings 0 (addr t))) (return (.fail c "standard input: Not a tty")))
+    (sane (addr t))
+    (set 0 (addr t))
+    0))
+(go/func resize ^int [^{:tag (* Call)} c]
+  (when (< (.-fd (.-Err c)) 0) (return (.fail c "there is no terminal here to ask")))
+  (let [t (take 0 (.-Err c))]
+    (if (== t nil) (.Say (.-Err c) "\u001b7\u001b[r\u001b[999;999H\u001b[6n\u001b8")
+      (.Say (.-Err c) "\u001b7\u001b[r\u001b[999;999H\u001b[6n")) ; where is the cursor, that was sent as far as there is a screen
+    (flush (.-Err c))
+    (let [rows 0 columns 0]
+      (when (!= t nil)
+        (let [said ""]
+          (while (< (len said) 32)
+            (let [k (.one t 3000)]
+              (when (or (> k 255) (== k 3)) (break))
+              (set! said + (conv string (conv rune k)))
+              (when (== k \R) (break))))
+          (let [(values _ place _) (strings/Cut said "\u001b[")
+                (values row column _) (strings/Cut (strings/TrimSuffix place "R") ";")]
+            (set! (values rows columns) (values (numberOr row 0) (numberOr column 0)))))
+        (.Say (.-Err c) "\u001b8")
+        (flush (.-Err c))
+        (when (and (> rows 0) (> columns 0)) (setSize 2 rows columns))
+        (setBack t))
+      (.Say (.-Out c) (+ "COLUMNS=" (numeral columns) ";LINES=" (numeral rows) ";export COLUMNS LINES;\n"))
+      (when (or (== rows 0) (== columns 0)) (return 1))
+      0)))
+(go/func setSize "setSize tells the terminal at FD how big it is.\n" ^bool [^int fd ^int rows ^int columns]
+  (let [size (lit (array 4 uint16) (conv uint16 rows) (conv uint16 columns))
+        (values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) syscall/TIOCSWINSZ (conv uintptr (conv unsafe/Pointer (addr size))))]
+    (return (== err 0))))
+(go/func ttysize ^int [^{:tag (* Call)} c]
+  (let [rows 0 columns 0 said ""]
+    (range [_ fd (lit (slice int) 0 1 2)] (when (and (>= (.-fd (.-Out c)) 0) (== columns 0)) (set! (values rows columns) (sizeOf fd))))
+    (when (== rows 0) (set! rows 24))
+    (when (== columns 0) (set! columns 80))
+    (when (== (len (.-Args c)) 0) (set! said (+ (numeral columns) " " (numeral rows))))
+    (range [i word (.-Args c)]
+      (when (and (> i 0) (!= said "")) (set! said + " "))
+      (cond (strings/HasPrefix word "w") (set! said + (numeral columns))
+            (strings/HasPrefix word "h") (set! said + (numeral rows))))
+    (.Say (.-Out c) (+ said "\n"))
+    0))
+
+;; ---- stty
+(go/type mode "A setting: a bit of one of the four words of settings, or several that are one of a choice. how: s is what sane has, its opposite S; h isn't listed; 1 takes no - before it.\n"
+  (struct ^string name ^int word ^uint32 bits ^uint32 mask ^string how))
+(go/const [inWord iota] [outWord] [controlWord] [localWord])
+(go/var ^{:tag (slice mode)} modes
+  (lit (slice mode)
+       (lit _ "parenb" controlWord 0x100 0 "") (lit _ "parodd" controlWord 0x200 0 "") (lit _ "cmspar" controlWord 0x40000000 0 "") (lit _ "cs5" controlWord 0 0x30 "1") (lit _ "cs6" controlWord 0x10 0x30 "1") (lit _ "cs7" controlWord 0x20 0x30 "1") (lit _ "cs8" controlWord 0x30 0x30 "1")
+       (lit _ "hupcl" controlWord 0x400 0 "") (lit _ "hup" controlWord 0x400 0 "h") (lit _ "cstopb" controlWord 0x40 0 "") (lit _ "cread" controlWord 0x80 0 "s") (lit _ "clocal" controlWord 0x800 0 "") (lit _ "crtscts" controlWord 0x80000000 0 "")
+       (lit _ "ignbrk" inWord 1 0 "S") (lit _ "brkint" inWord 2 0 "s") (lit _ "ignpar" inWord 4 0 "") (lit _ "parmrk" inWord 8 0 "") (lit _ "inpck" inWord 0x10 0 "") (lit _ "istrip" inWord 0x20 0 "") (lit _ "inlcr" inWord 0x40 0 "S") (lit _ "igncr" inWord 0x80 0 "S")
+       (lit _ "icrnl" inWord 0x100 0 "s") (lit _ "ixon" inWord 0x400 0 "") (lit _ "ixoff" inWord 0x1000 0 "S") (lit _ "tandem" inWord 0x1000 0 "h") (lit _ "iuclc" inWord 0x200 0 "S") (lit _ "ixany" inWord 0x800 0 "S") (lit _ "imaxbel" inWord 0x2000 0 "s") (lit _ "iutf8" inWord 0x4000 0 "S")
+       (lit _ "opost" outWord 1 0 "s") (lit _ "olcuc" outWord 2 0 "S") (lit _ "ocrnl" outWord 8 0 "S") (lit _ "onlcr" outWord 4 0 "s") (lit _ "onocr" outWord 0x10 0 "S") (lit _ "onlret" outWord 0x20 0 "S") (lit _ "ofill" outWord 0x40 0 "S") (lit _ "ofdel" outWord 0x80 0 "S")
+       (lit _ "nl1" outWord 0x100 0x100 "1") (lit _ "nl0" outWord 0 0x100 "1s") (lit _ "cr3" outWord 0x600 0x600 "1") (lit _ "cr2" outWord 0x400 0x600 "1") (lit _ "cr1" outWord 0x200 0x600 "1") (lit _ "cr0" outWord 0 0x600 "1s")
+       (lit _ "tab3" outWord 0x1800 0x1800 "1") (lit _ "tab2" outWord 0x1000 0x1800 "1") (lit _ "tab1" outWord 0x800 0x1800 "1") (lit _ "tab0" outWord 0 0x1800 "1s") (lit _ "bs1" outWord 0x2000 0x2000 "1") (lit _ "bs0" outWord 0 0x2000 "1s")
+       (lit _ "vt1" outWord 0x4000 0x4000 "1") (lit _ "vt0" outWord 0 0x4000 "1s") (lit _ "ff1" outWord 0x8000 0x8000 "1") (lit _ "ff0" outWord 0 0x8000 "1s")
+       (lit _ "isig" localWord 1 0 "s") (lit _ "icanon" localWord 2 0 "s") (lit _ "iexten" localWord 0x8000 0 "s") (lit _ "echo" localWord 8 0 "s") (lit _ "echoe" localWord 0x10 0 "s") (lit _ "crterase" localWord 0x10 0 "h") (lit _ "echok" localWord 0x20 0 "s")
+       (lit _ "echonl" localWord 0x40 0 "S") (lit _ "noflsh" localWord 0x80 0 "S") (lit _ "xcase" localWord 4 0 "S") (lit _ "tostop" localWord 0x100 0 "S") (lit _ "echoprt" localWord 0x400 0 "S") (lit _ "prterase" localWord 0x400 0 "h") (lit _ "echoctl" localWord 0x200 0 "s") (lit _ "ctlecho" localWord 0x200 0 "h")
+       (lit _ "echoke" localWord 0x800 0 "s") (lit _ "crtkill" localWord 0x800 0 "h") (lit _ "flusho" localWord 0x1000 0 "S") (lit _ "extproc" localWord 0x10000 0 "S")))
+(go/type control "A control character: its name, its place, what it is when all is sane.\n" (struct ^string name ^int at ^byte sane))
+(go/var ^{:tag (slice control)} characters
+  (lit (slice control) (lit _ "intr" 0 3) (lit _ "quit" 1 28) (lit _ "erase" 2 127) (lit _ "kill" 3 21) (lit _ "eof" 4 4) (lit _ "eol" 11 0) (lit _ "eol2" 16 0) (lit _ "swtch" 7 0) (lit _ "start" 8 17) (lit _ "stop" 9 19) (lit _ "susp" 10 26)
+       (lit _ "rprnt" 12 18) (lit _ "werase" 14 23) (lit _ "lnext" 15 22) (lit _ "flush" 13 15)))
+;; The kernel's speeds, each at the place of its number; those above 15 behind a bit of their own.
+(go/var ^{:tag (slice int)} speeds
+  (lit (slice int) 0 50 75 110 134 150 200 300 600 1200 1800 2400 4800 9600 19200 38400 57600 115200 230400 460800 500000 576000 921600 1000000 1152000 1500000 2000000 2500000 3000000 3500000 4000000))
+(go/func speedCode "speedCode is a speed as the settings have it; false when there is none such.\n" [^int speed] :results [uint32 bool]
+  (range [i v speeds] (when (== v speed) (if (< i 16) (return (conv uint32 i) true) (return (bit-or 0x1000 (conv uint32 (- i 15))) true))))
+  (return 0 false))
+(go/func speedOf ^int [^uint32 code]
+  (let [i (conv int (bit-and code 15))]
+    (when (!= (bit-and code 0x1000) 0) (set! i + 15))
+    (aget speeds (min i (- (len speeds) 1)))))
+(go/func wordOf ^{:tag (* uint32)} [^{:tag (* syscall/Termios)} t ^int word]
+  (switch word (case [inWord] (return (addr (.-Iflag t)))) (case [outWord] (return (addr (.-Oflag t)))) (case [controlWord] (return (addr (.-Cflag t)))))
+  (addr (.-Lflag t)))
+(go/func sane "sane gives the settings that stty sane does.\n" [^{:tag (* syscall/Termios)} t]
+  (range [_ k characters] (set! (aget (.-Cc t) (.-at k)) (.-sane k)))
+  (set! (aget (.-Cc t) syscall/VMIN) 1)
+  (set! (aget (.-Cc t) syscall/VTIME) 0)
+  (range [_ m modes]
+    (when (not (strings/Contains (.-how m) "h"))
+      (let [w (wordOf t (.-word m))]
+        (cond (strings/Contains (.-how m) "s") (set! (deref w) (bit-or (bit-and-not (deref w) (.-mask m)) (.-bits m)))
+              (strings/Contains (.-how m) "S") (set! (deref w) bit-and-not (.-bits m)))))))
+(go/func setMode "setMode changes the settings as one word says; false when it is none that is known.\n" ^bool [^{:tag (* syscall/Termios)} t ^string word]
+  (let [name (strings/TrimPrefix word "-") off (strings/HasPrefix word "-")
+        each (fn ^bool [^string words] (range [_ w (strings/Fields words)] (setMode t w)) (return true))]
+    (switch word
+      (case ["sane"] (do (sane t) (return true)))
+      (case ["raw" "-cooked"] (do (set! (values (.-Iflag t) (aget (.-Cc t) syscall/VMIN) (aget (.-Cc t) syscall/VTIME)) (values 0 1 0)) (each "-opost -isig -icanon -xcase") (return true)))
+      (case ["cooked" "-raw"] (return (each "brkint ignpar istrip icrnl ixon opost isig icanon")))
+      (case ["cbreak"] (return (each "-icanon")))
+      (case ["-cbreak"] (return (each "icanon")))
+      (case ["evenp" "parity"] (return (each "parenb -parodd cs7")))
+      (case ["oddp"] (return (each "parenb parodd cs7")))
+      (case ["-evenp" "-parity" "-oddp"] (return (each "-parenb cs8")))
+      (case ["nl"] (return (each "-icrnl -onlcr")))
+      (case ["-nl"] (return (each "icrnl -inlcr -igncr onlcr -ocrnl -onlret")))
+      (case ["lcase" "LCASE"] (return (each "xcase iuclc olcuc")))
+      (case ["-lcase" "-LCASE"] (return (each "-xcase -iuclc -olcuc")))
+      (case ["litout"] (return (each "-parenb -istrip -opost cs8")))
+      (case ["-litout"] (return (each "parenb istrip opost cs7")))
+      (case ["pass8"] (return (each "-parenb -istrip cs8")))
+      (case ["-pass8"] (return (each "parenb istrip cs7")))
+      (case ["crt"] (return (each "echoe echoctl echoke")))
+      (case ["decctlq"] (return (each "-ixany")))
+      (case ["-decctlq"] (return (each "ixany")))
+      (case ["tabs"] (return (each "tab0")))
+      (case ["-tabs"] (return (each "tab3")))
+      (case ["ek" "dec"]
+        (do (set! (values (aget (.-Cc t) 2) (aget (.-Cc t) 3)) (values 127 21))
+            (when (== word "dec") (set! (aget (.-Cc t) 0) 3) (each "echoe echoctl echoke -ixany"))
+            (return true))))
+    (range [_ m modes]
+      (when (== (.-name m) name)
+        (when (and off (strings/Contains (.-how m) "1")) (return false))
+        (let [w (wordOf t (.-word m))]
+          (if off (set! (deref w) bit-and-not (.-bits m)) (set! (deref w) (bit-or (bit-and-not (deref w) (.-mask m)) (.-bits m)))))
+        (return true)))
+    false))
+(go/func shownControl "shownControl is a control character as stty writes it: ^C, M-^A, <undef>.\n" ^string [^byte c]
+  (when (== c 0) (return "<undef>"))
+  (let [s ""]
+    (when (>= c 128) (set! s "M-") (set! c - 128))
+    (cond (== c 127) (return (+ s "^?"))
+          (< c 32) (return (+ s "^" (conv string (conv rune (+ c 64))))))
+    (+ s (conv string (conv rune c)))))
+(go/type wrapped "Words in lines that are no wider than the terminal.\n" (struct ^{:tag (* Out)} to ^int width ^int used))
+(go/method word "word writes a word behind a blank, or in the next line; \"\" ends the line.\n" [^{:tag (* wrapped)} w ^string s]
+  (cond (== s "") (do (when (> (.-used w) 0) (.Say (.-to w) "\n")) (set! (.-used w) 0) (return))
+        (and (> (.-used w) 0) (>= (+ (.-used w) 1 (len s)) (.-width w))) (do (.Say (.-to w) "\n") (set! (.-used w) 0))
+        (> (.-used w) 0) (do (.Say (.-to w) " ") (inc! (.-used w))))
+  (.Say (.-to w) s)
+  (set! (.-used w) + (len s)))
+(go/func speedWords ^string [^{:tag (* syscall/Termios)} t ^bool short]
+  (let [in (speedOf (bit-and (>> (.-Cflag t) 16) 0x100f)) out (speedOf (bit-and (.-Cflag t) 0x100f))]
+    (cond (or (== in 0) (== in out)) (do (when short (return (numeral out))) (return (+ "speed " (numeral out) " baud;")))
+          short (return (+ (numeral in) " " (numeral out))))
+    (+ "ispeed " (numeral in) " baud; ospeed " (numeral out) " baud;")))
+(go/func stty ^int [^{:tag (* Call)} c]
+  (let [fd (.-fd (.-In c)) name "standard input" all false short false
+        ^{:tag (slice string)} words nil
+        ^syscall/Termios t (zero syscall/Termios)
+        ^syscall/Termios got (zero syscall/Termios)]
+    (for [i 0] (< i (len (.-Args c))) (inc! i)
+      (let [w (aget (.-Args c) i)]
+        (cond (or (== w "-a") (== w "--all")) (set! all true)
+              (or (== w "-g") (== w "--save")) (set! short true)
+              (or (== w "-ag") (== w "-ga")) (set! (values all short) (values true true))
+              (strings/HasPrefix w "-F") (do (set! name (subslice w 2))
+                                             (when (== name "") (inc! i) (when (== i (len (.-Args c))) (return (.fail c "-F requires an argument"))) (set! name (aget (.-Args c) i))))
+              :else (set! words (append words w)))))
+    (when (and all short) (return (.fail c "-a and -g are mutually exclusive")))
+    (when (and (or all short) (> (len words) 0)) (return (.fail c "modes may not be set when -a or -g is used")))
+    (when (!= name "standard input")
+      (let [(values it err) (syscall/Open name (bit-or syscall/O_RDWR syscall/O_NONBLOCK syscall/O_CLOEXEC syscall/O_NOCTTY) 0)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (defer (syscall/Close it))
+        (set! fd it)))
+    (when (or (< fd 0) (not (settings fd (addr t)))) (return (.fail c (+ name ": Not a tty"))))
+    (let [changed false asked t (values rows columns) (sizeOf fd) sized false
+          say (lit (slice string))]
+      ;; all words are read before anything is set
+      (for [i 0] (< i (len words)) (inc! i)
+        (let [w (aget words i) value ""
+              need (fn ^bool [] (inc! i) (when (== i (len words)) (.fail c (+ w " requires an argument")) (return false)) (set! value (aget words i)) (return true))]
+          (when (setMode (addr asked) w) (set! changed true) (continue))
+          (let [at -1]
+            (range [_ k characters] (when (== (.-name k) w) (set! at (.-at k))))
+            (when (>= at 0)
+              (when (not (need)) (return 1))
+              (let [v 0]
+                (cond (or (== value "") (== value "^-") (== value "undef")) (set! v 0)
+                      (== (len value) 1) (set! v (conv int (aget value 0)))
+                      (and (== (len value) 2) (== (aget value 0) \^)) (if (== (aget value 1) \?) (set! v 127) (set! v (conv int (bit-and (aget value 1) 0x9f))))
+                      :else (let [(values n ok) (.ranged c value 255)] (when (not ok) (return 1)) (set! v n)))
+                (set! (aget (.-Cc asked) at) (conv byte v))
+                (set! changed true)
+                (continue))))
+          (switch w
+            (case ["min" "time" "line" "rows" "cols" "columns" "ispeed" "ospeed"]
+              (when (not (need)) (return 1))
+              (let [most 255]
+                (when (strings/Contains "rows cols columns" w) (set! most 0x7fffffff))
+                (when (strings/HasSuffix w "speed") (set! most 0x7fffffff))
+                (let [(values n ok) (.ranged c value most)]
+                  (when (not ok) (return 1))
+                  (switch w
+                    (case ["min"] (set! (values (aget (.-Cc asked) syscall/VMIN) changed) (values (conv byte n) true)))
+                    (case ["time"] (set! (values (aget (.-Cc asked) syscall/VTIME) changed) (values (conv byte n) true)))
+                    (case ["line"] (set! (values (.-Line asked) changed) (values (conv byte n) true)))
+                    (case ["rows"] (set! (values rows sized) (values n true)))
+                    (case ["cols" "columns"] (set! (values columns sized) (values n true)))
+                    (default
+                      (let [(values code known) (speedCode n)]
+                        (when (not known) (return (.fail c (+ "invalid number '" value "'"))))
+                        (if (== w "ispeed") (set! (.-Cflag asked) (bit-or (bit-and-not (.-Cflag asked) 0x100f0000) (<< code 16)))
+                          (set! (.-Cflag asked) (bit-or (bit-and-not (.-Cflag asked) 0x100f) code)))
+                        (set! changed true)))))))
+            (case ["size"] (set! say (append say "size")))
+            (case ["speed"] (set! say (append say "speed")))
+            (default
+              (let [(values n err) (strconv/Atoi w)
+                    (values code known) (speedCode n)]
+                (when (and (== err nil) known (>= n 0) (not (strings/HasPrefix w "-")))
+                  (set! (.-Cflag asked) (bit-or (bit-and-not (.-Cflag asked) 0x100f100f) code (<< code 16)))
+                  (set! changed true)
+                  (continue))
+                (when (or (== err nil) (strings/HasPrefix w "-")) (return (.fail c (+ "invalid argument '" w "'"))))
+                (when (not (saved (addr asked) w)) (return (.fail c (+ "invalid number '" w "'"))))
+                (set! changed true))))))
+      (when (and sized (not (setSize fd (conv int (conv uint16 rows)) (conv int (conv uint16 columns))))) (return (.fail c name)))
+      (when changed
+        (let [err (set fd (addr asked))] (when (!= err nil) (return (.fail c (+ name ": " (reason err))))))
+        (settings fd (addr got))
+        (when (or (!= (.-Iflag got) (.-Iflag asked)) (!= (.-Oflag got) (.-Oflag asked)) (!= (.-Cflag got) (.-Cflag asked)) (!= (.-Lflag got) (.-Lflag asked)) (!= (.-Line got) (.-Line asked)) (!= (.-Cc got) (.-Cc asked)))
+          (return (.fail c (+ name ": cannot perform all requested operations")))))
+      (range [_ what say]
+        (if (== what "size") (do (set! (values rows columns) (sizeOf fd)) (.Say (.-Out c) (+ (numeral rows) " " (numeral columns) "\n")))
+          (do (settings fd (addr got)) (.Say (.-Out c) (+ (speedWords (addr got) true) "\n")))))
+      (when (> (len words) 0) (return 0))
+      (when short (.Say (.-Out c) (+ (joinedSettings (addr t)) "\n")) (return 0))
+      (.listed c (addr t) all rows columns)
+      0)))
+(go/method ranged "ranged reads a number up to MOST; false when it is none, which it has told.\n" [^{:tag (* Call)} c ^string s ^int most] :results [int bool]
+  (let [(values n err) (strconv/Atoi s)]
+    (when (or (!= err nil) (< n 0) (strings/HasPrefix s "+")) (.fail c (+ "invalid number '" s "'")) (return 0 false))
+    (when (> n most) (.fail c (+ "number " s " is not in 0.." (numeral most) " range")) (return 0 false))
+    (return n true)))
+(go/func joinedSettings "joinedSettings is the settings as -g writes them: four words and the characters, in hexadecimal.\n" ^string [^{:tag (* syscall/Termios)} t]
+  (let [hex (fn ^string [^uint32 v] (return (strconv/FormatUint (conv uint64 v) 16)))
+        s (+ (hex (.-Iflag t)) ":" (hex (.-Oflag t)) ":" (hex (.-Cflag t)) ":" (hex (.-Lflag t)))]
+    (range [_ k (.-Cc t)] (set! s + (+ ":" (hex (conv uint32 k)))))
+    s))
+(go/func saved "saved reads what -g wrote.\n" ^bool [^{:tag (* syscall/Termios)} t ^string s]
+  (let [p (strings/Split s ":") now (deref t)]
+    (when (!= (len p) (+ 4 (len (.-Cc t)))) (return false))
+    (range [i w p]
+      (let [(values v err) (strconv/ParseUint w 16 32)]
+        (when (!= err nil) (return false))
+        (if (< i 4) (set! (deref (wordOf (addr now) i)) (conv uint32 v)) (set! (aget (.-Cc now) (- i 4)) (conv byte v)))))
+    (set! (deref t) now)
+    true))
+(go/method listed "listed writes the settings, all of them or those that aren't as sane has them.\n" [^{:tag (* Call)} c ^{:tag (* syscall/Termios)} t ^bool all ^int rows ^int columns]
+  (let [(values _ width) (sizeOf (.-fd (.-Out c)))]
+    (when (<= width 0) (set! width columns))
+    (when (<= width 0) (set! width 80))
+    (let [w (addr (lit wrapped :to (.-Out c) :width width))]
+      (.word w (speedWords t false))
+      (when all (.word w (+ "rows " (numeral rows) "; columns " (numeral columns) ";")))
+      (.word w (+ "line = " (numeral (conv int (.-Line t))) ";"))
+      (.word w "")
+      (range [_ k characters] (.word w (+ (.-name k) " = " (shownControl (aget (.-Cc t) (.-at k))) ";")))
+      (.word w (+ "min = " (numeral (conv int (aget (.-Cc t) syscall/VMIN))) "; time = " (numeral (conv int (aget (.-Cc t) syscall/VTIME))) ";"))
+      (.word w "")
+      (range [_ word (lit (slice int) controlWord inWord outWord localWord)]
+        (range [_ m modes]
+          (when (or (!= (.-word m) word) (strings/Contains (.-how m) "h")) (continue))
+          (let [v (deref (wordOf t word)) one (strings/Contains (.-how m) "1")
+                on (== (bit-and v (bit-or (.-mask m) (.-bits m))) (.-bits m))]
+            (cond one (when (and on (or all (and (!= (.-word m) controlWord) (not (strings/Contains (.-how m) "s"))))) (.word w (.-name m)))
+                  on (when (or all (strings/Contains (.-how m) "S")) (.word w (.-name m)))
+                  :else (when (or all (strings/Contains (.-how m) "s")) (.word w (+ "-" (.-name m)))))))
+        (.word w "")))))

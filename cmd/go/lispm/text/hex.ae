@@ -109,7 +109,7 @@
               (set! (values line half) (values (subslice line n) -1))
               (set! v + add)
               (when (!= v at)
-                (.Flush out)
+                (flush out)
                 (let [(values _ err) (syscall/Seek (.-fd out) (conv int64 (- v at)) 1)]
                   (when (!= err nil)
                     (when (< v at) (return (.fail c (+ "cannot seek: " (reason err)))))
@@ -356,6 +356,7 @@
     (let [block (make (slice byte) 0 (max full size))
           before (make (slice byte) size)
           (values address starred) (values 0 false)]
+      (when (== limit 0) (set! skip 0)) ; nothing is to be shown: then no offset is either
       (for [n skip] (> n 0) _
         (set! (.-left s) n)
         (set! block (.take s (subslice block _ 0) (min n full)))

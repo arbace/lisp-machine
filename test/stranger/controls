@@ -1,0 +1,5 @@
+unpack.ae|(!= (hex/EncodeToString (subslice sum)) (.-sum b))|(== (hex/EncodeToString (subslice sum)) "")|a byte turned for ever|a block that is not what the list says is taken all the same
+main.ae|(== err syscall/EWOULDBLOCK)|(and false (== err syscall/EWOULDBLOCK))|started twice|a second start is not told from the first
+run.ae|(defer (control 0 syscall/TCSETS|(defer (control 77 syscall/TCSETS|the small machine, busybox|the terminal is not set back
+main.ae|(strings/HasPrefix (.Name n) "disk.")|(strings/HasPrefix (.Name n) "disk:")|removed|what was put aside stays when everything is removed
+main.ae|(or (== told "")|(or true (== told "")|a word that opens|a word that opens something starts without a yes

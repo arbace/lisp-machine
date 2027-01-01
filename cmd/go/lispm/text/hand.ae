@@ -1,0 +1,31 @@
+(in-ns 'go.lispm.text)
+(go/file "hand.go" :imports [[io "io"] [syscall "syscall"]] :doc "What the shell (lispm/shell) asks of this package: its own commands printf, test, [ and [[ are the ones here.\n")
+
+(go/func RunAs "RunAs is Run, but what is wrong is told of AS.\n" ^int [^string as ^{:tag (slice string)} args ^{:tag (* In)} in ^{:tag (* Out)} out ^{:tag (* Out)} err] (runAs as args in out err))
+(go/func Reason ^string [^error err] (reason err))
+(go/func Decimal ^string [^int64 v] (decimal v))
+(go/func ModeOf "ModeOf is MODE as the words u=rwx,g+x change it; false when they are none.\n" [^string words ^int64 mode] :results [int64 bool] (remoded words mode 0 false))
+(go/func Flush "Flush writes out what is kept.\n" [^{:tag (* Out)} o] (flush o))
+
+;; ---- a command in the caller's own process
+(go/type Lent "The caller's streams that a command is done with: descriptors of the process, or what takes the bytes in memory.\n" (struct ^int In ^int Out ^int Err ^io/Writer IntoOut ^io/Writer IntoErr ^bool Ends)) ; Ends: a write that nobody reads any more ends the command, as SIGPIPE does
+(go/var (values ^{:tag (slice byte)} roomIn ^{:tag (slice byte)} roomOut)) ; the buffers, kept from one command to the next
+(go/const inMemory (<< 1 30)) ; a descriptor that nobody has
+(go/func Within "Within does the command that args name, and leaves the process as it was: status 141 when nobody reads what it writes, 139 after a fault of its own, as the kernel would end it; broken says that it was one of these, and that files may still be open.\n" [^{:tag (slice string)} args ^{:tag (* Lent)} l] :results [^int status ^bool broken]
+  (let [in (addr (lit In :Name "standard input" :fd (.-In l) :lent true :buf roomIn))
+        out (addr (lit Out :fd (.-Out l) :into (.-IntoOut l) :ends (.-Ends l) :buf (subslice roomOut _ 0)))
+        err (addr (lit Out :fd (.-Err l) :into (.-IntoErr l) :ends (.-Ends l)))]
+    (when (!= (.-into out) nil) (set! (.-fd out) inMemory))
+    (when (!= (.-into err) nil) (set! (.-fd err) inMemory))
+    (let [was (.-fd out)]
+      (set! (values roomIn roomOut noting) (values nil nil true))
+      (defer ((fn []
+                (when [e (recover)] (!= e nil)
+                  (set! (values status broken) (values 141 true))
+                  (when (!= e (conv any readerGone)) (set! status 139)))
+                (range [_ one reads] (shut one))
+                (set! (values reads noting) (values (subslice reads _ 0) false))
+                (when (!= (.-fd out) was) (syscall/Close (.-fd out)))
+                (when (<= (len (.-buf in)) (* 4 full)) (set! roomIn (.-buf in)))
+                (when (<= (cap (.-buf out)) (* 4 full)) (set! roomOut (.-buf out))))))
+      (return (Run args in out err) false))))

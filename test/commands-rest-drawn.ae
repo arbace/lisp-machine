@@ -1,0 +1,17 @@
+;; The cases that test/commands-archive.ae draws with SET=rest.
+(in-ns 'commands-archive)
+(defn letters "N letters at most, of those that a password or a salt may have." [n from] (apply str (repeatedly (inc (n< n)) #(one from))))
+(def salt-letters "abcxyzABCXYZ0189./")
+(def password-letters "abcxyzABCXYZ0189./ -_+=@#%&:;,<>()[]{}~^")
+(defn password [] (str "'x" (letters (one [6 12 40 90]) password-letters) "'"))
+(def drawn
+  {"cryptpw" (fn [] (case (int (n< 4))
+                      0 (str "% cryptpw -m des " (password) " " (one salt-letters) (one salt-letters))
+                      1 (str "% cryptpw -m md5 " (password) " " (letters 12 salt-letters))
+                      2 (str "% cryptpw -m sha256 " (password) " '" (maybe 4 (str "rounds=" (+ 990 (n< 2000)) "$")) (letters 20 salt-letters) "'")
+                      (str "% cryptpw " (password) " '$6$" (maybe 4 (str "rounds=" (+ 990 (n< 2000)) "$")) (letters 20 salt-letters) "'")))
+   "fallocate" (fn [] (str "head -c " (n< 300) " /bin/busybox > f; % fallocate -l " (n< 400) (one ["" "" "k" "b"]) (maybe 2 (str "-o " (n< 500))) " f"))
+   "mkfifo" (fn [] (str "% mkfifo -m " (one [(format "%o" (n< 512)) (str (one ["u" "g" "o" "a" "ug" ""]) (one ["+" "-" "="]) (one ["r" "w" "x" "rw" "rx" ""]))]) " a"))
+   "run-parts" (fn [] (str "mkdir d; for i in " (str/join " " (some-of 8 ["a" "B" "a.b" "10" "9" "x-y" "x_y" "'p q'" "z~" "ab" "Ab" "-l" "0"])) "; do printf '#!/bin/sh\\necho \"$0 $*\"\\nexit " (n< 3) "\\n' > \"d/$i\"; " (maybe 2 "[ \"$i\" = ab ] ||") " chmod 755 \"d/$i\"; done; % run-parts " (maybe 3 "--reverse ") (maybe 3 "-a 'x y' ") (maybe 3 "--exit-on-error ") (maybe 4 "--test ") "d"))
+   "time" (fn [] (str "% time -f '" (str/join (some-of 7 ["%C" "%x" "%%" "\\n" "\\t" "x" "%s" "%k" "%r" " " "%X" "%D" "%q" "\\\\" "\\z"])) "' " (one ["true" "false" "sh -c 'exit 5' a b" "sh -c 'echo out'"])))})
+(defn spoilt "None here." [_] nil)

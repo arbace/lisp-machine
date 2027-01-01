@@ -1,0 +1,126 @@
+;; What test/commands-awk needs beside its shell. arbace test/commands-awk.ae draw SEED N: N drawn programs with their input, in the words that `made` has for the shell there, those of test/commands-awk-made.ae; scripts LIST OUT: the awk programs that the scripts named in LIST hold;
+;; prompt DIR: the cases that name no file once more, by the prompt's awk, against what the program gave in DIR; text FILE SIZE: text to measure with.
+;; What is known to differ isn't drawn, it stands in the list by hand: a power of a power, %d beyond 32 bits, an expression that matches nothing. Nor is what awk leaves open: the order of an array's keys, of two changes in one expression. Nor split where RS is empty.
+(ns commands-awk (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn raw [f] (let [g (File. (str f))] (when (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1"))))
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+;; ---- an expression is [how tightly it binds, its text]; parentheses stand where the grammar needs them, and now and then where it doesn't
+(defn in-parens [[_ s]] (str "(" s ")"))
+(defn at-least "E as an operand of something that binds as tightly as P." [p [q s :as e]] (if (or (< q p) (zero? (n< 8))) (in-parens e) s))
+(defn joinable "An operand that may stand behind another one: no sign at its front." [p e] (let [s (at-least p e)] (if (re-find #"^[-+!]" s) (str "(" s ")") s)))
+(defn atom-text [s] [13 s])
+(def texts ["a" "b" "ab" "" " " "10" "9" "1e1" "0x10" " 7 " "abc" "x-y" "3.0" "foo bar" "é" "-2" "+3" "." "A" "%"])
+(def patterns ["a" "b+" "[0-9]+" "^a" "o$" "(a|b)c?" "[^a-z ]" "\\." "x.y" "[[:space:]]" "é" "^[-+]?[0-9]+$" "fo{2}" "(ab)+"])
+(def keys* ["1" "2" "a" "b" "10" "k k"])
+(declare number text so)
+(defn literal [s] (atom-text (str \" s \")))
+(defn field [] (atom-text (one ["$1" "$2" "$3" "$5" "$NF" "$0" "$i" "$(NF > 1 ? 2 : 1)"])))
+(defn expression-of [] (if (zero? (n< 4)) (literal (str/replace (one patterns) "\\" "\\\\")) (atom-text (str "/" (one patterns) "/"))))
+(defn value [d] (if (zero? (n< 2)) (number d) (text d)))
+(defn key-of [d] (one [(str \" (one keys*) \") (str (n< 4)) "$1" "NR" "i, 1" "n"]))
+(defn binary [p op a b] [p (str (at-least p a) " " op " " (at-least (inc p) b))])
+(defn number [d]
+  (if (or (neg? d) (zero? (n< 4)))
+    (one [(atom-text (one ["0" "1" "2" "7" "10" "3.0" "0.1" "1e3" "0x1F" ".5" "100000" "123456.789"])) (atom-text (one ["n" "m" "i" "NR" "NF" "z"])) (field)])
+    (let [d (dec d)]
+      (case (n< 14)
+        (0 1 2) (binary 8 (one ["+" "-"]) (number d) (number d))
+        3 (binary 9 "*" (number d) (number d))
+        4 (if (zero? (n< 2)) (binary 9 "/" (number d) (atom-text (one ["2" "3" "7" "0.5"]))) (atom-text (str "(" (at-least 9 (number d)) " % " (one ["2" "3" "7" "0.5"]) " + 0)"))) ; + 0: no -0
+        5 (let [[_ s :as e] (number d)] [10 (str (one ["-" "-" "+" "!"]) (if (re-find #"^[-+!]" s) (in-parens e) (at-least 10 e)))])
+        6 [11 (str (at-least 13 (number d)) "^" (one ["2" "0" "3"]))]
+        7 (atom-text (str "length(" (second (text d)) ")"))
+        8 (atom-text (str "index(" (second (text d)) ", " (second (text d)) ")"))
+        9 (atom-text (str "w(" (second (number d)) ", 9973)"))
+        10 (atom-text (str "(match(" (second (text d)) ", " (second (expression-of)) ") + 0)")) ; + 0: a value of its own, see the list by hand
+        11 (so d)
+        12 (atom-text (str "a[" (key-of d) "]"))
+        (text d)))))
+(defn text [d]
+  (if (or (neg? d) (zero? (n< 4)))
+    (one [(literal (one texts)) (atom-text (one ["s" "t" "z"])) (field)])
+    (let [d (dec d)]
+      (case (n< 9)
+        (0 1 2) [7 (str (at-least 7 (value d)) " " (joinable 8 (value d)))]
+        3 (atom-text (str "substr(" (second (text d)) ", " (one ["1" "2" "0" "-1" "1.5" "n"]) (one ["" ", 2" ", 0" ", 3.7" ", n"]) ")"))
+        4 (atom-text (str (one ["toupper" "tolower" "sprintf(\"%c\", 65 NR) " "sprintf(\"%c\", \"k\" n) "]) "(" (second (text d)) ")"))
+        5 (atom-text (str "sprintf(\"" (one ["%s" "%5s|" "%-4s|" "%.2s" "%g" "%.3f" "%e" "x%%%s"]) "\", " (second (value d)) ")"))
+        6 (atom-text (str "sprintf(\"" (one ["%d" "%05d" "%+d" "%x" "%o" "%-6d|" "%i" "% d"]) "\", w(" (second (number d)) ", 99991))"))
+        7 [1 (str (at-least 2 (so d)) " ? " (at-least 2 (value d)) " : " (at-least 1 (value d)))]
+        8 (atom-text (str "a[" (key-of d) "]"))))))
+(defn so [d]
+  (let [d (dec d)]
+    (case (n< 8)
+      (0 1 2) [6 (str (at-least 7 (value d)) " " (one ["<" "<=" "==" "!=" ">" ">="]) " " (at-least 7 (value d)))]
+      3 [5 (str (at-least 6 (text d)) " " (one ["~" "!~"]) " " (at-least 13 (expression-of)))]
+      4 (if (neg? d) (number -1) (binary 3 "&&" (so d) (so d)))
+      5 (if (neg? d) (number -1) (binary 2 "||" (so d) (so d)))
+      6 [4 (str "(" (key-of d) ") in a")]
+      7 (number d))))
+
+;; ---- what is done with them. What grows is cut: n stays small, s short.
+(declare block)
+(defn statement [d]
+  (case (n< 16)
+    (0 1 2) (str "print " (str/join ", " (repeatedly (inc (n< 3)) #(in-parens (value 2)))))
+    3 (str "n = w(" (second (number 3)) ", 1009)")
+    4 (str "s = substr(" (second (text 3)) ", 1, 40)")
+    5 (str "a[" (key-of 1) "] = substr(" (second (value 2)) ", 1, 30)")
+    6 (str "a[" (key-of 1) "]" (one ["++" "--" " += 2" " -= 0.5" " *= 3"]))
+    7 (str (one ["sub" "gsub"]) "(" (second (expression-of)) ", \"" (one ["x" "" "<&>" "[\\\\&]" "&&" "-"]) "\", " (one ["s" "t" "$0" "$1"]) ")")
+    8 (str (one ["$1" "$2" "$4" "$NF" "$0"]) " = substr(" (second (value 2)) ", 1, 30)")
+    9 (one ["NF = 2" "NF = 4" "OFS = \"-\"" "$3 = \"\"" "t = $0" "m = NR * 3" "delete a[\"a\"]" "delete a[1]" "n++" "--m" "t = s n" "$1 = $1" "$2 += 1" "z = \"\""])
+    10 (if (pos? d) (str "if (" (second (so 2)) ") " (block (dec d)) (when (zero? (n< 2)) (str " else " (block (dec d))))) "print NF")
+    11 (if (= 2 d) (str "for (i = 1; i <= " (one ["3" "NF"]) " && i < 9; i++) " (block 1)) "print i, $i")
+    12 (str "c = split(" (second (text 2)) ", q" (one ["" ", \":\"" ", / +/" ", \"[ab]\"" ", \"\"" ", \" \""]) "); print c, q[1], q[c]")
+    13 (str "print " (one ["g(n, s)" "g($1, s)" "g(s, a)" "s, t, n" "n m" "-n" "!s" "length(a)" "RSTART, RLENGTH"]))
+    14 (str "printf \"%s %s %.4g\\n\", " (str/join ", " (repeatedly 3 #(in-parens (value 1)))))
+    15 (str "if (" (second (so 1)) ") " (one ["next" "print \"yes\"" "t = t \".\""]))))
+(defn block [d] (str "{ " (str/join "; " (repeatedly (inc (n< 3)) #(statement d))) " }"))
+(defn clause [] (str (case (n< 6) (0 1 2) "" 3 (str (second (so 2)) " ") 4 (str "/" (one patterns) "/ ") 5 (str "NR == " (inc (n< 3)) ", " (second (so 1)) " ")) (block 2)))
+(defn a-program []
+  (str "function g(x, y, l) { l = x " (one ["\"/\" y[1]" "x" "+ 1" "\"\""]) "; x = 5; return l }\nfunction w(x, y) { x += 0; return x > -1e9 && x < 1e9 ? int(x) % y + 0 : y }\n" ; what % makes of more than 64 bits is in the list by hand
+       (when (zero? (n< 3)) (str "BEGIN { " (one ["FS = \":\"" "OFS = \"|\"" "FS = \"[ :]\"" "RS = \"\"" "RS = \";\"" "n = 3; s = \"st\"" "OFMT = \"%.2f\"" "CONVFMT = \"%.3g\""]) " }\n"))
+       (str/join "\n" (repeatedly (inc (n< 3)) clause))
+       "\nEND { print NR, NF, n, m, s, t, length(a), a[1], a[\"a\"], a[\"b\"], a[\"k k\"]; print; " (str/join "; " (repeatedly (n< 3) #(let [s (statement 1)] (if (str/includes? s "next") "print" s)))) " }"))
+(defn a-line [] (str/join (one [" " " " " " "  " ":" "\t"]) (repeatedly (n< 6) #(one ["a" "b" "ab" "foo" "x-y" "abc" "10" "9" "-3" "1e2" "0x1f" "2.50" "0" "+4" "a.b" "é" "A" ";" "bar:baz" "010" ".5" "1a"]))))
+(defn a-input [] (str (str/join "\n" (repeatedly (n< 6) a-line)) (one ["\n" "\n" ""])))
+
+;; ---- the programs in scripts: awk, its options, and what stands between two '
+(defn in-scripts [f] (for [[_ options program] (re-seq #"\bawk\b((?:\s+(?:-[A-Za-z]\S*|\w+=\S+|\"[^\"]*\"|\\\n))*)\s+'([^']*)'" (or (raw f) "")) :when (not (re-find #"system\(" program))]
+                       [(mapcat (fn [[_ separator nm v]] (if separator ["-F" (str/replace (str/replace separator "\"" "") "\\\\" "\\")] ["-v" (str nm "=" (if (str/includes? v "$") "7" (str/replace v "\"" "")))]))
+                                (re-seq #"-F\s*(\"[^\"$]*\"|[^\s\"$']+)|-v\s*(\w+)=(\S+)" options)) program]))
+
+(let [[what a b] *command-line-args*]
+  (case what
+    "made" (doseq [[kind & cases] (read-string (slurp (str (.getParent (File. ^String *file*)) "/commands-awk-made.ae")))] ; for the shell there: s, a, i and m are its functions
+             (println "s" (quoted kind))
+             (doseq [c cases :let [{:keys [in why want words]} (if (vector? c) {:words c} c)]]
+               (println (str/join " " (concat (cond why ["m" (quoted why) (quoted want) (quoted (or in ""))] in ["i" (quoted in)] :else ["a"]) (map quoted words))))))
+    "draw" (do (.setSeed chance (parse-long a)) (println "s drawn")
+               (let [out (java.io.PrintStream. System/out false "UTF-8")]
+                 (dotimes [_ (parse-long b)] (.println out (let [p (first (remove #(and (str/includes? % "RS = \"\"") (str/includes? % "split(")) (repeatedly a-program))) in (a-input)] ; RS empty: what it makes of a last line's end is in the list by hand
+                                                                   (str "i " (quoted (str/replace (if (str/includes? p "RS = \"\"") (str/replace in #"\n+$" "") in) "\n" "\\n")) (when (zero? (n< 6)) " -F:") " " (quoted p)))))
+                 (.flush out)))
+    "scripts" (let [all (distinct (mapcat in-scripts (str/split-lines (slurp a))))]
+                (with-open [o (java.io.FileOutputStream. (File. ^String b))]
+                  (.write o (.getBytes (str "s script\n" (apply str (for [[options program] all] (str "a " (str/join " " (map quoted options)) " -- " (quoted program) " f g\n")))) "ISO-8859-1")))
+                (println (count all) "programs in the scripts of this machine"))
+    "text" (let [n (parse-long b) word #(one ["alpha" "beta" "gamma" "delta" "x" "lorem" "ipsum" "dolor"])]
+             (with-open [w (java.io.BufferedWriter. (java.io.FileWriter. ^String a))]
+               (loop [k 0] (when (< k n) (let [s (str (word) (n< 5000) " " (n< 100000) " " (n< 1000) "." (+ 10 (n< 90)) " " (word) " " (word) " some/path/" (n< 9999) ".txt k" (n< 50) "\n")] (.write w s) (recur (+ k (count s))))))))
+    "prompt" (let [_ (load-file (str here "/../init/commands.ae")) run (resolve 'commands/run) ascii? (fn [s] (every? #(< (int %) 128) s))
+                   tried (for [i (sort (keep #(some-> (re-matches #"(\d+)\.words" %) second parse-long) (.list (File. ^String a))))
+                               :let [of #(or (raw (str a "/" i "." %)) "") words (str/split (of "words") #"\u0001") kind (str/trim (of "kind")) all (str/join " " words)]
+                               :when (and (not (#{"options"} kind)) (every? ascii? [all (of "in") (of "out")]) (not-any? #{"f" "g" "t" "p" "nofile" "." "./g" "-"} words)
+                                          (not (re-find #"ENVIRON|ARGV|> ?\(?\"|<\"?f|< ?\"|many|kill|nofile|wc -l|>&2|exit -1|exit 300|srand\(\)|BEGIN\{\"cat\"" all)))
+                               :let [want [(of "out") (of "err") (str/trim (of "status"))] {:keys [out err status]} (run "awk" words (of "in"))]]
+                           (when (not= want [out err (str status)]) (println "DIFFERENT in the prompt" i all "\n   program" (pr-str want) "\n   prompt " (pr-str [out err status])) :fault))
+                   n (count tried) faults (count (filter some? tried)) ok (and (zero? faults) (< 300 n))]
+               (println (if ok "ok:" "FAIL:") (- n faults) "of" n "cases of awk that name no file: the prompt's as the program's")
+               (System/exit (if ok 0 1)))))

@@ -1,0 +1,42 @@
+;; test/kept-rule-test, which says what it is.
+(let [repo (.getParent (.getParentFile (java.io.File. ^String *file*)))] (load-file (str repo "/bin/lib/host.ae")) (binding [*command-line-args* nil] (with-out-str (load-file (str repo "/init/machine.ae")))))
+(ns kept-rule (:require [arbace.string :as str] [host] [machine] [disk]) (:import (java.io RandomAccessFile)))
+
+(defn- lacking "Which of the programs NAMES this host doesn't have." [names] (remove #(zero? (:exit (host/run {} "sh" "-c" "command -v \"$1\"" "sh" %))) names))
+(when-not (= ["no-such-program"] (lacking ["sh" "no-such-program"])) (host/say "FAIL: kept-rule-test: the control: which programs are missing is told wrongly") (host/end 1))
+(when-let [no (seq (lacking ["dumpe2fs" "e2fsck" "debugfs"]))] (host/say (str "kept-rule-test: not run: no " (str/join ", no " no))) (host/end 3)) ; (without one of them kept.bash leaves it all to the forms; 3: neither held nor broken)
+
+(def t (host/scratch "kept-rule-test"))
+(def kept (str t "/user.img"))
+(def after (str kept ".after"))
+(defn- disk! "A small whole disk as F, with the label the user's has." [f] (disk/make f (disk/dir {"my.ae" (disk/bytes-file (.getBytes "(def answer 42)"))}) {:size (* 4 1048576) :block-size 4096 :inodes 256 :label machine/kept-label :uuid (machine/uuid-of 6) :hash-seed (machine/uuid-of 7)}))
+(defn- put! "N bytes of B's at the place AT." [f at b] (with-open [r (RandomAccessFile. ^String f "rw")] (.seek r (long at)) (.write r (byte-array (map unchecked-byte b)))))
+(defn- cut! [f n] (with-open [r (RandomAccessFile. ^String f "rw")] (.setLength r (long n))))
+(def disks "[WHAT CHANGE], the first two of which can be the user's. The superblock lies at 1024: its sum of free blocks at 12, its state at 58, its label at 120; the first group's words at 4096, its count of free blocks at 12."
+  [["a whole disk" (fn [_])] ["a wrong sum of free blocks, which the kernel doesn't go by" #(put! % 1036 [7 0 0 0])] ["an older form's label" #(put! % 1144 (.getBytes "demo-kept-0"))] ["no label" #(put! % 1144 (repeat 16 0))] ["a disk cut short" #(cut! % (* 2 1048576))] ["one a block longer" #(cut! % (+ 4096 (* 4 1048576)))]
+   ["a machine that did not halt" #(put! % 1082 [0 0])] ["a group's wrong count of free blocks" #(put! % (+ 4096 12) [7 0])] ["a table of inodes with nothing in it" #(put! % (* 4 4096) (repeat 40960 0))]
+   ["no disk at all" #(host/write! % (str/join (repeat 100 "no disk at all\n")))] ["an empty file" #(cut! % 0)]])
+
+(defn- kind "The reason, without the words that each has for a fault of its own finding; dumpe2fs calls no label <none>." [why] (cond (str/blank? why) "none" (re-find #"finds faults" why) "faults" :else (str/replace (str/trim why) "'<none>'" "''")))
+(defn- shell "What LIB's function says of the disk, and whether it ended well." [lib words] (host/run {} "bash" "-c" (str "repo=$1 kept=$2 exe=$3; . \"$4\"; " words) "bash" host/repo kept host/exe lib))
+(def library (str host/repo "/bin/lib/kept.bash"))
+(defn- of-both "[SHELL FORMS]: why the disk can't be the user's, by each, and whether it took the user's place and what was left beside it."
+  [change lib]
+  (let [lay! (fn [] (run! #(.delete ^java.io.File %) (filter #(re-find #"[.](left-|start|fsck)" (.getName ^java.io.File %)) (.listFiles (host/file t)))) (doseq [f [kept after]] (disk! f)) (change after) (host/copy! "/proc/sys/kernel/random/boot_id" (str kept ".boot"))), was (do (lay!) (host/digest after))
+        end (fn [why took?] [(kind why) (boolean took?) (= was (host/digest kept)) (host/there? after)])]
+    [(let [why (:out (shell lib "kept_why \"$kept.after\""))] (end why (zero? (:exit (shell lib "kept_adopt")))))
+     (do (lay!) (binding [machine/*kept* kept, machine/*e2fsck* false] (let [why (machine/kept-why after)] (end why (machine/kept-adopt)))))]))
+(defn- stop [& words] (host/say (apply str "FAIL: kept-rule-test: " words)) (host/end 1))
+
+(doseq [[i [what change]] (map-indexed vector disks) :let [[a b] (of-both change library), taken? (< i 2)]]
+  (when-not (= a b) (stop what ": the shell says " (pr-str a) ", the forms " (pr-str b)))
+  (when-not (= taken? (second a)) (stop what ": " (if taken? "not taken: " "taken: ") (pr-str a)))
+  (host/say (str "ok: " what ": " (if taken? "taken" "refused") " by both" (when-not taken? (str ": " (first a))))))
+;; the controls
+(let [halted (second (nth disks 6)), older (second (nth disks 2)), text (host/text library), line (first (filter #(str/includes? % "did not halt") (host/lines text))), lib (str t "/kept.bash")]
+  (host/write! lib (str/replace text line ""))
+  (when (= text (host/text lib)) (stop "the control: nothing was planted"))
+  (let [[a b] (of-both halted lib)] (when (= a b) (stop "the control: a shell that doesn't ask whether the machine halted says what the forms say")))
+  (let [[a b] (with-redefs [machine/kept-label "demo-kept-0"] (let [disk-of older] (of-both disk-of library)))] (when (= a b) (stop "the control: forms with another label say what the shell says"))))
+(host/say (str "kept-rule-test: ok: " (count disks) " disks, the same said and done by both; 2 of 2 planted faults told"))
+(host/end 0)

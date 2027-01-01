@@ -1,0 +1,6 @@
+#!/bin/bash
+# test/look-test: what the prompt's words ask of the kernel (init/look.ae, Arbace's own calls) beside what the commands ls, stat, df and ps are made of (cmd/go/lispm/look.ae, checked Go forms): the same rows,
+# place by place, of files of each kind, of file systems and of processes; six faults are planted in a copy of the first, each of which must be told (test/look.ae). Asks nothing of root, changes nothing.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+exec "$repo/bin/lib/tool" test/look

@@ -1,7 +1,7 @@
 (in-ns 'go.lispm.text)
-(go/file "start.go" :imports [[look "lispm/look"] [os "os"] [strings "strings"] [syscall "syscall"]])
+(go/file "start.go" :imports [[look "lispm/look"] [os "os"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
 
-;; The one place where a command starts another program and waits for it. The small commands run on one thread, without Go's own watch over signals: test/commands-start shows that starting and waiting are right there too.
+;; The one place where a command starts another program and waits for it, at once or later. The small commands run on one thread, without Go's own watch over signals: test/commands-start shows that starting and waiting are right there too.
 
 (go/func placed "placed is the file that the shell would start for NAME, and why there is none: the first in PATH that may be started, as the C library looks for it.\n" [^string name] :results [string error]
   (when (strings/Contains name "/") (return name nil))
@@ -18,38 +18,140 @@
           (return full nil))))
     (return "" why)))
 
+(go/func spawn "spawn starts the program in the file AT with those words and streams: its number.\n" [^string at ^{:tag (slice string)} words ^{:tag (slice uintptr)} files] :results [int error]
+  (let [(values pid err) (syscall/ForkExec at words (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files files)))]
+    (return pid err)))
+(go/func await "await waits until it has ended.\n" [^int pid] :results [syscall/WaitStatus error]
+  (let [^syscall/WaitStatus how (zero syscall/WaitStatus)]
+    (while true
+      (let [(values _ err) (syscall/Wait4 pid (addr how) 0 nil)]
+        (when (!= err syscall/EINTR) (return how err))))
+    (return how nil)))
+
+(go/func endedOf "endedOf is which of the programs RUNNING has ended, and how; -1 when none has, for which it waits only when WAITS. Others of this process's, which it didn't start, are taken note of by nobody.\n" [^{:tag (slice int)} running ^bool waits] :results [int syscall/WaitStatus]
+  (let [^syscall/WaitStatus how (zero syscall/WaitStatus)
+        options syscall/WNOHANG]
+    (when waits (set! options 0))
+    (while true
+      (let [(values pid err) (syscall/Wait4 -1 (addr how) options nil)]
+        (when (and (!= err syscall/EINTR) (<= pid 0)) (return -1 how))
+        (range [i p running] (when (== p pid) (return i how)))))
+    (return -1 how)))
+
+(go/type aside "Where a command's streams are texts in memory, at the prompt: what another program is given in place of them. Nothing is read, and what it writes goes to files without a name, until back.\n" (struct ^{:tag (slice int)} fds))
+(go/method none "none is a stream from which nothing comes.\n" [^{:tag (* aside)} a] :results [uintptr error]
+  (let [(values fd err) (syscall/Open "/dev/null" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+    (when (== err nil) (set! (.-fds a) (append (.-fds a) fd)))
+    (return (conv uintptr fd) err)))
+(go/method kept "kept is a file without a name for what TO is told.\n" [^{:tag (* aside)} a] :results [uintptr error]
+  (let [(values fd err) (syscall/Open (os/TempDir) (bit-or syscall/O_RDWR syscall/O_DIRECTORY 020000000 syscall/O_CLOEXEC) 0600)] ; O_TMPFILE
+    (when (== err nil) (set! (.-fds a) (append (.-fds a) fd)))
+    (return (conv uintptr fd) err)))
+(go/func back "back reads what was written to FD.\n" [^uintptr fd ^{:tag (* Out)} to]
+  (let [in (lit In :fd (conv int fd))]
+    (syscall/Seek (conv int fd) 0 0)
+    (.Write to (.Rest (addr in)))))
+(go/method Close [^{:tag (* aside)} a] (range [_ fd (.-fds a)] (syscall/Close fd)) (set! (.-fds a) nil))
+
 (go/method launch "launch runs a program with those words to its end, on the same streams: its status, 128 and the signal's number when one ended it; or why it can't be started. Where a command's streams are texts in memory, at the prompt, a command of this package is done right here, and what another program writes is read back from a file without a name.\n"
   [^{:tag (* Call)} c ^{:tag (slice string)} words] :results [int error]
-  (.Flush (.-Out c))
-  (.Flush (.-Err c))
+  (when (< (.-fd (.-Out c)) 0) (when [(values status done) (.here c words (Given "") (.-Out c) (.-Err c))] done (return status nil)))
+  (let [(values at err) (placed (aget words 0))]
+    (when (!= err nil) (return 0 err))
+    (let [(values status err) (.runAt c at words)] (return status err))))
+(go/func byShell "byShell is the words that have the shell do TEXT.\n" ^{:tag (slice string)} [^string text] (lit (slice string) "sh" "-c" text))
+(go/const shellAt "/bin/sh")
+(go/method runAt "runAt is launch for the program in the file AT.\n" [^{:tag (* Call)} c ^string at ^{:tag (slice string)} words] :results [int error]
+  (flush (.-Out c))
+  (flush (.-Err c))
   (let [files (lit (slice uintptr) 0 1 2)
         memory (< (.-fd (.-Out c)) 0)
-        kept (lit (slice int) -1 -1)]
-    (when memory (when [(values status done) (.here c words (Given "") (.-Out c) (.-Err c))] done (return status nil)))
-    (let [(values at err) (placed (aget words 0))]
+        a (addr (lit aside))
+        ^error err nil]
+    (defer (.Close a))
+    (when memory
+      (set! (values (aget files 0) err) (.none a))
       (when (!= err nil) (return 0 err))
-      (when memory
-        (let [(values none err) (syscall/Open "/dev/null" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
-          (when (!= err nil) (return 0 err))
-          (defer (syscall/Close none))
-          (set! (aget files 0) (conv uintptr none)))
-        (range [i kept]
-          (let [(values fd err) (syscall/Open (os/TempDir) (bit-or syscall/O_RDWR syscall/O_DIRECTORY 020000000 syscall/O_CLOEXEC) 0600)] ; O_TMPFILE
-            (when (!= err nil) (return 0 err))
-            (defer (syscall/Close fd))
-            (set! (values (aget kept i) (aget files (+ i 1))) (values fd (conv uintptr fd))))))
-      (let [(values pid err) (syscall/ForkExec at words (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files files)))
-            ^syscall/WaitStatus how (zero syscall/WaitStatus)]
+      (range [i files]
+        (when (> i 0)
+          (set! (values (aget files i) err) (.kept a))
+          (when (!= err nil) (return 0 err)))))
+    (let [(values pid err) (spawn at words files)]
+      (when (!= err nil) (return 0 err))
+      (let [(values how err) (await pid)]
         (when (!= err nil) (return 0 err))
-        (while true
-          (let [(values _ err) (syscall/Wait4 pid (addr how) 0 nil)]
-            (cond (== err syscall/EINTR) (continue)
-                  (!= err nil) (return 0 err))
-            (break)))
-        (when memory
-          (range [i to (lit (slice (* Out)) (.-Out c) (.-Err c))]
-            (let [in (lit In :fd (aget kept i))]
-              (syscall/Seek (aget kept i) 0 0)
-              (.Write to (.Rest (addr in))))))
+        (when memory (back (aget files 1) (.-Out c)) (back (aget files 2) (.-Err c)))
         (when (.Signaled how) (return (+ 128 (conv int (.Signal how))) nil))
         (return (.ExitStatus how) nil)))))
+
+(go/type partner "A program that runs beside a command, which writes to it, or reads what it writes, by fd.\n" (struct ^int fd ^int pid ^{:tag (* aside)} a ^{:tag (slice uintptr)} files))
+(go/method beside "beside starts the shell with TEXT and doesn't wait: what is written to fd is what it reads, when READS, else what it writes is read from there.\n" [^{:tag (* Call)} c ^string text ^bool reads] :results [(* partner) error]
+  (flush (.-Out c))
+  (flush (.-Err c))
+  (let [^{:tag (array 2 int)} ends (zero (array 2 int))
+        p (addr (lit partner :a (addr (lit aside)) :files (lit (slice uintptr) 0 1 2)))
+        memory (< (.-fd (.-Out c)) 0)
+        err (syscall/Pipe2 (subslice ends) syscall/O_CLOEXEC)
+        its 1]
+    (when (!= err nil) (return nil err))
+    (when memory
+      (set! (values (aget (.-files p) 0) err) (.none (.-a p)))
+      (when (== err nil) (set! (values (aget (.-files p) 1) err) (.kept (.-a p))))
+      (when (== err nil) (set! (values (aget (.-files p) 2) err) (.kept (.-a p)))))
+    (when reads (set! its 0))
+    (when (== err nil)
+      (let [files (append (conv (slice uintptr) nil) (spread (.-files p)))]
+        (aset files its (conv uintptr (aget ends its)))
+        (set! (values (.-pid p) err) (spawn shellAt (byShell text) files))))
+    (syscall/Close (aget ends its))
+    (set! (.-fd p) (aget ends (- 1 its)))
+    (when (!= err nil) (syscall/Close (.-fd p)) (.Close (.-a p)) (return nil err))
+    (return p nil)))
+(go/method ended "ended waits for the end of one whose pipe is closed: its status as the kernel tells it.\n" ^int [^{:tag (* partner)} p ^{:tag (* Call)} c]
+  (let [(values how _) (await (.-pid p))]
+    (when (> (len (.-fds (.-a p))) 0) (back (aget (.-files p) 1) (.-Out c)) (back (aget (.-files p) 2) (.-Err c)))
+    (.Close (.-a p))
+    (conv int how)))
+(go/method apart "apart starts a program in a session of its own, with TERMINAL at the one that is its standard input, and doesn't wait for it.\n" ^error [^{:tag (* Call)} c ^{:tag (slice string)} words ^bool terminal]
+  (flush (.-Out c))
+  (let [(values at err) (placed (aget words 0))]
+    (when (!= err nil) (return err))
+    (let [(values _ bad) (syscall/ForkExec at words (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files (lit (slice uintptr) 0 1 2) :Sys (addr (lit syscall/SysProcAttr :Setsid true :Setctty terminal)))))]
+      bad)))
+(go/func hold "hold has the kernel keep the signals SET back, or no longer.\n" [^uint64 set ^bool yes]
+  (let [how 1] ; SIG_UNBLOCK
+    (when yes (set! how 0))
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGPROCMASK (conv uintptr how) (conv uintptr (conv unsafe/Pointer (addr set))) 0 8 0 0)))
+(go/func pollfd "pollfd is struct pollfd as a number: what may be read at FD is asked.\n" ^uint64 [^int fd] (bit-or (conv uint64 (conv uint32 fd)) (<< 1 32)))
+(go/method limited "limited runs a program to its end; after AFTER seconds it sends it the signal S, and MORE seconds later, unless MORE is below 0, one that can't be refused. A signal that should end this command goes on to the program. Its status, and the signal that ended it, if one did.\n"
+  [^{:tag (* Call)} c ^{:tag (slice string)} words ^float64 after ^syscall/Signal s ^float64 more] :results [int syscall/Signal error]
+  (flush (.-Out c))
+  (let [(values at err) (placed (aget words 0))]
+    (when (!= err nil) (return 0 0 err))
+    (let [begun (time/Now)
+          (values pid err) (syscall/ForkExec at words (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files (lit (slice uintptr) 0 1 2) :Sys (addr (lit syscall/SysProcAttr :Pdeathsig syscall/SIGKILL)))))] ; killed itself, it takes the program along
+      (when (!= err nil) (return 0 0 err))
+      (let [ends 0x4007 ; HUP, INT, QUIT, TERM
+            ^uint64 set (conv uint64 ends)
+            (values told _ _) (syscall/Syscall6 syscall/SYS_SIGNALFD4 (bit-not (conv uintptr 0)) (conv uintptr (conv unsafe/Pointer (addr set))) 8 syscall/O_CLOEXEC 0 0)
+            (values gone _ bad) (syscall/Syscall 434 (conv uintptr pid) 0 0)] ; pidfd_open: to be read when the program has ended
+        (hold set true)
+        (when (!= bad 0) (return 0 0 bad))
+        (while true
+          (let [asked (lit (array 2 uint64) (pollfd (conv int gone)) (pollfd (conv int told)))
+                left (- after (.Seconds (time/Since begun)))
+                ^{:tag (* syscall/Timespec)} limit nil]
+            (when (>= after 0) (let [ts (syscall/NsecToTimespec (conv int64 (* (max 0 (min left 1000000000)) 1000000000)))] (set! limit (addr ts))))
+            (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr asked))) 2 (conv uintptr (conv unsafe/Pointer limit)) 0 0 0)
+            (cond (!= (>> (aget asked 0) 48) 0) (break)
+                  (!= (>> (aget asked 1) 48) 0)
+                  (let [^{:tag (array 128 byte)} about (zero (array 128 byte))]
+                    (syscall/Read (conv int told) (subslice about))
+                    (syscall/Kill pid (conv syscall/Signal (aget about 0))))
+                  (and (>= after 0) (<= (- after (.Seconds (time/Since begun))) 0))
+                  (do (syscall/Kill pid s)
+                      (if (< more 0) (set! after -1) (do (set! after + more) (set! (values s more) (values syscall/SIGKILL -1))))))))
+        (let [(values how err) (await pid)]
+          (hold set false)
+          (when (.Signaled how) (return (+ 128 (conv int (.Signal how))) (.Signal how) err))
+          (return (.ExitStatus how) 0 err))))))

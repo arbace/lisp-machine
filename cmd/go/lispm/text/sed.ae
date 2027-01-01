@@ -33,24 +33,29 @@
           (let [(values in err) (.open c (.-value o))]
             (when (!= err nil) (return (.fail c (+ (.-value o) ": " (reason err)))))
             (set! parts (append parts (strings/TrimSuffix (conv string (.Rest in)) "\n")))
-            (.Close in)))))
+            (shut in)))))
     (when (== parts nil)
       (when (== (len (.-names e)) 0) (return (.wrong c "")))
       (set! parts (subslice (.-names e) _ 1))
       (set! (.-names e) (subslice (.-names e) 1)))
     (let [t (addr (lit script :s (strings/Join parts "\n") :run e))]
       (when (or (== (.-s t) "#n") (strings/HasPrefix (.-s t) "#n\n")) (set! (.-quiet e) true))
-      (when [wrong (.orders t)] (!= wrong "") (return (.fail c wrong))))
+      (when [wrong (.orders t)] (!= wrong "") (.written_ e) (return (.fail c wrong))))
     (when (== (len (.-names e)) 0)
       (when (.-within e) (return (.fail c "-i requires an argument")))
       (set! (.-names e) (lit (slice string) "-")))
-    (.rewind e)
+    (rewindRanges e)
     (while (and (.read e) (.cycle e)))
-    (.leave e)
-    (range [name p (.-pages e)]
-      (.Flush p)
-      (when (!= (.-Err p) nil) (.complain c (+ name ": " (reason (.-Err p))))))
+    (leaveFile e)
+    (when (!= (.-ahead e) nil) (shut (.-ahead e)))
+    (when (< (.-at (.-In c)) (.-end (.-In c))) (.Line (.-In c) \newline)) ; after a q the line behind it has been read too, as on Alpine
+    (.written_ e)
     0))
+(go/method written_ "written_ is done with the files of w.\n" [^{:tag (* editor)} e]
+  (range [name p (.-pages e)]
+    (flush (.-Out p))
+    (when (!= (.-Err p) nil) (.complain e (+ name ": " (reason (.-Err p)))))
+    (when (!= (.-Out p) (.-Err (.-Call e))) (syscall/Close (.-fd (.-Out p))))))
 
 ;; ---- what is read
 (go/method enter "enter opens the next file; false when there is none.\n" ^bool [^{:tag (* editor)} e]
@@ -71,7 +76,7 @@
     (let [in (.-ahead e)]
       (when (or (< (.-at in) (.-end in)) (.more in)) (return false))
       (.unread e in)
-      (.Close in)
+      (shut in)
       (set! (.-ahead e) nil)))
   true)
 (go/method next "next takes the next line, behind what is in the pattern space when JOIN; false when there is none.\n" ^bool [^{:tag (* editor)} e ^bool join]
@@ -88,17 +93,17 @@
         (inc! (.-line e))
         (return true)))
     (when (and (.-apart e) join (== (.-ahead e) nil)) (return false)) ; the file ends, and what it holds is to be written into it yet
-    (.leave e)))
+    (leaveFile e)))
 (go/method read ^bool [^{:tag (* editor)} e] (.next e false))
-(go/method leave "leave closes the file that was read; the new one takes its place.\n" [^{:tag (* editor)} e]
+(go/func leaveFile "leaveFile closes the file that was read; the new one takes its place.\n" [^{:tag (* editor)} e]
   (let [in (.-in e)]
     (when (== in nil) (return))
     (set! (.-in e) nil)
     (.unread e in)
-    (.Close in)
-    (when (.-apart e) (set! (.-line e) 0) (.rewind e))
+    (shut in)
+    (when (.-apart e) (set! (.-line e) 0) (rewindRanges e))
     (when (.-within e) (.settle e in))))
-(go/method rewind "rewind has no order within its two addresses: so it is before the first line, and with -i and -s before each file's.\n" [^{:tag (* editor)} e]
+(go/func rewindRanges "rewindRanges has no order within its two addresses: so it is before the first line, and with -i and -s before each file's.\n" [^{:tag (* editor)} e]
   (range [_ o (.-orders e)]
     (let [zero (and (!= (.-two o) nil) (== (.-kind (.-one o)) \n) (== (.-n (.-one o)) 0))] ; 0,/x/ may end in the first line; 0,5 is for none
       (set! (values (.-active o) (.-done o)) (values (and zero (== (.-kind (.-two o)) \/)) zero)))))
@@ -112,7 +117,7 @@
             (== err syscall/EEXIST) (set! err nil)))
     (when (!= err nil)
       (.fail e (+ "can't create temp file '" (.-name e) "XXXXXX': " (reason err)))
-      (.Close (.-in e))
+      (shut (.-in e))
       (set! (.-in e) nil)
       (return false))
     (syscall/Fchown fd (conv int (aget row look/User)) (conv int (aget row look/Group)))
@@ -121,7 +126,7 @@
     true))
 (go/method settle [^{:tag (* editor)} e ^{:tag (* In)} in]
   (let [o (.-Out (.-out e))]
-    (.Flush o)
+    (flush o)
     (syscall/Close (.-fd o))
     (set! (.-out e) (.-first e))
     (let [err (.-Err o)]
@@ -165,12 +170,12 @@
     (set! (.-active o) (> (.-until o) (.-line e)))
     true))
 
-(go/method behind "behind writes what a and r put behind the line.\n" [^{:tag (* editor)} e]
+(go/func writeBehind "writeBehind writes what a and r put behind the line.\n" [^{:tag (* editor)} e]
   (range [_ l (.-later e)]
     (cond (not (.-file l)) (.put (.-out e) (conv (slice byte) (subslice (.-text l) _ (- (len (.-text l)) 1))) true)
           :else
           (do
-            (range [_ p (.-pages e)] (.Flush p))
+            (range [_ p (.-pages e)] (flush (.-Out p)))
             (let [(values in err) (values (.-In e) (conv error nil))]
               (when (!= (.-text l) "/dev/stdin") (set! (values in err) (.open (.-Call e) (.-text l))))
               (when (!= err nil) (continue))
@@ -178,11 +183,11 @@
                 (let [(values b _ ok) (.Line in \newline)]
                   (when (not ok) (break))
                   (.put (.-out e) b true)))
-              (.Close in)))))
+              (shut in)))))
   (set! (.-later e) (subslice (.-later e) _ 0)))
-(go/method finish "finish ends a cycle, or what n ends of it.\n" [^{:tag (* editor)} e]
+(go/func finishCycle "finishCycle ends a cycle, or what n ends of it.\n" [^{:tag (* editor)} e]
   (when (not (.-quiet e)) (.put (.-out e) (.-space e) (.-ended e)))
-  (.behind e))
+  (writeBehind e))
 
 (go/method cycle "cycle does the orders with the line that was read; false when no other line is to be read.\n" ^bool [^{:tag (* editor)} e]
   (set! (.-changed e) false)
@@ -198,16 +203,16 @@
         (case [\i] (.put (.-out e) (conv (slice byte) (subslice (.-text o) _ (- (len (.-text o)) 1))) true))
         (case [\c]
           (when (or (== (.-two o) nil) (.-not o) (not (.-active o))) (.put (.-out e) (conv (slice byte) (subslice (.-text o) _ (- (len (.-text o)) 1))) true))
-          (.behind e)
+          (writeBehind e)
           (return true))
         (case [\b] (set! i (- (.-next o) 1)))
         (case [\t \T]
           (when (== (.-changed e) (== (.-letter o) \t)) (set! i (- (.-next o) 1)))
           (set! (.-changed e) false))
-        (case [\d] (.behind e) (return true))
+        (case [\d] (writeBehind e) (return true))
         (case [\D]
           (let [n (bytes/IndexByte (.-space e) \newline)]
-            (.behind e)
+            (writeBehind e)
             (when (< n 0) (return true))
             (set! (.-space e) (subslice (.-space e) _ (copy (.-space e) (subslice (.-space e) (+ n 1)))))
             (set! i -1)))
@@ -216,25 +221,25 @@
         (case [\h] (set! (.-hold e) (append (subslice (.-hold e) _ 0) (spread (.-space e)))))
         (case [\H] (set! (.-hold e) (append (append (.-hold e) \newline) (spread (.-space e)))))
         (case [\x] (set! (.-ended e) true) (set! (values (.-space e) (.-hold e)) (values (.-hold e) (.-space e))))
-        (case [\l] (.show e))
+        (case [\l] (showSpace e))
         (case [\n]
-          (when (.ending e) (.finish e) (return (.-apart e)))
-          (.finish e)
+          (when (.ending e) (finishCycle e) (return (.-apart e)))
+          (finishCycle e)
           (when (not (.next e false)) (return false)))
         (case [\N]
-          (when (.ending e) (.finish e) (return (.-apart e)))
-          (.behind e)
+          (when (.ending e) (finishCycle e) (return (.-apart e)))
+          (writeBehind e)
           (when (not (.next e true)) (return false)))
         (case [\p] (.put (.-out e) (.-space e) true))
         (case [\P]
           (let [n (bytes/IndexByte (.-space e) \newline)]
             (when (< n 0) (set! n (len (.-space e))))
             (.put (.-out e) (subslice (.-space e) _ n) true)))
-        (case [\q] (.finish e) (return false))
+        (case [\q] (finishCycle e) (return false))
         (case [\s] (.substitute e o))
         (case [\w] (.put (.-to o) (.-space e) (.-ended e)))
         (case [\y] (.exchange e o)))))
-  (.finish e)
+  (finishCycle e)
   true)
 
 (go/method substitute [^{:tag (* editor)} e ^{:tag (* order)} o]
@@ -278,7 +283,7 @@
                 :else (set! out (append out (spread c)))))
         (set! i end)))
     (set! (values (.-spare e) (.-space e)) (values (.-space e) out))))
-(go/method show "show writes the pattern space so that all of it can be seen, in lines of 70.\n" [^{:tag (* editor)} e]
+(go/func showSpace "showSpace writes the pattern space so that all of it can be seen, in lines of 70.\n" [^{:tag (* editor)} e]
   (let [^{:tag (slice byte)} line (zero (slice byte))]
     (range [_ c (.-space e)]
       (let [t (conv string (lit (slice byte) c))

@@ -1,0 +1,143 @@
+(in-ns 'go.lispm.text)
+(go/file "screen.go" :imports [[strconv "strconv"] [syscall "syscall"] [unsafe "unsafe"]])
+
+;; The terminal for the commands that take all of it: less, more, top. Keys come one by one; the signals that would end or stop the command are held back and read like keys, from a descriptor (signalfd), since this
+;; runtime takes none over. So the terminal is set back before the command ends, or stops, by the same signal.
+
+(go/type terminal "A terminal in use.\n"
+  (struct ^int keys ^{:tag (* Out)} to ^syscall/Termios was ^int told ^int rows ^int columns ^{:tag (slice byte)} typed ^bool taken
+          ^{:tag (func [])} leave ^{:tag (func [])} again)) ; leave: what is written before the settings go back; again: after a stop
+
+(go/func settings "settings reads the settings of the terminal at FD; false when it is none.\n" ^bool [^int fd ^{:tag (* syscall/Termios)} t]
+  (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) syscall/TCGETS (conv uintptr (conv unsafe/Pointer t)))] (return (== err 0))))
+(go/func set "set gives the terminal at FD its settings once all is written.\n" ^error [^int fd ^{:tag (* syscall/Termios)} t]
+  (while true
+    (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) (+ syscall/TCSETS 1) (conv uintptr (conv unsafe/Pointer t)))] ; TCSETSW
+      (cond (== err syscall/EINTR) (continue)
+            (!= err 0) (return err))
+      (return nil))))
+(go/func isTerminal ^bool [^int fd] (let [^syscall/Termios t (zero syscall/Termios)] (return (and (>= fd 0) (settings fd (addr t))))))
+(go/func sizeOf "sizeOf is how many rows and columns the terminal at FD says it has; 0 where it doesn't.\n" [^int fd] :results [^int rows ^int columns]
+  (let [^{:tag (array 4 uint16)} size (zero (array 4 uint16))]
+    (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) syscall/TIOCGWINSZ (conv uintptr (conv unsafe/Pointer (addr size))))
+    (return (conv int (aget size 0)) (conv int (aget size 1)))))
+
+(go/const held (bit-or 1 2 4 0x4000 0x80000 0x8000000)) ; the signals 1 HUP, 2 INT, 3 QUIT, 15 TERM, 20 TSTP, 28 WINCH
+
+(go/func keysOf "keysOf is where the keys come from: standard input if it is a terminal and no FILE comes from there, else the terminal this was started at, else the one that errors go to; -1 without one.\n" ^int [^bool input]
+  (when (and input (isTerminal 0)) (return 0))
+  (let [(values fd err) (syscall/Open "/dev/tty" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (== err nil) (return fd)))
+  (when (isTerminal 2) (return 2))
+  -1)
+
+(go/func take "take takes the terminal: no echo, each key at once.\n" ^{:tag (* terminal)} [^int keys ^{:tag (* Out)} to]
+  (let [t (addr (lit terminal :keys keys :to to :told -1))]
+    (when (not (settings keys (addr (.-was t)))) (return nil))
+    (hold held true)
+    (let [^uint64 set held
+          (values fd _ err) (syscall/Syscall6 syscall/SYS_SIGNALFD4 (bit-not (conv uintptr 0)) (conv uintptr (conv unsafe/Pointer (addr set))) 8 syscall/O_CLOEXEC 0 0)]
+      (when (!= err 0) (hold held false) (return nil))
+      (set! (.-told t) (conv int fd)))
+    (setRaw t)
+    (takeMeasure t)
+    t))
+(go/func setRaw [^{:tag (* terminal)} t]
+  (let [now (.-was t)]
+    (set! (.-Lflag now) (bit-and-not (.-Lflag now) (bit-or syscall/ICANON syscall/ECHO syscall/IEXTEN)))
+    (set! (.-Iflag now) (bit-and-not (.-Iflag now) (bit-or syscall/ICRNL syscall/INLCR syscall/IXON)))
+    (set! (aget (.-Cc now) syscall/VMIN) 1)
+    (set! (aget (.-Cc now) syscall/VTIME) 0)
+    (set (.-keys t) (addr now))
+    (set! (.-taken t) true)))
+(go/func setBack "setBack sets the terminal back to what it was.\n" [^{:tag (* terminal)} t]
+  (when (not (.-taken t)) (return))
+  (set! (.-taken t) false)
+  (when (!= (.-leave t) nil) ((.-leave t)))
+  (flush (.-to t))
+  (set (.-keys t) (addr (.-was t))))
+(go/func takeMeasure "takeMeasure asks how big the terminal is: 24 by 80 when it doesn't say.\n" [^{:tag (* terminal)} t]
+  (set! (values (.-rows t) (.-columns t)) (sizeOf (.-fd (.-to t))))
+  (when (<= (.-rows t) 0) (set! (.-rows t) (max 2 (numberOr (variable "LINES") 24))))
+  (when (<= (.-columns t) 0) (set! (.-columns t) (max 2 (numberOr (variable "COLUMNS") 80))))
+  (set! (.-rows t) (max 2 (.-rows t))))
+(go/func variable ^string [^string name] (let [(values s _) (syscall/Getenv name)] (return s)))
+(go/func numberOr "numberOr is the number that S is, or INSTEAD.\n" ^int [^string s ^int instead]
+  (let [(values n err) (strconv/Atoi s)] (when (== err nil) (return n)))
+  instead)
+
+;; ---- waiting
+(go/const [^int nobody 0] [aKey 1] [aSignal 2] [other 4])
+(go/method wait "wait waits until there is a key, a signal or something to read at FD (-1: no matter), MS milliseconds at most (-1: for ever): which.\n" ^int [^{:tag (* terminal)} t ^int fd ^int ms ^bool key]
+  (when (and key (> (len (.-typed t)) 0)) (return aKey))
+  (let [asked (lit (array 3 uint64) (bit-not (conv uint64 0)) (pollfd (.-told t)) (bit-not (conv uint64 0)))
+        ^{:tag (* syscall/Timespec)} limit nil]
+    (when key (set! (aget asked 0) (pollfd (.-keys t))))
+    (when (>= fd 0) (set! (aget asked 2) (pollfd fd)))
+    (when (>= ms 0) (let [ts (syscall/NsecToTimespec (* (conv int64 ms) 1000000))] (set! limit (addr ts))))
+    (let [(values n _ err) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr asked))) 3 (conv uintptr (conv unsafe/Pointer limit)) 0 0 0)
+          which nobody]
+      (when (or (!= err 0) (== n 0)) (return nobody))
+      (when (and key (!= (>> (aget asked 0) 48) 0)) (set! which bit-or aKey))
+      (when (!= (>> (aget asked 1) 48) 0) (set! which bit-or aSignal))
+      (when (and (>= fd 0) (!= (>> (aget asked 2) 48) 0)) (set! which bit-or other))
+      which)))
+
+(go/const [^int noKey (+ iota 0x1000)] [resized] [keyUp] [keyDown] [keyLeft] [keyRight] [keyHome] [keyEnd] [keyPageUp] [keyPageDown] [keyDelete] [gone]) ; what a key is besides its byte; gone: the terminal is no more
+(go/const afterEsc 0x2000) ; the byte behind Esc
+
+(go/method signal "signal takes the signal that is there: an interrupt is the key Ctrl-C, another size is resized; one that stops the command does, and it goes on as resized; one that ends it does, the terminal as it was.\n" ^int [^{:tag (* terminal)} t]
+  (let [^{:tag (array 128 byte)} about (zero (array 128 byte))
+        (values n _) (syscall/Read (.-told t) (subslice about))]
+    (when (< n 1) (return noKey))
+    (let [s (conv syscall/Signal (aget about 0))]
+      (cond (== s syscall/SIGINT) (return 3)
+            (== s syscall/SIGWINCH) (do (takeMeasure t) (return resized)))
+      (setBack t)
+      (hold (<< 1 (- (conv uint64 (aget about 0)) 1)) false)
+      (syscall/Kill (syscall/Getpid) s)
+      (hold held true) ; here again only after a stop
+      (setRaw t)
+      (takeMeasure t)
+      (when (!= (.-again t) nil) ((.-again t)))
+      resized)))
+
+(go/method key "key waits MS milliseconds at most (-1: for ever) for the next key: its byte, or one of those above; noKey when none came.\n" ^int [^{:tag (* terminal)} t ^int ms]
+  (let [c (.one t ms)]
+    (when (!= c 27) (return c))
+    (let [d (.one t 400)]
+      (cond (== d noKey) (return 27)
+            (and (!= d \[) (!= d \O)) (return (+ afterEsc d)))
+      (let [e (.one t 100)
+            n 0]
+        (when (== e noKey) (return (+ afterEsc d)))
+        (while (or (and (>= e \0) (<= e \9)) (== e \;))
+          (when (!= e \;) (set! n (+ (* n 10) (- e \0))))
+          (set! e (.one t 100)))
+        (cond (== e \A) (return keyUp)
+              (== e \B) (return keyDown)
+              (== e \C) (return keyRight)
+              (== e \D) (return keyLeft)
+              (or (== e \H) (and (== e \~) (or (== n 1) (== n 7)))) (return keyHome)
+              (or (== e \F) (and (== e \~) (or (== n 4) (== n 8)))) (return keyEnd)
+              (and (== e \~) (== n 3)) (return keyDelete)
+              (and (== e \~) (== n 5)) (return keyPageUp)
+              (and (== e \~) (== n 6)) (return keyPageDown))
+        noKey))))
+(go/method one "one is the next byte, or what a signal is.\n" ^int [^{:tag (* terminal)} t ^int ms]
+  (flush (.-to t))
+  (when (== (len (.-typed t)) 0)
+    (let [which (.wait t -1 ms true)]
+      (cond (!= (bit-and which aSignal) 0) (return (.signal t))
+            (== which nobody) (return noKey))
+      (let [b (make (slice byte) 256)
+            (values n err) (read (.-keys t) b)]
+        (when (or (!= err nil) (<= n 0)) (return gone))
+        (set! (.-typed t) (subslice b _ n)))))
+  (let [c (conv int (aget (.-typed t) 0))]
+    (set! (.-typed t) (subslice (.-typed t) 1))
+    c))
+
+;; ---- writing
+(go/method goTo "goTo puts the cursor into a row and a column, counted from 1.\n" [^{:tag (* terminal)} t ^int row ^int column]
+  (.Say (.-to t) (+ "\u001b[" (numeral row) ";" (numeral column) "H")))

@@ -40,7 +40,7 @@
 (defn- written "What the program P wrote: to the line, or kept while the other prompt is in front." [{:keys [n state ^StringBuilder kept]} s]
   (locking line
     (swap! state heed s)
-    (if (= n (:n @(:program @front))) (go.term/Put s)
+    (if (= n (:n @(:program @front))) (terminal/put! s)
       (do (.append kept ^String s) (when (< (* 2 most) (.length kept)) (.delete kept 0 (- (.length kept) most)))))))
 (defn- hears "Takes what the program writes until its terminal is gone, or a fifth of a second after its end: a child left behind may keep the terminal for as long as it likes." [{:keys [ours over] :as p}]
   (loop []
@@ -68,17 +68,17 @@
                    :leaves #(str untold-size (undone @state))
                    :returns #(let [s (str kept)] (.setLength kept 0) (str told-size (again @state) (when-not (whole? @state) s))))]
     (swap! programs assoc n p)
-    (locking line (reset! (:program t) p) (when (front?) (.flush System/out) (go.term/Plain true) (go.term/Put ((:returns p)))))
+    (locking line (reset! (:program t) p) (when (front?) (terminal/send!) (terminal/plain! true) (terminal/put! ((:returns p)))))
     ((:go p) p)
     (let [e (loop [] (or (try (.take events) (catch InterruptedException _ nil)) (recur)))]
       (when-not (= e :stopped) (reset! (:over p) (System/currentTimeMillis)) (doseq [^Thread th @(:threads p)] (.join th)) (go.terminal/Close (:ours p)) (swap! programs dissoc n))
       (locking line
-        (if (front?) (do (go.term/Put (str untold-size (undone @state))) (go.term/Plain false))
+        (if (front?) (do (terminal/put! (str untold-size (undone @state))) (terminal/plain! false))
           (let [s (str kept)] (.setLength kept 0) (when-not (whole? @state) (.append ^StringBuilder (:behind t) (str/replace (String. (.getBytes s "ISO-8859-1") "UTF-8") "\r\n" "\n")))))
         (reset! (:program t) nil))
       (when (front?) (forget!))
       (when (and (front?) (= e :stopped)) (show "\n\u001b[J"))      ; what stood below its cursor
-      (let [^StringBuilder b (:behind t)] (locking line (when (and (front?) (pos? (.length b))) (.print System/out (str b)) (.flush System/out) (.setLength b 0))))
+      (let [^StringBuilder b (:behind t)] (locking line (when (and (front?) (pos? (.length b))) (terminal/gather! (str b)) (terminal/send!) (.setLength b 0))))
       (when (= e :stopped) (show ";; stopped: (fg) goes on with it\n"))
       e)))
 

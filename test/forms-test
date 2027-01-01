@@ -1,30 +1,4 @@
 #!/bin/bash
 # test/forms-test: the monitor's forms, vmm/go/, are whole: each file but the tests, *_test.ae, is in the package's list and loaded, no test is, and they come out as Go that Go's compiler takes (bin/kdvmm --build).
 # The controls, each planted in a copy: a name that isn't there and a bracket too few, both told by the forms' own file and line, a file that nobody loads, and a test loaded into the program. Some seconds.
-set -euo pipefail
-export LC_ALL=C
-repo=$(cd "$(dirname "$0")/.." && pwd)
-fail() { echo "FAIL: forms-test: $*"; exit 1; }
-whole() { # DIR: the files of its go/kdvmm/ are those of :files and those that are loaded
-  local a; a=$(cd "$1/go/kdvmm" && printf '%s\n' *.ae | sed 's/\.ae$//' | grep -v _test | sort)
-  [ "$a" = "$(sed -n '/^(go\/package/,/^$/p' "$1/go/kdvmm.ae" | grep -o '[a-z0-9]*\.go' | sed 's/\.go$//' | sort)" ] && [ "$a" = "$(sed -n 's/^(load "kdvmm\/\(.*\)")$/\1/p' "$1/go/kdvmm.ae" | sort)" ]
-}
-whole "$repo/vmm" || fail "vmm/go/kdvmm.ae doesn't list and load the files that are in vmm/go/kdvmm/"
-mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/forms-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
-( LISPM_RESOLVE_ONLY=1; . "$repo/bin/lib/store.bash"; printf 'export ARBACE=%q LISPM_GO=%q; cache=%q\n' "$ARBACE" "$LISPM_GO" "$LISPM_STORE/gocache" ) > "$t/env"; . "$t/env"
-# a store of the test's own; Go's cache is the machine's, where there is one, else all of Go's library is compiled here first
-mkdir "$t/store"; [ ! -d "$cache" ] || ln -s "$cache" "$t/store/gocache"; export LISPM_STORE=$t/store TMPDIR=$t; unset LISPM_RESOLVE_ONLY
-"$repo/bin/kdvmm" --build > "$t/built" 2>&1 || fail "$(head -5 "$t/built")"
-mkdir -p "$t/c/bin/lib" "$t/c/pin"; cp "$repo/bin/kdvmm" "$t/c/bin/"; cp "$repo/bin/lib/store.bash" "$t/c/bin/lib/"; cp "$repo"/pin/*.edn "$t/c/pin/"
-planted() { rm -rf "$t/c/vmm"; mkdir "$t/c/vmm"; cp -r "$repo/vmm/go" "$repo/vmm/go.mod" "$repo/vmm/outside.names" "$t/c/vmm/"; (cd "$t/c/vmm/go" && eval "$1"); }
-told() { # WHAT, the words that must come
-  ! "$t/c/bin/kdvmm" --build > "$t/said" 2>&1 || fail "the control passes: $1"
-  grep -qE "$2" "$t/said" || fail "$1 is not told by its place: $(head -3 "$t/said")"
-}
-at=$(grep -n '(return (.-isr m))' "$repo/vmm/go/kdvmm/virtio.ae" | cut -d: -f1); [ -n "$at" ] || fail "the control's place in virtio.ae is gone"
-planted "sed -i '${at}s/isr/isrr/' kdvmm/virtio.ae"; told "a name that isn't there" "^vmm/go/kdvmm/virtio\.ae:$at:[0-9]+: .*isrr"
-top=$(awk -v at="$at" 'NR <= at && /^\(/ {n = NR} END {print n}' "$repo/vmm/go/kdvmm/virtio.ae")
-planted "sed -i '${at}s/)\$//' kdvmm/virtio.ae"; told "a bracket too few" "^vmm/go/kdvmm/virtio\.ae: .*line $top\$"
-planted 'echo "(in-ns (quote go.kdvmm))" > kdvmm/more.ae'; ! whole "$t/c/vmm" || fail "the control passes: a file that nobody loads"
-planted 'echo "(load \"kdvmm/cage_test\")" >> kdvmm.ae'; ! whole "$t/c/vmm" || fail "the control passes: a test loaded into the program"
-echo "forms-test: ok: $(ls "$repo"/vmm/go/kdvmm/*.ae | grep -vc _test) files of forms, listed, loaded and built; 4 of 4 controls told"
+exec "${0%/*}/../bin/lib/tool" test/forms "$@"

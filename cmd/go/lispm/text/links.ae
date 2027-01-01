@@ -1,0 +1,447 @@
+(in-ns 'go.lispm.text)
+(go/file "links.go" :doc "ip and ifconfig, as far as they show: interfaces, addresses, routes, neighbours and rules (lispm/net).\n"
+  :imports [[netip "net/netip"] [slices "slices"] [strconv "strconv"] [strings "strings"] [look "lispm/look"] [net "lispm/net"]])
+
+(go/func colons "colons is an address of hardware, 02:00:5e:10:00:01.\n" ^string [^string bytes] (inHex bytes ":"))
+(go/func zeroEnded ^string [^string s] (let [(values t _ _) (strings/Cut s "\u0000")] t))
+(go/type shower "One question to ip.\n" (struct (* Call) ^int family ^bool one ^{:tag (slice string)} words ^{:tag (slice net/Told)} links ^bool short)) ; short: less is told of an interface
+(go/method on "on is the interface of that number, by its name.\n" ^string [^{:tag (* shower)} s ^int64 index]
+  (range [_ l (.-links s)] (when (== (aget (.-Row l) net/Index) index) (return (zeroEnded (aget (.-With l) net/LinkName)))))
+  (+ "if" (decimal index)))
+(go/method incomplete ^int [^{:tag (* shower)} s] (.fail s "command line is not complete, try \"help\""))
+(go/method bad ^int [^{:tag (* shower)} s ^string word ^string to] (.fail s (+ "invalid argument '" word "' to '" to "'")))
+(go/method wanted "wanted takes the word behind the one that is read; false when there is none.\n" [^{:tag (* shower)} s] :results [string bool]
+  (when (< (len (.-words s)) 2) (.incomplete s) (return "" false))
+  (let [w (aget (.-words s) 1)] (set! (.-words s) (subslice (.-words s) 2)) (return w true)))
+(go/method device "device is the number of an interface by its name; false when there is none, which is told.\n" [^{:tag (* shower)} s ^string name] :results [int64 bool]
+  (range [_ l (.-links s)] (when (== (zeroEnded (aget (.-With l) net/LinkName)) name) (return (aget (.-Row l) net/Index) true)))
+  (.fail s (+ "can't find device '" name "'"))
+  (return 0 false))
+(go/func prefixOf "prefixOf reads 10.0.0.0/8, an address alone, default, all or any.\n" [^string w ^int family] :results [netip/Prefix bool]
+  (when (or (== w "default") (== w "all") (== w "any")) (return (lit netip/Prefix) true))
+  (let [(values p err) (netip/ParsePrefix w)
+        (values a err2) (netip/ParseAddr w)]
+    (cond (== err nil) (return p true)
+          (== err2 nil) (return (netip/PrefixFrom a (.BitLen a)) true))
+    (return p false)))
+
+(go/func ip ^int [^{:tag (* Call)} c]
+  (let [s (addr (lit shower :Call c))
+        words (.-Args c)
+        (values kind _) (strings/CutPrefix (.-Name c) "ip")]
+    (while (and (> (len words) 0) (strings/HasPrefix (aget words 0) "-"))
+      (let [o (strings/TrimPrefix (aget words 0) "-")]
+        (when (strings/HasPrefix o "-") (set! o (subslice o 1)))
+        (set! words (subslice words 1))
+        (cond (== o "4") (set! (.-family s) 2)
+              (== o "6") (set! (.-family s) 10)
+              (== o "0") (set! (.-family s) 17)
+              (and (!= o "") (strings/HasPrefix "oneline" o)) (set! (.-one s) true)
+              (and (!= o "") (strings/HasPrefix "family" o))
+              (do (when (== (len words) 0) (return (.incomplete s)))
+                  (switch (aget words 0)
+                    (case ["inet"] (set! (.-family s) 2))
+                    (case ["inet6"] (set! (.-family s) 10))
+                    (case ["link"] (set! (.-family s) 17))
+                    (default (return (.bad s (aget words 0) "family"))))
+                  (set! words (subslice words 1)))
+              :else (return (.wrong c "")))))
+    (when (== kind "")
+      (when (== (len words) 0) (return (.wrong c "")))
+      (set! kind (aget words 0))
+      (set! words (subslice words 1)))
+    (let [what ""]
+      (range [_ k (lit (slice string) "address" "route" "link" "neighbour" "neighbor" "rule")]
+        (when (and (!= kind "") (== what "") (or (strings/HasPrefix k kind) (and (== k "neighbour") (== kind "neigh")))) (set! what k)))
+      (when (== what "") (if (strings/HasPrefix "tunnel" kind) (return (.fail c "tunnels are not shown here")) (return (.wrong c ""))))
+      (let [getting false]
+        (when (> (len words) 0)
+          (let [w (aget words 0)]
+            (cond (and (strings/HasPrefix "get" w) (== what "route")) (set! getting true)
+                  (and (!= w "l") (or (strings/HasPrefix "show" w) (strings/HasPrefix "list" w) (strings/HasPrefix "lst" w))) (do)
+                  (strings/Contains " add del delete change chg replace append prepend test flush set save restore " (+ " " w " ")) (return (.fail c shownOnly))
+                  (and (== what "address") (strings/HasPrefix "flush" w)) (return (.fail c shownOnly))
+                  :else (do (.bad s w "ip") (when (== what "link") (return 2)) (return 1)))
+            (set! words (subslice words 1))))
+        (set! (.-words s) words)
+        (let [(values links err) (net/Links)]
+          (when (!= err nil) (return (.fail c (+ "can't ask the kernel: " (reason err)))))
+          (set! (.-links s) links))
+        (switch what
+          (case ["address" "link"] (return (.interfaces s (== what "address"))))
+          (case ["route"] (return (.paths s getting)))
+          (case ["rule"] (return (.rules s)))
+          (default (return (.neighbours s))))))))
+
+(go/const [linkFlags "LOOPBACK BROADCAST POINTOPOINT MULTICAST NOARP UP LOWER_UP"])
+(go/func scopeName ^string [^int64 scope]
+  (switch scope (case [0] (return "global")) (case [255] (return "nowhere")) (case [254] (return "host")) (case [253] (return "link")) (case [200] (return "site")))
+  (decimal scope))
+(go/func scopeOf "scopeOf reads the name of a scope.\n" [^string w] :results [int64 bool]
+  (range [_ n (lit (slice int64) 0 200 253 254 255)] (when (== (scopeName n) w) (return n true)))
+  (let [(values v err) (strconv/ParseInt w 10 64)] (return v (== err nil))))
+
+(go/method interfaces "interfaces shows the interfaces and, when they are asked for, their addresses.\n" ^int [^{:tag (* shower)} s ^bool addresses]
+  (let [only (conv int64 0)
+        wrong 1
+        (values up hasTo hasScope) (values false false false)
+        scope (conv int64 0)
+        ^netip/Prefix to (zero netip/Prefix)
+        label ""
+        ^{:tag (slice net/Told)} all (zero (slice net/Told))
+        end "\n"]
+    (when (not addresses) (set! wrong 2))
+    (while (> (len (.-words s)) 0)
+      (let [w (aget (.-words s) 0)]
+        (switch w
+          (case ["up"] (set! up true) (set! (.-words s) (subslice (.-words s) 1)) (continue))
+          (case ["to" "scope" "label"]
+            (when addresses
+              (let [(values v ok) (.wanted s)]
+                (when (not ok) (return 1))
+                (switch w
+                  (case ["to"] (set! (values to hasTo) (prefixOf v (.-family s))) (when (not hasTo) (return (.bad s v "to"))))
+                  (case ["scope"] (set! (values scope hasScope) (scopeOf v)) (when (not hasScope) (if (== v "all") (do) (return (.bad s v "scope")))))
+                  (default (set! label v))))
+              (continue)))
+          (case ["dev"]
+            (let [(values v ok) (.wanted s)]
+              (when (not ok) (return wrong))
+              (set! (values only ok) (.device s v))
+              (when (not ok) (return wrong)))
+            (continue)))
+        (let [(values n ok) (.device s w)]
+          (when (not ok) (return wrong))
+          (set! only n)
+          (set! (.-words s) (subslice (.-words s) 1)))))
+    (when (.-one s) (set! end "\\"))
+    (set! (.-short s) (and addresses (== (.-family s) 10)))
+    (when (and addresses (!= (.-family s) 17))
+      (let [(values some err) (net/Addresses (.-family s))]
+        (when (!= err nil) (return (.fail s (+ "can't ask the kernel: " (reason err)))))
+        (range [_ a some]
+          (let [holds (aget (.-Row a) net/Holds)
+                own (aget (.-With a) net/Address)
+                (values at _) (netip/AddrFromSlice (conv (slice byte) own))]
+            (when (!= (aget (.-With a) net/AddressFlags) "") (set! holds (net/Number (aget (.-With a) net/AddressFlags))))
+            (set! (aget (.-Row a) net/Holds) holds)
+            (when (== own "") (set! (values at _) (netip/AddrFromSlice (conv (slice byte) (aget (.-With a) net/AddressFar)))))
+            (when (or (and hasScope (!= (aget (.-Row a) net/Scope) scope)) (and hasTo (.IsValid to) (not (.Contains to at)))
+                      (and (!= label "") (not (.fits s label (zeroEnded (aget (.-With a) net/AddressLabel))))))
+              (continue))
+            (set! all (append all a))))))
+    (range [_ l (.-links s)]
+      (let [(values index flags with) (values (aget (.-Row l) net/Index) (aget (.-Row l) net/Flags) (.-With l))
+            ^{:tag (slice net/Told)} mine (zero (slice net/Told))]
+        (when (or (and (!= only 0) (!= index only)) (and up (== (bit-and flags 1) 0))) (continue))
+        (range [_ a all] (when (== (aget (.-Row a) net/On) index) (set! mine (append mine a))))
+        (when (and addresses (== (len mine) 0) (or (== (.-family s) 2) (== (.-family s) 10) hasTo (!= label "") (.-one s))) (continue))
+        (when (not (and addresses (or (.-one s) (!= label ""))))
+          (.heading s l end)
+          (when (and (or (== (.-family s) 0) (== (.-family s) 17) (not addresses)) (not hasTo))
+            (.Say (.-Out s) (+ end "    link/" (hardwareName (aget (.-Row l) net/Hardware)) " " (.lower s l net/LinkAddress)))
+            (when (!= (aget with net/LinkBroadcast) "")
+              (if (!= (bit-and flags 0x10) 0) (.Say (.-Out s) " peer ") (.Say (.-Out s) " brd "))
+              (.Say (.-Out s) (.lower s l net/LinkBroadcast))))
+          (.Byte (.-Out s) \newline))
+        (range [_ a mine] (.address s a end))))
+    0))
+(go/method fits "fits says whether a label fits a shell's pattern of letters and *.\n" ^bool [^{:tag (* shower)} s ^string pattern ^string label]
+  (let [(values head tail star) (strings/Cut pattern "*")]
+    (if star (return (and (strings/HasPrefix label head) (strings/HasSuffix label tail) (>= (len label) (+ (len head) (len tail))))) (return (== label pattern)))))
+(go/method lower "lower is an address below the internet's: of hardware, or an old internet's one where a tunnel has such.\n" ^string [^{:tag (* shower)} s ^net/Told l ^int which]
+  (let [kind (aget (.-Row l) net/Hardware)
+        bytes (aget (.-With l) which)]
+    (when (and (== (len bytes) 4) (or (== kind 768) (== kind 776) (== kind 778))) (return (net/Plain bytes)))
+    (colons bytes)))
+(go/func hardwareName ^string [^int64 kind]
+  (switch kind (case [1] (return "ether")) (case [772] (return "loopback")) (case [768] (return "ipip")) (case [769] (return "tunnel6")) (case [776] (return "sit")) (case [778] (return "gre")) (case [823] (return "gre6")) (case [512] (return "ppp")) (case [65534] (return "[65534]")))
+  (+ "[" (decimal kind) "]"))
+(go/method heading "heading tells of an interface what holds of it.\n" [^{:tag (* shower)} s ^net/Told l ^string end]
+  (let [(values flags with) (values (aget (.-Row l) net/Flags) (.-With l))
+        name (zeroEnded (aget with net/LinkName))
+        ^{:tag (slice string)} holds (zero (slice string))
+        states (lit (slice string) "UNKNOWN" "NOTPRESENT" "DOWN" "LOWERLAYERDOWN" "TESTING" "DORMANT" "UP")
+        state (net/Number (aget with net/LinkState))]
+    (when (!= (aget with net/LinkOf) "")
+      (let [of (net/Number (aget with net/LinkOf))]
+        (if (== of 0) (set! name + "@NONE") (set! name + (+ "@" (.on s of))))))
+    (when (and (!= (bit-and flags 1) 0) (== (bit-and flags 0x40) 0)) (set! holds (append holds "NO-CARRIER")))
+    (range [_ f (lit (slice (struct ^int64 bit ^string name)) (lit _ 8 "LOOPBACK") (lit _ 2 "BROADCAST") (lit _ 0x10 "POINTOPOINT") (lit _ 0x1000 "MULTICAST") (lit _ 0x80 "NOARP") (lit _ 1 "UP") (lit _ 0x10000 "LOWER_UP"))]
+      (when (!= (bit-and flags (.-bit f)) 0) (set! holds (append holds (.-name f)))))
+    (.Say (.-Out s) (+ (decimal (aget (.-Row l) net/Index)) ": " name ": <" (strings/Join holds ",") "> mtu " (decimal (net/Number (aget with net/LinkMtu))) " "))
+    (when (and (not (.-short s)) (!= (aget with net/LinkQueue) "")) (.Say (.-Out s) (+ "qdisc " (zeroEnded (aget with net/LinkQueue)) " ")))
+    (when (!= (aget with net/LinkMaster) "") (.Say (.-Out s) (+ "master " (.on s (net/Number (aget with net/LinkMaster))) " ")))
+    (when (and (!= (aget with net/LinkState) "") (< state 7)) (.Say (.-Out s) (+ "state " (aget states state) " ")))
+    (let [length (net/Number (aget with net/LinkLength))] (when (!= length 0) (.Say (.-Out s) (+ "qlen " (decimal length)))))))
+(go/method address "address shows one address, and how long it is good.\n" [^{:tag (* shower)} s ^net/Told a ^string end]
+  (let [(values own far) (values (aget (.-With a) net/Address) (aget (.-With a) net/AddressFar))
+        holds (aget (.-Row a) net/Holds)
+        lives (net/Words32 (aget (.-With a) net/AddressLives))
+        bits (+ "/" (decimal (aget (.-Row a) net/Bits)))]
+    (when (.-one s) (.Say (.-Out s) (+ (decimal (aget (.-Row a) net/On)) ": " (.on s (aget (.-Row a) net/On)))))
+    (if (== (aget (.-Row a) net/Family) 2) (.Say (.-Out s) "    inet ") (.Say (.-Out s) "    inet6 "))
+    (when (== own "") (set! own far))
+    (if (or (== far "") (== far own)) (.Say (.-Out s) (+ (net/Plain own) bits))
+      (.Say (.-Out s) (+ (net/Plain own) " peer " (net/Plain far) bits)))
+    (when (!= (aget (.-With a) net/AddressBroadcast) "") (.Say (.-Out s) (+ " brd " (net/Plain (aget (.-With a) net/AddressBroadcast)))))
+    (.Say (.-Out s) (+ " scope " (scopeName (aget (.-Row a) net/Scope)) " "))
+    (when (!= (bit-and holds 1) 0) (.Say (.-Out s) "secondary "))
+    (when (!= (bit-and holds 0x40) 0) (.Say (.-Out s) "tentative "))
+    (when (!= (bit-and holds 0x20) 0) (.Say (.-Out s) "deprecated "))
+    (when (== (bit-and holds 0x80) 0) (.Say (.-Out s) "dynamic "))
+    (.Say (.-Out s) (zeroEnded (aget (.-With a) net/AddressLabel)))
+    (when (>= (len lives) 2)
+      (let [long (fn ^string [^int64 v] (if (== v 0xffffffff) (return "forever") (return (+ (decimal v) "sec"))))]
+        (.Say (.-Out s) (+ end "       valid_lft " (long (aget lives 1)) " preferred_lft " (long (aget lives 0))))))
+    (.Byte (.-Out s) \newline)))
+
+(go/func routeKind ^string [^int64 k] (if (< k 12) (return (aget (lit (slice string) "none" "unicast" "local" "broadcast" "anycast" "multicast" "blackhole" "unreachable" "prohibit" "throw" "nat" "xresolve") k)) (return (decimal k))))
+(go/func tableName ^string [^int64 t] (switch t (case [255] (return "local")) (case [254] (return "main")) (case [253] (return "default"))) (decimal t))
+(go/method paths "paths shows routes: those of the table that holds for most, or what is asked for; GETTING: the one by which an address is reached.\n" ^int [^{:tag (* shower)} s ^bool getting]
+  (when getting (return (.way s)))
+  (let [(values table out kind) (values (conv int64 254) (conv int64 0) (conv int64 -1))
+        (values hasScope scope) (values false (conv int64 0))
+        (values maker via from) (values "" "" "")
+        (values root match) (values (lit netip/Prefix) (lit netip/Prefix))
+        (values hasRoot hasMatch) (values false false)
+        ^{:tag (slice net/Told)} all (zero (slice net/Told))]
+    (while (> (len (.-words s)) 0)
+      (let [(values w ok v) (values (aget (.-words s) 0) false "")
+            how ""]
+        (when (or (== w "root") (== w "match") (== w "exact"))
+          (set! how w)
+          (set! (.-words s) (subslice (.-words s) 1))
+          (when (== (len (.-words s)) 0) (return (.incomplete s)))
+          (set! w (aget (.-words s) 0))
+          (set! (.-words s) (append (lit (slice string) "to") (spread (.-words s)))))
+        (when (and (== how "") (not (strings/Contains " table dev oif via scope type proto protocol src to " (+ " " w " ")))) (set! (.-words s) (append (lit (slice string) "to") (spread (.-words s)))))
+        (set! w (aget (.-words s) 0))
+        (set! (values v ok) (.wanted s))
+        (when (not ok) (return 1))
+        (switch w
+          (case ["table"]
+            (switch v (case ["all"] (set! table 0)) (case ["main"] (set! table 254)) (case ["local"] (set! table 255)) (case ["default"] (set! table 253)) (case ["cache"] (return 0))
+              (default (let [(values n err) (strconv/ParseInt v 0 64)] (when (!= err nil) (return (.bad s v "table"))) (set! table n)))))
+          (case ["dev" "oif"] (set! (values out ok) (.device s v)) (when (not ok) (return 1)))
+          (case ["via"] (set! via v))
+          (case ["src"] (set! from v))
+          (case ["proto" "protocol"] (set! maker v))
+          (case ["scope"] (set! (values scope hasScope) (scopeOf v)) (when (not hasScope) (return (.bad s v "scope"))))
+          (case ["type"] (for [i (conv int64 0)] (< i 12) (inc! i) (when (== (routeKind i) v) (set! kind i))) (when (< kind 0) (return (.bad s v "type"))))
+          (default
+            (let [(values p fine) (prefixOf v 0)]
+              (when (not fine) (return (.fail s (+ "an inet prefix is expected rather than \"" v "\""))))
+              (when (!= how "match") (set! (values root hasRoot) (values p true)))
+              (when (!= how "root") (set! (values match hasMatch) (values p true))))))))
+    (range [_ family (lit (slice int) 2 10)]
+      (when (or (and (== (.-family s) 0) (== family 10) (!= table 0)) (and (!= (.-family s) 0) (!= (.-family s) family))) (continue))
+      (let [(values some err) (net/Routes family)] (when (== err nil) (set! all (append all (spread some))))))
+    (range [_ r all]
+      (let [(values row with) (values (.-Row r) (.-With r))
+            (values to fine) (netip/AddrFromSlice (conv (slice byte) (aget with net/RouteTo)))
+            bits (conv int (aget row net/To))]
+        (when (not fine) (set! to (netip/IPv4Unspecified)) (when (== (aget row net/RouteFamily) 10) (set! to (netip/IPv6Unspecified))))
+        (when (or (and (!= table 0) (!= (tableIn r) table)) (and (!= out 0) (!= (net/Number (aget with net/RouteOut)) out)) (and hasScope (!= (aget row net/RouteScope) scope)) (and (>= kind 0) (!= (aget row net/Kind) kind))
+                  (and (!= via "") (!= (net/Plain (aget with net/RouteVia)) via)) (and (!= from "") (!= (net/Plain (aget with net/RouteSource)) from)) (!= (bit-and (aget row net/RouteFlags) 0x200) 0)
+                  (and hasRoot (.IsValid root) (or (< bits (.Bits root)) (not (.Contains root to)))) (and hasMatch (.IsValid match) (or (> bits (.Bits match)) (not (.Contains (netip/PrefixFrom to bits) (.Addr match)))))
+                  (and hasMatch (not (.IsValid match)) (!= bits 0)))
+          (continue))
+        (when (!= maker "") (when (!= (makerName (aget row net/Maker)) maker) (continue)))
+        (if (!= table 0) (.path s r false table scope) (.path s r false 254 scope))))
+    0))
+(go/method way "way shows the route by which the kernel would reach an address.\n" ^int [^{:tag (* shower)} s]
+  (let [^netip/Addr to (zero netip/Addr)
+        ^netip/Addr from (zero netip/Addr)
+        on (lit (map string int64))]
+    (while (> (len (.-words s)) 0)
+      (let [w (aget (.-words s) 0)]
+        (when (not (strings/Contains " to from iif dev oif " (+ " " w " "))) (set! (.-words s) (append (lit (slice string) "to") (spread (.-words s)))) (set! w "to"))
+        (let [(values v ok) (.wanted s)]
+          (when (not ok) (return 1))
+          (switch w
+            (case ["to" "from"]
+              (let [(values p _) (prefixOf v 0)] (if (== w "to") (set! to (.Addr p)) (set! from (.Addr p)))))
+            (default
+              (let [(values n there) (.device s v)]
+                (when (not there) (return 1))
+                (set! (aget on w) n)))))))
+    (when (not (.IsValid to)) (return (.fail s "need at least destination address")))
+    (let [(values some err) (net/RouteFor to from (aget on "iif") (+ (aget on "dev") (aget on "oif")))]
+      (when (!= err nil) (.fail s (+ "RTNETLINK answers: " (reason err))) (return 2))
+      (range [_ r some] (.path s r true 254 0)))
+    0))
+(go/func makerName ^string [^int64 m] (switch m (case [1] (return "redirect")) (case [2] (return "kernel")) (case [3] (return "boot")) (case [4] (return "static")) (case [9] (return "ra")) (case [16] (return "dhcp"))) (decimal m))
+(go/func tableIn ^int64 [^net/Told r] (when (!= (aget (.-With r) net/RouteTable) "") (return (net/Number (aget (.-With r) net/RouteTable)))) (aget (.-Row r) net/Table))
+(go/method path "path shows one route; TABLE, SCOPE: those that need no telling.\n" [^{:tag (* shower)} s ^net/Told r ^bool got ^int64 table ^int64 scope]
+  (let [(values row with) (values (.-Row r) (.-With r))
+        say (fn [^string before ^string what] (.Say (.-Out s) (+ before what " ")))
+        bits (aget row net/To)
+        whole (conv int64 32)]
+    (when (== (aget row net/RouteFamily) 10) (set! whole 128))
+    (when (!= (aget row net/Kind) 1) (say "" (routeKind (aget row net/Kind))))
+    (let [to (net/Plain (aget with net/RouteTo))]
+      (cond (== to "") (if (== bits 0) (set! to "default") (set! to (+ "0/" (decimal bits))))
+            (!= bits whole) (set! to (+ to "/" (decimal bits))))
+      (say "" to))
+    (when (!= (aget with net/RouteFrom) "") (say "from " (net/Plain (aget with net/RouteFrom))))
+    (when (!= (aget row net/Service) 0) (say "tos " (+ "0x" (strconv/FormatInt (aget row net/Service) 16))))
+    (when (!= (aget with net/RouteVia) "") (say "via " (net/Plain (aget with net/RouteVia))))
+    (when (!= (aget with net/RouteOut) "") (say "dev " (.on s (net/Number (aget with net/RouteOut)))))
+    (when (!= (tableIn r) table) (say "table " (tableName (tableIn r))))
+    (when (!= (aget row net/RouteScope) scope) (say "scope " (scopeName (aget row net/RouteScope))))
+    (when (!= (aget with net/RouteSource) "") (say " src " (net/Plain (aget with net/RouteSource))))
+    (when (!= (aget with net/RouteMetric) "") (say " metric " (decimal (net/Number (aget with net/RouteMetric)))))
+    (when (!= (bit-and (aget row net/RouteFlags) 4) 0) (say "" "onlink"))
+    (when (!= (bit-and (aget row net/RouteFlags) 1) 0) (say "" "dead"))
+    (when got
+      (when (!= (bit-and (aget row net/RouteFlags) 0x200) 0) (say "\n    " "cache"))
+      (when (!= (aget with net/RouteIn) "") (say " iif " (.on s (net/Number (aget with net/RouteIn))))))
+    (.Byte (.-Out s) \newline)))
+
+(go/method rules ^int [^{:tag (* shower)} s]
+  (when (> (len (.-words s)) 0) (return (.fail s "\"ip rule show\" need not any arguments")))
+  (when (== (.-family s) 0) (set! (.-family s) 2))
+  (let [(values all err) (net/Rules (.-family s))]
+    (when (!= err nil) (return (.fail s (+ "can't ask the kernel: " (reason err)))))
+    (range [_ r all]
+      (let [(values row with) (values (.-Row r) (.-With r))
+            whole (conv int64 32)
+            part (fn ^string [^string bytes ^int64 bits] (if (== bits whole) (return (net/Plain bytes)) (return (+ (net/Plain bytes) "/" (decimal bits)))))
+            table (aget row 4)]
+        (when (== (aget row 0) 10) (set! whole 128))
+        (when (!= (aget with 15) "") (set! table (net/Number (aget with 15))))
+        (.Say (.-Out s) (+ (decimal (net/Number (aget with 6))) ":\t"))
+        (if (!= (aget with 2) "") (.Say (.-Out s) (+ "from " (part (aget with 2) (aget row 2)) " ")) (.Say (.-Out s) "from all "))
+        (when (!= (aget with 1) "") (.Say (.-Out s) (+ "to " (part (aget with 1) (aget row 1)) " ")))
+        (when (!= (aget row 3) 0) (.Say (.-Out s) (+ "tos 0x" (strconv/FormatInt (aget row 3) 16) " ")))
+        (when (!= (aget with 10) "") (.Say (.-Out s) (+ "fwmark 0x" (strconv/FormatInt (net/Number (aget with 10)) 16) " ")))
+        (when (!= (aget with 3) "") (.Say (.-Out s) (+ "iif " (zeroEnded (aget with 3)) " ")))
+        (if (== (aget row 5) 1) (.Say (.-Out s) (+ "lookup " (tableName table) " ")) (.Say (.-Out s) (+ (routeKind (aget row 5)) " ")))
+        (.Byte (.-Out s) \newline)))
+    0))
+
+(go/method neighbours ^int [^{:tag (* shower)} s]
+  (let [only (conv int64 0)
+        states (conv int64 0)
+        ^netip/Prefix to (zero netip/Prefix)
+        names (lit (slice string) "incomplete" "reachable" "stale" "delay" "probe" "failed" "noarp" "permanent")]
+    (while (> (len (.-words s)) 0)
+      (let [w (aget (.-words s) 0)]
+        (when (not (strings/Contains " dev to nud " (+ " " w " "))) (set! (.-words s) (append (lit (slice string) "to") (spread (.-words s)))))
+        (let [(values v ok) (.wanted s)]
+          (when (not ok) (return 1))
+          (switch w
+            (case ["dev"] (set! (values only ok) (.device s v)) (when (not ok) (return 1)))
+            (case ["nud"] (let [was states]
+                            (range [i n names] (when (== n v) (set! states (bit-or states (<< 1 (conv uint i))))))
+                            (when (== v "all") (set! states 0x1ff))
+                            (when (== v "none") (set! states (bit-or states 0x100)))
+                            (when (== was states) (return (.bad s v "nud state")))))
+            (default (set! (values to ok) (prefixOf v 0)) (when (not ok) (return (.fail s (+ "an inet prefix is expected rather than \"" v "\"")))))))))
+    (let [(values all err) (net/Neighbours (.-family s))]
+      (when (!= err nil) (return (.fail s (+ "can't ask the kernel: " (reason err)))))
+      (range [_ n all]
+        (let [(values row with) (values (.-Row n) (.-With n))
+              state (aget row net/NearState)
+              (values at _) (netip/AddrFromSlice (conv (slice byte) (aget with net/NearAddress)))
+              times (net/Words32 (aget with net/NearTimes))]
+          (when (or (and (!= only 0) (!= (aget row net/NearOn) only)) (and (.IsValid to) (not (.Contains to at)))) (continue))
+          (if (== states 0) (when (!= (bit-and state 0x40) 0) (continue))
+            (when (and (== (bit-and state states) 0) (not (and (== state 0) (!= (bit-and states 0x100) 0)))) (continue)))
+          (.Say (.-Out s) (+ (.String at) " "))
+          (when (== only 0) (.Say (.-Out s) (+ "dev " (.on s (aget row net/NearOn)) " ")))
+          (when (!= (aget with net/NearLink) "") (.Say (.-Out s) (+ "lladdr " (colons (aget with net/NearLink)))))
+          (when (!= (bit-and (aget row net/NearFlags) 0x80) 0) (.Say (.-Out s) " router"))
+          (when (>= (len times) 4)
+            (when (!= (aget times 3) 0) (.Say (.-Out s) (+ " ref " (decimal (aget times 3)))))
+            (.Say (.-Out s) (+ " used " (decimal (/ (aget times 1) 100)) "/" (decimal (/ (aget times 0) 100)) "/" (decimal (/ (aget times 2) 100)))))
+          (when (!= (aget with net/NearProbes) "") (.Say (.-Out s) (+ " probes " (decimal (net/Number (aget with net/NearProbes))))))
+          (when (!= state 0) (.Byte (.-Out s) \space))
+          (let [^{:tag (slice string)} shown (zero (slice string))]
+            (range [i name names] (when (!= (bit-and state (<< 1 (conv uint i))) 0) (set! shown (append shown (strings/ToUpper name)))))
+            (.Say (.-Out s) (strings/Join shown ",")))
+          (.Byte (.-Out s) \newline))))
+    0))
+
+;; ---- ifconfig
+(go/type alias "An interface by one of its names.\n" (struct ^string name ^net/Told link))
+(go/func ifconfig ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        found false
+        (values links err) (net/Links)
+        (values addresses _) (net/Addresses 0)
+        (values text _) (look/Text "/proc/net/dev")
+        ^{:tag (slice alias)} all (zero (slice alias))
+        counted (make (map string (slice string)))]
+    (when (> (len names) 1) (return (.fail c shownOnly)))
+    (when (!= err nil) (return (.fail c (+ "can't ask the kernel: " (reason err)))))
+    (range [_ line (strings/Split text "\n")]
+      (let [(values name rest ok) (strings/Cut line ":")] (when ok (set! (aget counted (strings/TrimSpace name)) (strings/Fields rest)))))
+    (let [(values order _) (look/Text "/proc/net/if_inet6") ; the new kind stand as the kernel lists them there
+          place (fn ^int [^net/Told a] (strings/Index order (inHex (aget (.-With a) net/AddressFar) "")))]
+      (slices/SortStableFunc addresses (fn ^int [^net/Told a ^net/Told b]
+                                         (if (and (== (aget (.-Row a) net/Family) 10) (== (aget (.-Row b) net/Family) 10)) (return (- (place a) (place b))))
+                                         (return (- (conv int (aget (.-Row a) net/Family)) (conv int (aget (.-Row b) net/Family)))))))
+    (range [_ l links] (set! all (append all (lit alias (zeroEnded (aget (.-With l) net/LinkName)) l))))
+    (range [_ a addresses]
+      (let [label (zeroEnded (aget (.-With a) net/AddressLabel))]
+        (when (strings/Contains label ":") (range [_ l links] (when (== (aget (.-Row l) net/Index) (aget (.-Row a) net/On)) (set! all (append all (lit alias label l))))))))
+    (slices/SortStableFunc all (fn ^int [^alias a ^alias b] (strings/Compare (.-name a) (.-name b))))
+    (range [i one all]
+      (when (and (> i 0) (== (.-name (aget all (- i 1))) (.-name one))) (continue))
+      (let [l (.-link one)
+            (values name flags kind) (values (.-name one) (aget (.-Row l) net/Flags) (aget (.-Row l) net/Hardware))
+            say (fn [^string s] (.Say (.-Out c) s))
+            n (aget counted name)
+            gap "          "]
+        (when (and (== (len names) 1) (!= (aget names 0) name)) (continue))
+        (when (and (== (len names) 0) (not (.Has c \a)) (== (bit-and flags 1) 0)) (continue))
+        (set! found true)
+        (say (+ (behind name 9) " Link encap:"))
+        (switch kind
+          (case [1] (say (+ "Ethernet  HWaddr " (strings/ToUpper (colons (aget (.-With l) net/LinkAddress))) "  ")))
+          (case [772] (say "Local Loopback  "))
+          (case [768] (say "IPIP Tunnel  HWaddr   "))
+          (case [776] (say "IPv6-in-IPv4  "))
+          (case [512] (say "Point-to-Point Protocol  "))
+          (default (say "UNSPEC  HWaddr " ) (say (+ (strings/ToUpper (strings/ReplaceAll (colons (+ (aget (.-With l) net/LinkAddress) (strings/Repeat "\u0000" (max 0 (- 16 (len (aget (.-With l) net/LinkAddress))))))) ":" "-")) "  "))))
+        (.Byte (.-Out c) \newline)
+        (range [_ a addresses]
+          (when (and (== (aget (.-Row a) net/On) (aget (.-Row l) net/Index)) (== (aget (.-Row a) net/Family) 2) (== (zeroEnded (aget (.-With a) net/AddressLabel)) name))
+            (let [bits (conv uint (- 32 (aget (.-Row a) net/Bits)))
+                  mask (bit-and (<< (conv int64 0xffffffff) bits) 0xffffffff)
+                  brd (net/Plain (aget (.-With a) net/AddressBroadcast))]
+              (say (+ gap "inet addr:" (net/Plain (aget (.-With a) net/Address)) " "))
+              (when (!= (bit-and flags 0x10) 0) (say (+ " P-t-P:" (net/Plain (aget (.-With a) net/AddressFar)) " ")))
+              (when (== brd "") (set! brd "0.0.0.0"))
+              (when (!= (bit-and flags 2) 0) (say (+ " Bcast:" brd " ")))
+              (say (+ " Mask:" (decimal (>> mask 24)) "." (decimal (bit-and (>> mask 16) 255)) "." (decimal (bit-and (>> mask 8) 255)) "." (decimal (bit-and mask 255)) "\n"))
+              (break))))
+        (range [_ a addresses]
+          (when (and (== (aget (.-Row a) net/On) (aget (.-Row l) net/Index)) (== (aget (.-Row a) net/Family) 10) (not (strings/Contains name ":")))
+            (let [own (aget (.-With a) net/Address)
+                  scope "Global"]
+              (when (== own "") (set! own (aget (.-With a) net/AddressFar)))
+              (switch (aget (.-Row a) net/Scope) (case [254] (set! scope "Host")) (case [253] (set! scope "Link")) (case [200] (set! scope "Site")))
+              (say (+ gap "inet6 addr: " (net/Plain own) "/" (decimal (aget (.-Row a) net/Bits)) " Scope:" scope "\n")))))
+        (say gap)
+        (let [some false]
+          (range [_ f (lit (slice (struct ^int64 bit ^string name)) (lit _ 1 "UP") (lit _ 2 "BROADCAST") (lit _ 4 "DEBUG") (lit _ 8 "LOOPBACK") (lit _ 0x10 "POINTOPOINT") (lit _ 0x20 "NOTRAILERS") (lit _ 0x40 "RUNNING") (lit _ 0x80 "NOARP")
+                                (lit _ 0x100 "PROMISC") (lit _ 0x200 "ALLMULTI") (lit _ 0x800 "SLAVE") (lit _ 0x400 "MASTER") (lit _ 0x1000 "MULTICAST"))]
+            (when (!= (bit-and flags (.-bit f)) 0) (say (+ (.-name f) " ")) (set! some true)))
+          (when (not some) (say "[NO FLAGS] ")))
+        (say (+ " MTU:" (decimal (net/Number (aget (.-With l) net/LinkMtu))) "  Metric:1\n"))
+        (when (strings/Contains name ":") (.Byte (.-Out c) \newline))
+        (when (>= (len n) 16)
+          (let [size (fn ^string [^string v]
+                       (let [(values b _) (strconv/ParseFloat v 64)
+                             unit 0]
+                         (while (and (>= b 1024) (< unit 5)) (set! b / 1024) (inc! unit))
+                         (+ v " (" (strconv/FormatFloat b \f 1 64) " " (aget (lit (slice string) "B" "KiB" "MiB" "GiB" "TiB" "PiB") unit) ")")))]
+            (say (+ gap "RX packets:" (aget n 1) " errors:" (aget n 2) " dropped:" (aget n 3) " overruns:" (aget n 4) " frame:" (aget n 5) "\n"))
+            (say (+ gap "TX packets:" (aget n 9) " errors:" (aget n 10) " dropped:" (aget n 11) " overruns:" (aget n 12) " carrier:" (aget n 14) "\n"))
+            (say (+ gap "collisions:" (aget n 13) " txqueuelen:" (decimal (net/Number (aget (.-With l) net/LinkLength))) " \n"))
+            (say (+ gap "RX bytes:" (size (aget n 0)) "  TX bytes:" (size (aget n 8)) "\n\n"))))))
+    (when (and (== (len names) 1) (not found)) (return (.fail c (+ (aget names 0) ": error fetching interface information: Device not found"))))
+    0))

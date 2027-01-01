@@ -2,27 +2,23 @@
 ;; work on files is that user's too. So what (mkdir) or (spit) makes at home is theirs, and a link that a program planted there doesn't lead root's hand elsewhere. That guards against slips and
 ;; planted links; it is no wall against code evaluated at the prompt, which is process 1's and can do all: (as-root) is there for it to say so.
 ;; Loaded by program.ae; it does nothing until `with-user!`.
-(ns go.who (:require [arbace.go :as go]))
-(go/file "who.go" :imports [[runtime "runtime"] [syscall "syscall"]])
-(go/func Lock "Lock has the caller keep its thread of the kernel's, which ends with it.\n" [] (runtime/LockOSThread))
-(go/func Now "Now is the user as whom this thread works on files.\n" ^int [] (let [(values r _ _) (syscall/Syscall syscall/SYS_SETFSUID 0xffffffff 0 0)] (return (conv int r)))) ; (no user has that number: setfsuid(2) only answers)
-(go/func Files "Files has this thread, which must be a locked one, work on files as the user u of the group g from now on: whether it does. Root's rights over files go with root's number.\n"
-  ^bool [^int u ^int g]
-  (syscall/Syscall syscall/SYS_SETFSGID (conv uintptr g) 0 0)
-  (syscall/Syscall syscall/SYS_SETFSUID (conv uintptr u) 0 0)
-  (let [(values r _ _) (syscall/Syscall syscall/SYS_SETFSGID 0xffffffff 0 0)] (return (and (== (Now) u) (== (conv int r) g)))))
+(ns who (:require [go.runtime :as runtime] [go.syscall :as sc] [kernel-call :refer [call]]))
+(def ^:private none "No user has that number: setfsuid(2) and setfsgid(2) only answer, with the number there is." 0xffffffff)
+(defn now "The user as whom this thread works on files." [] (first (call sc/SYS_SETFSUID none)))
+(defn files! "Has this thread, which must be a locked one, work on files as the user U of the group G from now on: whether it does. Root's rights over files go with root's number." [u g]
+  (call sc/SYS_SETFSGID g) (call sc/SYS_SETFSUID u)
+  (and (= u (now)) (= g (first (call sc/SYS_SETFSGID none)))))
 
 (in-ns 'init)
-(require 'go.syscall)
 (defn- account "The user NM of /etc/passwd." [nm]
   (or (some (fn [l] (let [[n _ u g _ home shell] (str/split l #":")] (when (= n nm) {:name n :uid (parse-long u) :gid (parse-long g) :home home :shell shell}))) (str/split-lines (slurp "/etc/passwd")))
       (throw (ex-info (str "there is no user " nm " in /etc/passwd") {}))))
 (def ordinary "The user that programs and the prompt's files belong to; nil where there is none but the one that this runs as." (atom nil))
 
-(defn- files-as! [{:keys [uid gid name]}] (when-not (go.who/Files uid gid) (throw (Error. (str "init: this thread can't work on files as " name)))))
-(defn- theirs! "This thread's work on files is the ordinary user's from now on." [] (when-let [u @ordinary] (go.who/Lock) (files-as! u)))
+(defn- files-as! [{:keys [uid gid name]}] (when-not (who/files! uid gid) (throw (Error. (str "init: this thread can't work on files as " name)))))
+(defn- theirs! "This thread's work on files is the ordinary user's from now on." [] (when-let [u @ordinary] (go.runtime/LockOSThread) (files-as! u)))
 (defn- rooted "(F), its work on files root's; the thread is the ordinary user's again behind it." [f]
-  (if (or (nil? @ordinary) (zero? (go.who/Now))) (f)
+  (if (or (nil? @ordinary) (zero? (who/now))) (f)
     (do (files-as! {:uid 0 :gid 0 :name "root"}) (try (f) (finally (files-as! @ordinary))))))
 (defmacro as-root "Does the forms of BODY with root's rights over files: (as-root (spit \"/etc/motd\" \"hello\\n\")). The prompt's own files are the ordinary user's else. A (future) begun in it is that user's still." [& body]
   `(#'init/rooted (fn [] ~@body)))

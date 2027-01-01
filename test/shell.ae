@@ -1,0 +1,66 @@
+;; The judge of our shell (plan/SHELL.md), for test/shell-test, beside the busybox installed here.
+;; arbace test/shell.ae make DIR SEED N [only WHAT]: writes the scripts of the cases into DIR/theirs/s and DIR/ours/s, each a file, and what runs them in a jail (run). WHAT: read, or a group of test/shell-made.ae.
+;; judge DIR [faults | show]: compares output, error output, status and the files left behind. A case: {:how :read | :run, :script TEXT, :group G, :args [...], :in TEXT}.
+;; ABOUT, in the environment: shell, or xargs, whose cases are test/xargs-*.ae.
+(ns shell-judge (:require [arbace.string :as str]) (:import (java.io File)))
+(def folder (.getParent (File. ^String *file*)))
+(def about (or (System/getenv "ABOUT") "shell"))
+(load-file (str folder "/shell-drawn.ae"))
+(when (not= about "shell") (load-file (str folder "/" about "-drawn.ae")))
+(in-ns 'shell-judge)
+(defn raw [f] (let [g (File. (str f))] (if (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") "")))
+(defn write! [f s] (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn forms-of [name] (let [f (File. (str folder "/" name))] (if (.exists f) (read-string (str "[" (slurp f) "]")) [])))
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+(defn read-cases [] (for [s (first (forms-of (str about "-read.ae")))] {:how :read :group "read" :script s}))
+(defn made-cases "test/shell-made.ae: a group's name, then its cases: a script, or a vector of a script and a map of :args and :in." []
+  (loop [xs (forms-of (str about "-made.ae")), group nil, all []]
+    (if-let [[x & more] (seq xs)]
+      (cond (keyword? x) (recur more (name x) all)
+            (string? x) (recur more group (conj all {:how :run :group group :script x :args ["a" "b c" "d"]}))
+            :else (recur more group (conj all (merge {:how :run :group group :script (first x) :args ["a" "b c" "d"]} (second x)))))
+      all)))
+(defn runner "What runs the cases in a jail, as an ordinary user there: its first lines go on nowhere else." [cases]
+  (str "[ \"$(/bin/busybox cat /this-is-the-jail)\" = \"$JAIL\" ] && [ -n \"$JAIL\" ] && [ \"$(/bin/busybox id -u)\" = 65534 ] && [ \"$(/bin/busybox pwd -P)\" = / ] || { echo 'not in the jail' >&2; exit 3; }\n"
+       "ulimit -v 6000000; ulimit -u 4000; ulimit -c 0; export HOME=/home PATH=/bin\n"
+       "r() { n=$1; shift; /bin/busybox mkdir /t/$n; cd /t/$n; [ -f /i/$n ] && in=/i/$n || in=/dev/null\n (ulimit -f 4000; exec /bin/busybox timeout -s KILL 10 /bin/sh \"$@\" < $in > /o/$n.o 2> /o/$n.e); echo $? > /o/$n.s; cd /; }\n"
+       "p() { [ -e /bin/commands ] || return; /bin/sh --forms /s/$1 > /o/$1.f 2> /o/$1.x; /bin/sh --text /s/$1 > /o/$1.t 2>> /o/$1.x; /bin/sh --forms /o/$1.t > /o/$1.g 2>> /o/$1.x; /bin/sh --script /o/$1.f > /o/$1.u 2>> /o/$1.x; }\n"
+       (apply str (map-indexed (fn [i {:keys [how args script]}] (if (= how :read) (str "r " i " -n /s/" i "; p " i "\n") (str "r " i " " (if (= how :c) (str "-c \"$(/bin/busybox cat /s/" i ")\" ") (str "/s/" i " ")) (str/join " " (map #(quoted (utf %)) args)) "\n"))) cases)) ":\n"))
+(defn tree "The names below a folder with what the files hold." [^File f]
+  (vec (mapcat (fn [^File g] (cond (java.nio.file.Files/isSymbolicLink (.toPath g)) [[(.getName g) :link]] (.isDirectory g) (cons [(.getName g) :folder] (tree g)) (.isFile g) [[(.getName g) (raw g)]] :else [[(.getName g) :other]])) (sort-by str (.listFiles f)))))
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "make" (let [seed (parse-long (first more)) n (parse-long (second more)) only (nth more 2 nil)]
+             (.setSeed ^java.util.Random chance seed)
+             (let [cases (vec (if only (if (str/starts-with? only "/") [{:how :run :group "try" :script (slurp only)}] (filter #(= only (:group %)) (concat (read-cases) (made-cases))))
+                                (concat (read-cases) (made-cases))))
+                   cases (into cases (if (and only (str/starts-with? only "/")) [] (concat (when (and (= about "shell") (or (nil? only) (= only "read"))) (for [_ (range n)] {:how :read :group "drawn, broken, read" :script (broken)}))
+                                      (for [_ (range n)] {:how (if (= only "read") :read :run) :group "drawn" :script (drawn)}))))]
+               (doseq [side ["theirs" "ours"]]
+                 (doseq [[i c] (map-indexed vector cases)] (write! (str dir "/" side "/s/" i) (utf (:script c))) (when (:in c) (write! (str dir "/" side "/i/" i) (utf (:in c)))))
+                 (write! (str dir "/" side "/run") (runner cases)))
+               (spit (str dir "/cases") (pr-str cases))
+               (println (count cases) "cases")))
+    "judge" (let [cases (read-string (slurp (str dir "/cases"))), want (first more), known (load-file (str folder "/" about "-known.ae"))
+                  gave (fn [who i] (let [f #(raw (str dir "/" who "/o/" i %))] {:out (f ".o") :err (f ".e") :status (str/trim (f ".s")) :left (tree (File. (str dir "/" who "/t/" i)))}))
+                  judged (vec (map-indexed (fn [i c] (let [a (gave "theirs" i) b (gave "ours" i) f #(raw (str dir "/ours/o/" i %))
+                                                          again (when (and (= :read (:how c)) (= "0" (:status b))) ; printed and read again: the same forms, and the same text out of the forms
+                                                                  (cond (not= "" (f ".x")) (str "printed: " (f ".x")) (not= (f ".f") (f ".g")) "printed and read again it has other forms" (not= (f ".t") (f ".u")) "its forms, read, give another text"))]
+                                                      {:i i :c c :a a :b b :why (cond again [:fault again] (= a b) nil :else (or (some (fn [k] (when ((:when k) c a b) [:known (:name k)])) known) [:fault "different"]))})) cases))
+                  faults (filter #(= :fault (first (:why %))) judged)
+                  short #(let [s (pr-str %)] (if (> (count s) 1200) (str (subs s 0 1200) "...") s))
+                  apart (fn [x y] (let [[s t] (map pr-str [x y]), i (count (take-while true? (map = s t)))] (if (> i 300) (str "..." (short (subs s (- i 100)))) (short x))))] ; from a little before the place where they part
+              (when (= want "faults")
+                (let [fs (first (forms-of (str about "-faults.ae"))), told (set (map (comp :script :c) faults)), missed (remove #(told (:told %)) fs)]
+                  (doseq [f fs] (println (if (told (:told f)) "ok: planted fault told:" "FAIL: planted fault not told:") (:what f)))
+                  (System/exit (if (empty? missed) 0 1))))
+              (when (= want "show") (doseq [{:keys [a b]} judged] (println "Alpine's" (short a)) (println "ours    " (if (= a b) "the same" (short b)))) (System/exit 0))
+              (doseq [{:keys [i c a b why]} (take 40 faults)]
+                (println "DIFFERENT" i (:group c) (second why)) (println (str "    | " (str/replace (str/trim-newline (:script c)) "\n" "\n    | ")))
+                (doseq [k [:out :err :status :left] :when (not= (k a) (k b))] (println "  Alpine's" k (apart (k a) (k b))) (println "  ours    " k (apart (k b) (k a)))))
+              (doseq [[g js] (sort-by key (group-by (comp :group :c) judged))]
+                (println (format "%-20s %5d cases: %d as Alpine's, %d different as meant, %d faults; right ones %d" g (count js) (count (remove :why js)) (count (filter #(= :known (first (:why %))) js)) (count (filter #(= :fault (first (:why %))) js)) (count (filter #(= "0" (:status (:a %))) js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (count (filter #(= [:known (:name k)] (:why %)) judged)) (:name k))))
+              (println (if (empty? faults) "ok:" "FAIL:") (- (count cases) (count faults)) "of" (count cases) (if (= about "shell") "scripts as Alpine's sh, or" "scripts as with Alpine's xargs, or")  "different as meant")
+              (System/exit (if (empty? faults) 0 1)))))

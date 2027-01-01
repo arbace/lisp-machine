@@ -1,0 +1,713 @@
+(in-ns 'go.lispm.text)
+(go/file "awkdo.go" :doc "What an awk program does: its values, variables, fields and arrays, and each node of its tree.\n" :imports [[math "math"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [regex "lispm/regex"]])
+
+;; ---- values
+(go/const [^byte isNothing iota] [isNumber] [isText] [isRead]) ; isRead: text from outside, a number too when it looks like one
+(go/type datum (struct ^byte kind ^float64 n ^string s))
+(go/func numbered1 ^datum [^float64 n] (lit datum :kind isNumber :n n))
+(go/func worded ^datum [^string s] (lit datum :kind isText :s s))
+
+(go/func quickNumber "quickNumber is leading, quicker where it is digits and perhaps a point.\n" [^string s] :results [float64 int]
+  (let [i 0]
+    (while (and (< i (len s)) (blank (aget s i))) (inc! i))
+    (when (== i (len s)) (return 0 0))
+    (let [minus (== (aget s i) \-)
+          (values ^uint64 v many behind) (values 0 0 0)]
+      (when (or minus (== (aget s i) \+)) (inc! i))
+      (while (and (< i (len s)) (<= \0 (aget s i)) (<= (aget s i) \9)) (set! v (+ (* v 10) (conv uint64 (- (aget s i) \0)))) (inc! i) (inc! many))
+      (when (and (< i (len s)) (== (aget s i) \.))
+        (inc! i)
+        (while (and (< i (len s)) (<= \0 (aget s i)) (<= (aget s i) \9)) (set! v (+ (* v 10) (conv uint64 (- (aget s i) \0)))) (inc! i) (inc! many) (inc! behind)))
+      (when (or (== many 0) (> many 15) (and (< i (len s)) (or (== (bit-or (aget s i) 0x20) \e) (== (bit-or (aget s i) 0x20) \x)))) (return (leading s)))
+      (let [n (conv float64 v)]
+        (when (> behind 0) (set! n / (aget tenTo behind)))
+        (when minus (set! n (- n)))
+        (return n i)))))
+(go/var tenTo (lit (array 16 float64) 1 1e1 1e2 1e3 1e4 1e5 1e6 1e7 1e8 1e9 1e10 1e11 1e12 1e13 1e14 1e15))
+
+(go/func looksNumber "looksNumber says whether a text is a number with nothing but blanks around it, behind it no end of a line, and which.\n" [^string s] :results [float64 bool]
+  (when (or (== s "") (and (> (aget s 0) \9) (!= (bit-or (aget s 0) 0x20) \i) (!= (bit-or (aget s 0) 0x20) \n))) (return 0 false))
+  (let [(values n used) (quickNumber s)]
+    (when (== used 0) (return 0 (== (strings/Trim s " \t") ""))) ; blanks alone are 0, as on Alpine
+    (while (< used (len s)) (when (and (!= (aget s used) \space) (!= (aget s used) \tab)) (return 0 false)) (inc! used))
+    (return n true)))
+(go/method asNumber ^float64 [^datum d]
+  (when (<= (.-kind d) isNumber) (return (.-n d)))
+  (let [(values n _) (quickNumber (.-s d))] n))
+(go/method numeric "numeric says whether the value counts as a number in a comparison, and which.\n" [^datum d] :results [float64 bool]
+  (cond (<= (.-kind d) isNumber) (return (.-n d) true)
+        (== (.-kind d) isRead) (return (looksNumber (.-s d))))
+  (return 0 false))
+(go/func numberHere ^bool [^datum d] (when (== (.-kind d) isNothing) (return false)) (let [(values _ ok) (.numeric d)] ok))
+(go/method truth ^bool [^datum d]
+  (switch (.-kind d)
+    (case [isNothing] (return false))
+    (case [isNumber] (return (!= (.-n d) 0)))
+    (case [isRead] (let [(values n ok) (looksNumber (.-s d))] (when ok (return (!= n 0))))))
+  (!= (.-s d) ""))
+(go/func wholeNumber "wholeNumber says whether N is a whole number of 64 bits, and which.\n" [^float64 n] :results [int64 bool]
+  (when (not (and (> n -9.2233720368547758e18) (< n 9.2233720368547758e18))) (return 0 false))
+  (let [i (conv int64 n)] (return i (== (conv float64 i) n))))
+(go/func clipped "clipped is N without what is behind the point; the largest there is, or the smallest, when it is beyond.\n" ^int64 [^float64 n]
+  (cond (>= n 9.2233720368547758e18) (return math/MaxInt64)
+        (not (> n -9.2233720368547758e18)) (return math/MinInt64))
+  (conv int64 n))
+(go/method shown "shown is a number as text: a whole one as it is, another by FORMAT, CONVFMT or OFMT.\n" ^string [^{:tag (* engine)} e ^float64 n ^string format]
+  (let [(values i ok) (wholeNumber n)]
+    (when ok (return (strconv/FormatInt i 10)))
+    (when (and (== format "%.6g") (not (or (math/IsInf n 0) (math/IsNaN n))))
+      (let [^{:tag (array 32 byte)} room (zero (array 32 byte))] (return (conv string (strconv/AppendFloat (subslice room _ 0) n \g 6 64)))))
+    (.format e format (lit (slice datum) (numbered1 n)))))
+(go/method asText ^string [^{:tag (* engine)} e ^datum d]
+  (when (== (.-kind d) isNumber) (return (.shown e (.-n d) (.-conv e))))
+  (.-s d))
+
+;; ---- arrays: in the order in which the keys came
+(go/type keyed (struct ^string key ^datum v ^bool gone))
+(go/type assoc (struct ^{:tag (map string (* keyed))} by ^{:tag (slice (* keyed))} order ^int gone ^{:tag (slice keyed)} spare))
+(go/func newAssoc ^{:tag (* assoc)} [] (addr (lit assoc :by (make (map string (* keyed))))))
+(go/method at "at is the place for KEY, made when it isn't there; LENT: the key is a part of a line, which the array must not hold on to.\n" ^{:tag (* keyed)} [^{:tag (* assoc)} a ^string key ^bool lent]
+  (let [(values i ok) (aget (.-by a) key)]
+    (when ok (return i))
+    (when (== (len (.-spare a)) 0) (set! (.-spare a) (make (slice keyed) (max 4 (min 512 (len (.-by a)))))))
+    (set! i (addr (aget (.-spare a) 0)))
+    (set! (.-spare a) (subslice (.-spare a) 1))
+    (when lent (set! key (strings/Clone key)))
+    (set! (.-key i) key)
+    (aset (.-by a) key i)
+    (set! (.-order a) (append (.-order a) i))
+    i))
+(go/method drop [^{:tag (* assoc)} a ^string key]
+  (let [(values i ok) (aget (.-by a) key)]
+    (when (not ok) (return))
+    (set! (.-gone i) true)
+    (set! (.-v i) (lit datum))
+    (delete (.-by a) key)
+    (inc! (.-gone a))
+    (when (> (.-gone a) (+ 8 (len (.-by a))))
+      (let [kept (make (slice (* keyed)) 0 (len (.-by a)))]
+        (range [_ i (.-order a)] (when (not (.-gone i)) (set! kept (append kept i))))
+        (set! (.-order a) kept)
+        (set! (.-gone a) 0)))))
+(go/method empty [^{:tag (* assoc)} a]
+  (range [_ i (.-order a)] (set! (.-gone i) true))
+  (clear (.-by a))
+  (set! (.-order a) (subslice (.-order a) _ 0))
+  (set! (.-gone a) 0)
+  (set! (.-spare a) nil))
+
+;; ---- the engine
+(go/type ownPlace "A variable: its value, or its array; from: the caller's variable whose array this one's will be, when there is none yet.\n" (struct ^datum v ^{:tag (* assoc)} array ^{:tag (* ownPlace)} from))
+(go/type engine
+  (struct ^{:tag (* Call)} c
+          ^{:tag (slice ownPlace)} globals ^{:tag (slice ownPlace)} frame ^{:tag (slice ownPlace)} stack ^int top ^int deep ; stack[top:] is free for a function's variables
+          ^datum record ^{:tag (slice datum)} fields ^bool split ^bool joined ; whether fields hold what the record has, and the record what the fields have
+          ^cutter1 by ^cutter1 rs ; how fields and records are divided
+          ^string conv ^string ofmt ^string ofs ^string ors ^string sub ^bool fold ^bool byByte
+          ^datum result ^int status ^bool leaving ; leaving: exit was met
+          ^int line ^string file
+          ^{:tag (map string (* regex/Pattern))} patterns
+          ^{:tag (slice byte)} room ^uint64 chance ^float64 seed
+          ^{:tag (slice (* stream))} streams ^{:tag (* intake)} main ^{:tag (* intake)} stdin ^int next ^bool used ; of the operands: the next one, whether a file was among them
+          ^{:tag (map string int)} names))
+(go/type cutter1 "How a text is cut: mode blank, one byte, an expression, or each byte by itself.\n" (struct ^byte mode ^byte one ^{:tag (* regex/Pattern)} re))
+(go/type jump "jump leaves a function with next, nextfile or exit.\n" (struct ^int how))
+(go/const [^int onward iota] [toBreak] [toContinue] [toNext] [toNextFile] [toExit] [toReturn])
+
+(go/method die "die ends the run.\n" [^{:tag (* engine)} e ^string what] (panic (faultAt (.-file e) (.-line e) what)))
+
+(go/method pattern "pattern is the expression a text is; the last ones are kept.\n" ^{:tag (* regex/Pattern)} [^{:tag (* engine)} e ^string s]
+  (let [(values p ok) (aget (.-patterns e) s)]
+    (when ok (return p))
+    (let [how (lit regex/How :Extended true :Bytes (.-byByte e) :Fold (.-fold e))
+          (values p wrong) (regex/Compile s how)]
+      (when (!= wrong "")
+        (set! (.-Extended how) false) ; "(" alone is the sign, as Alpine has it
+        (let [(values q still) (regex/Compile s how)]
+          (when (!= still "") (panic (addr (lit refusal (+ "bad regex '" s "': " wrong)))))
+          (set! p q)))
+      (when (> (len (.-patterns e)) 500) (clear (.-patterns e)))
+      (aset (.-patterns e) (strings/Clone s) p)
+      (return p))))
+(go/method patternOf "patternOf is the expression that T gives: /x/ itself, else what its text is.\n" ^{:tag (* regex/Pattern)} [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (when (== (.-op t) opIs) (when (.-fold e) (return (.pattern e (.-s (.-v t))))) (return (.-re t)))
+  (.pattern e (.text e t)))
+
+;; ---- fields
+(go/method cutterFor ^cutter1 [^{:tag (* engine)} e ^string s]
+  (cond (== s " ") (return (lit cutter1 :mode \space))
+        (== s "") (return (lit cutter1 :mode \e))
+        (== (len s) 1) (return (lit cutter1 :mode \1 :one (aget s 0))))
+  (lit cutter1 :mode \r :re (.pattern e s)))
+(go/func cutInto "cutInto adds the parts of S to TO.\n" ^{:tag (slice datum)} [^{:tag (slice datum)} to ^string s ^cutter1 by]
+  (when (== s "") (return to))
+  (switch (.-mode by)
+    (case [\space]
+      (let [i 0 n (len s)]
+        (while true
+          (while (and (< i n) (or (== (aget s i) \space) (== (aget s i) \tab) (== (aget s i) \newline))) (inc! i))
+          (when (== i n) (return to))
+          (let [from i]
+            (while (and (< i n) (!= (aget s i) \space) (!= (aget s i) \tab) (!= (aget s i) \newline)) (inc! i))
+            (set! to (append to (lit datum :kind isRead :s (subslice s from i))))))))
+    (case [\1]
+      (while true
+        (let [n (strings/IndexByte s (.-one by))]
+          (when (< n 0) (return (append to (lit datum :kind isRead :s s))))
+          (set! to (append to (lit datum :kind isRead :s (subslice s _ n))))
+          (set! s (subslice s (+ n 1))))))
+    (case [\e] (range [i (len s)] (set! to (append to (lit datum :kind isRead :s (subslice s i (+ i 1)))))))
+    (default
+      (let [(values from at) (values 0 0)]
+        (while (<= at (len s))
+          (let [(values a b) (.Find (.-re by) s at false)]
+            (when (< a 0) (break))
+            (when (== a b) (set! at (+ b 1)) (continue))
+            (set! to (append to (lit datum :kind isRead :s (subslice s from a))))
+            (set! (values from at) (values b b))))
+        (return (append to (lit datum :kind isRead :s (subslice s from)))))))
+  to)
+(go/method cutUp "cutUp makes the fields of the record.\n" [^{:tag (* engine)} e]
+  (set! (.-split e) true)
+  (let [s (.asText e (.-record e))]
+    (set! (.-fields e) (subslice (.-fields e) _ 0))
+    (if (and (== (.-mode (.-rs e)) \e) (!= (.-mode (.-by e)) \space)) ; RS is empty: a line's end divides too
+      (range [_ line (strings/Split s "\n")] (set! (.-fields e) (cutInto (.-fields e) line (.-by e))))
+      (set! (.-fields e) (cutInto (.-fields e) s (.-by e))))
+    (set! (.-v (aget (.-globals e) vNF)) (numbered1 (conv float64 (len (.-fields e)))))))
+(go/method whole "whole is the record, put together again when a field was changed.\n" ^datum [^{:tag (* engine)} e]
+  (when (not (.-joined e))
+    (let [b (make (slice byte) 0 64)]
+      (range [i f (.-fields e)]
+        (when (> i 0) (set! b (append b (spread (.-ofs e)))))
+        (set! b (append b (spread (.asText e f)))))
+      (set! (.-record e) (worded (conv string b))) ; text, where a line that is read may be a number, as on Alpine
+      (set! (.-joined e) true)))
+  (.-record e))
+(go/method setRecord [^{:tag (* engine)} e ^datum d]
+  (when (== (.-kind d) isNumber) (set! d (lit datum :kind isRead :s (.asText e d))))
+  (set! (values (.-record e) (.-joined e) (.-split e)) (values d true false)))
+(go/method field "field is $I.\n" ^datum [^{:tag (* engine)} e ^int i]
+  (when (== i 0) (return (.whole e)))
+  (when (not (.-split e)) (.cutUp e))
+  (when (< i 0) (.die e "Access to negative field"))
+  (when (> i (len (.-fields e))) (return (lit datum :kind isRead))) ; the empty text, not 0, as on Alpine
+  (aget (.-fields e) (- i 1)))
+(go/const mostFields 10000000)
+(go/method setFields "setFields makes them N.\n" [^{:tag (* engine)} e ^int n]
+  (when (or (< n 0) (> n mostFields)) (.die e "Access to negative field"))
+  (while (< (len (.-fields e)) n) (set! (.-fields e) (append (.-fields e) (lit datum :kind isRead))))
+  (set! (.-fields e) (subslice (.-fields e) _ n))
+  (set! (.-v (aget (.-globals e) vNF)) (numbered1 (conv float64 n)))
+  (set! (.-joined e) false))
+(go/method setField [^{:tag (* engine)} e ^int i ^datum d]
+  (when (== i 0) (.setRecord e d) (return))
+  (when (not (.-split e)) (.cutUp e))
+  (when (or (< i 0) (> i (len (.-fields e)))) (.setFields e i))
+  (aset (.-fields e) (- i 1) d)
+  (set! (.-joined e) false))
+
+;; ---- variables
+(go/method cellOf ^{:tag (* ownPlace)} [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (when (== (.-op t) opLocal) (return (addr (aget (.-frame e) (.-slot t)))))
+  (addr (aget (.-globals e) (.-slot t))))
+(go/method arrayOf ^{:tag (* assoc)} [^{:tag (* ownPlace)} c]
+  (when (== (.-array c) nil)
+    (if (!= (.-from c) nil) (set! (.-array c) (.arrayOf (.-from c))) (set! (.-array c) (newAssoc))))
+  (.-array c))
+(go/method keyOf1 "keyOf1 is the key that the values in brackets make; lent: see at.\n" [^{:tag (* engine)} e ^{:tag (slice (* knot))} list] :results [^string key ^bool lent]
+  (range [i t list]
+    (let [d (.worth e t)]
+      (when (== (len list) 1) (return (.asText e d) (!= (.-kind d) isNumber)))
+      (when (> i 0) (set! key + (.-sub e)))
+      (set! key + (.asText e d))))
+  (return key false))
+(go/method watched "watched does what follows when one of awk's own variables is given a value.\n" [^{:tag (* engine)} e ^int slot]
+  (let [d (.-v (aget (.-globals e) slot))
+        s (.asText e d)]
+    (switch slot
+      (case [vNF] (when (< (.asNumber d) 0) (.die e "NF set to negative value")) (.setFields e (conv int (clipped (.asNumber d)))))
+      (case [vFS] (when (not (.-split e)) (.cutUp e)) (set! (.-by e) (.cutterFor e s))) ; the line that is read already is cut as it was to be
+      (case [vRS] (.divide e s))
+      (case [vOFS] (when (not (.-joined e)) (.whole e)) (set! (.-ofs e) s))
+      (case [vORS] (set! (.-ors e) s))
+      (case [vSUBSEP] (set! (.-sub e) s))
+      (case [vCONVFMT] (set! (.-conv e) s))
+      (case [vOFMT] (set! (.-ofmt e) s))
+      (case [vIGNORECASE] (set! (.-fold e) (.truth d)) (clear (.-patterns e))))))
+(go/type seat "Where a value goes: an entry of an array, or a field.\n" (struct ^{:tag (* keyed)} entry ^int field))
+(go/method spotOf "spotOf finds T's place, before the value is reckoned, as Alpine's does: a[n++] = n.\n" ^seat [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (switch (.-op t)
+    (case [opIndex] (let [(values key lent) (.keyOf1 e (.-list t))] (return (lit seat :entry (.at (.arrayOf (.cellOf e (.-a t))) key lent)))))
+    (case [opField] (return (lit seat :field (.place e t)))))
+  (lit seat))
+(go/method assign "assign puts D where T says; AT is what spotOf gave.\n" [^{:tag (* engine)} e ^{:tag (* knot)} t ^seat at ^datum d]
+  (switch (.-op t)
+    (case [opIndex]
+      (let [i (.-entry at)]
+        (when (.-gone i) (set! i (.at (.arrayOf (.cellOf e (.-a t))) (.-key i) false))) ; the value's own doing
+        (when (and (== (.-kind d) isRead) (!= (.-s d) "")) (set! (.-s d) (strings/Clone (.-s d)))) ; else it would hold the whole block that was read
+        (set! (.-v i) d)))
+    (case [opField] (.setField e (.-field at) d))
+    (case [opFields] (when (not (.-split e)) (.cutUp e)) (set! (.-v (aget (.-globals e) vNF)) d) (.watched e vNF))
+    (default
+      (set! (.-v (.cellOf e t)) d)
+      (when (and (== (.-op t) opGlobal) (< (.-slot t) lastWatched)) (.watched e (.-slot t))))))
+(go/method place "place is which field T means.\n" ^int [^{:tag (* engine)} e ^{:tag (* knot)} t] (conv int (clipped (.number e (.-a t)))))
+
+(go/method change "change gives the number that is at T another one, by OP and the number of WITH, or BY when that is nil; what it was and what it is.\n" [^{:tag (* engine)} e ^{:tag (* knot)} t ^int op ^{:tag (* knot)} with ^float64 by] :results [^float64 was ^float64 is]
+  (let [spot (.spotOf e t)
+        ^{:tag (* datum)} at nil
+        field -1]
+    (when (!= with nil) (set! by (.number e with)))
+    (switch (.-op t)
+      (case [opIndex] (set! at (addr (.-v (.-entry spot)))))
+      (case [opField] (set! field (.-field spot)) (let [d (.field e field)] (set! at (addr d))))
+      (default (when (and (== (.-op t) opFields) (not (.-split e))) (.cutUp e)) (set! at (addr (.-v (.cellOf e t))))))
+    (set! was (.asNumber @at))
+    (if (== op opAdd) (set! is (+ was by)) (set! is (.reckon e op was by)))
+    (if (>= field 0) (.setField e field (numbered1 is))
+      (do (set! (.-kind at) isNumber) (set! (.-n at) is) (set! (.-s at) "")
+          (when (and (!= (.-op t) opLocal) (!= (.-op t) opIndex) (< (.-slot t) lastWatched)) (.watched e (.-slot t)))))
+    (return)))
+(go/method reckon ^float64 [^{:tag (* engine)} e ^int op ^float64 a ^float64 b]
+  (switch op
+    (case [opAdd] (return (+ a b)))
+    (case [opTake] (return (- a b)))
+    (case [opTimes] (return (* a b)))
+    (case [opOver] (when (== b 0) (.die e "Division by zero")) (return (/ a b)))
+    (case [opRest] (when (== b 0) (.die e "Division by zero")) (return (math/Mod a b))))
+  (when (and (!= a 0) (== b (math/Trunc b)) (>= b 0) (<= b 64)) (return (power a (conv int b))))
+  (math/Pow a b))
+(go/func power "power is A multiplied N times, reckoned with twice the digits, so that the last one is right as the C library's is.\n" ^float64 [^float64 a ^int n]
+  (let [(values high low) (values 1.0 0.0)]
+    (for [i 0] (< i n) (inc! i)
+      (let [p (* high a)
+            rest (+ (math/FMA high a (- p)) (* low a))
+            sum (+ p rest)]
+        (when (or (math/IsInf p 0) (math/IsNaN p)) (return (math/Pow a (conv float64 n))))
+        (set! (values high low) (values sum (- rest (- sum p))))))
+    high))
+
+;; ---- the nodes that give a value
+(go/method worth ^datum [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (switch (.-op t)
+    (case [opConst] (return (.-v t)))
+    (case [opGlobal] (return (.-v (aget (.-globals e) (.-slot t)))))
+    (case [opLocal] (return (.-v (aget (.-frame e) (.-slot t)))))
+    (case [opField]
+      (let [a (.-a t)]
+        (when (and (== (.-op a) opConst) (== (.-kind (.-v a)) isNumber)) (return (.field e (conv int (.-n (.-v a)))))))
+      (return (.field e (.place e t))))
+    (case [opFields] (when (not (.-split e)) (.cutUp e)) (return (.-v (aget (.-globals e) vNF))))
+    (case [opIndex]
+      (let [(values key lent) (.keyOf1 e (.-list t))]
+        (return (.-v (.at (.arrayOf (.cellOf e (.-a t))) key lent)))))
+    (case [opAssign] (let [at (.spotOf e (.-a t)) d (.worth e (.-b t))] (.assign e (.-a t) at d) (return d)))
+    (case [opChoice] (when (.so e (.-a t)) (return (.worth e (.-b t)))) (return (.worth e (.-c t))))
+    (case [opCall] (return (.call e t)))
+    (case [opOwn] (return (.own e t)))
+    (case [opJoin] (return (worded (.text e t))))
+    (case [opWithin] (return (.worth e (.-a t))))
+    (case [opGroup] (let [(values key _) (.keyOf1 e (.-list t))] (return (worded key)))))
+  (numbered1 (.number e t)))
+
+(go/method text ^string [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (when (== (.-op t) opJoin)
+    (let [from (len (.-room e))]
+      (range [_ one (.-list t)]
+        (let [d (.worth e one)
+              (values i whole) (wholeNumber (.-n d))]
+          (if (and (== (.-kind d) isNumber) whole) (set! (.-room e) (strconv/AppendInt (.-room e) i 10))
+            (set! (.-room e) (append (.-room e) (spread (.asText e d)))))))
+      (let [s (conv string (subslice (.-room e) from))]
+        (set! (.-room e) (subslice (.-room e) _ from))
+        (return s))))
+  (.asText e (.worth e t)))
+
+(go/method number ^float64 [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (switch (.-op t)
+    (case [opAdd] (return (+ (.number e (.-a t)) (.number e (.-b t)))))
+    (case [opTake] (return (- (.number e (.-a t)) (.number e (.-b t)))))
+    (case [opTimes] (return (* (.number e (.-a t)) (.number e (.-b t)))))
+    (case [opOver opRest opPower] (let [(values a b) (values (.number e (.-a t)) (.number e (.-b t)))] (return (.reckon e (.-op t) a b))))
+    (case [opMinus] (return (- (.number e (.-a t)))))
+    (case [opPlus] (return (.number e (.-a t))))
+    (case [opUpdate] (let [(values _ is) (.change e (.-a t) (.-slot t) (.-b t) 0)] (return is)))
+    (case [opBefore] (let [(values _ is) (.change e (.-a t) opAdd nil (conv float64 (.-slot t)))] (return is)))
+    (case [opBehind] (let [(values was _) (.change e (.-a t) opAdd nil (conv float64 (.-slot t)))] (return was)))
+    (case [opGetline] (return (conv float64 (.getline e t)))))
+  (when (>= (.-op t) opIs) (when (.so e t) (return 1)) (return 0))
+  (.asNumber (.worth e t)))
+
+(go/method so "so says whether T holds.\n" ^bool [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (switch (.-op t)
+    (case [opIs] (return (.Has (.patternOf e t) (.asText e (.whole e)) false)))
+    (case [opMatch] (let [s (.text e (.-a t))] (return (!= (.Has (.patternOf e (.-b t)) s false) (== (.-slot t) 1)))))
+    (case [opCompare] (return (.compare e t)))
+    (case [opAnd] (return (and (.so e (.-a t)) (.so e (.-b t)))))
+    (case [opOr] (return (or (.so e (.-a t)) (.so e (.-b t)))))
+    (case [opNot] (return (not (.so e (.-a t)))))
+    (case [opIn] (let [(values key _) (.keyOf1 e (.-list t)) (values _ ok) (aget (.-by (.arrayOf (.cellOf e (.-b t)))) key)] (return ok))))
+  (when (>= (.-op t) opUpdate) (return (!= (.number e t) 0)))
+  (.truth (.worth e t)))
+
+(go/method compare ^bool [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [(values a b) (values (.worth e (.-a t)) (.worth e (.-b t)))
+        (values x isX) (.numeric a)]
+    (when isX
+      (let [(values y isY) (.numeric b)]
+        (when isY
+          (switch (.-slot t)
+            (case [cLess] (return (< x y)))
+            (case [cLessOr] (return (<= x y)))
+            (case [cSame] (return (== x y)))
+            (case [cOther] (return (!= x y)))
+            (case [cMore] (return (> x y))))
+          (return (>= x y)))))
+    (let [(values p q) (values (.asText e a) (.asText e b))]
+      (when (.-fold e) (set! (values p q) (values (strings/ToLower p) (strings/ToLower q))))
+      (switch (.-slot t)
+        (case [cLess] (return (< p q)))
+        (case [cLessOr] (return (<= p q)))
+        (case [cSame] (return (== p q)))
+        (case [cOther] (return (!= p q)))
+        (case [cMore] (return (> p q))))
+      (return (>= p q)))))
+
+(go/const deepest 100000)
+(go/method call "call does one of the program's functions. What stands there as a mere name is handed over itself, so that an array is the caller's.\n" ^datum [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [f (.-f t)
+        n (max (len (.-names f)) (len (.-list t)))
+        (values stack top frame line file) (values (.-stack e) (.-top e) (.-frame e) (.-line e) (.-file e))]
+    (when (== (.-body f) nil) (.die e "Call to undefined function"))
+    (when (> (.-deep e) deepest) (.die e "Too many functions within each other"))
+    (when (> (+ top n) (len stack)) (set! (.-stack e) (make (slice ownPlace) (max 1024 n))) (set! (.-top e) 0))
+    (let [mine (subslice (.-stack e) (.-top e) (+ (.-top e) n))]
+      (set! (.-top e) + n)
+      (range [i a (.-list t)]
+        (if (or (== (.-op a) opGlobal) (== (.-op a) opLocal))
+          (let [c (.cellOf e a)]
+            (aset mine i (lit ownPlace :v (.-v c) :array (.-array c)))
+            (when (and (== (.-array c) nil) (== (.-kind (.-v c)) isNothing)) (set! (.-from (aget mine i)) c)))
+          (set! (.-v (aget mine i)) (.worth e a))))
+      (set! (.-frame e) mine)
+      (inc! (.-deep e))
+      (set! (.-result e) (lit datum))
+      (let [how (.act e (.-body f))]
+        (clear mine)
+        (set! (values (.-stack e) (.-top e) (.-frame e) (.-line e) (.-file e)) (values stack top frame line file))
+        (dec! (.-deep e))
+        (when (and (>= how toNext) (<= how toExit)) (panic (addr (lit jump how))))
+        (let [d (.-result e)]
+          (set! (.-result e) (lit datum))
+          (return d))))))
+
+;; ---- what is done
+(go/method act "act does T; what follows then: onward, or where else.\n" ^int [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (when (== (.-op t) opBlock)
+    (range [_ one (.-list t)] (let [how (.act e one)] (when (!= how onward) (return how))))
+    (return onward))
+  (set! (values (.-line e) (.-file e)) (values (.-line t) (.-file t)))
+  (switch (.-op t)
+    (case [opOnly] (.worth e (.-a t)))
+    (case [opPrint] (.print e t))
+    (case [opFormat] (.printf e t))
+    (case [opIf] (cond (.so e (.-a t)) (return (.act e (.-b t))) (!= (.-c t) nil) (return (.act e (.-c t)))))
+    (case [opWhile opDo opFor]
+      (when (and (== (.-op t) opFor) (!= (.-c t) nil)) (.act e (.-c t)))
+      (let [first (== (.-op t) opDo)]
+        (while (or first (== (.-a t) nil) (.so e (.-a t)))
+          (set! first false)
+          (let [how (.act e (.-b t))]
+            (when (== how toBreak) (break))
+            (when (> how toContinue) (return how)))
+          (when (!= (.-d t) nil) (.act e (.-d t))))))
+    (case [opEach]
+      (let [a (.arrayOf (.cellOf e (.-c t)))
+            keys (make (slice string) 0 (len (.-by a)))]
+        (range [_ i (.-order a)] (when (not (.-gone i)) (set! keys (append keys (.-key i)))))
+        (range [_ key keys]
+          (.assign e (.-a t) (.spotOf e (.-a t)) (worded key))
+          (let [how (.act e (.-b t))]
+            (when (== how toBreak) (break))
+            (when (> how toContinue) (return how))))))
+    (case [opNext] (return toNext))
+    (case [opNextFile] (return toNextFile))
+    (case [opExit]
+      (when (!= (.-a t) nil) (set! (.-status e) (conv int (clipped (.number e (.-a t))))))
+      (return toExit))
+    (case [opReturn]
+      (if (!= (.-a t) nil) (set! (.-result e) (.worth e (.-a t))) (set! (.-result e) (lit datum)))
+      (return toReturn))
+    (case [opBreak] (return toBreak))
+    (case [opContinue] (return toContinue))
+    (case [opDelete]
+      (if (== (.-op (.-a t)) opIndex)
+        (let [(values key _) (.keyOf1 e (.-list (.-a t)))] (.drop (.arrayOf (.cellOf e (.-a (.-a t)))) key))
+        (.empty (.arrayOf (.cellOf e (.-a t)))))))
+  onward)
+
+(go/method print [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [^{:tag (slice string)} few (zero (slice string))
+        ^{:tag (array 8 string)} room (zero (array 8 string))
+        out (.-Out (.-c e))]
+    (set! few (subslice room _ 0))
+    (range [_ one (.-list t)] ; first all that is written: a value may write something itself
+      (let [d (.worth e one)]
+        (if (== (.-kind d) isNumber) (set! few (append few (.shown e (.-n d) (.-ofmt e)))) (set! few (append few (.-s d))))))
+    (when (== (len (.-list t)) 0) (set! few (append few (.asText e (.whole e)))))
+    (when (!= (.-slot t) 0) (set! out (.writer e t)))
+    (when (== out (.-Err (.-c e))) (flush (.-Out (.-c e)))) ; so that both, on one terminal, come in their order
+    (range [i s few]
+      (when (> i 0) (.Say out (.-ofs e)))
+      (.Say out s))
+    (.Say out (.-ors e))
+    (.written e out)))
+
+(go/type broken "broken ends the run when nobody reads any more what it writes, where the kernel's signal doesn't.\n" (struct))
+(go/method written [^{:tag (* engine)} e ^{:tag (* Out)} out]
+  (when (== out (.-Err (.-c e))) (flush out))
+  (when (== (.-Err out) syscall/EPIPE) (panic (addr (lit broken)))))
+(go/method printf [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (when (== (len (.-list t)) 0) (return))
+  (let [format (.text e (aget (.-list t) 0))
+        s (.format e format (.worths e (subslice (.-list t) 1)))
+        out (.-Out (.-c e))]
+    (when (!= (.-slot t) 0) (set! out (.writer e t)))
+    (when (== out (.-Err (.-c e))) (flush (.-Out (.-c e))))
+    (.Say out s)
+    (.written e out)))
+(go/method worths ^{:tag (slice datum)} [^{:tag (* engine)} e ^{:tag (slice (* knot))} list]
+  (let [all (make (slice datum) 0 (len list))]
+    (range [_ one list] (set! all (append all (.worth e one))))
+    all))
+
+(go/method format "format is sprintf: FORMAT with the values in it. A value that is missing is empty; what is no letter of a format stays as it is.\n" ^string [^{:tag (* engine)} e ^string format ^{:tag (slice datum)} left]
+  (let [out (addr (lit Out :fd -1 :buf (make (slice byte) 0 (+ 32 (len format)))))
+        next (fn ^datum []
+               (when (== (len left) 0) (return (lit datum)))
+               (let [d (aget left 0)] (set! left (subslice left 1)) (return d)))]
+    (while true
+      (let [at (strings/IndexByte format \%)]
+        (when (< at 0) (.Say out format) (break))
+        (.Say out (subslice format _ at))
+        (set! format (subslice format at)))
+      (let [s (lit shape :places -1)
+            k 1
+            count (fn ^int []
+                    (when (and (< k (len format)) (== (aget format k) \*)) (inc! k) (return (conv int (max -100000000 (min 100000000 (clipped (.asNumber (next))))))))
+                    (let [v 0]
+                      (while (and (< k (len format)) (>= (aget format k) \0) (<= (aget format k) \9)) (set! v (min 100000000 (+ (* v 10) (conv int (- (aget format k) \0))))) (inc! k))
+                      (return v)))]
+        (while (and (< k (len format)) (strings/Contains "-+ #0" (subslice format k (+ k 1))))
+          (switch (aget format k)
+            (case [\-] (set! (.-left s) true))
+            (case [\+] (set! (.-plus s) true))
+            (case [\space] (set! (.-space s) true))
+            (case [\#] (set! (.-other s) true))
+            (case [\0] (set! (.-zeros s) true)))
+          (inc! k))
+        (set! (.-width s) (count))
+        (when (< (.-width s) 0) (set! (.-left s) true) (set! (.-width s) (- (.-width s))))
+        (when (and (< k (len format)) (== (aget format k) \.)) (inc! k) (set! (.-places s) (count)))
+        (while (and (< k (len format)) (strings/Contains "hlLqjzt" (subslice format k (+ k 1)))) (inc! k)) ; how wide C's value is
+        (when (== k (len format)) (.Say out format) (break))
+        (let [letter (aget format k)]
+          (switch letter
+            (case [\%] (.Byte out \%))
+            (case [\d \i]
+              (let [v (clipped (.asNumber (next)))]
+                (if (and (== (.-width s) 0) (== (.-places s) -1) (not (or (.-plus s) (.-space s)))) (set! (.-buf out) (strconv/AppendInt (.-buf out) v 10))
+                  (.whole s out \d (conv uint64 v)))))
+            (case [\o \x \X \u]
+              (let [n (.asNumber (next))
+                    v (conv uint64 (clipped n))]
+                (cond (and (< n 0) (>= n -2147483648)) (set! v (bit-and v 0xffffffff)) ; -1 is ffffffff
+                      (>= n 1.8446744073709552e19) (set! v math/MaxUint64)
+                      (>= n 9.2233720368547758e18) (set! v (conv uint64 n)))
+                (.whole s out letter v)))
+            (case [\e \E \f \F \g \G] (.float s out letter (.asNumber (next))))
+            (case [\a \A]
+              (let [v (.asNumber (next))
+                    text (strconv/FormatFloat (math/Abs v) \x (.-places s) 64)
+                    at (strings/IndexByte text \p)]
+                (when (and (> at 0) (== (aget text (+ at 2)) \0)) (set! text (+ (subslice text _ (+ at 2)) (subslice text (+ at 3))))) ; p+00: C writes p+0
+                (when (== letter \A) (set! text (strings/ToUpper text)))
+                (.wide s out (.sign s (math/Signbit v)) text)))
+            (case [\c]
+              (let [d (next)
+                    one (.-s d)]
+                (cond (numberHere d) (set! one (conv string (lit (slice byte) (conv byte (clipped (.asNumber d))))))
+                      (== one "") (set! one "\u0000")
+                      :else (set! one (subslice one _ 1)))
+                (set! (.-zeros s) false)
+                (.wide s out "" one)))
+            (case [\s]
+              (let [text (.asText e (next))]
+                (when (and (>= (.-places s) 0) (< (.-places s) (len text))) (set! text (subslice text _ (.-places s))))
+                (set! (.-zeros s) false)
+                (.wide s out "" text)))
+            (default (.Say out (subslice format _ (+ k 1)))))
+          (set! format (subslice format (+ k 1))))))
+    (conv string (.-buf out))))
+
+;; ---- awk's own functions
+(go/method own ^datum [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [list (.-list t)
+        bits (fn ^uint64 [^int i] (let [n (.number e (aget list i))] (when (>= n 9.2233720368547758e18) (return (conv uint64 n))) (return (conv uint64 (clipped n)))))
+        whole (fn ^datum [^uint64 v] (return (numbered1 (conv float64 v))))]
+    (switch (.-slot t)
+      (case [fLength]
+        (when (== (len list) 0) (return (numbered1 (conv float64 (len (.asText e (.whole e)))))))
+        (let [a (aget list 0)]
+          (when (or (== (.-op a) opGlobal) (== (.-op a) opLocal))
+            (let [c (.cellOf e a)]
+              (when (and (== (.-array c) nil) (!= (.-from c) nil)) (set! (.-array c) (.-array (.-from c))))
+              (when (!= (.-array c) nil) (return (numbered1 (conv float64 (len (.-by (.-array c)))))))))
+          (return (numbered1 (conv float64 (len (.text e a)))))))
+      (case [fSubstr]
+        (let [s (.text e (aget list 0))
+              from (max 1 (clipped (.number e (aget list 1)))) ; what lies before the text isn't taken off the length, as on Alpine
+              long (conv int64 (len s))]
+          (when (> (len list) 2) (set! long (clipped (.number e (aget list 2)))))
+          (when (or (> from (conv int64 (len s))) (<= long 0)) (return (worded "")))
+          (set! from - 1)
+          (when (> long (- (conv int64 (len s)) from)) (set! long (- (conv int64 (len s)) from)))
+          (when (== long (conv int64 (len s))) (return (worded s)))
+          (return (worded (strings/Clone (subslice s from (+ from long)))))))
+      (case [fIndex] (let [(values s what) (values (.text e (aget list 0)) (.text e (aget list 1)))] (when (== what "") (return (numbered1 0))) (return (numbered1 (conv float64 (+ 1 (strings/Index s what)))))))
+      (case [fSplit] (return (.divided e t)))
+      (case [fSub fGsub] (return (.replace e t)))
+      (case [fGensub]
+        (let [p (.patternOf e (aget list 0))
+              (values by how) (values (.text e (aget list 1)) (.text e (aget list 2)))
+              which 0
+              s ""]
+          (if (> (len list) 3) (set! s (.text e (aget list 3))) (set! s (.asText e (.whole e))))
+          (when (not (and (!= how "") (== (bit-or (aget how 0) 0x20) \g))) (let [(values n _) (quickNumber how)] (set! which (max 1 (conv int (clipped n))))))
+          (let [(values out _) (replaced p s by which true)] (return (worded out)))))
+      (case [fMatch]
+        (let [s (.text e (aget list 0))
+              (values from to) (.Find (.patternOf e (aget list 1)) s 0 false)]
+          (if (< from 0) (set! (values from to) (values 0 -1)) (set! (values from to) (values (+ from 1) (- to from))))
+          (set! (.-v (aget (.-globals e) vRSTART)) (numbered1 (conv float64 from)))
+          (set! (.-v (aget (.-globals e) vRLENGTH)) (numbered1 (conv float64 to)))
+          (return (numbered1 (conv float64 from)))))
+      (case [fSprintf] (let [format (.text e (aget list 0))] (return (worded (.format e format (.worths e (subslice list 1)))))))
+      (case [fTolower fToupper]
+        (let [b (conv (slice byte) (.text e (aget list 0)))]
+          (range [i c b]
+            (if (== (.-slot t) fTolower) (when (and (>= c \A) (<= c \Z)) (aset b i (+ c 32)))
+              (when (and (>= c \a) (<= c \z)) (aset b i (- c 32)))))
+          (return (worded (conv string b)))))
+      (case [fInt] (return (numbered1 (+ (math/Trunc (.number e (aget list 0))) 0))))
+      (case [fSqrt fLog]
+        (let [n (.number e (aget list 0))]
+          (when (< n 0) (return (numbered1 (math/Copysign (math/NaN) -1)))) ; written -nan, as the processor makes it
+          (if (== (.-slot t) fSqrt) (return (numbered1 (math/Sqrt n))) (return (numbered1 (math/Log n))))))
+      (case [fExp] (return (numbered1 (math/Exp (.number e (aget list 0))))))
+      (case [fSin] (return (numbered1 (math/Sin (.number e (aget list 0))))))
+      (case [fCos] (return (numbered1 (math/Cos (.number e (aget list 0))))))
+      (case [fAtan2] (let [(values y x) (values (.number e (aget list 0)) (.number e (aget list 1)))] (return (numbered1 (math/Atan2 y x)))))
+      (case [fAnd] (let [(values a b) (values (bits 0) (bits 1))] (return (whole (bit-and a b)))))
+      (case [fOr] (let [(values a b) (values (bits 0) (bits 1))] (return (whole (bit-or a b)))))
+      (case [fXor] (let [(values a b) (values (bits 0) (bits 1))] (return (whole (bit-xor a b)))))
+      (case [fLshift] (let [(values a b) (values (bits 0) (bits 1))] (return (whole (<< a b)))))
+      (case [fRshift] (let [(values a b) (values (bits 0) (bits 1))] (return (whole (>> a b)))))
+      (case [fCompl] (return (whole (bit-not (bits 0)))))
+      (case [fRand] ; the numbers of splitmix64, by Sebastiano Vigna, in the public domain
+        (set! (.-chance e) + 0x9e3779b97f4a7c15)
+        (let [z (.-chance e)]
+          (set! z (* (bit-xor z (>> z 30)) 0xbf58476d1ce4e5b9))
+          (set! z (* (bit-xor z (>> z 27)) 0x94d049bb133111eb))
+          (set! z (bit-xor z (>> z 31)))
+          (return (numbered1 (/ (conv float64 (>> z 11)) 9007199254740992.0)))))
+      (case [fSrand]
+        (let [was (.-seed e)]
+          (if (> (len list) 0) (set! (.-seed e) (.number e (aget list 0))) (set! (.-seed e) (conv float64 (secondNow))))
+          (set! (.-chance e) (math/Float64bits (.-seed e)))
+          (return (numbered1 was))))
+      (case [fSystime] (return (numbered1 (conv float64 (secondNow)))))
+      (case [fStrftime]
+        (let [(values pattern t z) (values "%a %b %e %H:%M:%S %Z %Y" (secondNow) (zoneNow))]
+          (when (> (len list) 0) (set! pattern (.text e (aget list 0))))
+          (when (> (len list) 1) (set! t (clipped (.number e (aget list 1)))))
+          (when (and (> (len list) 2) (.so e (aget list 2))) (set! z (zoneFor "")))
+          (return (worded (stamp pattern (.at z t) 0)))))
+      (case [fMktime] (return (numbered1 (conv float64 (secondOf (.text e (aget list 0)))))))
+      (case [fSystem] (return (numbered1 (conv float64 (.system e (.text e (aget list 0)))))))
+      (case [fClose] (return (numbered1 (conv float64 (.close e (.text e (aget list 0)))))))
+      (case [fFflush]
+        (when (== (len list) 0) (.flush e) (return (numbered1 0)))
+        (return (numbered1 (conv float64 (.flushOne e (.text e (aget list 0))))))))
+    (lit datum)))
+
+(go/method divided "divided is split.\n" ^datum [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [list (.-list t)
+        s (.text e (aget list 0))
+        by (.-by e)
+        ^{:tag (array 16 datum)} room (zero (array 16 datum))]
+    (when (> (len list) 2)
+      (if (== (.-op (aget list 2)) opIs) (set! by (lit cutter1 :mode \r :re (.patternOf e (aget list 2)))) (set! by (.cutterFor e (.text e (aget list 2))))))
+    (let [parts (cutInto (subslice room _ 0) (strings/Clone s) by)
+          a (.arrayOf (.cellOf e (aget list 1)))]
+      (.empty a)
+      (range [i p parts] (set! (.-v (.at a (strconv/Itoa (+ i 1)) false)) p))
+      (numbered1 (conv float64 (len parts))))))
+
+(go/func replaced "replaced puts BY in place of the match that is the WHICH-th, 0: of each one; & in it is the match, with GROUPS \\1 a group. And how many it was.\n"
+  [^{:tag (* regex/Pattern)} p ^string s ^string by ^int which ^bool groups] :results [string int]
+  (let [^{:tag (slice byte)} out (zero (slice byte))
+        (values at copied last n) (values 0 0 -1 0)
+        plain (not (strings/ContainsAny by "&\\"))
+        ^{:tag (array 20 int)} ends (zero (array 20 int))]
+    (while (<= at (len s))
+      (let [(values from to) (values 0 0)]
+        (if groups (do (when (not (.Groups p s at false (subslice ends))) (break)) (set! (values from to) (values (aget ends 0) (aget ends 1))))
+          (do (set! (values from to) (.Find p s at false)) (when (< from 0) (break))))
+        (when (and (== from to) (== from last)) ; nothing, right behind the last match
+          (when (== from (len s)) (break))
+          (set! last -1)
+          (set! at (beyond s from false))
+          (continue))
+        (inc! n)
+        (set! last to)
+        (when (or (== which 0) (== which n))
+          (when (== out nil) (set! out (make (slice byte) 0 (+ (len s) (len by) 16))))
+          (set! out (append out (spread (subslice s copied from))))
+          (if plain (set! out (append out (spread by)))
+            (for [i 0] (< i (len by)) (inc! i)
+              (let [c (aget by i)]
+                (cond (== c \&) (set! out (append out (spread (subslice s from to))))
+                      (or (!= c \\) (== (+ i 1) (len by))) (set! out (append out c))
+                      :else
+                      (let [d (aget by (+ i 1))]
+                        (inc! i)
+                        (cond (and groups (>= d \0) (<= d \9)) (let [k (* 2 (conv int (- d \0)))] (when (>= (aget ends k) 0) (set! out (append out (spread (subslice s (aget ends k) (aget ends (+ k 1))))))))
+                              (or (== d \&) (== d \\)) (set! out (append out d))
+                              :else (set! out (append out c d))))))))
+          (set! copied to)
+          (when (!= which 0) (break)))
+        (if (== from to) (do (when (== to (len s)) (break)) (set! at (beyond s to false))) (set! at to))))
+    (when (== out nil) (return s n))
+    (return (conv string (append out (spread (subslice s copied)))) n)))
+(go/method replace "replace is sub and gsub. The place is given its text in any case, as Alpine's does: a field that is changed for itself still has the record put together again.\n" ^datum [^{:tag (* engine)} e ^{:tag (* knot)} t]
+  (let [list (.-list t)
+        p (.patternOf e (aget list 0))
+        by (.text e (aget list 1))
+        which 0
+        at (lit seat)
+        s ""]
+    (when (== (.-slot t) fSub) (set! which 1))
+    (cond (<= (len list) 2) (set! s (.asText e (.whole e)))
+          (!= (.-c t) nil) (set! s (.text e (aget list 2)))
+          :else (do (set! at (.spotOf e (aget list 2)))
+                    (switch (.-op (aget list 2))
+                      (case [opIndex] (set! s (.asText e (.-v (.-entry at)))))
+                      (case [opField] (set! s (.asText e (.field e (.-field at)))))
+                      (default (set! s (.text e (aget list 2)))))))
+    (let [(values out n) (replaced p s by which false)]
+      (when (== (.-c t) nil)
+        (if (> (len list) 2) (.assign e (aget list 2) at (worded out)) (.setRecord e (worded out))))
+      (numbered1 (conv float64 n)))))

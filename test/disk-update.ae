@@ -1,0 +1,226 @@
+;; test/disk-update-test's program: each trial lays a first root in memory with init/claude/update, as it is or with a fault, and an older disk in its /new, starts it there by chroot, and looks at what stands on the disk.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/trials.ae"))
+(ns disk-update (:require [arbace.string :as str] [host] [trials :refer :all]))
+
+;; what it needs: busybox by musl, and root for chroot. Where that is not to be had it says so, and ends with 3, neither held nor broken: nothing was tried
+(defn- none [& why] (host/say (str "disk-update-test: not run: " (str/join why))) (host/end 3))
+(def busybox "/bin/busybox")
+(def loader (or (first (filter #(re-matches #"ld-musl-.*\.so\.1" %) (names "/lib"))) (none "no busybox of musl's at /bin/busybox")))
+(when-not (= "0\n" (:out (host/run {} "id" "-u"))) (none "chroot needs root"))
+(when-not (there? busybox) (none "no busybox of musl's at /bin/busybox"))
+(defn- programs! "busybox and its loader in the root R." [r name] (folder! (str r "/bin") (str r "/lib")) (must {} "cp" busybox (str r "/bin/" name)) (must {} "cp" "-L" (str "/lib/" loader) (str r "/lib/")))
+(let [try (str place "/try")] (programs! try "busybox") (let [{:keys [exit err]} (host/run {} "chroot" try "/bin/busybox" "true")] (when-not (zero? exit) (none "no chroot: " (first (str/split-lines err))))))
+
+;; ---- the first root, and an older disk
+(defn- root [& path] (apply at "root/" path))
+(defn- disk "A path on the older disk." [& path] (apply root "new/" path))
+(defn- fresh "A path among the newer files." [& path] (apply root "update/new/" path))
+(def bin "usr/lib/lispm/bin/")
+(def ours ["etc/inittab" "etc/start" "etc/console" "usr/bin/arbace" "usr/lib/lispm/init.ae" "usr/lib/lispm/path"])
+(def newer "commands-bbbbbbbbbbbbbbbb")
+(def older "commands-aaaaaaaaaaaaaaaa")
+(defn- sums! "The sums of the newer files, as they are brought along." []
+  (put! (root "update/sums") (str/join (for [^java.io.File f (file-seq (host/file (fresh))) :when (file? (str f))] (str (host/sha256 (host/bytes-of (str f))) "  ./" (host/relative (str f) (fresh)) "\n")))))
+(defn- lay! []
+  (gone! (at)) (programs! (root) "busybox-itself") (link! "busybox-itself" (root "bin/sh"))
+  (put! (root "bin/busybox") (host/text (here "test/disk-update-busybox")) 0755) (put! (root "update/update") (source "init/claude/update") 0755)
+  (put! (root "inodes") "1000\n") (put! (root "blind") "0\n") (put! (root "proc/mounts") "/dev/vda /new ext4 rw,relatime 0 0\n")
+  (put! (root "dev/vda") (str (str/join (repeat 1082 "\u0000")) "\u0001\u0000")) (put! (root "sys/fs/ext4/vda/errors_count") "0\n")
+  (put! (root "update/given") (str/join (for [c "acde13b"] (str (str/join (repeat 16 c)) "\n"))))
+  (doseq [f (conj ours (str bin newer))] (put! (fresh f) (str "the new " f "\n") (if (#{"etc/start" (str bin newer)} f) 0755 0644)))
+  (doseq [c ["cat" "ls" "sort"]] (link! newer (fresh bin c)))
+  (sums!)
+  (let [had ["etc/inittab" "etc/start" "etc/console" "usr/lib/lispm/init.ae"]]
+    (doseq [f (conj had (str bin older))] (put! (disk f) (str "the old " f "\n") (if (= f "etc/start") 0755 0644)))
+    (doseq [c ["cat" "ls"]] (link! older (disk bin c)))
+    (put! (root "update/older") (str (str/join (for [f had] (str (host/sha256 (host/bytes-of (disk f))) "  " f "\n"))) "-  usr/bin/arbace\n-  usr/lib/lispm/path\n")))
+  (folder! (disk "usr/bin") (disk "home/lisp")) (must {} "chmod" "-R" "a+rX,go-w" (root)))
+
+;; ---- a start, and what stands there then
+(def said "What the last start said." (atom ""))
+(defn- start "One start; the power goes at the writing step CUT. Did it end well?" ([] (start "none"))
+  ([cut]
+   (put! (root "count") "0\n") (put! (root "steps") "")
+   (let [{:keys [exit out err]} (host/run {} "env" (str "CUT=" cut) "chroot" (root) "/bin/sh" "-c" "exec /bin/sh /update/update /new 2>&1")]
+     (reset! said (str out err)) (zero? exit))))
+(defn- steps "The numbers of the last start's writing steps that are one of KINDS, in order." [& kinds] (for [l (str/split-lines (slurp (root "steps"))) :let [[n kind] (str/split l #" ")] :when ((set kinds) kind)] (parse-long n)))
+(defn- below "All paths below the folder AT, no link followed." [at] (mapcat (fn [n] (let [f (str at "/" n)] (cons f (when-not (or (file? f) (link? f)) (below f))))) (names at)))
+(defn- newest? "Has the disk all the newer files, and nothing half done?" []
+  (and (every? (fn [f] (let [there (disk (host/relative f (fresh)))] (cond (link? f) (= (leads-to f) (leads-to there)) (file? f) (and (or (file? there) (link? there)) (= (slurp f) (slurp there))) :else true))) (below (fresh)))
+       (not-any? #(re-find #"\.new-[^/]*$" %) (below (disk)))))
+(defn- looks "All that the disk holds." [] (into {} (for [f (below (disk))] [f [(mode f) (leads-to f) (when (file? f) (host/sha256 (host/bytes-of f)))]])))
+(defn- silent? "A start more has nothing to do." [] (and (start) (= "" @said)))
+(defn- refused? "Nothing is changed by a start, and WORDS are said." [words] (let [was (looks)] (and (not (start)) (= was (looks)) (says? @said words))))
+(defmacro says "`is`, and behind TOLD what the script said." [told test] `(is (str ~told (when-not (= "" @said) (str ", and it said: " (str/trim @said)))) ~test))
+(defn- rights "{PATH RIGHTS} on the disk, of PATHS." [& paths] (into {} (for [f paths] [f (mode (disk f))])))
+
+;; ---- the trials
+(defn brought []
+  (lay!)
+  (says "an older disk doesn't get the newer files" (and (start) (newest?) (= 0755 (mode (disk "etc/start"))) (says? @said "3 new, 4 changed")))
+  (is "what was there before isn't put beside" (= "the old etc/start\n" (slurp (disk "etc/" (first (filter #(str/starts-with? % "start.before-") (names (disk "etc"))))))))
+  (says "a second start does something" (silent?)))
+(defn cut "The power goes at every fifth of the writing steps, and the next start has all." []
+  (lay!) (start)
+  (doseq [c (range 1 (inc (parse-long (str/trim (slurp (root "count"))))) 5)]
+    (lay!)
+    (is (str "the power doesn't go at step " c) (not (start c)))
+    (doseq [f ["etc/inittab" "etc/start" "etc/console" "usr/lib/lispm/init.ae"]] (is (str "half a file: " f) (or (holds? (disk f) (str "the old " f)) (holds? (disk f) (str "the new " f)))))
+    (doseq [f ["usr/bin/arbace" "usr/lib/lispm/path" (str bin newer)]] (is (str "half a file: " f) (or (not (there? (disk f))) (holds? (disk f) (str "the new " f)))))
+    (says (str "the next start hasn't all, after step " c) (and (start) (newest?)))))
+(defn changed [] (lay!) (more! (disk "etc/start") "mine\n") (says "a file that somebody changed is written over" (refused? #"changed by somebody.*: /etc/start\.")))
+(defn others "A disk that was made by umask 000." []
+  (lay!)
+  (let [etc (map #(str "etc/" %) ["passwd" "group" "fstab" "securetty" "hosts" "hostname" "resolv.conf" "shells"])]
+    (doseq [f (conj etc "etc/motd")] (put! (disk f) "x\n" 0666))
+    (put! (disk "home/lisp/mine") "mine\n" 0666) (chmod! 0666 (disk "etc/inittab")) (chmod! 0777 (disk "usr/lib/lispm") (disk "home/lisp"))
+    (says "the newer files don't come" (and (start) (newest?)))
+    (let [want (merge (zipmap (conj etc "etc/inittab") (repeat 0644)) {"etc/motd" 0666 "usr/lib/lispm" 0755 "home/lisp" 0777 "home/lisp/mine" 0666}), got (apply rights (keys want))]
+      (is (str "the modes are not as they should be: " (str/join ", " (for [[f m] got :when (not= m (want f))] (format "%s %o" f m)))) (= want got)))
+    (says "the modes aren't said" (and (= 10 (count (re-seq #" had the mode " @said))) (says? @said "update: /etc/passwd had the mode 666, now 644: any program")))
+    (says "a second start does something" (silent?))))
+(defn forms "The folders of the commands' forms, which the prompt loads with its rights." []
+  (lay!)
+  (let [c "usr/lib/lispm/commands", want {c 0755 (str c "/regex") 0755 (str c "/text") 0755 (str c "/mine") 0777 (str c "/text/a.ae") 0666}]
+    (put! (disk c "/text/a.ae") "x\n" 0666) (folder! (disk c "/regex") (disk c "/mine")) (chmod! 0777 (disk c) (disk c "/regex") (disk c "/text") (disk c "/mine"))
+    (says "the newer files don't come" (and (start) (newest?)))
+    (let [got (apply rights (keys want))] (is (str "the modes are not as they should be: " (str/join ", " (for [[f m] got :when (not= m (want f))] (format "%s %o" f m)))) (= want got)))
+    (says "the modes aren't said" (= 3 (count (re-seq #"(?m)^update: /usr/lib/lispm/commands.* had the mode 777, now 755" @said))))
+    (says "a second start does something" (silent?))))
+(defn nobody "One made by umask 077." []
+  (lay!) (put! (disk "etc/passwd") "x\n" 0600) (put! (disk "etc/motd") "x\n" 0600) (chmod! 0700 (disk "usr/lib/lispm") (disk "etc/start"))
+  (says "the newer files don't come" (and (start) (newest?)))
+  (let [want {"etc/start" 0755 "etc/passwd" 0644 "etc/motd" 0600 "usr/lib/lispm" 0755}, got (apply rights (keys want))]
+    (is (str "the user can't read what they should: " (str/join ", " (for [[f m] got :when (not= m (want f))] (format "%s %o" f m)))) (= want got))))
+(defn linked "A link of somebody's in the place of a file or a folder." []
+  (lay!) (put! (disk "home/lisp/mine") "mine\n" 0666) (link! "../home/lisp/mine" (disk "etc/passwd"))
+  (move! (disk "usr/lib/lispm/bin") (disk "home/lisp/bin")) (chmod! 0777 (disk "home/lisp/bin")) (link! "../../../home/lisp/bin" (disk "usr/lib/lispm/bin")) (put! (disk "home/lisp/bin/" newer) "x\n" 0666)
+  (start)
+  (is "a mode is changed through a link" (= 0666 (mode (disk "home/lisp/mine"))))
+  (is "a mode is changed behind a linked folder" (= [0777 0666] (map mode [(disk "home/lisp/bin") (disk "home/lisp/bin/" newer)]))))
+(defn theirs "A file that isn't root's." [] (lay!) (put! (disk "etc/fstab") "mine\n" 0666) (must {} "chown" "1000" (disk "etc/fstab")) (says "the start fails" (start)) (is "a mode of somebody's file is changed" (= 0666 (mode (disk "etc/fstab")))))
+(defn unwritable [] (lay!) (put! (disk "etc/passwd") "x\n" 0666) (put! (root "proc/mounts") "/dev/vda /new ext4 ro,relatime 0 0\n") (says "a mode is changed on a disk that isn't to be written to" (refused? #"passwd has the mode 666, .* stays so: .* not mounted for writing")))
+(defn damaged [] (lay!) (put! (fresh "etc/start") "the n") (says "a damaged file is laid" (refused? "did not come whole")))
+(defn lacking [] (lay!) (gone! (fresh "etc/start")) (says "a missing file isn't seen" (refused? "did not come whole")))
+(defn elsewhere "A link at a folder's place." [] (lay!) (folder! (root "elsewhere")) (move! (disk "usr/lib/lispm") (disk "home/lisp/lispm")) (link! "/elsewhere" (disk "usr/lib/lispm"))
+  (says "a link at a folder's place is followed" (and (refused? ": /usr/lib/lispm ") (empty? (names (root "elsewhere"))))))
+(defn program [] (lay!) (put! (disk bin newer) "the n") (says "a program cut short is taken for ours" (and (start) (newest?))))
+(defn folder-for-program [] (lay!) (put! (disk bin newer "/mine") "mine\n") (says "a folder is taken for the program" (refused? (str ": /" bin newer))))
+(defn beside [] (lay!) (folder! (disk "etc/start.new-0101")) (says "the new file goes into a folder that is there" (refused? "/etc/start could not be written")))
+(defn inodes [] (lay!) (put! (root "inodes") "8\n") ; (seven files, one link that is missing, one to make the others anew)
+  (says "the files are begun without room for all" (refused? "need room for 9 more files (inodes), and the disk has it for 8"))
+  (put! (root "inodes") "9\n") (says "with room for all they aren't begun" (and (start) (newest?))))
+(defn inodes-left "A broken-off start's own." [] (lay!) (doseq [f (conj ours (str bin newer))] (put! (disk f ".new-0101") "half\n")) (put! (root "inodes") "2\n") (says "what a broken-off start left isn't counted as free" (and (start) (newest?))))
+(defn room-unread [] (lay!) (put! (root "inodes") "\n") (says "room that can't be read is taken for enough" (refused? "room for can't be read")))
+(defn ungiven "No list of the programs of earlier versions came with the start." [] (lay!) (gone! (root "update/given")) (says "the newer files don't come" (and (start) (newest?))) (is "without the list an older program is deleted" (there? (disk bin older))))
+(defn earlier-programs "Of versions given out before: one that the list hasn't, what a link leads to, what isn't root's, what has a second name or another than ours stays." []
+  (lay!)
+  (let [named #(str "commands-" (str/join (repeat 16 %)))]
+    (doseq [f [(named "c") (named "d") (named "e") (named "1") (named "f") "commands-mine" (str older ".before-00000000")]] (put! (disk bin f) (str f "\n")))
+    (link! (str "/" bin (named "d")) (disk "home/lisp/mine")) (must {} "chown" "1000" (disk bin (named "e"))) (must {} "ln" (disk bin (named "1")) (disk "home/lisp/second")) (put! (disk "home/lisp/theirs") "theirs\n") (link! "/home/lisp/theirs" (disk bin (named "3")))
+    (says "the newer files don't come" (and (start) (newest?)))
+    (let [want (sort [(named "1") (named "3") (str older ".before-00000000") newer (named "d") (named "e") (named "f") "commands-mine"]), got (filter #(str/starts-with? % "commands-") (names (disk bin)))]
+      (is (str "deleted is also " (str/join " " (remove (set got) want))) (every? (set got) want)) (is (str "left is also " (str/join " " (remove (set want) got))) (= want got)))
+    (says "it isn't said which are deleted" (says? @said (str "they are deleted: " older " " (named "c") ".\n")))
+    (says "a second start does something" (silent?))))
+(defn blind [] (lay!) (put! (root "blind") "1\n") (says "the newer files don't come" (and (start) (newest?))) (says "nothing seen is taken for nothing there" (and (there? (disk bin older)) (not (says? @said "deleted")))))
+(defn which-is-newer "The same files but for the commands: which version is the newer one isn't known, and not said." []
+  (lay!) (says "the newer files don't come" (and (start) (newest?) (says? @said "the disk has the machine's newer files now")))
+  (let [nine "commands-9999999999999999"]
+    (gone! (fresh bin newer)) (put! (fresh bin nine) "another\n" 0755) (doseq [c ["cat" "ls" "sort"]] (gone! (fresh bin c)) (link! nine (fresh bin c))) (sums!)
+    (says "another version's commands don't come" (and (start) (newest?)))
+    (says "an older version's are called newer" (and (not (says? @said "newer files now")) (says? @said (str "an older or a newer one: " newer ".\n"))))))
+(defn- hollow! "An empty folder in the place of a file." [& paths] (doseq [f paths] (gone! (disk f)) (folder! (disk f))))
+(defn hollow "And the power goes at each step that puts something in its place." []
+  (let [program (str bin newer), lay! #(do (lay!) (hollow! "etc/start" program))]
+    (lay!) (says "an empty folder stays in a file's place" (and (start) (newest?)))
+    (says "it isn't said which are gone" (re-find #"empty folder .* is gone: (/etc/start /usr/lib/lispm/bin/commands-b*|/usr/lib/lispm/bin/commands-b* /etc/start)\.\n" @said))
+    (let [cuts (steps "mv" "rmdir")]
+      (is (str "only " (count cuts) " steps") (<= 9 (count cuts)))
+      (doseq [c cuts] (lay!) (is (str "the power doesn't go at step " c) (not (start c))) (says "the power goes between the folder and the file, and the next start hasn't all" (and (start) (newest?)))))))
+(defn hollow-other "The power goes right after such a folder is gone, and another version is started next." []
+  (lay!) (hollow! "etc/start") (says "an empty folder stays in a file's place" (start))
+  (let [c (last (steps "rmdir"))]
+    (lay!) (hollow! "etc/start") (is "the power doesn't go behind the folder" (and (not (start (inc c))) (not (there? (disk "etc/start")))))
+    (put! (fresh "etc/start") "another etc/start\n") (sums!)
+    (says "another version's new file is taken for somebody's change" (and (start) (newest?)))))
+(defn last-step "The power goes right before an older program does." []
+  (lay!) (says "the newer files don't come" (start))
+  (let [c (last (steps "rm"))]
+    (lay!) (is "the power doesn't go before it" (and (not (start c)) (there? (disk bin older))))
+    (says "an older program stays for good" (and (start) (newest?) (not (there? (disk bin older))) (says? @said (str "they are deleted: " older ".\n"))))
+    (says "a second start does something" (silent?))))
+(defn own-program [] (lay!) (put! (disk bin "commands-mine") "mine\n") (gone! (disk bin "ls")) (link! "commands-mine" (disk bin "ls"))
+  (says "the start fails" (start)) (says "a link to a program of a person's own is led to ours" (and (= ["commands-mine" newer] (map #(leads-to (disk bin %)) ["ls" "cat"])) (not (says? @said "mine")))))
+(defn modes-said "What is said after a mode was changed." []
+  (lay!) (put! (disk "etc/passwd") "x\n" 0666) (more! (disk "etc/start") "mine\n")
+  (says "no file is said to be changed after one was" (and (not (start)) (says? @said "But for the modes named above no file on the disk was changed")))
+  (lay!) (more! (disk "etc/start") "mine\n") (says "it isn't said that no file was changed" (refused? "No file on the disk was changed")))
+(defn hollow-theirs [] (lay!) (hollow! "etc/start") (must {} "chown" "1000" (disk "etc/start")) (says "somebody's folder is deleted" (refused? ": /etc/start.")))
+
+(def faults '[
+  [hollow-other "another version's new file is taken for somebody's change" "init/claude/update" "[ \"$(/bin/busybox stat -c %u \"$at.new-0101\")\" = 0 ]; then" "[ \"$(sum \"$at.new-0101\")\" = \"$(sum \"$f\")\" ]; then" "another version's new file is taken for somebody's change"]
+  [last-step "an older program stays for good" "init/claude/update" "[ -n \"$u\" ] || older_go; exit 0" "exit 0" "an older program stays for good"]
+  [own-program "a link to it is led to ours" "init/claude/update" "is_ours \"$have\" || continue" "case $have in commands-*) ;; *) continue ;; esac" "a link to a program of a person's own is led to ours"]
+  [modes-said "no file is said to be changed after one was" "init/claude/update" "&& moded=1 && echo" "&& echo" "no file is said to be changed after one was"]
+  [cut "a file written in its place" "init/claude/update" "cp \"$f\" \"$at.new-0101\"" "cp \"$f\" \"$at\"; cp \"$f\" \"$at.new-0101\"" "the next start hasn't all, after step 6"]
+  [changed "a changed file is written over" "init/claude/update" "else other=\"$other /$f\"; fi" "else todo=\"$todo $f\"; fi" "a file that somebody changed is written over"]
+  [others "a folder of ours that others may write stays so" "init/claude/update" "[ $((0$m & 022)) != 0 ] || " "" "usr/lib/lispm 777"]
+  [others "/etc/securetty stays everybody's to write" "init/claude/update" "[ $((0$m & 02)) != 0 ] || continue; " "continue; " "as they should be: etc/securetty 666"]
+  [others "what says where names lead stays everybody's to write" "init/claude/update" " ./etc/resolv.conf" "" "as they should be: etc/resolv.conf 666"]
+  [others "a file that isn't ours to put right is touched" "init/claude/update" "etc='./etc/passwd " "etc='./etc/motd ./etc/passwd " "as they should be: etc/motd 644"]
+  [forms "the folders of the forms stay everybody's to write" "init/claude/update" "| sort) $forms $etc" "| sort) $etc" "usr/lib/lispm/commands 777"]
+  [forms "one of them does" "init/claude/update" " ./usr/lib/lispm/commands/text" "" "as they should be: usr/lib/lispm/commands/text 777"]
+  [nobody "a folder that the user can't read stays so" "init/claude/update" " || [ $((0$m & 0$want & 0555)) != $((0$want & 0555)) ]" "" "usr/lib/lispm 700"]
+  [nobody "/etc/passwd stays root's alone to read" "init/claude/update" "want=644 ;;" ": ;;" "the user can't read what they should: etc/passwd 600"]
+  [linked "a mode is changed through a link" "init/claude/update" "[ ! -L \"$at\" ] || { led=\"$led $f\"; continue; }" ":" "a mode is changed through a link"]
+  [linked "a mode is changed behind a linked folder" "init/claude/update" "led=\"$led $f\"; continue" "continue" "a mode is changed behind a linked folder"]
+  [theirs "a mode of somebody's file is changed" "init/claude/update" "[ \"${m% *}\" = 0 ] || continue; " "" "a mode of somebody's file is changed"]
+  [unwritable "a mode is changed on such a disk" "init/claude/update" "[ -z \"$u\" ] || { echo \"update: /$f has the mode" "true || { echo \"update: /$f has the mode" "a mode is changed on a disk that isn't to be written to"]
+  [damaged "a damaged file is laid" "init/claude/update" "/bin/busybox sha256sum -c -s /update/sums 2> /dev/null ||" "true ||" "a damaged file is laid"]
+  [lacking "a missing file isn't seen" "init/claude/update" "/bin/busybox sha256sum -c -s /update/sums 2> /dev/null ||" "true ||" "a missing file isn't seen"]
+  [elsewhere "a link at a folder's place is followed" "init/claude/update" "if [ -L \"$at\" ] || {" "if {" "a link at a folder's place is followed"]
+  [program "a program cut short is taken for ours" "init/claude/update" "case $have in link | '') other=\"$other /$f\" ;; *) todo=\"$todo $f\" ;; esac" "[ \"$have\" != - ] || todo=\"$todo $f\"" "a program cut short is taken for ours"]
+  [folder-for-program "a folder is taken for the program" "init/claude/update" "case $have in link | '') other=\"$other /$f\" ;; *) todo=\"$todo $f\" ;; esac" "[ \"$have\" != - ] || todo=\"$todo $f\"" "a folder is taken for the program"]
+  [beside "the new file goes into that folder" "init/claude/update" "rm -f \"$at.new-0101\" && cp \"$f\"" "cp \"$f\"" "the new file goes into a folder that is there"]
+  [inodes "the files are begun without room for all" "init/claude/update" "[ \"$have\" -ge \"$need\" ] ||" "true ||" "the files are begun without room for all"]
+  [inodes-left "what a broken-off start left isn't counted as free" "init/claude/update" "need=$((need - 1))" ":" "what a broken-off start left isn't counted as free"]
+  [earlier-programs "a program that somebody's link leads to is deleted" "init/claude/update" "case $all in *\"$f\"*) ;; *) rm -f \"$at\"" "case $all in *) rm -f \"$at\"" "deleted is also commands-dddddddddddddddd"]
+  [earlier-programs "one that isn't root's, or has a second name, is deleted" "init/claude/update" "= '0 1' ]" "!= '' ]" "deleted is also commands-1111111111111111 commands-eeeeeeeeeeeeeeee"]
+  [earlier-programs "one of a version that isn't known is deleted" "init/claude/update" "grep -qxF -e \"${f#commands-}\" /update/given 2> /dev/null || continue" "" "commands-ffffffffffffffff commands-mine"]
+  [ungiven "without the list any is" "init/claude/update" "grep -qxF -e \"${f#commands-}\" /update/given 2> /dev/null || continue" "" "without the list an older program is deleted"]
+  [blind "nothing seen is taken for nothing there" "init/claude/update" "|| break; looked=1" "; looked=1" "nothing seen is taken for nothing there"]
+  [which-is-newer "an older version's are called newer" "init/claude/update" "*) only= ;; esac; done" "*) ;; esac; done; only=" "an older version's are called newer"]
+  [hollow "the file goes into the folder" "init/claude/update" "{ [ ! -d \"$disk/$f\" ] || rmdir \"$disk/$f\"; } && mv -f" "mv -f" "an empty folder stays in a file's place"]
+  [hollow "the power goes between the folder and the file" "init/claude/update" "[ \"$(/bin/busybox stat -c %u \"$at.new-0101\")\" = 0 ]; then todo=\"$todo $f\"; continue; fi" "false; then :; fi" "the power goes between the folder and the file, and the next start hasn't all"]
+  [hollow-theirs "somebody's folder is deleted" "init/claude/update" "[ \"$(/bin/busybox stat -c %u \"$1\")\" = 0 ] && " "" "somebody's folder is deleted"]])
+(judge "disk-update-test"
+  '{hollow-other "a folder gone, and another version",
+    last-step "the power goes right before an older program does",
+    own-program "a program of a person's own beside ours",
+    modes-said "what is said after a mode was changed",
+    brought "an older disk gets the newer files, once",
+    cut "the power goes, and the next start does the rest",
+    changed "a file that somebody changed",
+    others "a disk that others may write on",
+    forms "the folders of the commands' forms",
+    nobody "a disk that the user can't read",
+    linked "links where a mode is put right",
+    theirs "a file that isn't root's",
+    unwritable "a disk that isn't to be written to",
+    damaged "a newer file cut short in the first root",
+    lacking "a newer file missing in the first root",
+    elsewhere "a link at a folder's place",
+    program "the commands' program cut short",
+    folder-for-program "a folder where the commands' program stands",
+    beside "a folder where the new file is written first",
+    inodes "room for the files themselves",
+    inodes-left "that, where a start was broken off",
+    room-unread "room that can't be read",
+    earlier-programs "the programs of earlier versions",
+    blind "a disk that can't be looked through",
+    ungiven "a start without the list",
+    which-is-newer "another version's commands",
+    hollow "an empty folder in a file's place",
+    hollow-theirs "one that isn't root's"}
+  faults "an older disk of Claude's machine gets the newer files whole, also when the power goes, what isn't ours stays; with too few inodes nothing is begun; programs of versions given out before go when no link leads to them; of an older disk's modes only root's own are put right")

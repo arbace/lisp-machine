@@ -1,0 +1,248 @@
+(in-ns 'go.lispm.text)
+(go/file "counters.go" :doc "How busy the machine is: iostat, mpstat, vmstat, from what the kernel counts (lispm/machine). The first answer is of all the time since the machine began, each further one of the time since the one before.\n"
+  :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [machine "lispm/machine"]])
+
+(go/func hundredth "hundredth is V with two digits behind the point, WIDTH wide.\n" ^string [^float64 v ^int width] (padded (strconv/FormatFloat v \f 2 64) width))
+(go/func per ^float64 [^float64 v ^float64 all] (when (== all 0) (return 0)) (/ v all))
+(go/func since "since is what was added to each number of a row; what a counter lost counts as nothing.\n" ^{:tag (slice int64)} [^{:tag (slice int64)} now ^{:tag (slice int64)} before]
+  (let [out (make (slice int64) (len now))]
+    (range [i v now] (if (< i (len before)) (set! (aget out i) (max 0 (- v (aget before i)))) (set! (aget out i) v)))
+    out))
+(go/func ticks "ticks is all that a processor's row counts; what guests had is in it already.\n" ^float64 [^{:tag (slice int64)} row]
+  (let [all (conv int64 0)]
+    (range [_ v (subslice row _ machine/Guest)] (set! all + v))
+    (conv float64 all)))
+(go/func processors "processors are the rows of /proc/stat's processors: of all together first.\n" [^{:tag (slice machine/Line)} lines] :results [^{:tag (slice string)} names ^{:tag (slice (slice int64))} rows]
+  (range [_ one lines]
+    (when (strings/HasPrefix (.-Name one) "cpu")
+      (set! names (append names (strings/TrimPrefix (.-Name one) "cpu")))
+      (set! rows (append rows (append (.-Row one) (spread (make (slice int64) (max 0 (- 10 (len (.-Row one)))))))))))
+  (return))
+(go/method timesOf "timesOf reads how often and how many times a command shall answer, the last of its words: -1 times without end, 1 when it isn't asked for; false when a word is no number, which it has told.\n" [^{:tag (* Call)} c ^{:tag (slice string)} words] :results [^int64 every ^int64 times ^bool ok]
+  (set! times 1)
+  (range [i w words]
+    (let [(values n fine) (.numbered c w)]
+      (when (not fine) (return 0 0 false))
+      (cond (== i 0) (set! (values every times) (values n -1))
+            (== i 1) (if (== n 0) (set! times -1) (set! times n)))))
+  (return every times true))
+(go/method machineLine "machineLine tells which machine it is; GAP stands before its tabs.\n" [^{:tag (* Call)} c ^int cpus ^string gap]
+  (.Say (.-Out c) (+ "Linux " (unameOf \r) " (" (unameOf \n) ")" gap "\t" (stamp "%D" (.at (zoneNow) (.Unix (time/Now))) 0) gap "\t_" (unameOf \m) "_\t(" (strconv/Itoa cpus) " CPU)\n\n")))
+(go/func clock ^string [] (stamp "%T" (.at (zoneNow) (.Unix (time/Now))) 0))
+
+(go/func iostat ^int [^{:tag (* Call)} c]
+  (let [names (make (map string bool))
+        words (.-Args c)
+        (values one two) (values (not (.Has c \d)) (not (.Has c \c)))
+        (values unit whole) (values "Blk" 1.0)
+        ^{:tag (slice int64)} ticked (zero (slice int64))
+        last (make (map string (slice int64)))
+        up (conv int64 0)]
+    (when (== one two) (set! (values one two) (values true true)))
+    (when (and (.Has c \k) (.Has c \m)) (return (.wrong c "")))
+    (when (.Has c \k) (set! (values unit whole) (values " kB" 2)))
+    (when (.Has c \m) (set! (values unit whole) (values " MB" 2048)))
+    (while (and (> (len words) 0) (== (digits (aget words 0)) 0))
+      (set! (aget names (aget words 0)) true)
+      (set! words (subslice words 1)))
+    (let [(values every times ok) (.timesOf c words)]
+      (when (not ok) (return 1))
+      (when (== every 0) (set! times 1))
+      (for [turn (conv int64 0)] (or (< times 0) (< turn times)) (inc! turn)
+        (when (> turn 0) (flush (.-Out c)) (waited every))
+        (let [(values lines err) (machine/Lines "/proc/stat")
+              (values _ rows) (processors lines)
+              now (machine/Uptime)]
+          (when (or (!= err nil) (== (len rows) 0)) (return (.fail c "can't read /proc/stat")))
+          (when (== turn 0) (.machineLine c (- (len rows) 1) " "))
+          (when (.Has c \t) (.Say (.-Out c) (+ (stamp "%D %T" (.at (zoneNow) (.Unix (time/Now))) 0) "\n")))
+          (when one
+            (let [d (since (aget rows 0) ticked)
+                  all (/ (ticks d) 100)]
+              (set! ticked (aget rows 0))
+              (.Say (.-Out c) "avg-cpu:  %user   %nice %system %iowait  %steal   %idle\n       ")
+              (range [_ v (lit (slice int64) (aget d machine/User) (aget d machine/Nice) (+ (aget d machine/System) (aget d machine/Interrupts) (aget d machine/Later)) (aget d machine/Waiting) (aget d machine/Stolen) (aget d machine/Idle))]
+                (.Say (.-Out c) (hundredth (per (conv float64 v) all) 8)))
+              (.Say (.-Out c) "\n\n")))
+          (when two
+            (let [(values disks err) (machine/Disks)
+                  seconds (/ (conv float64 (- now up)) 100)]
+              (when (!= err nil) (return (.fail c (+ "/proc/diskstats: " (reason err)))))
+              (.Say (.-Out c) (+ "Device:            tps   " unit "_read/s   " unit "_wrtn/s   " unit "_read   " unit "_wrtn\n"))
+              (range [_ disk disks]
+                (let [d (since (.-Row disk) (aget last (.-Name disk)))
+                      (values read written) (values (aget d machine/SectorsRead) (aget d machine/SectorsWritten))
+                      made (+ (aget d machine/Reads) (aget d machine/Writes))]
+                  (set! (aget last (.-Name disk)) (.-Row disk))
+                  (when (and (> (len names) 0) (not (and (== (len names) 1) (aget names "ALL"))) (not (aget names (.-Name disk)))) (continue))
+                  (when (and (== (+ (aget (.-Row disk) 0) (aget (.-Row disk) 1)) 0) (== (len names) 0)) (continue)) ; nobody has ever used it
+                  (when (and (.Has c \z) (== made 0)) (continue))
+                  (.Say (.-Out c) (+ (behind (.-Name disk) 13) " " (hundredth (per (conv float64 made) seconds) 8)
+                                     " " (hundredth (per (/ (conv float64 read) whole) seconds) 12) " " (hundredth (per (/ (conv float64 written) whole) seconds) 12)
+                                     " " (padded (decimal (/ read (conv int64 whole))) 10) " " (padded (decimal (/ written (conv int64 whole))) 10) "\n"))))
+              (.Byte (.-Out c) \newline)))
+          (set! up now))))
+    0))
+(go/func waited "waited waits so many seconds.\n" [^int64 seconds]
+  (let [left (syscall/NsecToTimespec (* seconds 1000000000))]
+    (while (== (syscall/Nanosleep (addr left) (addr left)) syscall/EINTR))))
+
+(go/type reckoned "What was counted at one moment.\n" (struct ^string clock ^{:tag (slice string)} names ^{:tag (slice (slice int64))} rows ^int64 all ^{:tag (slice machine/Line)} interrupts ^{:tag (slice machine/Line)} later))
+(go/func reckon ^reckoned []
+  (let [(values lines _) (machine/Lines "/proc/stat")
+        (values names rows) (processors lines)
+        (values hard _) (machine/Lines "/proc/interrupts")
+        (values soft _) (machine/Lines "/proc/softirqs")
+        drop (fn ^{:tag (slice machine/Line)} [^{:tag (slice machine/Line)} all] (if (== (len all) 0) (return all) (return (subslice all 1))))] ; its first line names the processors
+    (lit reckoned (clock) names rows (aget (machine/First lines "intr" 1) 0) (drop hard) (drop soft))))
+(go/func mpstat ^int [^{:tag (* Call)} c]
+  (let [now (reckon)
+        cpus (- (len (.-rows now)) 1)
+        asked (make (map int bool)) ; the places of their rows: 0 is all together
+        (values use sum each later) (values (.Has c \u) false false false)
+        alone false] ; no processor was asked for
+    (when (< cpus 1) (return (.fail c "can't read /proc/stat")))
+    (range [_ o (.-given c)]
+      (when (== (.-letter o) \I)
+        (switch (.-value o)
+          (case ["SUM"] (set! sum true))
+          (case ["CPU"] (set! each true))
+          (case ["SCPU"] (set! later true))
+          (case ["ALL"] (set! (values sum each later) (values true true true)))
+          (default (return (.wrong c "")))))
+      (when (== (.-letter o) \P)
+        (range [_ p (strings/Split (.-value o) ",")]
+          (when (== p "ALL") (for [i 0] (<= i cpus) (inc! i) (set! (aget asked i) true)) (continue))
+          (let [(values n ok) (.numbered c p)]
+            (when (not ok) (return 1))
+            (when (>= n (conv int64 cpus)) (return (.fail c "not that many processors")))
+            (set! (aget asked (+ (conv int n) 1)) true)))))
+    (when (.Has c \A)
+      (set! (values use sum each later) (values true true true true))
+      (for [i 0] (<= i cpus) (inc! i) (set! (aget asked i) true)))
+    (when (not (or sum each later)) (set! use true))
+    (when (== (len asked) 0)
+      (set! (aget asked 0) true)
+      (set! alone true))
+    (let [(values every times ok) (.timesOf c (.-Args c))
+          show (fn [^{:tag (* reckoned)} before ^{:tag (* reckoned)} after ^string head ^string mark ^bool first]
+                 (let [was (fn ^{:tag (slice int64)} [^int i] (when (< i (len (.-rows before))) (return (aget (.-rows before) i))) nil)
+                       interval (/ (ticks (since (aget (.-rows after) 1) (was 1))) 100)
+                       counted (fn [^{:tag (slice machine/Line)} now ^{:tag (slice machine/Line)} then]
+                                 (.Say (.-Out c) (+ head "     CPU"))
+                                 (let [(values line end) (values "" 0)] ; a name too long takes its room from those behind it
+                                   (range [_ one now]
+                                     (set! end + 10)
+                                     (set! line + (+ " " (padded (.-Name one) (- end (len line) 3)) "/s")))
+                                   (.Say (.-Out c) line))
+                                 (.Byte (.-Out c) \newline)
+                                 (for [i 1] (<= i cpus) (inc! i)
+                                   (when (not (or alone (aget asked i))) (continue))
+                                   (.Say (.-Out c) (+ mark (padded (aget (.-names after) i) 8)))
+                                   (range [k one now]
+                                     (let [v 0.0]
+                                       (when (and (<= i (len (.-Row one))) (or (< k (len then)) (== (len then) 0)))
+                                         (set! v (conv float64 (aget (.-Row one) (- i 1))))
+                                         (when (and (< k (len then)) (<= i (len (.-Row (aget then k))))) (set! v - (conv float64 (aget (.-Row (aget then k)) (- i 1))))))
+                                       (.Say (.-Out c) (hundredth (per (max 0 v) interval) 10))))
+                                   (.Byte (.-Out c) \newline)))
+                       gap (fn [] (when (not first) (.Byte (.-Out c) \newline)) (set! first false))]
+                   (when use
+                     (gap)
+                     (.Say (.-Out c) (+ head "     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest   %idle\n"))
+                     (range [i row (.-rows after)]
+                       (when (not (aget asked i)) (continue))
+                       (let [d (since row (was i))
+                             all (/ (ticks d) 100)]
+                         (when (and (== all 0) (> i 0)) (set! (values (aget d machine/Idle) all) (values 1 0.01))) ; a processor that counted nothing was idle
+                         (.Say (.-Out c) (+ mark (padded (orAll (aget (.-names after) i)) 8)))
+                         (range [_ v (lit (slice int64) (- (aget d machine/User) (aget d machine/Guest)) (aget d machine/Nice) (aget d machine/System) (aget d machine/Waiting) (aget d machine/Interrupts) (aget d machine/Later) (aget d machine/Stolen) (aget d machine/Guest) (aget d machine/Idle))]
+                           (.Say (.-Out c) (hundredth (per (conv float64 v) all) 8)))
+                         (.Byte (.-Out c) \newline))))
+                   (when sum
+                     (gap)
+                     (.Say (.-Out c) (+ head "     CPU    intr/s\n"))
+                     (for [i 0] (<= i cpus) (inc! i)
+                       (when (not (aget asked i)) (continue))
+                       (let [(values v long) (values (- (.-all after) (.-all before)) interval)]
+                         (when (> i 0)
+                           (set! (values v long) (values 0 (/ (ticks (since (aget (.-rows after) i) (was i))) 100)))
+                           (range [k one (.-interrupts after)]
+                             (when (and (== (digits (.-Name one)) (len (.-Name one))) (<= i (len (.-Row one)))) ; those of devices, which have a number
+                               (set! v + (aget (.-Row one) (- i 1)))
+                               (when (and (< k (len (.-interrupts before))) (<= i (len (.-Row (aget (.-interrupts before) k))))) (set! v - (aget (.-Row (aget (.-interrupts before) k)) (- i 1)))))))
+                         (.Say (.-Out c) (+ mark (padded (orAll (aget (.-names after) i)) 8) (hundredth (per (conv float64 (max 0 v)) long) 10) "\n")))))
+                   (when each (gap) (counted (.-interrupts after) (.-interrupts before)))
+                   (when later (gap) (counted (.-later after) (.-later before)))))]
+      (when (not ok) (return 1))
+      (.machineLine c cpus "")
+      (when (== every 0)
+        (show (addr (lit reckoned)) (addr now) (.-clock now) (.-clock now) true)
+        (return 0))
+      (let [first now
+            last now]
+        (for [turn (conv int64 0)] (or (< times 0) (< turn times)) (inc! turn)
+          (flush (.-Out c))
+          (waited every)
+          (set! now (reckon))
+          (show (addr last) (addr now) (.-clock last) (.-clock now) (== turn 0))
+          (set! last now))
+        (show (addr first) (addr last) "Average:" "Average:" false)))
+    0))
+(go/func orAll ^string [^string name] (if (== name "") (return "all") (return name)))
+
+(go/func vmstat ^int [^{:tag (* Call)} c]
+  (let [(values every times ok) (.timesOf c (.-Args c))
+        high 24
+        ^{:tag (slice int64)} last (zero (slice int64))
+        ^{:tag (array 4 uint16)} size (zero (array 4 uint16))
+        seconds (conv float64 every)]
+    (when (not ok) (return 1))
+    (when (and (== every 0) (< times 0)) (set! times 1))
+    (when (>= (.-fd (.-Out c)) 0)
+      (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr (.-fd (.-Out c))) syscall/TIOCGWINSZ (conv uintptr (conv unsafe/Pointer (addr size))))]
+        (when (and (== err 0) (> (aget size 0) 4)) (set! high (conv int (aget size 0))))))
+    (for [turn (conv int64 0)] (or (< times 0) (< turn times)) (inc! turn)
+      (when (> turn 0) (flush (.-Out c)) (waited every))
+      (let [(values stat err) (machine/Lines "/proc/stat")
+            (values pages _) (machine/Lines "/proc/vmstat")
+            (values has _) (machine/Lines "/proc/meminfo")
+            one (fn ^int64 [^{:tag (slice machine/Line)} of ^string name] (aget (machine/First of name 1) 0))
+            (values _ rows) (processors stat)]
+        (when (or (!= err nil) (== (len rows) 0)) (return (.fail c "can't read /proc/stat")))
+        (when (or (== turn 0) (and (not (.Has c \n)) (== (% turn (conv int64 (- high 3))) 0)))
+          (.Say (.-Out c) "procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------\n r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu\n"))
+        (let [row (append (lit (slice int64) (one pages "pswpin") (one pages "pswpout") (one pages "pgpgin") (one pages "pgpgout") (one stat "intr") (one stat "ctxt")) (spread (aget rows 0)))
+              d (since row last)
+              cpu (subslice d 6)
+              all (/ (ticks cpu) 100)
+              part (fn ^int64 [^int64 v] (conv int64 (per (conv float64 v) all)))
+              end 0
+              line ""
+              put (fn [^string s ^int width] ; one too wide takes its room from those behind it
+                    (set! end + width)
+                    (set! line + (padded s (- end (len line)))))
+              column (fn [^string s ^int width] (when (!= line "") (set! line + " ") (inc! end)) (put s width))]
+          (when (== turn 0) (set! seconds (/ (conv float64 (machine/Uptime)) 100)))
+          (column (decimal (max 0 (- (one stat "procs_running") 1))) 2) ; but for this one
+          (column (decimal (one stat "procs_blocked")) 2)
+          (range [_ v (lit (slice int64) (- (one has "SwapTotal") (one has "SwapFree")) (one has "MemFree") (one has "Buffers") (+ (one has "Cached") (one has "SReclaimable")))] (column (decimal v) 6))
+          (range [i v (subslice d _ 6)]
+            (let [n (conv int64 (per (conv float64 v) seconds))
+                  s (decimal n)]
+              (when (>= n 10000) (set! s (shortened n)))
+              (column s (aget (lit (slice int) 4 4 5 5 4 4) i))))
+          (range [_ v (lit (slice int64) (- (+ (aget cpu machine/User) (aget cpu machine/Nice)) (aget cpu machine/Guest) (aget cpu machine/NiceGuest)) (+ (aget cpu machine/System) (aget cpu machine/Interrupts) (aget cpu machine/Later))
+                               (aget cpu machine/Idle) (aget cpu machine/Waiting) (aget cpu machine/Stolen) (+ (aget cpu machine/Guest) (aget cpu machine/NiceGuest)))]
+            (column (decimal (part v)) 2))
+          (.Say (.-Out c) (+ line "\n"))
+          (set! last row)
+          (set! seconds (conv float64 every)))))
+    0))
+(go/func shortened "shortened is a number in four characters at most: 9999, 9.7k, 23k, 1.0m; what is over is cut.\n" ^string [^int64 v]
+  (range [_ unit "kmgt"]
+    (when (and (== unit \k) (< v 10000)) (return (decimal v)))
+    (when (< (/ v 1024) 10) (return (+ (decimal (/ v 1024)) "." (decimal (/ (* (% v 1024) 10) 1024)) (conv string unit))))
+    (when (< (/ v 1024) 1000) (return (+ (decimal (/ v 1024)) (conv string unit))))
+    (set! v / 1024))
+  "****")

@@ -1,0 +1,740 @@
+(in-ns 'go.lispm.shell)
+(go/file "builtin.go" :imports [[look "lispm/look"] [sort "sort"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [text "lispm/text"]])
+
+(go/type builtin (struct ^string Name ^bool special ^{:tag (func [(* Shell) (slice string)] [int])} Does)) ; special: a mistake in it ends the shell, and x=1 before it stays
+(go/var ^{:tag (map string (* builtin))} builtins)
+(go/func builtinOf ^{:tag (* builtin)} [^string name] (aget builtins name))
+(go/func prepared "prepared makes the table of the shell's own commands.\n" []
+  (let [all (lit (slice builtin)
+              (lit _ ":" true (fn ^int [^{:tag (* Shell)} s ^{:tag (slice string)} a] 0)) (lit _ "true" false (fn ^int [^{:tag (* Shell)} s ^{:tag (slice string)} a] 0)) (lit _ "false" false (fn ^int [^{:tag (* Shell)} s ^{:tag (slice string)} a] 1))
+              (lit _ "echo" false echo) (lit _ "printf" false applet) (lit _ "test" false applet) (lit _ "[" false applet) (lit _ "[[" false applet)
+              (lit _ "." true dot) (lit _ "source" true dot) (lit _ "eval" true eval) (lit _ "exec" true exec) (lit _ "exit" true exit) (lit _ "return" true return_) (lit _ "break" true leaps) (lit _ "continue" true leaps) (lit _ "shift" true shift)
+              (lit _ "set" true set) (lit _ "unset" true unset) (lit _ "export" true export) (lit _ "readonly" true export) (lit _ "local" true local) (lit _ "trap" true trap) (lit _ "times" true times)
+              (lit _ "cd" false cd) (lit _ "chdir" false cd) (lit _ "pwd" false pwd) (lit _ "umask" false umask) (lit _ "ulimit" false ulimit)
+              (lit _ "read" false read) (lit _ "getopts" false getopts) (lit _ "let" false let_)
+              (lit _ "alias" false alias) (lit _ "unalias" false unalias) (lit _ "type" false type_) (lit _ "command" false command) (lit _ "hash" false hash)
+              (lit _ "wait" false wait) (lit _ "jobs" false jobs) (lit _ "kill" false kill) (lit _ "fg" false front) (lit _ "bg" false front)
+              (lit _ "help" false help) (lit _ "history" false history))]
+    (set! builtins (make (map string (* builtin)) (len all)))
+    (range [i all] (let [b (addr (aget all i))] (set! (aget builtins (.-Name b)) b)))))
+
+;; ---- what they have in common
+(go/method letters_ "letters_ takes the options of a command off its words: the letters, and the words that are left. One that isn't in KNOWN has been told.\n" [^{:tag (* Shell)} s ^{:tag (slice string)} args ^string known] :results [^string given ^{:tag (slice string)} rest ^bool ok]
+  (set! rest (subslice args 1))
+  (while (and (> (len rest) 0) (> (len (aget rest 0)) 1) (== (aget (aget rest 0) 0) \-))
+    (let [w (subslice (aget rest 0) 1)]
+      (set! rest (subslice rest 1))
+      (when (== w "-") (return given rest true))
+      (for [i 0] (< i (len w)) (inc! i)
+        (when (< (strings/IndexByte known (aget w i)) 0)
+          (.complain s (+ "illegal option -" (subslice w i (+ i 1))))
+          (return given rest false)))
+      (set! given + w)))
+  (return given rest true))
+(go/method wrong "wrong tells of a mistake in the call of a command; the status, or the end of the shell when it is one of the special ones.\n" ^int [^{:tag (* Shell)} s ^string why]
+  (.complain s why)
+  (when [b (builtinOf (.-doing s))] (and (!= b nil) (.-special b)) (.leave s 2))
+  2)
+(go/method count "count is a word as a number of digits; another is told.\n" [^{:tag (* Shell)} s ^string w] :results [int bool]
+  (let [n (numbered w)]
+    (when (< n 0) (.wrong s (+ "Illegal number: " w)) (return 0 false))
+    (return n true)))
+(go/method tell "tell writes what a command says; its status.\n" ^int [^{:tag (* Shell)} s ^string what]
+  (when (!= (.put s 1 (conv (slice byte) what)) nil) (return 1))
+  0)
+
+(go/func echo ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [b (make (slice byte) 0 64)
+        (values rest bare read) (values (subslice args 1) false false)]
+    (while (and (> (len rest) 0) (> (len (aget rest 0)) 1) (== (aget (aget rest 0) 0) \-) (== (strings/Trim (subslice (aget rest 0) 1) "neE") ""))
+      (range [_ c (conv (slice byte) (aget rest 0))] (cond (== c \n) (set! bare true) (== c \e) (set! read true) (== c \E) (set! read false)))
+      (set! rest (subslice rest 1)))
+    (range [i w rest]
+      (when (> i 0) (set! b (append b \space)))
+      (if read
+        (let [(values t more) (text/Unescape w)]
+          (set! b (append b (spread t)))
+          (when (not more) (set! bare true) (break)))
+        (set! b (append b (spread w)))))
+    (when (not bare) (set! b (append b \newline)))
+    (when [err (.put s 1 b)] (!= err nil)
+      (.remark s (+ "write error: " (text/Reason err)))
+      (return 1))
+    0))
+(go/func applet "applet does a command that is also a program of its own, printf and test.\n" ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (and (== (len args) 1) (== (aget args 0) "printf")) (.remark s "usage: printf FORMAT [ARGUMENT...]") (return 2))
+  (let [(values out err) (values (text/To -1) (text/To -1))
+        status (text/RunAs (.-called (.-all s)) args (text/Given "") out err)]
+    (when [e (.Text err)] (!= e "") (.say s 2 e))
+    (when [t (.Text out)] (!= t "") (when (!= (.put s 1 (conv (slice byte) t)) nil) (return 1)))
+    status))
+
+;; ---- what the script goes on with
+(go/method evaluate "evaluate reads a text and does what it says, command by command. DOING is what its mistakes are told of.\n" [^{:tag (* Shell)} s ^string t ^string doing]
+  (let [was (.-doing s)]
+    (set! (.-doing s) doing)
+    (.follow s (Read t (.-line s)))
+    (set! (.-doing s) was)))
+(go/method follow "follow does the commands of a text one after the other.\n" [^{:tag (* Shell)} s ^{:tag (* Reader)} r]
+  (let [was (.-reading s)]
+    (set! (.-reading s) r)
+    (.each_ s r)
+    (set! (.-reading s) was)))
+(go/method each_ [^{:tag (* Shell)} s ^{:tag (* Reader)} r]
+  (while true
+    (set! (values (.-Aliases r) (.-Before r)) (values (.-aliases s) (.-line s)))
+    (let [(values f bad) (.Next r)]
+      (when (!= bad nil)
+        (set! (.-line s) (.-Line bad))
+        (.fatal s (+ "syntax error: " (.-Why bad))))
+      (when (.-Echo r) (when [t (.Seen r)] (aget (.-opts s) \v) (.say s 2 t)))
+      (when (== f nil) (return))
+      (when (.-alone s) (set! (.-alone s) false) (set! (.-final s) (and (== (.-Kind f) Cmd) (== (len (.-traps s)) 0) (.Over r))))
+      (if (aget (.-opts s) \n) (set! (.-status s) 0) (.walk s f))
+      (when (or (!= (.-skip s) on) (and (.-Typed r) (.idle r))) (return)))))
+(go/func eval ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [t (strings/Join (subslice args 1) " ")]
+    (when (!= (.-last s) 0) (set! (.-status s) (.-last s)))
+    (when (== (strings/Trim t " \t\n") "") (return 0))
+    (let [line (.-line s)]
+      (.evaluate s t "eval")
+      (set! (.-line s) line))
+    (.-status s)))
+(go/func dot ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (== (len args) 1) (return 2))
+  (let [name (aget args 1)
+        path name]
+    (when (< (strings/IndexByte name \/) 0)
+      (let [(values places _) (.look s "PATH")]
+        (range [_ at (strings/Split places ":")]
+          (let [full (+ at "/" name)
+                (values row err) (look/File full true)]
+            (when (and (== err nil) (== (look/Kind (aget row look/Mode)) \-) (== (syscall/Access full 4) nil)) (set! path full) (break))))))
+    (let [(values t err) (look/Text (.named s path))]
+      (when (!= err nil) (.fatal s (.unopened s name err)))
+      (let [(values was line doing) (values (.-args s) (.-line s) (.-doing s))]
+        (when (> (len args) 2) (set! (.-args s) (subslice args 2)))
+        (set! (.-doing s) name)
+        (inc! (.-filed s))
+        (set! (.-status s) 0)
+        (.follow s (Read t 1))
+        (when (== (.-skip s) returned) (set! (.-skip s) on))
+        (when (> (len args) 2) (set! (.-args s) was))
+        (dec! (.-filed s))
+        (set! (values (.-line s) (.-doing s)) (values line doing))
+        (.-status s)))))
+(go/method unopened "unopened says why a file can't be read.\n" ^string [^{:tag (* Shell)} s ^string name ^error err]
+  (when (== err syscall/ENOENT) (return (+ "can't open " name ": no such file")))
+  (+ "can't open " name ": " (text/Reason err)))
+(go/func exec ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [status (.replace s (subslice args 1) (.environment s) "")]
+    (.quits s status))
+  0)
+(go/func exit ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [status (.-status s)]
+    (when (> (len args) 1)
+      (let [(values n ok) (.count s (aget args 1))]
+        (when (not ok) (return 2))
+        (set! status n)))
+    (when (.stays s) (return 0))
+    (.quits s (bit-and status 255))
+    0))
+(go/func return_ ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [status (.-status s)]
+    (when (> (len args) 1)
+      (let [(values n ok) (.count s (aget args 1))]
+        (when (not ok) (return 2))
+        (set! status n)))
+    (set! (.-skip s) returned)
+    status))
+(go/func leaps "leaps is break and continue.\n" ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [n 1]
+    (when (> (len args) 1)
+      (set! n (numbered (aget args 1)))
+      (when (<= n 0) (return (.wrong s (+ "Illegal number: " (aget args 1))))))
+    (when (> (.-loops s) 0)
+      (set! (.-skips s) (min n (.-loops s)))
+      (set! (.-skip s) broken)
+      (when (== (aget args 0) "continue") (set! (.-skip s) continued)))
+    0))
+(go/func shift ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [n 1]
+    (when (> (len args) 1)
+      (let [(values m ok) (.count s (aget args 1))]
+        (when (not ok) (return 2))
+        (set! n m)))
+    (when (> n (len (.-args s))) (return 1))
+    (set! (.-args s) (subslice (.-args s) n))
+    0))
+
+;; ---- variables
+(go/func set ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (== (len args) 1)
+    (let [^strings/Builder b (zero strings/Builder)]
+      (range [_ name (.names s 0)]
+        (when (and (== (bit-and (.-marks (aget (.-vars s) name)) bare) 0) (!= name "RANDOM"))
+          (.WriteString (addr b) (+ name "=" (quoted_ (.-value (aget (.-vars s) name))) "\n"))))
+      (return (.tell s (.String (addr b))))))
+  (let [(values rest given status) (.switches s (subslice args 1))]
+    (when (and given (== status 0)) (set! (.-args s) rest))
+    status))
+(go/method switches "switches does what -e, +e and -o NAME ask for; the words behind them, and whether those take the place of $1 and on.\n" [^{:tag (* Shell)} s ^{:tag (slice string)} args] :results [(slice string) bool int]
+  (while (> (len args) 0)
+    (let [w (aget args 0)]
+      (when (or (== w "") (and (!= (aget w 0) \-) (!= (aget w 0) \+))) (return args true 0))
+      (set! args (subslice args 1))
+      (when (== w "-") (set! (values (aget (.-opts s) \x) (aget (.-opts s) \v)) (values false false)) (return args (> (len args) 0) 0))
+      (when (== w "--") (return args true 0))
+      (for [i 1] (< i (len w)) (inc! i)
+        (let [c (aget w i)]
+          (when (== c \o)
+            (when (== (len args) 0) (.settings s (== (aget w 0) \-)) (continue))
+            (when (not (.set s 0 (aget args 0) (== (aget w 0) \-)))
+              (.complain s (+ "illegal option " (subslice w _ 1) "o " (aget args 0)))
+              (return (subslice args 1) false 1))
+            (set! args (subslice args 1))
+            (continue))
+          (when (not (.set s c "" (== (aget w 0) \-)))
+            (.complain s (+ "illegal option " (subslice w _ 1) (subslice w i (+ i 1))))
+            (.leave s 2))))))
+  (return args false 0))
+(go/method settings "settings tells of all options, as a table or as the words that set them.\n" [^{:tag (* Shell)} s ^bool table]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (range [_ o options]
+      (let [is (aget (.-opts s) (.-letter o))]
+        (if table
+          (do (.WriteString (addr b) (+ (.-name o) (strings/Repeat " " (- 16 (len (.-name o))))))
+              (if is (.WriteString (addr b) "on\n") (.WriteString (addr b) "off\n")))
+          (do (if is (.WriteString (addr b) "set -o ") (.WriteString (addr b) "set +o "))
+              (.WriteString (addr b) (+ (.-name o) "\n"))))))
+    (.tell s (.String (addr b)))))
+(go/func unset ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "vf")]
+    (when (not ok) (.leave s 2))
+    (range [_ name rest]
+      (when (!= given "f")
+        (when (not (isName name)) (return (.wrong s (+ name ": bad variable name"))))
+        (.forget s name)
+        (continue))
+      (when [(values _ there) (aget (.-fns s) name)] there
+        (when (.-fnsLent s)
+          (let [own (make (map string (* Form)))]
+            (range [k body (.-fns s)] (set! (aget own k) body))
+            (set! (values (.-fns s) (.-fnsLent s)) (values own false))))
+        (delete (.-fns s) name)))
+    0))
+(go/func export "export is readonly too.\n" ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values mark known) (values exported "np")]
+    (when (== (aget args 0) "readonly") (set! (values mark known) (values fixed "p")))
+    (let [(values given rest ok) (.letters_ s args known)]
+      (when (not ok) (.leave s 2))
+      (when (== (len rest) 0)
+        (let [^strings/Builder b (zero strings/Builder)]
+          (range [_ name (.names s mark)]
+            (let [v (aget (.-vars s) name)]
+              (.WriteString (addr b) (+ (aget args 0) " " name))
+              (when (== (bit-and (.-marks v) bare) 0) (.WriteString (addr b) (+ "=" (quoted_ (.-value v)))))
+              (.WriteString (addr b) "\n")))
+          (return (.tell s (.String (addr b))))))
+      (range [_ w rest]
+        (let [(values name value has) (strings/Cut w "=")]
+          (when (not (isName name)) (return (.wrong s (+ name ": bad variable name"))))
+          (when has (.assign s name value 0))
+          (if (strings/Contains given "n")
+            (when [(values v there) (aget (.-vars s) name)] there
+              (set! (.-marks v) (bit-and-not (.-marks v) exported))
+              (.put_ s name v))
+            (.mark_ s name mark))))
+      0)))
+(go/func local ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (== (.-calls s) 0) (return (.wrong s "not in a function")))
+  (range [_ w (subslice args 1)]
+    (let [(values name value has) (strings/Cut w "=")]
+      (when (not (isName name)) (return (.wrong s (+ name ": bad variable name"))))
+      (.keep s name)
+      (if has (.assign s name value 0)
+        (let [(values v there) (aget (.-vars s) name)]
+          (when (not there) (.put_ s name (lit variable "" bare)))
+          (when there
+            (set! v (lit variable "" (bit-or (bit-and (.-marks v) exported) bare)))
+            (.put_ s name v))))))
+  0)
+(go/func let_ ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (== (len args) 1) (return (.wrong s "expression expected")))
+  (let [^int64 last 0]
+    (range [_ w (subslice args 1)]
+      (let [(values v why) (.arithmetic s w)]
+        (when (!= why "") (return (.wrong s why)))
+        (set! last v)))
+    (if (== last 0) (return 1) (return 0))))
+(go/func getopts ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (< (len args) 3) (return (.wrong s "usage: getopts optstring var [arg]")))
+  (let [words (.-args s)
+        (values known name) (values (aget args 1) (aget args 2))
+        quiet (strings/HasPrefix known ":")
+        (values at _) (.look s "OPTIND")
+        i (- (numbered at) 1) ; the word that comes next; within a word of several letters that one's place is one before
+        say (fn ^int [^string option ^string value ^bool has ^int letter ^int status]
+              (when (not (isName name)) (return (.wrong s (+ name ": bad variable name"))))
+              (if has (.assign s "OPTARG" value 0) (.forget s "OPTARG"))
+              (.assign s "OPTIND" (decimal (+ i 1)) 0)
+              (.assign s name option 0)
+              (set! (.-letter s) letter)
+              status)]
+    (when (> (len args) 3) (set! words (subslice args 3)))
+    (when (< i 0) (set! i 0) (set! (.-letter s) 0))
+    (when quiet (set! known (subslice known 1)))
+    (when (> (.-letter s) 0) (dec! i))
+    (when (or (< i 0) (>= i (len words)) (>= (.-letter s) (len (aget words i)))) (when (> (.-letter s) 0) (inc! i)) (set! (.-letter s) 0))
+    (when (== (.-letter s) 0)
+      (when (or (>= i (len words)) (< (len (aget words i)) 2) (!= (aget (aget words i) 0) \-)) (return (say "?" "" false 0 1)))
+      (when (== (aget words i) "--") (inc! i) (return (say "?" "" false 0 1)))
+      (set! (.-letter s) 1))
+    (let [w (aget words i)
+          k (.-letter s)
+          c (subslice w k (+ k 1))
+          has (strings/Index known c)
+          next (+ k 1)]
+      (inc! i)
+      (when (== next (len w)) (set! next 0))
+      (when (or (< has 0) (== c ":"))
+        (when quiet (return (say "?" c true next 0)))
+        (.say s 2 (+ "Illegal option -" c "\n"))
+        (return (say "?" "" false next 0)))
+      (when (or (== (+ has 1) (len known)) (!= (aget known (+ has 1)) \:)) (return (say c "" true next 0)))
+      (when (> next 0) (return (say c (subslice w (+ k 1)) true 0 0)))
+      (when (< i (len words)) (inc! i) (return (say c (aget words (- i 1)) true 0 0)))
+      (when quiet (return (say ":" c true 0 0)))
+      (.say s 2 (+ "No arg for -" c " option\n"))
+      (return (say "?" "" false 0 0)))))
+
+;; ---- names
+(go/func alias ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [one (fn ^string [^string name] (+ name "=" (quoted_ (aget (.-aliases s) name)) "\n"))
+        status 0]
+    (when (== (len args) 1)
+      (let [all (make (slice string) 0 (len (.-aliases s)))
+            out ""]
+        (range [name _ (.-aliases s)] (set! all (append all name)))
+        (sort/Strings all)
+        (range [_ name all] (set! out + (one name)))
+        (return (.tell s out))))
+    (range [_ w (subslice args 1)]
+      (let [n (strings/IndexByte w \=)]
+        (cond (> n 0)
+              (do (.ownAliases s) (set! (aget (.-aliases s) (subslice w _ n)) (subslice w (+ n 1))))
+              :else
+              (if [(values _ there) (aget (.-aliases s) w)] there (.tell s (one w))
+                (do (.say s 2 (+ "alias: " w " not found\n")) (set! status 1))))))
+    status))
+(go/method ownAliases [^{:tag (* Shell)} s]
+  (when (.-aliasesLent s)
+    (let [own (make (map string string))]
+      (range [k v (.-aliases s)] (set! (aget own k) v))
+      (set! (values (.-aliases s) (.-aliasesLent s)) (values own false)))))
+(go/func unalias ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "a")
+        status 0]
+    (when (not ok) (return 2))
+    (.ownAliases s)
+    (when (!= given "") (range [name _ (.-aliases s)] (delete (.-aliases s) name)) (return 0))
+    (range [_ name rest]
+      (if [(values _ there) (aget (.-aliases s) name)] there (delete (.-aliases s) name)
+        (do (.say s 2 (+ "unalias: " name " not found\n")) (set! status 1))))
+    status))
+(go/method names_ "names_ says what a name is, in a word or, with WHY, in a sentence; false when it is nothing.\n" [^{:tag (* Shell)} s ^string name ^bool why] :results [string bool]
+  (when (reserved name) (when why (return (+ name " is a shell keyword") true)) (return name true))
+  (when [(values to there) (aget (.-aliases s) name)] there
+    (when why (return (+ name " is an alias for " to) true))
+    (return (+ "alias " name "=" (quoted_ to)) true))
+  (when [(values _ there) (aget (.-fns s) name)] there (when why (return (+ name " is a function") true)) (return name true))
+  (when [b (builtinOf name)] (!= b nil)
+    (cond (not why) (return name true)
+          (.-special b) (return (+ name " is a special shell builtin") true))
+    (return (+ name " is a shell builtin") true))
+  (let [(values path err) (.find s name "")]
+    (when (and (== err nil) (>= (strings/IndexByte name \/) 0)) (set! err (syscall/Access name 1)))
+    (when (!= err nil) (return (+ name ": not found") false))
+    (when why (return (+ name " is " path) true))
+    (return path true)))
+(go/func type_ ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values out status) (values "" 0)]
+    (range [_ name (subslice args 1)]
+      (let [(values what ok) (.names_ s name true)]
+        (set! out + (+ what "\n"))
+        (when (not ok) (set! status 127))))
+    (max status (.tell s out))))
+(go/func command ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "pvV")
+        path ""]
+    (when (not ok) (return 2))
+    (when (== (len rest) 0) (return 0))
+    (when (strings/ContainsAny given "vV")
+      (let [(values what ok) (.names_ s (aget rest 0) (strings/Contains given "V"))]
+        (when (or ok (strings/Contains given "V")) (.tell s (+ what "\n")))
+        (if ok (return 0) (return 127))))
+    (when (strings/Contains given "p") (set! path "/sbin:/usr/sbin:/bin:/usr/bin"))
+    (let [doing (.-doing s)]
+      (when [b (builtinOf (aget rest 0))] (!= b nil)
+        (set! (.-doing s) (.-Name b))
+        (let [status ((.-Does b) s rest)]
+          (set! (.-doing s) doing)
+          (return status)))
+      (set! (.-doing s) "")
+      (let [(values pid status) (.launch s rest (.environment s) path false)]
+        (when (> pid 0) (set! status (.ended s pid)))
+        (set! (.-doing s) doing)
+        status))))
+(go/func hash ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "r")
+        status 0]
+    (when (not ok) (return 2))
+    (when (!= given "") (set! (.-places s) (make (map string string))) (return 0))
+    (when (== (len rest) 0)
+      (let [all (make (slice string) 0 8)]
+        (range [_ path (.-places s)] (set! all (append all (+ path "\n"))))
+        (sort/Strings all)
+        (return (.tell s (strings/Join all "")))))
+    (range [_ name rest]
+      (when (== (builtinOf name) nil)
+        (delete (.-places s) name)
+        (when [(values _ err) (.find s name "")] (!= err nil) (.complain s (+ name ": not found")) (set! status 1))))
+    status))
+(go/func help ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (.tell s "Built-in commands:\n------------------\n\t. : [ [[ alias bg break cd command continue echo eval exec exit\n\texport false fg getopts hash help history jobs kill let local\n\tprintf pwd read readonly return set shift source test times trap\n\ttrue type ulimit umask unalias unset wait\n"))
+
+;; ---- where we are
+(go/func straight "straight is a path without . and .. and double signs; two at the beginning stay.\n" ^string [^string p]
+  (let [all (make (slice string) 0 8)
+        before "/"]
+    (when (and (strings/HasPrefix p "//") (not (strings/HasPrefix p "///"))) (set! before "//"))
+    (range [_ one (strings/Split p "/")]
+      (switch one
+        (case ["" "."])
+        (case [".."] (when (> (len all) 0) (set! all (subslice all _ (- (len all) 1)))))
+        (default (set! all (append all one)))))
+    (+ before (strings/Join all "/"))))
+(go/method there "there is the directory we are in as the kernel has it.\n" ^string [^{:tag (* Shell)} s]
+  (let [(values at err) (syscall/Getwd)]
+    (when (!= err nil) (return ""))
+    at))
+(go/method goes "goes changes the directory; a subshell keeps the one it had for its end.\n" ^error [^{:tag (* Shell)} s ^string at]
+  (let [fd -1]
+    (when (and (> (.-sub s) 0) (or (== (.-undo s) nil) (< (.-dir (.-undo s)) 0)))
+      (let [(values n err) (syscall/Open "." (bit-or 0x200000 syscall/O_DIRECTORY syscall/O_CLOEXEC) 0)] ; O_PATH
+        (when (== err nil) (set! fd n))))
+    (let [err (syscall/Chdir at)]
+      (when (>= fd 0) (if (== err nil) (set! (.-dir (.undoes s)) fd) (syscall/Close fd)))
+      err)))
+(go/func cd ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "LP")
+        to ""
+        say false
+        (values was had) (.look s "PWD")]
+    (when (not ok) (return 2))
+    (when (or (not had) (== was "")) (set! was (.-dir s)))
+    (cond (== (len rest) 0) (set! (values to _) (.look s "HOME"))
+          (== (aget rest 0) "-") (do (set! (values to _) (.look s "OLDPWD")) (set! say true))
+          :else (set! to (aget rest 0)))
+    (let [name to
+          physical (strings/HasSuffix given "P")
+          at to]
+      (when (== to "") (set! at "."))
+      (let [^error err syscall/ENOENT
+            places (lit (slice string) "")
+            (values along _) (.look s "CDPATH")]
+        (when (and (!= along "") (not (strings/HasPrefix at "/")) (!= to ".") (!= at "..") (not (strings/HasPrefix at "./")) (not (strings/HasPrefix at "../"))) (set! places (append (strings/Split along ":") "")))
+        (range [_ place places]
+          (let [full at]
+            (when (!= place "") (set! full (+ place "/" at)))
+            (let [next full]
+              (when (not physical)
+                (when (not (strings/HasPrefix full "/")) (set! next (+ (strings/TrimRight (.-dir s) "/") "/" full)))
+                (set! next (straight next)))
+              (set! err (.goes s next))
+              (when (== err nil)
+                (if physical (set! (.-dir s) (.there s)) (set! (.-dir s) next))
+                (.assign s "OLDPWD" was exported)
+                (.assign s "PWD" (.-dir s) 0)
+                (when (or say (!= place "")) (.tell s (+ (.-dir s) "\n")))
+                (return 0)))))
+        (.complain s (+ "can't cd to " name ": " (text/Reason err)))
+        2))))
+(go/func pwd ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given _ ok) (.letters_ s args "LP")]
+    (when (not ok) (return 2))
+    (when (strings/HasSuffix given "P") (return (.tell s (+ (.there s) "\n"))))
+    (.tell s (+ (.-dir s) "\n"))))
+
+;; ---- the process
+(go/type undoing (struct ^int dir ^int umask ^{:tag (map int syscall/Rlimit)} limits)) ; what of the process a subshell has changed: a handle of its directory, its umask, -1 for none
+(go/method undoes ^{:tag (* undoing)} [^{:tag (* Shell)} s]
+  (when (== (.-undo s) nil) (set! (.-undo s) (addr (lit undoing :dir -1 :umask -1))))
+  (.-undo s))
+(go/method back [^{:tag (* undoing)} u]
+  (when (>= (.-dir u) 0) (syscall/Fchdir (.-dir u)) (syscall/Close (.-dir u)))
+  (when (>= (.-umask u) 0) (syscall/Umask (.-umask u)))
+  (range [which l (.-limits u)] (syscall/Setrlimit which (addr l))))
+(go/func umask ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values given rest ok) (.letters_ s args "S")
+        now (syscall/Umask 0)]
+    (syscall/Umask now)
+    (when (not ok) (return 2))
+    (when (== (len rest) 0)
+      (when (== given "") (return (.tell s (+ "0" (subslice (strconv/FormatInt (conv int64 (bit-or now 01000)) 8) 1) "\n"))))
+      (let [out ""]
+        (range [i who (lit (slice string) "u" "g" "o")]
+          (let [m (>> (bit-not now) (* 3 (- 2 i)))]
+            (when (> i 0) (set! out + ","))
+            (set! out + (+ who "="))
+            (range [k r (lit (slice string) "r" "w" "x")] (when (!= (bit-and m (>> 4 k)) 0) (set! out + r)))))
+        (return (.tell s (+ out "\n")))))
+    (let [w (aget rest 0)
+          to 0]
+      (if (and (!= w "") (digit (conv int (aget w 0))))
+        (let [(values n err) (strconv/ParseUint w 8 32)]
+          (when (or (!= err nil) (> n 0777)) (return (.wrong s (+ "illegal mode: " w))))
+          (set! to (conv int n)))
+        (let [(values m ok) (text/ModeOf w (conv int64 (bit-and (bit-not now) 0777)))]
+          (when (not ok) (return (.wrong s (+ "illegal mode: " w))))
+          (set! to (bit-and (bit-not (conv int m)) 0777))))
+      (when (and (> (.-sub s) 0) (< (.-umask (.undoes s)) 0)) (set! (.-umask (.undoes s)) now))
+      (syscall/Umask to)
+      0)))
+(go/type limit (struct ^byte letter ^int which ^uint64 unit ^string name))
+(go/var limits (lit (slice limit) (lit _ \c 4 512 "core file size (blocks)") (lit _ \d 2 1024 "data seg size (kb)") (lit _ \e 13 1 "scheduling priority") (lit _ \f 1 512 "file size (blocks)") (lit _ \i 11 1 "pending signals") (lit _ \l 8 1024 "max locked memory (kb)")
+                 (lit _ \m 5 1024 "max memory size (kb)") (lit _ \n 7 1 "open files") (lit _ \q 12 1 "POSIX message queues (bytes)") (lit _ \r 14 1 "real-time priority") (lit _ \s 3 1024 "stack size (kb)") (lit _ \t 0 1 "cpu time (seconds)") (lit _ \u 6 1 "max user processes") (lit _ \v 9 1024 "virtual memory (kb)") (lit _ \x 10 1 "file locks")))
+(go/func ulimit ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values hard soft) (values false false)
+        ^uint64 none 0xffffffffffffffff
+        rest (subslice args 1)
+        shown (fn ^string [^limit l]
+                (let [^syscall/Rlimit r (zero syscall/Rlimit)]
+                  (syscall/Getrlimit (.-which l) (addr r))
+                  (let [v (.-Cur r)]
+                    (when (and hard (not soft)) (set! v (.-Max r)))
+                    (when (== v none) (return "unlimited\n"))
+                    (+ (strconv/FormatUint (/ v (.-unit l)) 10) "\n"))))
+        does (fn ^int [^limit l ^string to]
+               (let [^syscall/Rlimit r (zero syscall/Rlimit)
+                     v none]
+                 (syscall/Getrlimit (.-which l) (addr r))
+                 (when (!= to "unlimited")
+                   (let [(values n err) (strconv/ParseUint to 10 64)]
+                     (when (!= err nil) (.remark s (+ "invalid number '" to "'")) (return 1))
+                     (set! v (* n (.-unit l)))))
+                 (let [old r]
+                   (when (or hard (not soft)) (set! (.-Max r) v))
+                   (when (or soft (not hard)) (set! (.-Cur r) v))
+                   (when (> (.-sub s) 0) ; a hard limit could not be put back
+                     (let [u (.undoes s)]
+                       (when (== (.-limits u) nil) (set! (.-limits u) (make (map int syscall/Rlimit))))
+                       (when [(values _ there) (aget (.-limits u) (.-which l))] (not there) (set! (aget (.-limits u) (.-which l)) old))
+                       (when (<= (.-Max r) (.-Max old)) (set! (.-Max r) (.-Max old))))))
+                 (set! (.-bounded (.-all s)) true)
+                 (when [err (syscall/Setrlimit (.-which l) (addr r))] (!= err nil) (.remark s (+ "error setting limit: " (text/Reason err))) (return 1))
+                 0))
+        some false]
+    (while (and (> (len rest) 0) (> (len (aget rest 0)) 1) (== (aget (aget rest 0) 0) \-))
+      (let [w (aget rest 0)]
+        (set! rest (subslice rest 1))
+        (for [i 1] (< i (len w)) (inc! i)
+          (switch (aget w i)
+            (case [\H] (set! hard true))
+            (case [\S] (set! soft true))
+            (case [\a]
+              (set! some true)
+              (range [_ l limits] (.tell s (+ (.-name l) (strings/Repeat " " (- 32 (len (.-name l)))) "(-" (conv string (lit (slice byte) (.-letter l))) ") " (shown l)))))
+            (default
+              (let [known false]
+                (range [_ l limits]
+                  (when (== (.-letter l) (aget w i))
+                    (set! (values known some) (values true true))
+                    (if (and (== (+ i 1) (len w)) (> (len rest) 0) (not (strings/HasPrefix (aget rest 0) "-")))
+                      (do (when [status (does l (aget rest 0))] (!= status 0) (return status)) (set! rest (subslice rest 1)))
+                      (.tell s (shown l)))))
+                (when (not known) (.remark s (+ "unrecognized option: " (subslice w i (+ i 1)))) (return 1))))))))
+    (when (not some)
+      (let [l (aget limits 3)]
+        (if (> (len rest) 0) (return (does l (aget rest 0))) (.tell s (shown l)))))
+    0))
+(go/func times ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [^syscall/Tms t (zero syscall/Tms)
+        one (fn ^string [^int64 v] (+ (strconv/FormatInt (/ v 6000) 10) "m" (strconv/FormatFloat (/ (conv float64 (% v 6000)) 100) \f 3 64) "s"))]
+    (syscall/Times (addr t))
+    (.tell s (+ (one (.-Utime t)) " " (one (.-Stime t)) "\n" (one (.-Cutime t)) " " (one (.-Cstime t)) "\n"))))
+
+;; ---- read
+(go/func read ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (when (> (len (.-watched (.-all s))) 0) (defer (.flush s))) ; it may have waited
+  (let [(values raw ends fd most names silent prompt wait) (values false (byte \newline) 0 -1 (subslice args 1) false "" (float64 -1))]
+    (while (and (> (len names) 0) (> (len (aget names 0)) 1) (== (aget (aget names 0) 0) \-))
+      (let [w (aget names 0)]
+        (set! names (subslice names 1))
+        (when (== w "--") (break))
+        (for [i 1] (< i (len w)) (inc! i)
+          (let [c (aget w i)]
+            (cond (== c \r) (do (set! raw true) (continue))
+                  (== c \s) (do (set! silent true) (continue))
+                  (< (strings/IndexByte "dnptu" c) 0) (return (.wrong s (+ "illegal option -" (subslice w i (+ i 1))))))
+            (let [v (subslice w (+ i 1))]
+              (when (== v "")
+                (when (== (len names) 0) (return (.wrong s (+ "no arg for -" (subslice w i (+ i 1)) " option"))))
+                (set! (values v names) (values (aget names 0) (subslice names 1))))
+              (switch c
+                (case [\d] (set! ends 0) (when (!= v "") (set! ends (aget v 0))))
+                (case [\n] (set! most (numbered v)) (when (< most 0) (return (.wrong s "invalid count"))))
+                (case [\p] (set! prompt v))
+                (case [\t] (let [(values n err) (strconv/ParseFloat v 64)] (when (or (!= err nil) (< n 0)) (return (.wrong s "invalid timeout"))) (set! wait n)))
+                (case [\u] (set! fd (numbered v)) (when (< fd 0) (return (.wrong s "invalid file descriptor")))))
+              (break))))))
+    (when (== (len names) 0) (set! names (lit (slice string) "REPLY")) (set! most most))
+    (range [_ name names] (when (not (isName name)) (.remark s (+ "read: '" name "': bad variable name")) (return 1)))
+    (let [d (.at s fd)
+          whole (== (len args) 1)]
+      (when (== d nil) (return 1))
+      (when (and (!= prompt "") (terminal (.-fd d))) (.say s 2 prompt))
+      (when [was (settings_ (.-fd d))] (and (!= was nil) (or silent (>= most 0)))
+        (let [now @was]
+          (when silent (set! (.-Lflag now) (bit-and-not (.-Lflag now) (bit-or syscall/ECHO syscall/ECHONL))))
+          (when (>= most 0)
+            (set! (.-Lflag now) (bit-and-not (.-Lflag now) syscall/ICANON))
+            (set! (values (aget (.-Cc now) syscall/VMIN) (aget (.-Cc now) syscall/VTIME)) (values 1 0)))
+          (tty (.-fd d) 0x5403 (conv unsafe/Pointer (addr now))) ; TCSETSW
+          (defer (.set_ s (.-fd d) was))
+          (.guards s (.-fd d) was)))
+      (let [(values line status) (.gets s d ends raw most wait)]
+        (if (and (== (len names) 1) (== (aget names 0) "REPLY") whole) (.assign s "REPLY" (conv string (.-b line)) 0) (.deal s names line))
+        status))))
+(go/func tty ^syscall/Errno [^int fd ^uintptr what ^unsafe/Pointer with]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) what (conv uintptr with))] e))
+(go/func terminal "terminal says whether the descriptor is a terminal's.\n" ^bool [^int fd]
+  (let [^syscall/Termios t (zero syscall/Termios)]
+    (== (tty fd syscall/TCGETS (conv unsafe/Pointer (addr t))) 0)))
+(go/method gets "gets reads up to the sign that ends it, byte by byte, for what comes behind belongs to others; of a file a piece at once, and then back. A \\ keeps the next byte from parting words, unless RAW.\n"
+  [^{:tag (* Shell)} s ^{:tag (* desc)} d ^byte ends ^bool raw ^int most ^float64 wait] :results [field int]
+  (let [^field l (zero field)
+        b (make (slice byte) 1)
+        (values at n) (values 0 0)
+        kept false
+        until (time/Time (lit time/Time))
+        fd (.-fd d)]
+    (when (>= wait 0) (set! until (.Add (time/Now) (conv time/Duration (* wait 1000000000)))))
+    (when [(values _ err) (syscall/Seek fd 0 1)] (== err nil) (when (not (terminal fd)) (set! b (make (slice byte) 256))))
+    (let [done (fn [] (when (and (> (len b) 1) (> n at)) (syscall/Seek fd (conv int64 (- at n)) 1)))]
+      (while true
+        (when (and (>= most 0) (>= (len (.-b l)) most)) (done) (return l 0))
+        (when (>= at n)
+          (when (>= wait 0)
+            (let [left (time/Until until)
+                  p (lit pollFd (conv int32 fd) 1 0)]
+              (when (or (< left 0) (== (poll (addr p) left) 0)) (return l 142))))
+          (when (.waits s) (.await s fd 1))
+          (when (not (.typing s fd)) (return l 130))
+          (let [(values got err) (syscall/Read fd b)]
+            (when (== err syscall/EINTR) (continue))
+            (when (<= got 0) (return l 1))
+            (set! (values at n) (values 0 got))))
+        (let [c (aget b at)]
+          (inc! at)
+          (when (== c 0) (when (!= ends 0) (continue)))
+          (when kept
+            (set! kept false)
+            (when (!= c \newline) (set! (.-b l) (append (.-b l) c)) (set! (.-how l) (append (.-how l) \q)))
+            (continue))
+          (when (and (not raw) (== c \\)) (set! kept true) (continue))
+          (when (== c ends) (done) (return l 0))
+          (set! (.-b l) (append (.-b l) c))
+          (set! (.-how l) (append (.-how l) \p)))))))
+(go/method deal "deal parts a line by IFS and gives the names their values, the last one all that is left.\n" [^{:tag (* Shell)} s ^{:tag (slice string)} names ^field l]
+  (let [(values ifs there) (.look s "IFS")
+        at 0
+        n (len (.-b l))]
+    (when (not there) (set! ifs " \t\n"))
+    (let [parts (fn ^bool [^int i] (and (== (aget (.-how l) i) \p) (>= (strings/IndexByte ifs (aget (.-b l) i)) 0)))
+          blank (fn ^bool [^int i] (and (parts i) (or (== (aget (.-b l) i) \space) (== (aget (.-b l) i) \tab) (== (aget (.-b l) i) \newline))))]
+      (while (and (< at n) (blank at)) (inc! at))
+      (range [i name names]
+        (let [from at]
+          (while (and (< at n) (not (parts at))) (inc! at))
+          (let [to at]
+            (while (and (< at n) (blank at)) (inc! at))
+            (when (and (< at n) (parts at)) (inc! at) (while (and (< at n) (blank at)) (inc! at)))
+            (when (and (== i (- (len names) 1)) (< at n)) ; more is left than one sign
+              (set! to n)
+              (while (and (> to from) (blank (- to 1))) (dec! to)))
+            (.assign s name (conv string (subslice (.-b l) from to)) 0)))))))
+
+;; ---- signals and processes
+(go/func trap ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values _ rest ok) (.letters_ s args "")
+        status 0]
+    (when (not ok) (.leave s 2))
+    (when (== (len rest) 0)
+      (let [^strings/Builder b (zero strings/Builder)
+            all (.-traps s)]
+        (when (!= (.-shown s) nil) (set! all (.-shown s)))
+        (for [n 0] (<= n 65) (inc! n)
+          (when [(values what there) (aget all n)] there (.WriteString (addr b) (+ "trap -- " (quoted_ what) " " (trapName n) "\n"))))
+        (return (.tell s (.String (addr b))))))
+    (let [(values what off) (values (aget rest 0) false)]
+      (if (or (== (len rest) 1) (>= (numbered what) 0)) (set! off true) (set! rest (subslice rest 1)))
+      (when (== what "-") (set! off true))
+      (set! (.-shown s) nil)
+      (range [_ w rest]
+        (let [n (signalOf w)]
+          (when (== (strings/ToUpper w) "ERR") (set! n 65))
+          (when (or (< n 0) (== n 9) (== n 19))
+            (when (< n 0) (.complain s (+ w ": invalid signal specification")) (set! status 1) (continue)))
+          (if off (delete (.-traps s) n) (set! (aget (.-traps s) n) what))
+          (when (< n 65) (.settle s n))))
+      status)))
+(go/func trapName ^string [^int n] (if (== n 65) (return "ERR")) (signalName n))
+
+(go/func poll "poll says whether the descriptor is ready, within a time.\n" ^int [^{:tag (* pollFd)} p ^time/Duration left]
+  (let [t (syscall/NsecToTimespec (conv int64 left))
+        (values n _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer p)) 1 (conv uintptr (conv unsafe/Pointer (addr t))) 0 0 0)]
+    (when (!= e 0) (return 0))
+    (conv int n)))
+(go/func kill ^int [^{:tag (* Shell)} s ^{:tag (slice string)} args]
+  (let [(values rest sig status outer) (values (subslice args 1) 15 0 false)]
+    (when (== (len rest) 0) (.remark s "you need to specify whom to kill") (return 1))
+    (when (== (aget rest 0) "-l")
+      (let [out ""]
+        (when (== (len rest) 1) (range [i name signalNames] (when (> i 0) (set! out + (+ (strings/Repeat " " (- 2 (len (decimal i)))) (decimal i) ") " name "\n")))))
+        (range [_ w (subslice rest 1)]
+          (let [n (signalOf w)]
+            (when [m (numbered w)] (>= m 0) (set! n (bit-and m 127)))
+            (when (or (< n 0) (>= n (len signalNames))) (.remark s (+ "bad signal name '" w "'")) (return 1))
+            (if (>= (numbered w) 0) (set! out + (+ (signalName n) "\n")) (set! out + (+ (decimal n) "\n")))))
+        (return (.tell s out))))
+    (when (and (> (len (aget rest 0)) 1) (== (aget (aget rest 0) 0) \-))
+      (let [w (subslice (aget rest 0) 1)]
+        (set! rest (subslice rest 1))
+        (when (and (== w "s") (> (len rest) 0)) (set! (values w rest) (values (aget rest 0) (subslice rest 1))))
+        (when (!= w "-")
+          (set! sig (signalOf w))
+          (when (< sig 0) (.remark s (+ "bad signal name '" w "'")) (return 1)))
+        (when (and (> (len rest) 0) (== (aget rest 0) "--")) (set! rest (subslice rest 1)))))
+    (when (== (len rest) 0) (.remark s "you need to specify whom to kill") (return 1))
+    (range [_ w rest]
+      (let [(values pid err) (strconv/Atoi w)]
+        (when (strings/HasPrefix w "%")
+          (let [(values j why) (.ofJob s w)]
+            (when (== j nil) (.complain s (+ w ": " why)) (set! status 1) (continue))
+            (set! (values pid err) (values (aget (.-pids j) (- (len (.-pids j)) 1)) nil))
+            (when (< pid 0) (set! pid (- pid)))
+            (when (> (.-group j) 0) (set! pid (- (.-group j))))))
+        (when (!= err nil) (.remark s (+ "invalid number '" w "'")) (set! status 1) (continue))
+        (when (and (> (.-sub s) 0) (== pid (syscall/Getpid))) (set! outer true))
+        (if (== pid (syscall/Getpid)) (set! err (toSelf (conv syscall/Signal sig))) (set! err (syscall/Kill pid (conv syscall/Signal sig))))
+        (when (!= err nil)
+          (.remark s (+ "can't kill pid " w ": " (text/Reason err)))
+          (set! status 1))))
+    (when (> (len (.-watched (.-all s))) 0)
+      (let [before (.-pending (.-all s))]
+        (.flush s)
+        (when outer ; a subshell of this process meant the shell around it, and above 255 none between
+          (range [_ one (subslice (.-pending (.-all s)) (len before))] (set! (.-above (.-all s)) (append (.-above (.-all s)) (+ one 256))))
+          (set! (.-pending (.-all s)) before))))
+    status))

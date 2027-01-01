@@ -1,0 +1,435 @@
+(in-ns 'go.lispm.text)
+(go/file "xz.go" :doc "Reading what xz and lzma wrote. Made from the public descriptions of the formats: \"The .xz File Format\" of the Tukaani project, and the description of LZMA in the LZMA SDK, both in the public domain.\n"
+  :imports [[binary "encoding/binary"] [errors "errors"] [hash "hash"] [sha256 "crypto/sha256"] [crc32 "hash/crc32"] [crc64 "hash/crc64"] [io "io"]])
+
+(go/var cutShort (errors/New "unexpected end of file"))
+(go/var spoiled (errors/New "corrupted data"))
+(go/var unread (errors/New "packed in a way that isn't read here"))
+
+;; ---- LZMA
+(go/const probable 1024) ; a bit is as likely 0 as 1, in parts of 2048
+(go/type lengths "How the length of a match is written: in 3, 3 or 8 bits, after two that say which.\n"
+  (struct ^{:tag (array 2 uint16)} choice ^{:tag (array 16 (array 8 uint16))} low ^{:tag (array 16 (array 8 uint16))} mid ^{:tag (array 256 uint16)} high))
+(go/type lzma "One stream of LZMA while it is read. What it gives is kept in window as far back as a match may reach.\n"
+  (struct ^{:tag (slice byte)} src ^int at              ; the packed bytes, and how many of them are used
+          ^uint32 span ^uint32 code                     ; the range coder
+          ^{:tag (slice byte)} window ^int have ^int reach ^int given ; have: how much is in it; reach: how far back a match may go; given: how much of it was handed on
+          ^int64 all                                    ; how much there was since the last reset
+          ^uint32 state ^{:tag (array 4 uint32)} back   ; the last distances
+          ^uint lc ^uint lp ^uint pb
+          ^{:tag (array 12 (array 16 uint16))} isMatch ^{:tag (array 12 uint16)} isRep ^{:tag (array 12 uint16)} isRep0 ^{:tag (array 12 uint16)} isRep1 ^{:tag (array 12 uint16)} isRep2
+          ^{:tag (array 12 (array 16 uint16))} isRepLong
+          ^{:tag (array 4 (array 64 uint16))} slot ^{:tag (array 128 uint16)} special ^{:tag (array 16 uint16)} align
+          ^lengths fresh ^lengths again
+          ^{:tag (slice uint16)} literal))
+(go/func evenly [^{:tag (slice uint16)} p] (range [i p] (set! (aget p i) probable)))
+(go/method evenly [^{:tag (* lengths)} l]
+  (evenly (subslice (.-choice l)))
+  (range [i 16] (evenly (subslice (aget (.-low l) i))) (evenly (subslice (aget (.-mid l) i))))
+  (evenly (subslice (.-high l))))
+(go/method reset "reset forgets what was likely.\n" [^{:tag (* lzma)} z]
+  (set! (.-state z) 0)
+  (set! (.-back z) (lit (array 4 uint32)))
+  (range [i 12]
+    (evenly (subslice (aget (.-isMatch z) i)))
+    (evenly (subslice (aget (.-isRepLong z) i))))
+  (evenly (subslice (.-isRep z)))
+  (evenly (subslice (.-isRep0 z)))
+  (evenly (subslice (.-isRep1 z)))
+  (evenly (subslice (.-isRep2 z)))
+  (range [i 4] (evenly (subslice (aget (.-slot z) i))))
+  (evenly (subslice (.-special z)))
+  (evenly (subslice (.-align z)))
+  (.evenly (addr (.-fresh z)))
+  (.evenly (addr (.-again z)))
+  (evenly (.-literal z)))
+(go/method shaped "shaped takes the byte that says how literals and places are looked at; false when it can't be.\n" ^bool [^{:tag (* lzma)} z ^byte b]
+  (when (>= b 225) (return false))
+  (set! (.-lc z) (conv uint (% b 9)))
+  (set! (.-lp z) (conv uint (% (/ b 9) 5)))
+  (set! (.-pb z) (conv uint (/ b 45)))
+  (set! (.-literal z) (make (slice uint16) (<< 0x300 (+ (.-lc z) (.-lp z)))))
+  true)
+(go/method start "start reads the first five bytes of the range coder.\n" ^bool [^{:tag (* lzma)} z]
+  (when (or (< (len (.-src z)) (+ (.-at z) 5)) (!= (aget (.-src z) (.-at z)) 0)) (return false))
+  (set! (.-span z) 0xffffffff)
+  (set! (.-code z) (.Uint32 binary/BigEndian (subslice (.-src z) (+ (.-at z) 1))))
+  (set! (.-at z) + 5)
+  true)
+
+(go/method bit "bit reads a bit that is 0 as likely as P says, and P learns from it.\n" ^uint32 [^{:tag (* lzma)} z ^{:tag (* uint16)} p]
+  (when (< (.-span z) 0x1000000)
+    (set! (.-span z) << 8)
+    (set! (.-code z) (bit-or (<< (.-code z) 8) (conv uint32 (aget (.-src z) (.-at z)))))
+    (inc! (.-at z)))
+  (let [like (conv uint32 (deref p))
+        bound (* (>> (.-span z) 11) like)]
+    (when (< (.-code z) bound)
+      (set! (.-span z) bound)
+      (set! (deref p) (conv uint16 (+ like (>> (- 2048 like) 5))))
+      (return 0))
+    (set! (.-span z) - bound)
+    (set! (.-code z) - bound)
+    (set! (deref p) (conv uint16 (- like (>> like 5))))
+    1))
+(go/method tree "tree reads N bits, the highest first, each by the ones before it.\n" ^uint32 [^{:tag (* lzma)} z ^{:tag (slice uint16)} p ^uint n]
+  (let [m (conv uint32 1)
+        src (.-src z)
+        (values at span code) (values (.-at z) (.-span z) (.-code z))]
+    (for [i (conv uint 0)] (< i n) (inc! i)
+      (when (< span 0x1000000)
+        (set! span << 8)
+        (set! code (bit-or (<< code 8) (conv uint32 (aget src at))))
+        (inc! at))
+      (let [like (conv uint32 (aget p m))
+            bound (* (>> span 11) like)]
+        (if (< code bound)
+          (do (set! span bound)
+              (set! (aget p m) (conv uint16 (+ like (>> (- 2048 like) 5))))
+              (set! m << 1))
+          (do (set! span - bound)
+              (set! code - bound)
+              (set! (aget p m) (conv uint16 (- like (>> like 5))))
+              (set! m (bit-or (<< m 1) 1))))))
+    (set! (values (.-at z) (.-span z) (.-code z)) (values at span code))
+    (- m (<< 1 n))))
+(go/method turned "turned reads N bits, the lowest first.\n" ^uint32 [^{:tag (* lzma)} z ^{:tag (slice uint16)} p ^uint n]
+  (let [(values m v) (values (conv uint32 1) (conv uint32 0))]
+    (for [i (conv uint 0)] (< i n) (inc! i)
+      (let [b (.bit z (addr (aget p m)))]
+        (set! m (+ (<< m 1) b))
+        (set! v bit-or (<< b i))))
+    v))
+(go/method size "size is the length of a match, at a place P.\n" ^int [^{:tag (* lzma)} z ^{:tag (* lengths)} l ^uint32 p]
+  (cond (== (.bit z (addr (aget (.-choice l) 0))) 0) (return (+ 2 (conv int (.tree z (subslice (aget (.-low l) p)) 3))))
+        (== (.bit z (addr (aget (.-choice l) 1))) 0) (return (+ 10 (conv int (.tree z (subslice (aget (.-mid l) p)) 3)))))
+  (+ 18 (conv int (.tree z (subslice (.-high l)) 8))))
+(go/method distance "distance is how far back a match of that length begins, less one.\n" ^uint32 [^{:tag (* lzma)} z ^int n]
+  (let [slot (.tree z (subslice (aget (.-slot z) (min 3 (- n 2)))) 6)]
+    (when (< slot 4) (return slot))
+    (let [bits (conv uint (- (>> slot 1) 1))
+          d (<< (bit-or 2 (bit-and slot 1)) bits)]
+      (when (< slot 14) (return (+ d (.turned z (subslice (.-special z) (- d slot)) bits))))
+      (let [v (conv uint32 0)
+            src (.-src z)]
+        (range [(- bits 4)] ; as likely 0 as 1
+          (when (< (.-span z) 0x1000000)
+            (set! (.-span z) << 8)
+            (set! (.-code z) (bit-or (<< (.-code z) 8) (conv uint32 (aget src (.-at z)))))
+            (inc! (.-at z)))
+          (set! (.-span z) >> 1)
+          (set! v << 1)
+          (when (>= (.-code z) (.-span z)) (set! (.-code z) - (.-span z)) (set! v bit-or 1)))
+        (+ d (<< v 4) (.turned z (subslice (.-align z)) 4))))))
+
+(go/const spare 32) ; no symbol takes more packed bytes: so many must lie behind at
+(go/method run
+  "run unpacks until so many bytes more are there, or the packed ones may not suffice for another symbol (so that more of them can be put into src), or the stream's own end comes; the last match may go on, up to MOST bytes in all. What it returns: whether that came, and whether all was right.\n"
+  [^{:tag (* lzma)} z ^int more ^int most] :results [^bool ended ^bool ok]
+  (let [to (+ (.-have z) more)
+        end (+ (.-have z) most)
+        pmask (- (<< (conv uint32 1) (.-pb z)) 1)
+        lmask (- (<< (conv uint32 1) (.-lp z)) 1)
+        w (.-window z)]
+    (while (and (< (.-have z) to) (<= (+ (.-at z) spare) (len (.-src z))))
+      (let [have (.-have z)
+            place (+ (conv uint32 (.-all z)) (conv uint32 0))
+            near (bit-and place pmask)
+            state (.-state z)]
+        (when (== (.bit z (addr (aget (aget (.-isMatch z) state) near))) 0)
+          (let [before (conv uint32 0)]
+            (when (> have 0) (set! before (conv uint32 (aget w (- have 1)))))
+            (let [p (subslice (.-literal z) (* 0x300 (conv int (+ (<< (bit-and place lmask) (.-lc z)) (>> before (- 8 (.-lc z)))))))
+                  b (conv uint32 1)]
+              (if (< state 7) (set! b (.tree z p 8))
+                (let [back (+ (conv int (aget (.-back z) 0)) 1)]
+                  (when (> back have) (return false false))
+                  (let [like (conv uint32 (aget w (- have back)))
+                        offset (conv uint32 0x100)]
+                    (while (< b 0x100)
+                      (set! like << 1)
+                      (let [(values one) (bit-and like offset)
+                            got (.bit z (addr (aget p (+ offset one b))))]
+                        (set! b (bit-or (<< b 1) got))
+                        (if (== got 0) (set! offset bit-and-not one) (set! offset bit-and one))
+                        (when (== offset 0) (break))))
+                    (while (< b 0x100) (set! b (bit-or (<< b 1) (.bit z (addr (aget p b)))))))))
+              (set! (aget w have) (conv byte b))
+              (inc! (.-have z))
+              (inc! (.-all z))
+              (cond (< state 4) (set! (.-state z) 0)
+                    (< state 10) (set! (.-state z) (- state 3))
+                    :else (set! (.-state z) (- state 6)))
+              (continue))))
+        (let [n 0]
+          (if (== (.bit z (addr (aget (.-isRep z) state))) 0)
+            (do (set! n (.size z (addr (.-fresh z)) near))
+                (set! (values (aget (.-back z) 3) (aget (.-back z) 2) (aget (.-back z) 1)) (values (aget (.-back z) 2) (aget (.-back z) 1) (aget (.-back z) 0)))
+                (set! (aget (.-back z) 0) (.distance z n))
+                (when (== (aget (.-back z) 0) 0xffffffff) (return true true))
+                (if (< state 7) (set! (.-state z) 7) (set! (.-state z) 10)))
+            (do (if (== (.bit z (addr (aget (.-isRep0 z) state))) 0)
+                  (when (== (.bit z (addr (aget (aget (.-isRepLong z) state) near))) 0)
+                    (set! n 1)
+                    (if (< state 7) (set! (.-state z) 9) (set! (.-state z) 11)))
+                  (let [d (aget (.-back z) 1)]
+                    (when (== (.bit z (addr (aget (.-isRep1 z) state))) 1)
+                      (if (== (.bit z (addr (aget (.-isRep2 z) state))) 0) (set! d (aget (.-back z) 2))
+                        (do (set! d (aget (.-back z) 3)) (set! (aget (.-back z) 3) (aget (.-back z) 2))))
+                      (set! (aget (.-back z) 2) (aget (.-back z) 1)))
+                    (set! (aget (.-back z) 1) (aget (.-back z) 0))
+                    (set! (aget (.-back z) 0) d)))
+                (when (== n 0)
+                  (set! n (.size z (addr (.-again z)) near))
+                  (if (< state 7) (set! (.-state z) 8) (set! (.-state z) 11)))))
+          (let [back (+ (conv int (aget (.-back z) 0)) 1)]
+            (when (or (> back have) (> back (.-reach z))) (return false false))
+            (when (> n (- end have)) (return false false))
+            (let [from (- have back)]
+              (if (>= back n) (copy (subslice w have (+ have n)) (subslice w from (+ from n)))
+                (range [i n] (set! (aget w (+ have i)) (aget w (+ from i)))))
+              (set! (.-have z) + n)
+              (set! (.-all z) + (conv int64 n)))))))
+    (return false true)))
+(go/method wide "wide makes room for N bytes more in the window, which grows only as bytes come, whatever the archive says of itself: what was handed on and lies farther back than a match may reach goes.\n" [^{:tag (* lzma)} z ^int n]
+  (when (<= (+ (.-have z) n) (len (.-window z))) (return))
+  (let [keep (min (.-have z) (.-reach z))
+        drop (- (.-have z) keep)]
+    (set! drop (min drop (.-given z)))
+    (if (and (> drop 0) (>= (+ (- (len (.-window z)) (.-have z)) drop) n) (>= drop (/ (len (.-window z)) 4)))
+      (copy (.-window z) (subslice (.-window z) drop (.-have z)))
+      (let [wider (make (slice byte) (max (* 2 (len (.-window z))) (+ (- (.-have z) drop) n) 0x40000))]
+        (copy wider (subslice (.-window z) drop (.-have z)))
+        (set! (.-window z) wider)))
+    (set! (.-have z) - drop)
+    (set! (.-given z) - drop)))
+(go/method hand "hand gives on what is new in the window.\n" ^int [^{:tag (* lzma)} z ^{:tag (slice byte)} b]
+  (let [n (copy b (subslice (.-window z) (.-given z) (.-have z)))]
+    (set! (.-given z) + n)
+    n))
+
+;; ---- lzma's own files: 13 bytes, and one stream
+(go/type alone (struct ^{:tag (* In)} in ^lzma z ^int64 left ^bool known ^bool done ^{:tag (slice byte)} room ^error err))
+(go/func lzmaOf "lzmaOf reads a file of lzma's.\n" [^{:tag (* In)} in] :results [io/Reader error]
+  (let [a (addr (lit alone :in in))
+        h (.Peek in 13)]
+    (when (< (len h) 13) (return nil (errors/New "bad lzma header")))
+    (let [size (.Uint32 binary/LittleEndian (subslice h 1))
+          all (.Uint64 binary/LittleEndian (subslice h 5))]
+      (when (not (.shaped (addr (.-z a)) (aget h 0))) (return nil (errors/New "bad lzma header")))
+      (set! (.-reach (.-z a)) (max (conv int size) 4096))
+      (when (!= all 0xffffffffffffffff)
+        (when (> all 0x7fffffffffffffff) (return nil (errors/New "bad lzma header")))
+        (set! (.-known a) true)
+        (set! (.-left a) (conv int64 all)))
+      (.reset (addr (.-z a)))
+      (.Skip in 13))
+    (.feed a)
+    (when (not (.start (addr (.-z a)))) (return nil cutShort))
+    (return a nil)))
+(go/method feed "feed puts more of the packed bytes before the decoder; behind the last of them stand as many zeros as a symbol may take.\n" [^{:tag (* alone)} a]
+  (let [z (addr (.-z a))
+        rest (- (len (.-src z)) (.-at z))]
+    (when (.-done a) (return))
+    (when (== (.-room a) nil) (set! (.-room a) (make (slice byte) (+ full (* 4 spare)))))
+    (copy (.-room a) (subslice (.-src z) (.-at z)))
+    (let [n (copy (subslice (.-room a) rest (+ rest full)) (.Peek (.-in a) 1))]
+      (.Skip (.-in a) n)
+      (when (== n 0)
+        (set! (.-done a) true)
+        (range [i (* 2 spare)] (set! (aget (.-room a) (+ rest i)) 0))
+        (set! n (* 2 spare)))
+      (set! (.-src z) (subslice (.-room a) _ (+ rest n)))
+      (set! (.-at z) 0))))
+(go/method Read [^{:tag (* alone)} a ^{:tag (slice byte)} b] :results [int error]
+  (let [z (addr (.-z a))]
+    (while true
+      (let [n (.hand z b)] (when (> n 0) (return n nil)))
+      (when (!= (.-err a) nil) (return 0 (.-err a)))
+      (when (and (.-known a) (== (.-left a) 0)) (set! (.-err a) io/EOF) (continue))
+      (when (< (- (len (.-src z)) (.-at z)) spare)
+        (when (.-done a) (set! (.-err a) cutShort) (continue))
+        (.feed a))
+      (let [want 0x10000]
+        (when (and (.-known a) (< (.-left a) (conv int64 want))) (set! want (conv int (.-left a))))
+        (.wide z (+ want 300))
+        (let [before (.-have z)
+              most (+ want 273)]
+          (when (and (.-known a) (< (.-left a) (conv int64 most))) (set! most (conv int (.-left a))))
+          (let [(values ended ok) (.run z want most)]
+            (cond (not ok) (set! (.-err a) spoiled)
+                  ended (set! (.-err a) io/EOF))
+            (when (.-known a)
+              (set! (.-left a) - (conv int64 (- (.-have z) before)))
+              (when (and ended (> (.-left a) 0)) (set! (.-err a) spoiled)))
+            (when (and (.-done a) (> (.-at z) (- (len (.-src z)) spare))) (set! (.-err a) cutShort))))))))
+
+;; ---- xz's files: streams of blocks, each block in pieces that say how long they are
+(go/type xzer "One file of xz's while it is read.\n"
+  (struct ^{:tag (* In)} in ^lzma z ^error err ^bool inside ^bool begun ^bool wantsDict ^bool wantsShape
+          ^byte check ^hash/Hash sum
+          ^int64 from ^int64 packed ^int64 plain ^int64 saidPacked ^int64 saidPlain ; of the block: where its packed bytes began, and how many of each there are and should be
+          ^{:tag (slice (array 2 int64))} blocks))
+(go/func xzOf "xzOf reads a file of xz's.\n" ^io/Reader [^{:tag (* In)} in] (addr (lit xzer :in in)))
+(go/method checkSize ^int [^{:tag (* xzer)} x] (when (== (.-check x) 0) (return 0)) (<< 4 (/ (- (.-check x) 1) 3)))
+(go/func vli "vli reads a number written in parts of seven bits; how many bytes it took, 0 when it is none.\n" [^{:tag (slice byte)} b] :results [^int64 v ^int n]
+  (range [i c b]
+    (when (== i 9) (return 0 0))
+    (set! v bit-or (<< (conv int64 (bit-and c 127)) (conv uint (* 7 i))))
+    (when (< c 128)
+      (when (and (== c 0) (> i 0)) (return 0 0))
+      (return v (+ i 1))))
+  (return 0 0))
+(go/func summed32 "summed32 says whether the four bytes behind B's first N are their sum.\n" ^bool [^{:tag (slice byte)} b ^int n] (== (crc32/ChecksumIEEE (subslice b _ n)) (.Uint32 binary/LittleEndian (subslice b n))))
+(go/method Read [^{:tag (* xzer)} x ^{:tag (slice byte)} b] :results [int error]
+  (while true
+    (let [n (.hand (addr (.-z x)) b)] (when (> n 0) (return n nil)))
+    (when (!= (.-err x) nil) (return 0 (.-err x)))
+    (set! (.-err x) (.step x))))
+(go/method step "step reads the next part, be it a header, a piece or the end.\n" ^error [^{:tag (* xzer)} x]
+  (let [in (.-in x)]
+    (when (.-inside x) (return (.piece x)))
+    (when (not (.-begun x))
+      (let [h (.Peek in 12)]
+        (when (< (len h) 12) (return cutShort))
+        (when (or (!= (aget h 0) 0xfd) (!= (conv string (subslice h 1 6)) "7zXZ\u0000")) (return (errors/New "invalid magic")))
+        (when (or (!= (aget h 6) 0) (> (aget h 7) 15) (!= (crc32/ChecksumIEEE (subslice h 6 8)) (.Uint32 binary/LittleEndian (subslice h 8)))) (return spoiled))
+        (set! (.-check x) (aget h 7))
+        (set! (.-begun x) true)
+        (set! (.-blocks x) (subslice (.-blocks x) _ 0))
+        (.Skip in 12)
+        (return nil)))
+    (let [h (.Peek in 1)]
+      (when (== (len h) 0) (return cutShort))
+      (when (== (aget h 0) 0) (return (.finish x)))
+      (return (.block x)))))
+(go/method block "block reads the header of a block.\n" ^error [^{:tag (* xzer)} x]
+  (let [size (* 4 (+ 1 (conv int (aget (.Peek (.-in x) 1) 0))))
+        h (.Peek (.-in x) size)]
+    (when (< (len h) size) (return cutShort))
+    (set! h (subslice h _ size))
+    (when (not (summed32 h (- size 4))) (return spoiled))
+    (let [flags (aget h 1)
+          b (subslice h 2 (- size 4))]
+      (when (!= (bit-and flags 0x3c) 0) (return unread))
+      (set! (values (.-saidPacked x) (.-saidPlain x)) (values -1 -1))
+      (when (!= (bit-and flags 0x40) 0)
+        (let [(values v n) (vli b)] (when (== n 0) (return spoiled)) (set! (.-saidPacked x) v) (set! b (subslice b n))))
+      (when (!= (bit-and flags 0x80) 0)
+        (let [(values v n) (vli b)] (when (== n 0) (return spoiled)) (set! (.-saidPlain x) v) (set! b (subslice b n))))
+      (let [(values kind n) (vli b)] ; what the bytes went through, and before LZMA2 that is here nothing
+        (when (or (!= (bit-and flags 3) 0) (!= kind 0x21) (< (len b) (+ n 2)) (!= (aget b n) 1)) (return unread))
+        (let [size (aget b (+ n 1))]
+          (when (> size 29) (return (errors/New "needs too much memory"))) ; 96 MiB; xz -9 takes 64
+          (set! (.-reach (.-z x)) (<< (bit-or 2 (bit-and (conv int size) 1)) (conv uint (+ 11 (/ size 2))))))
+        (set! b (subslice b (+ n 2))))
+      (range [_ c b] (when (!= c 0) (return unread))))
+    (.Skip (.-in x) size)
+    (set! (values (.-packed x) (.-plain x)) (values 0 0))
+    (set! (.-from x) (conv int64 size))
+    (set! (values (.-wantsDict x) (.-wantsShape x) (.-inside x)) (values true true true))
+    (switch (.-check x)
+      (case [1] (set! (.-sum x) (crc32/NewIEEE)))
+      (case [4] (set! (.-sum x) (crc64/New (crc64/MakeTable crc64/ECMA))))
+      (case [10] (set! (.-sum x) (sha256/New)))
+      (default (set! (.-sum x) nil)))
+    nil))
+(go/method piece "piece reads one piece of a block, or its end.\n" ^error [^{:tag (* xzer)} x]
+  (let [in (.-in x)
+        z (addr (.-z x))
+        h (.Peek in 1)]
+    (when (== (len h) 0) (return cutShort))
+    (let [what (aget h 0)
+          (values head packed plain) (values 3 0 0)]
+      (when (== what 0) (.Skip in 1) (inc! (.-packed x)) (return (.ended x)))
+      (when (and (> what 2) (< what 0x80)) (return spoiled))
+      (when (>= what 0x80) (set! head 5) (when (>= what 0xc0) (set! head 6)))
+      (set! h (.Peek in head))
+      (when (< (len h) head) (return cutShort))
+      (set! plain (+ 1 (bit-or (<< (conv int (aget h 1)) 8) (conv int (aget h 2)))))
+      (if (< what 3) (set! packed plain)
+        (do (set! plain + (<< (conv int (bit-and what 31)) 16))
+            (set! packed (+ 1 (bit-or (<< (conv int (aget h 3)) 8) (conv int (aget h 4)))))))
+      (if (or (== what 1) (>= what 0xe0)) (do (set! (.-wantsDict x) false) (set! (.-given z) (.-have z)) (set! (.-have z) 0) (set! (.-given z) 0) (set! (.-all z) 0))
+        (when (.-wantsDict x) (return spoiled)))
+      (when (>= what 0xc0)
+        (when (not (.shaped z (aget h 5))) (return spoiled))
+        (when (> (+ (.-lc z) (.-lp z)) 4) (return spoiled))
+        (set! (.-wantsShape x) false))
+      (.Skip in head)
+      (let [all (.Peek in (+ packed spare))]
+        (when (< (len all) packed) (return cutShort))
+        (.wide z plain)
+        (let [before (.-have z)]
+          (if (< what 3)
+            (do (copy (subslice (.-window z) before) (subslice all _ plain))
+                (set! (.-have z) + plain)
+                (set! (.-all z) + (conv int64 plain)))
+            (do (when (.-wantsShape x) (return spoiled))
+                (when (>= what 0xa0) (.reset z))
+                (if (>= (len all) (+ packed spare)) (set! (.-src z) all)
+                  (do (set! (.-src z) (make (slice byte) (+ packed (* 2 spare)))) (copy (.-src z) all)))
+                (set! (.-at z) 0)
+                (when (not (.start z)) (return spoiled))
+                (let [(values ended ok) (.run z plain plain)]
+                  (when (and ok (not ended) (< (.-span z) 0x1000000)) (set! (.-code z) (bit-or (<< (.-code z) 8) (conv uint32 (aget (.-src z) (.-at z))))) (inc! (.-at z))) ; the coder takes the byte it owes
+                  (when (or (not ok) ended (!= (.-at z) packed) (!= (.-code z) 0) (!= (.-have z) (+ before plain))) (return spoiled)))))
+          (.Skip in packed)
+          (set! (.-packed x) + (conv int64 (+ head packed)))
+          (set! (.-plain x) + (conv int64 plain))
+          (let [fresh (subslice (.-window z) before (.-have z))]
+            (when (!= (.-sum x) nil) (.Write (.-sum x) fresh)))
+          nil)))))
+(go/method ended "ended looks at what stands behind a block: zeros up to a fourth byte, and the sum.\n" ^error [^{:tag (* xzer)} x]
+  (set! (.-inside x) false)
+  (let [pad (conv int (bit-and (- (.-packed x)) 3))
+        size (.checkSize x)
+        b (.Peek (.-in x) (+ pad size))]
+    (when (< (len b) (+ pad size)) (return cutShort))
+    (range [_ c (subslice b _ pad)] (when (!= c 0) (return spoiled)))
+    (when (or (and (>= (.-saidPacked x) 0) (!= (.-saidPacked x) (.-packed x))) (and (>= (.-saidPlain x) 0) (!= (.-saidPlain x) (.-plain x)))) (return spoiled))
+    (when (!= (.-sum x) nil)
+      (let [sum (.Sum (.-sum x) nil)]
+        (when (!= (.-check x) 10) (range [i (/ (len sum) 2)] (set! (values (aget sum i) (aget sum (- (len sum) 1 i))) (values (aget sum (- (len sum) 1 i)) (aget sum i)))))
+        (when (!= (conv string sum) (conv string (subslice b pad (+ pad size)))) (return spoiled))))
+    (.Skip (.-in x) (+ pad size))
+    (set! (.-blocks x) (append (.-blocks x) (lit (array 2 int64) (+ (.-from x) (.-packed x) (conv int64 size)) (.-plain x))))
+    nil))
+(go/method finish "finish reads the list of the blocks and the end of a stream; another may follow.\n" ^error [^{:tag (* xzer)} x]
+  (let [in (.-in x)
+        size 1
+        sum (crc32/NewIEEE)
+        next (fn [] :results [int64 bool]
+               (let [(values v n) (vli (.Peek in 9))]
+                 (when (== n 0) (return 0 false))
+                 (.Write sum (subslice (.Peek in 9) _ n))
+                 (.Skip in n)
+                 (set! size + n)
+                 (return v true)))]
+    (.Write sum (subslice (.Peek in 1) _ 1))
+    (.Skip in 1)
+    (let [(values many ok) (next)]
+      (when (or (not ok) (!= many (conv int64 (len (.-blocks x))))) (return spoiled)))
+    (range [_ said (.-blocks x)]
+      (range [k 2]
+        (let [(values v ok) (next)] (when (or (not ok) (!= v (aget said k))) (return spoiled)))))
+    (let [pad (bit-and (- size) 3)
+          b (.Peek in (+ pad 4))]
+      (when (< (len b) (+ pad 4)) (return cutShort))
+      (range [_ c (subslice b _ pad)] (when (!= c 0) (return spoiled)))
+      (.Write sum (subslice b _ pad))
+      (when (!= (.Sum32 sum) (.Uint32 binary/LittleEndian (subslice b pad))) (return spoiled))
+      (.Skip in (+ pad 4))
+      (set! size + (+ pad 4)))
+    (let [f (.Peek in 12)]
+      (when (< (len f) 12) (return cutShort))
+      (when (or (!= (aget f 10) \Y) (!= (aget f 11) \Z) (!= (aget f 8) 0) (!= (aget f 9) (.-check x)) (!= (* 4 (+ 1 (conv int (.Uint32 binary/LittleEndian (subslice f 4))))) size)
+                (!= (crc32/ChecksumIEEE (subslice f 4 10)) (.Uint32 binary/LittleEndian f))) (return spoiled))
+      (.Skip in 12))
+    (set! (.-begun x) false)
+    (while true ; zeros, four at a time, may stand between streams
+      (let [b (.Peek in 4)]
+        (when (== (len b) 0) (when (!= (.-Err in) nil) (return (.-Err in))) (return io/EOF))
+        (when (or (< (len b) 4) (!= (.Uint32 binary/LittleEndian b) 0)) (break))
+        (.Skip in 4)))
+    nil))

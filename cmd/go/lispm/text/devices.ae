@@ -1,0 +1,233 @@
+(in-ns 'go.lispm.text)
+(go/file "devices.go" :doc "What the machine has and says: mountpoint, lsmod, lsblk, blkid, dmesg, sysctl, last, who. None of them sets anything.\n"
+  :imports [[binary "encoding/binary"] [slices "slices"] [strings "strings"] [syscall "syscall"] [utf16 "unicode/utf16"] [look "lispm/look"] [machine "lispm/machine"]])
+
+(go/func deviceName "deviceName is the file in /dev of a disk, by its number; \"\" when there is none.\n" ^string [^int64 device]
+  (let [(values text _) (look/Text (+ "/sys/dev/block/" (decimal (major device)) ":" (decimal (minor device)) "/uevent"))]
+    (range [line (strings/Lines text)]
+      (let [(values name ok) (strings/CutPrefix line "DEVNAME=")] (when ok (return (+ "/dev/" (strings/TrimSpace name)))))))
+  "")
+(go/func mountpoint ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [at (aget (.-Args c) 0)
+        (values f err) (look/File at (.Has c \x))]
+    (when (and (.Has c \q) (not (.Has c \x)) (or (!= err nil) (!= (look/Kind (aget f look/Mode)) \d))) (return 1))
+    (when (!= err nil) (return (.fail c (+ at ": " (reason err)))))
+    (when (.Has c \x)
+      (when (!= (look/Kind (aget f look/Mode)) \b) (return (.fail c (+ at ": not a block device"))))
+      (.Say (.-Out c) (+ (decimal (major (aget f look/Device))) ":" (decimal (minor (aget f look/Device))) "\n"))
+      (return 0))
+    (when (!= (look/Kind (aget f look/Mode)) \d) (return (.fail c (+ at ": Not a directory"))))
+    (let [(values up err) (look/File (+ at "/..") true)]
+      (when (!= err nil) (return (.fail c (+ at ": " (reason err)))))
+      (let [is (or (!= (aget f look/On) (aget up look/On)) (== (aget f look/Number) (aget up look/Number)))] ; above the root is the root
+        (when (.Has c \d) (.Say (.-Out c) (+ (decimal (major (aget f look/On))) ":" (decimal (minor (aget f look/On))) "\n")))
+        (when (.Has c \n)
+          (let [name (deviceName (aget f look/On))]
+            (when (== name "") (set! name "UNKNOWN"))
+            (.Say (.-Out c) (+ name " " at "\n"))))
+        (when (not (or (.Has c \q) (.Has c \d) (.Has c \n)))
+          (if is (.Say (.-Out c) (+ at " is a mountpoint\n")) (.Say (.-Out c) (+ at " is not a mountpoint\n"))))
+        (if is (return 0) (return 1))))))
+
+(go/func lsmod ^int [^{:tag (* Call)} c]
+  (let [(values text err) (look/Text "/proc/modules")
+        (values tainted _) (look/Text "/proc/sys/kernel/tainted")
+        (values n ok) (tenfold (strings/TrimSpace tainted))
+        mark "    Not tainted"]
+    (when (!= err nil) (return (.fail c (+ "/proc/modules: " (reason err)))))
+    (when (and ok (!= n 0))
+      (let [letter (fn ^string [^uint bit ^string s ^string without] (if (!= (bit-and n (<< 1 bit)) 0) (return s) (return without)))]
+        (set! mark (+ "    Tainted: " (letter 0 "P" "G") (letter 1 "F" " ") (letter 2 "S" " ")))))
+    (.Say (.-Out c) (+ "Module                  Size  Used by" mark "\n"))
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)]
+        (when (< (len f) 4) (continue))
+        (let [by (strings/TrimSuffix (aget f 3) ",")]
+          (when (== by "-") (set! by ""))
+          (.Say (.-Out c) (+ (behind (aget f 0) 19) " " (padded (aget f 1) 8) " " (padded (aget f 2) 2) " " by "\n")))))
+    0))
+
+(go/func lsblk ^int [^{:tag (* Call)} c]
+  (let [(values all err) (machine/Blocks)
+        status 0
+        found false
+        show (fn [^{:tag (slice machine/Block)} some]
+               (when (not found) (.Say (.-Out c) "NAME            MAJ:MIN  SIZE TYPE MOUNTPOINTS\n"))
+               (set! found true)
+               (range [_ b some]
+                 (let [size (* (aget (.-Row b) machine/Sectors) 512)
+                       (values tenths most) (values (conv int64 0) (conv int64 100000)) ; bytes have a place more
+                       kind "disk"
+                       unit 0]
+                   (while (>= size most) (set! tenths (/ (* (% size 1024) 10) 1024)) (set! size / 1024) (set! most 10000) (inc! unit))
+                   (let [s (decimal size)]
+                     (when (and (> unit 0) (< size 100)) (set! s + (+ "." (decimal tenths))))
+                     (when (> unit 0) (set! s + (subslice "KMGTPE" (- unit 1) unit)))
+                     (cond (== (aget (.-Row b) machine/Part) 1) (set! kind "part")
+                           (== (aget (.-Row b) machine/Major) 7) (set! kind "loop"))
+                     (.Say (.-Out c) (+ (behind (.-Name b) 15) " " (behind (+ (decimal (aget (.-Row b) machine/Major)) ":" (decimal (aget (.-Row b) machine/Minor))) 7) (padded s 6) " " kind))
+                     (when (> (len (.-Places b)) 0) (.Say (.-Out c) (+ " " (strings/Join (.-Places b) (+ "\n" (strings/Repeat " " 35))))))
+                     (.Byte (.-Out c) \newline)))))]
+    (when (!= err nil) (return (.fail c (+ "can't open '/sys/block': " (reason err)))))
+    (slices/SortFunc all (fn ^int [^machine/Block a ^machine/Block b] (strings/Compare (.-Name a) (.-Name b))))
+    (when (== (len (.-Args c)) 0) (show all) (return 0))
+    (let [^{:tag (slice machine/Block)} of (zero (slice machine/Block))]
+      (range [_ name (.-Args c)]
+        (let [(values f err) (look/File name true)
+              n (len of)]
+          (when (and (== err nil) (== (look/Kind (aget f look/Mode)) \b))
+            (range [_ b all]
+              (when (and (== (aget (.-Row b) machine/Major) (major (aget f look/Device))) (== (aget (.-Row b) machine/Minor) (minor (aget f look/Device))))
+                (set! of (append of b))
+                (range [_ part all] (when (and (== (aget (.-Row part) machine/Part) 1) (!= (.-Name part) (.-Name b)) (== (aget (.-Row b) machine/Part) 0) (strings/HasPrefix (.-Name part) (.-Name b))) (set! of (append of part)))))))
+          (when (== (len of) n) (.complain c (+ name ": not a block device")) (set! status 32))))
+      (when (> (len of) 0) (show of)))
+    (set! (.-status c) 0)
+    (when (and found (!= status 0)) (return 64))
+    status))
+
+;; ---- blkid: what a disk's first bytes say of the file system on it. Where they say it is each file system's own published layout.
+(go/type mark "A file system's sign, where it stands, and what tells its label and its own number.\n"
+  (struct ^string kind ^int at ^string sign ^int label ^int most ^int own ^int size))
+(go/var ^{:tag (slice mark)} marks
+  (lit (slice mark) (lit _ "btrfs" 65600 "_BHRfS_M" 65835 256 65568 16) (lit _ "crypto_LUKS" 0 "LUKS\u00ba\u00be" -1 0 168 40) (lit _ "erofs" 1024 "\u00e2\u00e1\u00f5\u00e0" 1088 16 1072 16)
+    (lit _ "exfat" 3 "EXFAT   " -1 0 100 4) (lit _ "ext2" 1080 "S\u00ef" 1144 16 1128 16) (lit _ "f2fs" 1024 "\u0010 \u00f5\u00f2" 1148 1024 1132 16) (lit _ "vfat" 82 "FAT32   " 71 11 67 4) (lit _ "vfat" 54 "FAT1" 43 11 39 4)
+    (lit _ "iso9660" 32769 "CD001" 32808 32 -1 0) (lit _ "ntfs" 3 "NTFS    " -1 0 72 8) (lit _ "squashfs" 0 "hsqs" -1 0 -1 0) (lit _ "swap" 4086 "SWAPSPACE2" 1052 16 1036 16) (lit _ "xfs" 0 "XFSB" 108 12 32 16)))
+(go/func eachByte "eachByte is S with a byte for each character, as the signs above are written.\n" ^string [^string s]
+  (let [b (make (slice byte) 0 (len s))] (range [_ r s] (set! b (append b (conv byte r)))) (conv string b)))
+(go/func blkid ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        b (make (slice byte) 69632)
+        all (== (len names) 0)]
+    (when all
+      (let [(values blocks _) (machine/Blocks)]
+        (slices/SortFunc blocks (fn ^int [^machine/Block a ^machine/Block b] (strings/Compare (.-Name a) (.-Name b))))
+        (range [_ one blocks] (when (> (aget (.-Row one) machine/Sectors) 0) (set! names (append names (+ "/dev/" (.-Name one))))))))
+    (range [_ name names]
+      (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC syscall/O_NONBLOCK) 0)
+            n 0]
+        (when (!= err nil) (continue)) ; nothing is said of what can't be read
+        (while (< n (len b))
+          (let [(values k err) (read fd (subslice b n))]
+            (when (or (!= err nil) (<= k 0)) (break))
+            (set! n + k)))
+        (let [s (conv string (subslice b _ n))
+              (values label own kind) (known s)]
+          (syscall/Close fd)
+          (when (== kind "") (continue))
+          (.Say (.-Out c) (+ name ":"))
+          (when (!= label "") (.Say (.-Out c) (+ " LABEL=\"" label "\"")))
+          (when (!= own "") (.Say (.-Out c) (+ " UUID=\"" own "\"")))
+          (.Say (.-Out c) (+ " TYPE=\"" kind "\"\n")))))
+    0))
+(go/func known "known is what the first bytes of a disk tell.\n" [^string s] :results [^string label ^string own ^string kind]
+  (range [_ m marks]
+    (let [sign (eachByte (.-sign m))]
+      (when (or (< (len s) (+ (.-at m) (len sign))) (!= (subslice s (.-at m) (+ (.-at m) (len sign))) sign)) (continue))
+      (set! kind (.-kind m))
+      (when (and (>= (.-label m) 0) (>= (len s) (+ (.-label m) (.-most m))))
+        (set! label (subslice s (.-label m) (+ (.-label m) (.-most m))))
+        (when (== kind "f2fs")
+          (let [^{:tag (slice uint16)} wide (zero (slice uint16))]
+            (for [i 0] (< (+ i 1) (len label)) (set! i + 2)
+              (let [v (.Uint16 binary/LittleEndian (conv (slice byte) (subslice label i)))]
+                (when (== v 0) (break))
+                (set! wide (append wide v))))
+            (set! label (conv string (utf16/Decode wide)))))
+        (set! (values label _ _) (strings/Cut label "\u0000"))
+        (when (or (== kind "vfat") (== kind "iso9660")) (set! label (strings/TrimRight label " ")))
+        (when (and (== kind "vfat") (== label "NO NAME")) (set! label "")))
+      (when (and (>= (.-own m) 0) (>= (len s) (+ (.-own m) (.-size m))))
+        (let [raw (conv (slice byte) (subslice s (.-own m) (+ (.-own m) (.-size m))))]
+          (switch (.-size m)
+            (case [16] (let [h (inHex (conv string raw) "")]
+                         (when (!= (strings/Trim h "0") "") (set! own (+ (subslice h _ 8) "-" (subslice h 8 12) "-" (subslice h 12 16) "-" (subslice h 16 20) "-" (subslice h 20))))))
+            (case [40] (set! (values own _ _) (strings/Cut (conv string raw) "\u0000")))
+            (default (slices/Reverse raw) ; the last byte is the greatest
+                     (set! own (strings/ToUpper (inHex (conv string raw) "")))
+                     (when (== (.-size m) 4) (set! own (+ (subslice own _ 4) "-" (subslice own 4))))))))
+      (when (== kind "ext2")
+        (let [bits (fn ^uint32 [^int at] (.Uint32 binary/LittleEndian (conv (slice byte) (subslice s at))))]
+          (cond (or (!= (bit-and-not (bits 1120) 0x1e) 0) (!= (bit-and-not (bits 1124) 7) 0)) (set! kind "ext4") ; what neither of the older two has
+                (!= (bit-and (bits 1116) 4) 0) (set! kind "ext3"))))
+      (return)))
+  (return))
+
+(go/func dmesg ^int [^{:tag (* Call)} c]
+  (let [size (conv int64 0)] ; 0: all there is
+    (when (or (.Has c \c) (.Has c \n)) (return (.fail c "what the kernel said is only shown here, never cleared or set")))
+    (when (.Has c \s)
+      (let [(values n ok) (.numbered c (.Last c \s ""))]
+        (when (not ok) (return 1))
+        (set! size (max 16384 n)))) ; less is never asked for: of a short end the kernel gives only whole messages
+    (let [(values text err) (machine/Messages (conv int size))]
+      (when (!= err nil) (return (.fail c (+ "klogctl: " (reason err)))))
+      (when (.Has c \r) (.Say (.-Out c) text))
+      (when (not (.Has c \r))
+        (range [line (strings/Lines text)]
+          (let [n (strings/IndexByte line \>)]
+            (when (and (> n 1) (== (aget line 0) \<) (== (+ 1 (digits (subslice line 1))) n)) (set! line (subslice line (+ n 1))))
+            (.Say (.-Out c) line))))
+      (when (and (!= text "") (not (strings/HasSuffix text "\n"))) (.Byte (.-Out c) \newline))
+      0)))
+
+;; ---- sysctl: /proc/sys as names, whose dots part them; a dot in a name is written /
+(go/func swapped "swapped is S with . for / and / for .\n" ^string [^string s] (strings/Map (fn ^rune [^rune r] (cond (== r \.) (return \/) (== r \/) (return \.)) r) s))
+(go/func sysctl ^int [^{:tag (* Call)} c]
+  (when (.Has c \w) (return (.fail c "the kernel's settings are only shown here, never set")))
+  (when (.Has c \p) (return (.fail c "the kernel's settings are only shown here, never set")))
+  (let [names (.-Args c)]
+    (when (.Has c \a) (set! names (lit (slice string) ".")))
+    (range [_ name names]
+      (when (strings/Contains name "=") (return (.fail c "the kernel's settings are only shown here, never set"))))
+    (range [_ name names]
+      (let [at name
+            first (strings/IndexAny name "./")]
+        (when (and (>= first 0) (== (aget name first) \.)) (set! at (swapped name)))
+        (set! at (strings/Trim at "/"))
+        (let [(values f err) (look/File (+ "/proc/sys/" at) true)]
+          (when (or (== name "") (!= err nil) (strings/Contains (+ "/" at "/") "/../"))
+            (if (.Has c \e) (set! (.-status c) 1) (.complain c (+ "error: '" name "' is an unknown key")))
+            (continue))
+          (.setting c at (== (look/Kind (aget f look/Mode)) \d)))))
+    0))
+(go/method setting "setting shows the setting at a place below /proc/sys, or all in it; what can't be read is passed over.\n" [^{:tag (* Call)} c ^string at ^bool all]
+  (when all
+    (let [(values names _) (look/Names (+ "/proc/sys/" at))]
+      (range [_ name names]
+        (let [one (strings/TrimPrefix (+ at "/" name) "/")
+              (values f err) (look/File (+ "/proc/sys/" one) true)]
+          (when (== err nil) (.setting c one (== (look/Kind (aget f look/Mode)) \d))))))
+    (return))
+  (let [(values text err) (look/Text (+ "/proc/sys/" at))]
+    (when (!= err nil)
+      (when (== err syscall/EACCES) (return)) ; one that can only be set
+      (if (.Has c \e) (set! (.-status c) 1) (.complain c (+ "error reading key '" (swapped at) "': " (reason err))))
+      (return))
+    (range [line (strings/Lines text)]
+      (when (not (.Has c \n)) (.Say (.-Out c) (+ (swapped at) " = ")))
+      (.Say (.-Out c) (+ (strings/TrimSuffix line "\n") "\n")))))
+
+;; ---- last, who
+(go/func last "last shows /var/log/wtmp from its end: who came, where, from where; a start of the machine and, where one is told, its kernel.\n" ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [(values text err) (look/Text "/var/log/wtmp")
+        each 400 ; the C library's struct utmpx
+        zone (zoneNow)]
+    (when (!= err nil) (return (.fail c (+ "can't open '/var/log/wtmp': " (reason err)))))
+    (.Say (.-Out c) "USER       TTY            HOST               LOGIN        TIME\n")
+    (for [at (- (* each (/ (len text) each)) each)] (>= at 0) (set! at - each)
+      (let [r (subslice text at (+ at each))
+            field (fn ^string [^int from ^int to] (let [(values s _ _) (strings/Cut (subslice r from to) "\u0000")] s))
+            (values user line host) (values (field 44 76) (field 8 40) (field 76 332))
+            kind (.Uint16 binary/LittleEndian (conv (slice byte) (subslice r 0 2)))
+            second (conv int64 (.Uint64 binary/LittleEndian (conv (slice byte) (subslice r 344 352))))]
+        (cond (== line "~") (do (when (!= user "reboot") (continue)) (set! line "system boot"))
+              (or (== user "") (== line "") (== user "LOGIN") (== kind 0) (== kind 8)) (continue)) ; nobody, or one who left
+        (.Say (.-Out c) (+ (behind user 10) " " (behind line 14) " " (behind host 18) " " (stamp "%b %e %H:%M" (.at zone second) 0) "\n"))))
+    0))
+(go/func who "who would show who is there; the C library keeps no list of them.\n" ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (when (.Has c \H) (.Say (.-Out c) "USER\t\tTTY\t\tIDLE\tTIME\t\t HOST\n"))
+  0)

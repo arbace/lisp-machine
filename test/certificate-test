@@ -1,0 +1,5 @@
+#!/bin/bash
+# test/certificate-test: the key and the certificate that bin/lib/certificate.ae makes, held to openssl: the key is sound, the certificate its own and signed by it, its fields and
+# extensions those that openssl writes from the kernel's certs/default_x509.genkey. The control: one digit of the certificate turned, and it is no longer signed by the key.
+# Some 10 seconds; needs openssl. The key is this test's own and gone with it; nothing of it is printed.
+exec "${0%/*}/../bin/lib/tool" test/certificate "$@"

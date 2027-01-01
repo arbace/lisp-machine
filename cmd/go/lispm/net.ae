@@ -1,0 +1,140 @@
+;; What the kernel tells of the network: its interfaces, their addresses, routes, neighbours and rules, by a netlink socket, and the sockets in /proc/net; found once for the commands that show it
+;; (cmd/go/lispm/text) and for the prompt, which loads this file when it is first asked for. Nothing is set here. What has many numbers is a row of them with named places, as in look.ae.
+(ns go.lispm.net (:require [arbace.go :as go]))
+(go/package net :path "lispm/net" :files ["net.go"])
+(go/file "net.go" :doc "Package net finds what the kernel tells of the network: plan/COMMANDS.md.\n" :imports [[binary "encoding/binary"] [netip "net/netip"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [look "lispm/look"]])
+
+(go/type Told "One thing the kernel told: the numbers of its head and, by their own numbers, the values that came with it.\n" (struct ^{:tag (slice int64)} Row ^{:tag (map int string)} With))
+(go/func ask "ask sends a question, its kind and its head, and gathers what answers it; ALL: everything there is, else one thing.\n"
+  [^int kind ^{:tag (slice byte)} head ^bool all ^{:tag (func [^{:tag (slice byte)} b])} f] :results [error]
+  (let [order binary/LittleEndian
+        (values fd err) (syscall/Socket syscall/AF_NETLINK (bit-or syscall/SOCK_RAW syscall/SOCK_CLOEXEC) syscall/NETLINK_ROUTE)
+        out (make (slice byte) 16 (+ 16 (len head)))
+        b (make (slice byte) 65536)
+        flags syscall/NLM_F_REQUEST]
+    (when (!= err nil) (return err))
+    (defer (syscall/Close fd))
+    (when all (set! flags (bit-or flags syscall/NLM_F_DUMP)))
+    (.PutUint32 order (subslice out 0) (conv uint32 (+ 16 (len head))))
+    (.PutUint16 order (subslice out 4) (conv uint16 kind))
+    (.PutUint16 order (subslice out 6) (conv uint16 flags))
+    (.PutUint32 order (subslice out 8) 1)
+    (let [err (syscall/Sendto fd (append out (spread head)) 0 (addr (lit syscall/SockaddrNetlink :Family syscall/AF_NETLINK)))]
+      (when (!= err nil) (return err)))
+    (while true
+      (let [(values n _ err) (syscall/Recvfrom fd b 0)
+            left (subslice b _ (max n 0))]
+        (cond (== err syscall/EINTR) (continue)
+              (!= err nil) (return err)
+              (== n 0) (return nil))
+        (while (>= (len left) 16)
+          (let [size (conv int (.Uint32 order left))
+                what (.Uint16 order (subslice left 4))]
+            (when (or (< size 16) (> size (len left))) (return syscall/EBADMSG))
+            (switch what
+              (case [syscall/NLMSG_DONE] (return nil))
+              (case [syscall/NLMSG_ERROR]
+                (let [code (conv int32 (.Uint32 order (subslice left 16)))] (if (== code 0) (return nil) (return (conv syscall/Errno (- code))))))
+              (default (f (subslice left 16 size))))
+            (when (not all) (return nil))
+            (set! left (subslice left (min (len left) (bit-and (+ size 3) (bit-not 3)))))))))
+    nil))
+(go/func attributes "attributes are the values in B, by their numbers.\n" ^{:tag (map int string)} [^{:tag (slice byte)} b]
+  (let [out (make (map int string))]
+    (while (>= (len b) 4)
+      (let [size (conv int (.Uint16 binary/LittleEndian b))]
+        (when (or (< size 4) (> size (len b))) (break))
+        (set! (aget out (bit-and (conv int (.Uint16 binary/LittleEndian (subslice b 2))) 0x3fff)) (conv string (subslice b 4 size)))
+        (set! b (subslice b (min (len b) (bit-and (+ size 3) (bit-not 3)))))))
+    out))
+(go/func Number "Number is the number that a value holds, 0 when there is none.\n" ^int64 [^string s]
+  (let [v (conv uint64 0)]
+    (for [i (- (len s) 1)] (>= i 0) (dec! i) (set! v (bit-or (<< v 8) (conv uint64 (aget s i)))))
+    (conv int64 v)))
+(go/func Words32 "Words32 are the numbers of four bytes each that a value holds.\n" ^{:tag (slice int64)} [^string s]
+  (let [^{:tag (slice int64)} all (zero (slice int64))]
+    (while (>= (len s) 4) (set! all (append all (Number (subslice s _ 4)))) (set! s (subslice s 4)))
+    all))
+(go/func told "told asks for all of a kind. SIZES are how many bytes each number of the head takes, 0 before one that is left out.\n"
+  [^int kind ^{:tag (slice byte)} head ^bool all ^{:tag (slice int)} sizes] :results [(slice Told) error]
+  (let [^{:tag (slice Told)} out (zero (slice Told))
+        err (ask kind head all
+                 (fn [^{:tag (slice byte)} b]
+                   (let [(values at one) (values 0 (lit Told))]
+                     (range [_ n sizes]
+                       (when (< n 0) (set! at - n) (continue)) ; so many that say nothing
+                       (when (> (+ at n) (len b)) (return))
+                       (set! (.-Row one) (append (.-Row one) (Number (conv string (subslice b at (+ at n))))))
+                       (set! at + n))
+                     (set! (.-With one) (attributes (subslice b at)))
+                     (set! out (append out one)))))]
+    (return out err)))
+
+;; an interface: what hardware it is, its own number, what holds of it; and by their numbers what came with it
+(go/const [Hardware iota] [Index] [Flags])
+(go/const [LinkAddress 1] [LinkBroadcast 2] [LinkName 3] [LinkMtu 4] [LinkOf 5] [LinkQueue 6] [LinkMaster 10] [LinkLength 13] [LinkState 16] [LinkGroup 27])
+(go/func Links "Links are the interfaces.\n" [] :results [(slice Told) error]
+  (told syscall/RTM_GETLINK (make (slice byte) 16) true (lit (slice int) -2 2 4 4 -4)))
+;; an address: 2 is the internet's old kind, 10 the new; how many bits of it are the net's, what holds of it, how far it is good, whose it is
+(go/const [Family iota] [Bits] [Holds] [Scope] [On])
+(go/const [AddressFar 1] [Address 2] [AddressLabel 3] [AddressBroadcast 4] [AddressLives 6] [AddressFlags 8])
+(go/func Addresses "Addresses are the addresses of all interfaces; of one family, or 0 of both.\n" [^int family] :results [(slice Told) error]
+  (let [head (make (slice byte) 8)]
+    (set! (aget head 0) (conv byte family))
+    (told syscall/RTM_GETADDR head true (lit (slice int) 1 1 1 1 4))))
+;; a route: its family, the bits of where it leads and of where from, its service, its table, who made it, its scope, its kind, what holds of it
+(go/const [RouteFamily iota] [To] [From] [Service] [Table] [Maker] [RouteScope] [Kind] [RouteFlags])
+(go/const [RouteTo 1] [RouteFrom 2] [RouteIn 3] [RouteOut 4] [RouteVia 5] [RouteMetric 6] [RouteSource 7] [RouteMore 8] [RouteTable 15])
+(go/var routeHead (lit (slice int) 1 1 1 1 1 1 1 1 4))
+(go/func Routes "Routes are the routes of a family.\n" [^int family] :results [(slice Told) error]
+  (let [head (make (slice byte) 12)]
+    (set! (aget head 0) (conv byte family))
+    (told syscall/RTM_GETROUTE head true routeHead)))
+(go/func RouteFor "RouteFor is the route by which the kernel would reach an address; from that address, in by that interface and out by that one, where they are given.\n" [^netip/Addr to ^netip/Addr from ^int64 in ^int64 out] :results [(slice Told) error]
+  (let [b (.AsSlice to)
+        head (append (lit (slice byte) 2 (conv byte (* 8 (len b))) 0 0 0 0 0 0 0 0 0 0 (conv byte (+ 4 (len b))) 0 1 0) (spread b))]
+    (when (== (len b) 16) (set! (aget head 0) 10))
+    (when (.IsValid from)
+      (set! (aget head 2) (conv byte (.BitLen from)))
+      (set! head (append head (conv byte (+ 4 (/ (.BitLen from) 8))) 0 (conv byte RouteFrom) 0))
+      (set! head (append head (spread (.AsSlice from)))))
+    (range [i on (lit (slice int64) in out)]
+      (when (!= on 0) (set! head (.AppendUint32 binary/LittleEndian (append head 8 0 (conv byte (+ RouteIn i)) 0) (conv uint32 on)))))
+    (told syscall/RTM_GETROUTE head false routeHead)))
+(go/func Rules "Rules are the rules that say which table of routes holds, in their order.\n" [^int family] :results [(slice Told) error]
+  (let [head (make (slice byte) 12)]
+    (set! (aget head 0) (conv byte family))
+    (told syscall/RTM_GETRULE head true (lit (slice int) 1 1 1 1 1 -2 1 4)))) ; family, bits to, bits from, service, table, kind, flags
+;; a neighbour: its family, on which interface, what is known of it, what holds of it, its kind
+(go/const [NearFamily iota] [NearOn] [NearState] [NearFlags] [NearKind])
+(go/const [NearAddress 1] [NearLink 2] [NearTimes 3] [NearProbes 4])
+(go/func Neighbours "Neighbours are those the machine has spoken with on its own nets; of one family, or 0 of both.\n" [^int family] :results [(slice Told) error]
+  (let [head (make (slice byte) 12)]
+    (set! (aget head 0) (conv byte family))
+    (told syscall/RTM_GETNEIGH head true (lit (slice int) 1 -3 4 2 1 1))))
+
+(go/func Plain "Plain is an address as it is written, \"\" when the bytes are none.\n" ^string [^string bytes]
+  (let [(values a ok) (netip/AddrFromSlice (conv (slice byte) bytes))] (if ok (return (.String a)) (return ""))))
+
+;; ---- sockets, as /proc/net has them
+(go/type Socket (struct ^{:tag (slice int64)} Row ^netip/Addr Ours ^netip/Addr Theirs))
+(go/const [OurPort iota] [TheirPort] [State] [ToSend] [ToRead] [SocketUser] [Inode])
+(go/func sixteen "sixteen is the number that hexadecimal digits are.\n" ^int64 [^string s] (let [(values v _) (strconv/ParseUint s 16 64)] (conv int64 v)))
+(go/func AddressOf "AddressOf reads an address as /proc/net writes it: words of four bytes, each from its last byte on.\n" ^netip/Addr [^string s]
+  (let [b (make (slice byte) 0 16)]
+    (for [i 0] (<= (+ i 8) (len s)) (set! i + 8)
+      (set! b (.AppendUint32 binary/LittleEndian b (conv uint32 (sixteen (subslice s i (+ i 8)))))))
+    (let [(values a _) (netip/AddrFromSlice b)] a)))
+(go/func Sockets "Sockets are those of KIND: tcp, udp, raw, with a 6 behind it those of the internet's new kind.\n" [^string kind] :results [(slice Socket) error]
+  (let [(values text err) (look/Text (+ "/proc/net/" kind))
+        ^{:tag (slice Socket)} all (zero (slice Socket))]
+    (range [i line (strings/Split text "\n")]
+      (let [f (strings/Fields line)]
+        (when (or (== i 0) (< (len f) 10)) (continue))
+        (let [(values a ours _) (strings/Cut (aget f 1) ":")
+              (values b theirs _) (strings/Cut (aget f 2) ":")
+              (values send read _) (strings/Cut (aget f 4) ":")
+              (values user _) (strconv/ParseInt (aget f 7) 10 64)
+              (values inode _) (strconv/ParseInt (aget f 9) 10 64)]
+          (set! all (append all (lit Socket (lit (slice int64) (sixteen ours) (sixteen theirs) (sixteen (aget f 3)) (sixteen send) (sixteen read) user inode) (AddressOf a) (AddressOf b)))))))
+    (return all err)))

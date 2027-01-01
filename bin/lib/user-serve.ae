@@ -1,0 +1,8 @@
+;; bin/user-serve, which says what it is: the services of the prompt tried on this host by init/serve-check.ae.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/on-host.ae"))
+(ns user-serve (:require [host] [on-host]))
+
+(let [init (host/said-of "PROMPT_INIT" (str host/repo "/init"))
+      {:keys [exit said err] :as trial} (on-host/tried "user-serve" "serve-check.ae" 120 (fn [w] {"PROMPT_INIT" init "WORDS_TRIAL" (str w "/trial") "GOMEMLIMIT" "700MiB"}))]
+  (when-not (zero? exit) (host/say "FAIL: user-serve: it ended early:") (doseq [f [said err], l (take-last 5 (host/lines (host/text f)))] (host/say l)) (host/end 1))
+  (host/end (on-host/held "user-serve" "serve-host.txt" trial (first *command-line-args*))))

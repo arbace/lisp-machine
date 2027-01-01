@@ -1,0 +1,19 @@
+;; bin/vdso-check, which says what it is: the vDSO of a kernel called in that kernel, by init/vdso.c as process 1 of an archive of its own.
+(let [lib (.getParent (java.io.File. ^String *file*))] (doseq [f ["toolchain" "../../init/cpio"]] (load-file (str lib "/" f ".ae"))))
+(ns vdso-check (:require [arbace.string :as str] [host] [toolchain] [cpio]))
+
+(let [[image nm :as args] *command-line-args*, _ (when-not (and (= 2 (count args)) (.isFile (host/file image))) (host/usage "vdso-check"))
+      steps (str (System/getenv "ARBACE") "/test/core/native-obj/unwind"), _ (when-not (.isFile (host/file steps "/steps.c")) (host/die (str "vdso-check: no " steps "/steps.c")))
+      gcc (toolchain/gcc), t (host/scratch "vdso" (System/getenv "LISPM_STORE")), archive (str t "/initramfs.cpio")
+      made (host/pass {:in (str host/repo "/init")} gcc "-Wall" "-Wextra" "-Werror" "-O1" "-static" "-no-pie" "-fno-pie" "-fcf-protection=none" (str "-I" steps) "-o" (str t "/init") "vdso.c")]
+  (when-not (zero? made) (host/end made))
+  (cpio/alone (str t "/init") archive)
+  (host/end
+    (reduce max (for [[as more] [["" ""] ["-tsc" " clocksource=tsc tsc=reliable"]]]
+      (let [path (str host/repo "/results/k3/" nm "-vdso" as ".txt")
+            {:keys [err]} (host/run {:to path} (str host/repo "/bin/kdvmm") "-mem" "512" "-timeout" "60s" "-irq" "-cmdline" (str "console=ttyS0 rdinit=/init" more) "-initrd" archive image)
+            text (host/text path), ls (host/lines text), n (count (filter #(re-find #"^vdso: .*: right" %) ls))
+            ok (and (= n 19) (not (re-find #"WRONG|(?m)^steps: " text)) (str/includes? (str "\n" text) "\nvdso: ended by signal 0, status 0"))
+            ways (str/join "\n" (for [l ls :when (str/includes? l "the ways out: ")] (str/replace (str/replace l "\r" "") #"^.*right: " "")))]
+        (host/say (str "vdso-check: " nm as ": " (if ok "ok" "WRONG") ", " n " of 19 right; " ways "; " (first (str/split (str (last (host/lines err))) #";"))))
+        (if ok 0 1))))))

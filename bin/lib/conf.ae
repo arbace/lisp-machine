@@ -1,0 +1,152 @@
+;; bin/own-config, which says what its steps are: the kernel's configuration files, written by the kernel's own program conf, which Arbace compiled.
+;; conf itself starts nothing: what it would ask a shell, bin/lib/conf-answers.c reads from the table. For a new table (ask) conf is run for each NAME, and what it asks that has no answer
+;; yet is asked of a shell, with the pinned gcc and the host's binutils.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/toolchain.ae"))
+(ns conf (:require [arbace.string :as str] [host] [toolchain]))
+
+(def tree (System/getenv "LISPM_TREE"))
+(def work (System/getenv "LISPM_WORK"))
+(def own "Where the configurations go, and the program that writes them." (str (host/said-of "OWN_WORK" (str (System/getenv "LISPM_STORE") "/own")) "/config"))
+(def program (str own "/conf"))
+(def program-by-gcc (host/said-of "CONF_GCC" (str work "/b4/a/out/scripts/kconfig/conf")))
+(def table (str host/repo "/pin/conf-answers.tsv"))
+(def names ["k0" "b4" "b4c" "alp"])
+(defn- refuse [& words] (host/die (apply str "own-config: " words)))
+(defn- pinned "The string that stands behind KEY in the pin FILE." [file key]
+  (or (second (re-find (re-pattern (str key " \"([^\"]*)\"")) (host/text (str host/repo "/pin/" file)))) (refuse "pin/" file " has no " key)))
+
+(defn- given "What make gives conf of the environment: the names of the programs (none is started), the kernel's version, the compiler's banner. Alpine's builder has pahole 1.32 beside." [name answers]
+  {"srctree" tree "ARCH" "x86_64" "SRCARCH" "x86" "KERNELVERSION" (pinned "linux.edn" ":version") "CC" "gcc" "LD" "ld" "NM" "nm" "OBJCOPY" "objcopy" "AR" "ar" "RUSTC" "no-rustc" "BINDGEN" "bindgen"
+   "PYTHON3" "python3" "PAHOLE_VERSION" (if (= name "alp") "132" "0") "RUSTC_VERSION_TEXT" "" "CC_VERSION_TEXT" (pinned "toolchain.edn" ":gcc") "KCONFIG_CONFIG" ".config" "LC_ALL" "C" "CONF_ANSWERS" answers})
+(defn- conf "Runs EXE in DIR with WORDS." [exe dir env & words] (apply host/run {:in dir :env env} exe words))
+
+;; ---- lists of options, one put over another
+(defn- option "The option a line sets or says is not set; nil for another line." [line]
+  (second (or (re-find #"^CONFIG_([A-Za-z0-9_]+)=" line) (re-find #"^# CONFIG_([A-Za-z0-9_]+) is not set$" line))))
+(defn- over "The lines BELOW without the options that ABOVE names, then ABOVE's." [below above]
+  (let [named (set (keep option above))] (concat (remove #(named (option %)) below) above)))
+(defn- in-lines [ls] (str/join (map #(str % "\n") ls)))
+(defn- plan [name] (filter option (host/lines (host/text (str host/repo "/plan/" name ".config")))))
+(defn- not-held "The lines of LS that aren't so in the configuration MADE: one that is set stands there, one that is not set isn't set." [ls made]
+  (let [there (set made), on (set (keep #(when-not (str/starts-with? % "#") (option %)) made))]
+    (remove #(if (str/starts-with? % "#") (not (on (option %))) (there %)) ls)))
+
+(defn- alpine "Alpine's own list for its linux-virt, which its pin holds; what plan/alp.config turns off; and the place of the key that signs modules." []
+  (let [recipe (str (System/getenv "LISPM_STORE") "/src/alpine-" (pinned "alpine.edn" ":version") "/virt.x86_64.config")]
+    (when-not (= (host/sha256 (host/bytes-of recipe)) (pinned "alpine.edn" "\"virt.x86_64.config\"")) (refuse recipe " is not pin/alpine.edn's"))
+    (concat (host/lines (host/text recipe)) (plan "alp") [(str "CONFIG_MODULE_SIG_KEY=\"" (or (System/getenv "LISPM_KEY") (str work "/alp/signing_key.pem")) "\"")])))
+
+(defn- write
+  "NAME's configuration in DIR, by EXE. As make does it: nothing on but what the kernel's list for the smallest asks, that list's second part over it, then ours, and after each conf fills in what follows. Alpine's is whole from the start.
+  FAILED is given the first run of conf that ends otherwise than well."
+  [exe name dir answers failed]
+  (let [f (str dir "/.config"), env (given name answers), said (atom "")
+        step (fn [more & words] (let [r (apply conf exe dir (merge env more) words)] (swap! said str (:out r) (:err r)) (when-not (zero? (:exit r)) (failed r)) (host/lines (host/text f))))
+        filled (fn [ls] (host/write! f (in-lines ls)) (step {} "--olddefconfig" "Kconfig"))
+        tiny (fn [d] (host/lines (host/text (str tree d "/configs/tiny.config"))))]
+    (.mkdirs (host/file dir)) (.delete (host/file f))
+    (let [made (if (= name "alp") (filled (alpine))
+                   (-> (step {"KCONFIG_ALLCONFIG" "kernel/configs/tiny-base.config"} "--allnoconfig" "Kconfig") (over (concat (tiny "/kernel") (tiny "/arch/x86"))) filled (over (plan name)) filled))]
+      (host/write! (str dir "/said") @said)
+      made)))
+
+(defn- wanted "The SHA-256 of gcc's: the committed record's, or for one without a record that of the build in the store; nil when there is neither." [name]
+  (let [record (host/file host/repo "/ref/build-" name ".edn"), built (host/file work "/" name "/a/out/.config")]
+    (cond (.exists record) (second (re-find #":dotconfig-sha256 \"(\w+)\"" (host/text record))) (.exists built) (host/sha256 (host/bytes-of built)))))
+
+(defn- made! [name dir answers]
+  (let [made (write program name dir answers #(refuse name ": conf ended with " (:exit %) ": " (str/trim (:err %)))), sha (host/sha256 (host/bytes-of (str dir "/.config"))), judge (wanted name)]
+    (when-let [l (first (not-held (plan name) made))] (refuse name ": not taken: " l))
+    (cond (nil? judge) (host/say (str "own-config: " name ": " (count (keep option made)) " options; nothing of gcc's here to hold it to"))
+          (= judge sha) (host/say (str "own-config: " name ": " (count (keep option made)) " options, byte for byte what gcc's conf wrote"))
+          :else (refuse name ": " dir "/.config is not what gcc's conf wrote"))))
+
+;; ---- the answers
+(defn- about "[PROGRAM WHAT] of a question, in few words of ours: nothing of the kernel's text but the names of its scripts and options of programs." [q]
+  (if-let [[_ what] (re-find #"gcc -Werror\s+(\S.*?) -c -x c /dev/null" q)] ["gcc" what]
+    (if-let [[_ what] (re-find #"\{ ld -v (.*?); \}" q)] ["ld" what]
+      (if-let [[_ what] (re-find #"@/scripts/([a-z_-]+\.sh)" q)] ["a script" what]
+        (cond (re-find #"^\{ gcc|^gcc|`gcc" q) ["gcc" (if (str/includes? q "plugin") "its plugins" (re-find #"-m\d\d" q))]
+              (re-find #"\{ printf" q) ["gcc" "an instruction or line of assembler"]
+              (re-find #"\{ echo '" q) ["gcc" "a line of C"]
+              (re-find #"^(set|expr|\{ test)" q) ["the shell" "a part of an answer above"]
+              :else [(or (re-find #"objcopy|openssl|python3|bindgen|command|\bnm\b|\bar\b" q) "the shell") "whether it is there, and which"])))))
+
+(def plugins "Where gcc's plugins are is another place on each host: this question's answer is the question, which the shell that a later one goes to answers." "gcc -print-file-name=plugin")
+(defn- ask! []
+  (let [new (str table ".new"), place (str own "/ask"), path (toolchain/path-with-gcc), rows (atom [])
+        answer (fn [name q] ; (the shell has what conf has: a question may say $CC and mean the variable)
+                 (if (= q plugins) (str "`" q "`") (str/replace (str/trimr (:out (host/run {:env (assoc (given name new) "PATH" path)} "sh" "-c" (str/replace q "@/" (str tree "/"))))) "\n" " ")))]
+    (host/write! new "")
+    (doseq [name names]
+      (while (let [open (atom nil)]
+               (try (write program name place new #(throw (ex-info "" (reset! open %)))) (catch Exception e (when-not @open (throw e))))
+               (when-let [{:keys [exit err]} @open]
+                 (let [[_ key q] (or (re-find #"conf: a question without an answer: ([0-9a-f]{16}): (.*)" err) (refuse name ": conf ended with " exit ": " err))]
+                   (when (some #(= key (first %)) @rows) (refuse "asked twice: " q))
+                   (swap! rows conj (into [key (answer name q)] (about q)))
+                   (host/write! new (in-lines (map #(str/join "\t" %) @rows))) true)))))
+    (host/write! table (str "# What the kernel's program conf asks a shell while it reads the Kconfig files, and what the shell answers where gcc is " (pinned "toolchain.edn" ":gcc") " and ld is " (pinned "toolchain.edn" ":ld") ".\n"
+                            "# Written by bin/own-config ask. KEY TAB ANSWER TAB PROGRAM TAB WHAT: KEY is the question's FNV-1a (bin/lib/conf-answers.c); y and n: it takes that, or not.\n"
+                            (host/text new)))
+    (.delete (host/file new))
+    (host/say (str "own-config: " (count @rows) " answers in pin/conf-answers.tsv"))))
+
+;; ---- conf held to gcc's
+(defn- judge! [dir]
+  (let [[own gcc] [program program-by-gcc], bad (atom 0), n (atom 0)
+        told (fn [ok what] (swap! n inc) (when-not ok (swap! bad inc)) (host/say (str (if ok "ok: " "FAIL: ") what)))
+        path (toolchain/path-with-gcc), made (host/lines (host/text (str dir "/b4/.config"))), at (str dir "/judge")
+        both (fn [ls more & words]
+               (for [exe [own gcc]]
+                 (do (.mkdirs (host/file at)) (host/write! (str at "/.config") (in-lines ls))
+                     (assoc (apply conf exe at (merge (given "b4" table) {"PATH" path} more) words) :config (host/text (str at "/.config"))))))
+        alike (fn [what test [a b]] (told (and (= a b) (test a)) (str what ": the same words, status " (:exit a) " and file")))
+        fewer (remove #(contains? #{"EXT2_FS" "PRINTK" "VIRTIO_BLK"} (option %)) made)
+        kconfig (fn [text] (let [f (str at "/Kconfig.wrong")] (.mkdirs (host/file at)) (host/write! f text) f))]
+    (alike "olddefconfig, three options left out" #(zero? (:exit %)) (both fewer {} "--olddefconfig" "Kconfig"))
+    (alike "listnewconfig names them" #(every? (fn [o] (str/includes? (:out %) (str "CONFIG_" o "="))) ["EXT2_FS" "PRINTK" "VIRTIO_BLK"]) (both fewer {} "--listnewconfig" "Kconfig"))
+    (alike "a list with faulty lines is warned of" #(re-find #"warning" (:err %)) (both (concat made ["CONFIG_EXT2_FS=perhaps" "CONFIG_HZ" "no option"]) {} "--olddefconfig" "Kconfig"))
+    (alike "the same list where a warning is an error" #(pos? (:exit %)) (both (concat made ["CONFIG_EXT2_FS=perhaps"]) {"KCONFIG_WERROR" "1"} "--olddefconfig" "Kconfig"))
+    (alike "a Kconfig file with an error in its grammar is refused" #(and (pos? (:exit %)) (re-find #"syntax error" (:err %))) (both [] {} "--olddefconfig" (kconfig "config A\n\tbool \"a\"\n\tdepends depends\nendmenu\n")))
+    (alike "options that need each other in a ring are refused" #(re-find #"recursive dependency" (:err %)) (both [] {} "--olddefconfig" (kconfig "config A\n\tbool \"a\"\n\tdepends on B\n\nconfig B\n\tbool \"b\"\n\tdepends on A\n")))
+    ;; the controls: one answer less, one turned
+    (let [ls (host/lines (host/text table)), line (or (first (filter #(re-find #"\ty\tgcc\t-mharden-sls=all$" %) ls)) (refuse "no such answer")), wrong (str at "/answers")
+          run #(do (host/write! wrong (in-lines %)) (let [ended (atom nil)] (try (write own "b4" (str dir "/control") wrong (fn [r] (reset! ended r) (throw (ex-info "" {})))) (catch Exception e (when-not @ended (throw e)))) @ended))]
+      (let [r (run (remove #{line} ls))] (told (and (= 9 (:exit r)) (str/includes? (:err r) (subs line 0 16))) "control: an answer that isn't there ends conf, and the question is named"))
+      (run (map #(if (= % line) (str/replace-first % "\ty\t" "\tn\t") %) ls))
+      (told (not= (wanted "b4") (host/sha256 (host/bytes-of (str dir "/control/.config")))) "control: with one answer turned the file is another"))
+    (host/say (str "own-config: " (- @n @bad) " of " @n))
+    (when (pos? @bad) (host/end 1))))
+
+;; ---- the program
+(defn- build! "conf, by Arbace's compiler and its musl, unless it is there and made of these very sources." []
+  (let [arbace (System/getenv "ARBACE"), q (str tree "/scripts/kconfig"), made (str own "/made"), log (str own "/conf.log"), of-file (host/file own "/conf.of")
+        in (fn [dir pattern] (sort (for [f (.list (host/file dir)) :when (and (re-find pattern f) (not (str/starts-with? f ".")))] (str dir "/" f))))]
+    (when-not (.isDirectory (host/file q)) (refuse "no " q " (bin/fetch)"))
+    (.mkdirs (host/file made))
+    (doseq [f ["lexer.lex.c" "parser.tab.c" "parser.tab.h"] :let [from (str (host/said-of "KCONFIG_MADE" (str work "/b4/a/out/scripts/kconfig")) "/" f), to (str made "/" f)]]
+      (when-not (.isFile (host/file to))
+        (when-not (.isFile (host/file from)) (refuse "no " from ": flex and bison make it (bin/gcc-kernel b4 config)"))
+        (host/copy! from to))
+      (when-not (= (host/digest to) (second (re-find (re-pattern (str "\"\\Q" f "\\E\" \"(\\w+)\"")) (host/text (str host/repo "/pin/kconfig-made.edn"))))) (refuse to " is not pin/kconfig-made.edn's")))
+    (let [answers (str host/repo "/bin/lib/conf-answers.c")
+          of (host/sha256 (host/latin-bytes (str/join (map host/text (concat (in q #"\.[ch]$") (in (str tree "/scripts/include") #"\.h$") (in made #"") [answers])))))]
+      (when-not (and (.canExecute (host/file program)) (.exists of-file) (= of (str/trim (host/text of-file))))
+        (when-not (str/includes? (host/text (str arbace "/bin/core-kernel")) "native-build") (refuse "the Arbace at " arbace " compiles no program over its musl yet (native-build)"))
+        (.delete of-file)
+        (let [exit (apply host/pass {:in host/repo :log log}
+                          (concat (host/words (System/getenv "OWN_CMD")) [(str arbace "/bin/core-kernel") "native-build" "--road" "objects" program "-std=gnu11" (str "-I" tree "/scripts/include") (str "-I" q) (str "-I" made)]
+                                  (for [f ["conf" "confdata" "expr" "menu" "preprocess" "symbol" "util"]] (str q "/" f ".c")) [(str made "/lexer.lex.c") (str made "/parser.tab.c") answers])), said (host/lines (host/text log))]
+          (when-not (zero? exit) (doseq [l (take-last 3 said)] (host/warn l)) (refuse "conf isn't made (" log ")"))
+          (host/write! (str of-file) (str of "\n")) (host/say (last said)))))))
+
+(let [steps *command-line-args*]
+  (when-not (and (seq steps) (every? (into #{"conf" "judge" "ask"} names) steps)) (host/usage "own-config"))
+  (build!)
+  (doseq [s steps]
+    (case s "conf" nil "ask" (ask!)
+      "judge" (do (when-not (.canExecute (host/file program-by-gcc)) (refuse "no conf by gcc at " program-by-gcc " (bin/gcc-kernel b4 config)"))
+                  (toolchain/gcc) (when-not (.isFile (host/file own "/b4/.config")) (made! "b4" (str own "/b4") table)) (judge! own))
+      (made! s (str own "/" s) table)))
+  (host/end 0))

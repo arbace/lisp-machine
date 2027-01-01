@@ -1,0 +1,4 @@
+#!/bin/bash
+# test/check-test: bin/check itself, in a copy where each of its checks is a stand-in: without a word it begins, with `all` it has more of them, another word is refused, a check that fails is told in the end. The control: the fault
+# that kept it from beginning without a word. No check is run here, no guest, no network.
+exec "${0%/*}/../bin/lib/tool" --makes test/more-drive check-test "$@"

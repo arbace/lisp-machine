@@ -17,4 +17,7 @@
    {:name "grep -o: of all expressions the match that begins first, of those the longest, as it stands in the line; the rest of a line isn't taken for its beginning"
     :when (fn [c a b] (and (grep? c) (has c \o) (right c)))}
    {:name "grep -Fi: any case, also beyond ASCII"
-    :when (fn [c a b] (or (and (= "accents" (:in c)) (= "\u00c3\u00a9a\n\u00c3\u0089\n" (:out b))) (and (grep? c) (has c \i) (or (has c \F) (= "fgrep" (:cmd c))) (right c))))}])
+    :when (fn [c a b] (or (and (= "accents" (:in c)) (= "\u00c3\u00a9a\n\u00c3\u0089\n" (:out b))) (and (grep? c) (has c \i) (or (has c \F) (= "fgrep" (:cmd c))) (right c))))}
+   {:name "sed: a label that isn't there is told before the first line is read; busybox tells it when it would go there (drawn: the label's line is the end of a file name of w)" :rare true
+    :when (fn [c a b] (let [[_ label] (re-find #"can't find label for jump to '([^']+)'" (:err b)) sets (when label (filter #(str/includes? % (str ":" label)) (str/split-lines (str/join "\n" (:args c)))))]
+                        (and (= "sed" (:cmd c)) label (= "" (:out b)) (every? #(re-find #"w [^;]*;.*:" %) sets))))}])

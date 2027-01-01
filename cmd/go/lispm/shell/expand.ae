@@ -1,0 +1,298 @@
+(in-ns 'go.lispm.shell)
+(go/file "expand.go" :imports [[regex "lispm/regex"] [sort "sort"] [strings "strings"] [look "lispm/look"] [syscall "syscall"] [utf8 "unicode/utf8"]])
+
+;; A word becomes fields, or one text. Of each byte is known whether it was quoted: q, or stood there without quotes, or came out of an expansion, both p.
+(go/type field (struct ^{:tag (slice byte)} b ^{:tag (slice byte)} how))
+(go/type words (struct ^{:tag (* Shell)} s ^{:tag (slice field)} done ^field now ^bool some ^bool blank ^bool split ^int loose ^string ifs)) ; some: the field has begun, if only by ""; blank: white space has just ended one; loose: within ${x-word}, whose text is split as well
+
+(go/method add [^{:tag (* words)} w ^string t ^bool quoted]
+  (set! (values (.-some w) (.-blank w)) (values true false))
+  (set! (.-b (.-now w)) (append (.-b (.-now w)) (spread t)))
+  (let [^byte how \p]
+    (when quoted (set! how \q))
+    (for [n (len t)] (> n 0) (dec! n) (set! (.-how (.-now w)) (append (.-how (.-now w)) how)))))
+(go/method close "close ends the field, if one has begun.\n" [^{:tag (* words)} w]
+  (when (.-some w)
+    (set! (.-done w) (append (.-done w) (.-now w)))
+    (set! (.-now w) (lit field)))
+  (set! (values (.-some w) (.-blank w)) (values false false)))
+(go/method spill "spill adds what an expansion without quotes gave: parted where a sign of IFS stands.\n" [^{:tag (* words)} w ^string t]
+  (when (or (not (.-split w)) (== (.-ifs w) "")) (when (!= t "") (.add w t false)) (return))
+  (let [from 0]
+    (for [i 0] (< i (len t)) (inc! i)
+      (let [c (aget t i)]
+        (when (< (strings/IndexByte (.-ifs w) c) 0) (continue))
+        (when (> i from) (.add w (subslice t from i) false))
+        (set! from (+ i 1))
+        (cond (or (== c \space) (== c \tab) (== c \newline))
+              (when (.-some w) (.close w) (set! (.-blank w) true))
+              (.-blank w) (set! (.-blank w) false) ; white space and another sign are one
+              :else (do (set! (.-some w) true) (.close w)))))
+    (when (< from (len t)) (.add w (subslice t from) false))))
+(go/method out "out adds the value of an expansion.\n" [^{:tag (* words)} w ^string t ^bool quoted] (if quoted (.add w t true) (.spill w t)))
+
+(go/method each "each adds all the words of $@ or $*, as the quotes and the place ask for.\n" [^{:tag (* words)} w ^string name ^{:tag (slice string)} args ^bool quoted]
+  (when (or (not (.-split w)) (and quoted (== name "*"))) (.out w (strings/Join args (.between (.-s w))) quoted) (return))
+  (range [i a args]
+    (when (> i 0) (.close w))
+    (.out w a quoted)))
+
+(go/method pieces [^{:tag (* words)} w ^{:tag (slice (* Form))} all ^bool quoted] (range [_ p all] (.piece w p quoted)))
+(go/method piece "piece expands a part of a word.\n" [^{:tag (* words)} w ^{:tag (* Form)} f ^bool quoted]
+  (switch (.-Kind f)
+    (case [Lit] (if (and (not quoted) (> (.-loose w) 0)) (.spill w (.-Text f)) (.add w (.-Text f) quoted)))
+    (case [Raw Esc] (.add w (.-Text f) true))
+    (case [Ansi] (.add w (ansiText (.-Text f)) true))
+    (case [Word] (.pieces w (.-Parts f) quoted))
+    (case [Quote]
+      (when (and (== (len (.-Parts f)) 1) (== (.-Kind (aget (.-Parts f) 0)) Var) (== (.-Text (aget (.-Parts f) 0)) "@") (.-split w) (== (len (.-args (.-s w))) 0)) (return)) ; "$@" without any: no word at all
+      (set! (values (.-some w) (.-blank w)) (values true false))
+      (.pieces w (.-Parts f) true))
+    (case [Var]
+      (when (or (== (.-Text f) "@") (== (.-Text f) "*")) (.each w (.-Text f) (.-args (.-s w)) quoted) (return))
+      (let [(values v there) (.value (.-s w) (.-Text f))]
+        (when (and (not there) (aget (.-opts (.-s w)) \u)) (.fatal (.-s w) (+ (.-Text f) ": parameter not set")))
+        (.out w v quoted)))
+    (case [Param] (.param w f quoted))
+    (case [Bad]
+      (when (!= (.-reading (.-s w)) nil) (set! (.-line (.-s w)) (.-Line (.-reading (.-s w)))))
+      (.fatal (.-s w) "syntax error: bad substitution"))
+    (case [Out] (.out w (.output (.-s w) (aget (.-Parts f) 0)) quoted))
+    (case [Math]
+      (.out w (text_ (.reckon (.-s w) (.-Parts f))) quoted))
+    (case [From Into] (.add w (.stream (.-s w) f) true))))
+(go/method reckon "reckon is the value of the arithmetic in those pieces.\n" ^int64 [^{:tag (* Shell)} s ^{:tag (slice (* Form))} parts]
+  (let [(values v why) (.arithmetic s (.flat s parts true))]
+    (when (!= why "") (.fatal s why))
+    v))
+(go/func text_ ^string [^int64 v] (decimal (conv int v)))
+(go/method flat "flat is what the pieces are as one text, nothing parted.\n" ^string [^{:tag (* Shell)} s ^{:tag (slice (* Form))} parts ^bool quoted]
+  (when (and (== (len parts) 1) (== (.-Kind (aget parts 0)) Lit)) (return (.-Text (aget parts 0))))
+  (let [w (lit words :s s)]
+    (.pieces (addr w) parts quoted)
+    (conv string (.-b (.-now w)))))
+
+(go/method asked "asked is the word that stands behind a sign in ${x-word}.\n" [^{:tag (* words)} w ^{:tag (* Form)} word ^bool quoted]
+  (when (not quoted) (inc! (.-loose w)))
+  (.tilded w word quoted false)
+  (when (not quoted) (dec! (.-loose w))))
+(go/method param "param expands ${x...}.\n" [^{:tag (* words)} w ^{:tag (* Form)} f ^bool quoted]
+  (let [s (.-s w)
+        name (.-Text f)
+        sign (.-Text (aget (.-Parts f) 0))
+        (values v there) (.value s name)
+        list (or (== name "@") (== name "*"))
+        ^{:tag (* Form)} word nil]
+    (when (== (len (.-Parts f)) 1)
+      (when (and (not there) (not list) (aget (.-opts s) \u)) (.fatal s (+ name ": parameter not set")))
+      (.out w (decimal (utf8/RuneCountInString v)) quoted)
+      (return))
+    (set! word (aget (.-Parts f) 1))
+    (let [has (and there (or (!= v "") (!= (aget sign 0) \:)))]
+      (switch sign
+        (case ["-" ":-"]
+          (cond (not has) (.asked w word quoted)
+                list (.each w name (.-args s) quoted)
+                :else (.out w v quoted))
+          (return))
+        (case ["+" ":+"] (when has (.asked w word quoted)) (return))
+        (case ["=" ":="]
+          (when (not has)
+            (set! v (.single s word quoted))
+            (when (not (isName name)) (.fatal s (+ name ": bad variable name")))
+            (.assign s name v 0))
+          (if list (.each w name (.-args s) quoted) (.out w v quoted))
+          (return))
+        (case ["?" ":?"]
+          (when (not has)
+            (let [why (.single s word quoted)]
+              (when (== why "") (set! why "parameter not set") (when (== sign ":?") (set! why + " or null")))
+              (.fatal s (+ name ": " why))))
+          (if list (.each w name (.-args s) quoted) (.out w v quoted))
+          (return))))
+    (when (and (not there) (not list) (aget (.-opts s) \u)) (.fatal s (+ name ": parameter not set")))
+    (switch sign
+      (case [":"]
+        (let [n (len v)
+              from (conv int (.reckon s (.-Parts word)))
+              many n]
+          (when (> (len (.-Parts f)) 2) (set! many (conv int (.reckon s (.-Parts (aget (.-Parts f) 2))))))
+          (.out w (piece_ v from many) quoted)))
+      (case ["/" "//"]
+        (let [p (.wild s word)
+              to ""]
+          (when (> (len (.-Parts f)) 2) (set! to (.single s (aget (.-Parts f) 2) false)))
+          (.parts w name v list quoted (fn ^string [^string t] (replaced p t to (== sign "//"))))))
+      (default
+        (let [p (.wild s word)
+              end (== (aget sign 0) \%)
+              most (== (len sign) 2)]
+          (.parts w name v list quoted
+            (fn ^string [^string t]
+              (let [n (.Part p t end most)]
+                (cond (<= n 0) (return t)
+                      end (return (subslice t _ (- (len t) n))))
+                (subslice t n)))))))))
+(go/method parts "parts does HOW with a value, or with each of $@.\n" [^{:tag (* words)} w ^string name ^string v ^bool list ^bool quoted ^{:tag (func [string] [string])} how]
+  (when (not list) (.out w (how v) quoted) (return))
+  (let [all (make (slice string) (len (.-args (.-s w))))]
+    (range [i a (.-args (.-s w))] (set! (aget all i) (how a)))
+    (.each w name all quoted)))
+(go/func piece_ "piece_ is V from the character FROM on, MANY of them; numbers below 0 count from the end.\n" ^string [^string v ^int from ^int many]
+  (let [c (conv (slice rune) v)
+        n (len c)
+        plain (== n (len v))]
+    (when (< from 0) (set! from + n) (when (< from 0) (return "")))
+    (when (>= from n) (return ""))
+    (when (< many 0) (set! many + (- n from)) (when (< many 0) (set! many n)))
+    (let [to (+ from (min many (- n from)))]
+      (if plain (return (subslice v from to)) (return (conv string (subslice c from to)))))))
+(go/func replaced "replaced is V with TO in the place of what the pattern fits, of the first such or of all.\n" ^string [^{:tag (* regex/Wild)} p ^string v ^string to ^bool all]
+  (let [^strings/Builder b (zero strings/Builder)
+        at 0]
+    (while true
+      (let [(values from end) (.Next p v at)]
+        (when (or (< from 0) (and (== from end) (or (.Empty p) (!= v "")))) (break)) ; nothing at all is only found in nothing, and by a * and its like
+        (.WriteString (addr b) (subslice v at from))
+        (.WriteString (addr b) to)
+        (set! at end)
+        (when (or (not all) (== at (len v))) (break))))
+    (when (== at 0) (when (== (.Len (addr b)) 0) (return v)))
+    (.WriteString (addr b) (subslice v at))
+    (.String (addr b))))
+
+;; ---- a word as what its place asks for
+(go/method tilded "tilded expands a word that may begin with a ~; in an assignment one may stand behind a : too.\n" [^{:tag (* words)} w ^{:tag (* Form)} f ^bool quoted ^bool assigned]
+  (let [parts (.-Parts f)]
+    (when (!= (.-Kind f) Word) (set! parts (lit (slice (* Form)) f)))
+    (range [i p parts]
+      (when (or quoted (!= (.-Kind p) Lit) (< (strings/IndexByte (.-Text p) \~) 0) (and (> i 0) (not assigned))) (.piece w p quoted) (continue))
+      (let [t (.-Text p)
+            start (== i 0)
+            loose (.-loose w)]
+        (while (!= t "")
+          (let [n (len t)]
+            (when assigned (when [k (strings/IndexByte t \:)] (>= k 0) (set! n (+ k 1))))
+            (let [one (subslice t _ n)
+                  end n]
+              (when [k (strings/IndexByte one \/)] (>= k 0) (set! end k))
+              (when assigned (when [k (strings/IndexByte (subslice one _ end) \:)] (>= k 0) (set! end k)))
+              (when (and start (== (aget one 0) \~) (or (< end n) (== i (- (len parts) 1))))
+                (when [(values home ok) (.home (.-s w) (subslice one 1 end))] ok
+                  (when (!= home "") (.add w home true))
+                  (set! one (subslice one end))))
+              (when (!= one "") (if (> loose 0) (.spill w one) (.add w one false))))
+            (set! t (subslice t n))
+            (set! start true)))))))
+(go/method home "home is what ~NAME stands for.\n" [^{:tag (* Shell)} s ^string name] :results [string bool]
+  (when (== name "") (return (.look s "HOME")))
+  (let [(values all err) (look/Text "/etc/passwd")]
+    (when (!= err nil) (return "" false))
+    (range [_ line (strings/Split all "\n")]
+      (let [f (strings/Split line ":")]
+        (when (and (> (len f) 5) (== (aget f 0) name)) (return (aget f 5) true))))
+    (return "" false)))
+(go/func plain "plain is the text of a word that nothing in it changes.\n" [^{:tag (* Form)} f] :results [string bool]
+  (switch (.-Kind f)
+    (case [Lit] (when (or (== (strings/IndexAny (.-Text f) "~*?[") -1) (== (.-Text f) "[") (== (.-Text f) "[[")) (return (.-Text f) true)))
+    (case [Raw Esc] (return (.-Text f) true))
+    (case [Quote]
+      (when (== (len (.-Parts f)) 0) (return "" true))
+      (when (and (== (len (.-Parts f)) 1) (== (.-Kind (aget (.-Parts f) 0)) Lit)) (return (.-Text (aget (.-Parts f) 0)) true))))
+  (return "" false))
+(go/method single "single is a word as one text, as in x=word.\n" ^string [^{:tag (* Shell)} s ^{:tag (* Form)} f ^bool quoted]
+  (when [(values t ok) (plain f)] ok (return t))
+  (let [w (lit words :s s)]
+    (.tilded (addr w) f quoted false)
+    (conv string (.-b (.-now w)))))
+(go/method assigned ^string [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (when [(values t ok) (plain f)] ok (return t))
+  (let [w (lit words :s s)]
+    (.tilded (addr w) f false true)
+    (conv string (.-b (.-now w)))))
+(go/method wild "wild is a word as a pattern.\n" ^{:tag (* regex/Wild)} [^{:tag (* Shell)} s ^{:tag (* Form)} f]
+  (let [w (lit words :s s)]
+    (.tilded (addr w) f false false)
+    (.pattern s (signs_ (.-now w)))))
+(go/method pattern ^{:tag (* regex/Wild)} [^{:tag (* Shell)} s ^string p]
+  (let [(values w there) (aget (.-wilds (.-all s)) p)]
+    (when (not there)
+      (when (or (== (.-wilds (.-all s)) nil) (> (len (.-wilds (.-all s))) 200)) (set! (.-wilds (.-all s)) (make (map string (* regex/Wild)))))
+      (set! w (regex/ParseWild p (lit regex/Signs :Within true)))
+      (set! (aget (.-wilds (.-all s)) p) w))
+    w))
+(go/func signs_ "signs_ is a field as a pattern: what was quoted stands behind a \\ where it would be a sign.\n" ^string [^field f]
+  (let [b (make (slice byte) 0 (+ (len (.-b f)) 8))]
+    (range [i c (.-b f)]
+      (when (and (== (aget (.-how f) i) \q) (>= (strings/IndexByte "*?[]\\-!^" c) 0)) (set! b (append b \\)))
+      (set! b (append b c)))
+    (conv string b)))
+(go/func magic "magic says whether a field asks for the names of files.\n" ^bool [^field f]
+  (for [i 0] (< i (len (.-b f))) (inc! i)
+    (when (== (aget (.-how f) i) \p)
+      (switch (aget (.-b f) i)
+        (case [\* \? \[] (return true))
+        (case [\\] (inc! i)))))
+  false)
+
+(go/method fields "fields adds the fields of a word to ALL: expanded, parted, with the names of files in the place of patterns.\n" ^{:tag (slice string)} [^{:tag (* Shell)} s ^{:tag (slice string)} all ^{:tag (* Form)} f]
+  (when [(values t ok) (plain f)] ok (return (append all t)))
+  (let [w (lit words :s s :split true)
+        (values ifs there) (.look s "IFS")]
+    (when (not there) (set! ifs " \t\n"))
+    (set! (.-ifs w) ifs)
+    (.tilded (addr w) f false false)
+    (.close (addr w))
+    (range [_ one (.-done w)]
+      (when (and (not (aget (.-opts s) \f)) (magic one))
+        (let [found (.files s (signs_ one))]
+          (when (> (len found) 0) (set! all (append all (spread found))) (continue))))
+      (set! all (append all (conv string (.-b one)))))
+    all))
+
+;; ---- the names of files
+(go/method files "files are the names that a pattern fits, in their order.\n" ^{:tag (slice string)} [^{:tag (* Shell)} s ^string p]
+  (let [found (.below s nil "" p)]
+    (sort/Strings found)
+    found))
+(go/func literal "literal is the text that a pattern without signs means; false when it has some.\n" [^string p] :results [string bool]
+  (when (< (strings/IndexAny p "*?[\\") 0) (return p true))
+  (let [b (make (slice byte) 0 (len p))]
+    (for [i 0] (< i (len p)) (inc! i)
+      (let [c (aget p i)]
+        (cond (and (== c \\) (< (+ i 1) (len p))) (do (inc! i) (set! c (aget p i)))
+              (or (== c \*) (== c \?) (== c \[)) (return "" false))
+        (set! b (append b c))))
+    (return (conv string b) true)))
+(go/method below "below finds what fits the pattern P behind the directory AT.\n" ^{:tag (slice string)} [^{:tag (* Shell)} s ^{:tag (slice string)} found ^string at ^string p]
+  (while true ; the parts that stand there as they are
+    (let [n 0]
+      (while (and (< n (len p)) (!= (aget p n) \/)) (inc! n))
+      (let [(values t ok) (literal (subslice p _ n))]
+        (when (not ok) (break))
+        (while (and (< n (len p)) (== (aget p n) \/)) (set! t + "/") (inc! n))
+        (set! at + t)
+        (set! p (subslice p n))
+        (when (== p "")
+          (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+            (when (== (syscall/Lstat at (addr st)) nil) (return (append found at))))
+          (return found)))))
+  (let [n (strings/IndexByte p \/)
+        one p
+        rest ""
+        here at]
+    (when (>= n 0) (set! (values one rest) (values (subslice p _ n) (subslice p n))))
+    (when (== here "") (set! here "."))
+    (let [(values names err) (look/Names here)
+          w (.pattern s one)
+          hidden (or (== (aget one 0) \.) (strings/HasPrefix one "\\."))]
+      (when (!= err nil) (return found))
+      (when hidden (set! names (append names "." "..")))
+      (range [_ name names]
+        (when (or (and (== (aget name 0) \.) (not hidden)) (not (.Fits w name))) (continue))
+        (if (== rest "") (set! found (append found (+ at name)))
+          (let [next (+ at name)
+                ^syscall/Stat_t st (zero syscall/Stat_t)]
+            (when (and (== (syscall/Stat next (addr st)) nil) (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFDIR))
+              (set! found (.below s found next rest))))))
+      found)))

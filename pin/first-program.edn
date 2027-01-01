@@ -1,6 +1,6 @@
-;; What B4's reference boots ran: a program made of init/init.c, init/init4.c, bin/diskimage and what writes its archive. Its boot records name the digest of these four files as
+;; What B4's reference boots ran: a program made of init/init.c, init/init4.c, bin/diskimage (now bin/lib/diskimage.ae) and what writes its archive. Its boot records name the digest of these four files as
 ;; they were then (:recorded); :now is that of the four as they are here, where names of variables and a comment have been changed and the archive is written by Arbace,
 ;; init/cpio.ae (it was a Python program). bin/judge-boot --records holds both. That it is the same program all the same: bin/diskimage makes the archive and the disk whose digests the
 ;; records have (test/first-program-test, by gcc and mke2fs at their pins).
 {:recorded "51609f59002ff483aae53411aaa892b7f742085596c71590d7cf247cc0887eee"
- :now "b36181a9018a59d95bb569222e0ac4549c725a184964c714e84e007fb9ddacbf"}
+ :now "efdc257f97202841a43213e55b86bc70167ff4ddb7f7f85dfd2ca2d59ca63875"}

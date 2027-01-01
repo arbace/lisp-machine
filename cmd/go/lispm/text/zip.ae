@@ -1,0 +1,263 @@
+(in-ns 'go.lispm.text)
+(go/file "zip.go" :doc "unzip, from PKWARE's description of the format (APPNOTE.TXT, 6.3): the list at the archive's end is what counts, and each name's own header must lie where it says.\n"
+  :imports [[binary "encoding/binary"] [bytes "bytes"] [errors "errors"] [flate "compress/flate"] [crc32 "hash/crc32"] [io "io"] [look "lispm/look"] [strings "strings"] [syscall "syscall"]])
+
+(go/type zipped "One name in an archive.\n" (struct ^string name ^uint16 flags ^uint16 method ^uint16 time ^uint16 date ^uint32 sum ^int64 packed ^int64 size ^int64 at ^uint32 rights ^bool unix))
+(go/type zipper "One run of unzip.\n" (struct (* Call) ^int fd ^{:tag (slice byte)} held ^int64 size ^{:tag (slice zipped)} all ^bool over ^bool never)) ; held: an archive that came through a pipe
+(go/type stretch "The bytes of the archive from one place on, so many.\n" (struct ^{:tag (* zipper)} of ^int64 at ^int64 left))
+(go/method Read [^{:tag (* stretch)} s ^{:tag (slice byte)} b] :results [int error]
+  (when (> (conv int64 (len b)) (.-left s)) (set! b (subslice b _ (.-left s))))
+  (when (== (len b) 0) (return 0 io/EOF))
+  (let [(values n err) (.part (.-of s) b (.-at s))]
+    (when (!= err nil) (return 0 err))
+    (when (== n 0) (return 0 io/EOF))
+    (set! (.-at s) + (conv int64 n))
+    (set! (.-left s) - (conv int64 n))
+    (return n nil)))
+(go/method part "part reads what stands in the archive from AT on into B.\n" [^{:tag (* zipper)} z ^{:tag (slice byte)} b ^int64 at] :results [int error]
+  (when (or (< at 0) (>= at (.-size z))) (return 0 nil))
+  (when (!= (.-held z) nil) (return (copy b (subslice (.-held z) at)) nil))
+  (while true
+    (let [(values n err) (syscall/Pread (.-fd z) b at)]
+      (when (!= err syscall/EINTR) (return n err)))))
+(go/method stretch "stretch is a stream of N bytes of the archive, from AT on.\n" ^{:tag (* In)} [^{:tag (* zipper)} z ^int64 at ^int64 n] (Through (addr (lit stretch z at n))))
+
+(go/func unzip ^int [^{:tag (* Call)} c]
+  (let [z (addr (lit zipper :Call c))
+        place ""
+        file ""
+        ^{:tag (slice string)} names (zero (slice string))
+        ^{:tag (slice string)} but (zero (slice string))
+        into (addr names)
+        args (.-Args c)
+        letters (addr (lit Call :Command (.-Command c)))]
+    (for [i 0] (< i (len args)) (inc! i)
+      (let [a (aget args i)]
+        (when (or (< (len a) 2) (!= (aget a 0) \-))
+          (if (and (== file "") (== into (addr names))) (set! file a) (set! (deref into) (append (deref into) a)))
+          (continue))
+        (for [k 1] (< k (len a)) (inc! k)
+          (switch (aget a k)
+            (case [\l \n \o \j \p \q \K \t \v] (set! (.-given letters) (append (.-given letters) (lit option (aget a k) ""))))
+            (case [\x \d]
+              (let [value ""]
+                (when (== (aget a k) \d) (set! value (subslice a (+ k 1))))
+                (when (and (== value "") (== (aget a k) \d))
+                  (inc! i)
+                  (when (>= i (len args)) (return (.wrong c (+ "option requires an argument: " (subslice a k (+ k 1))))))
+                  (set! value (aget args i)))
+                (if (== (aget a k) \d) (do (set! place value) (set! into (addr names)))
+                  (do (set! into (addr but)) (continue)))
+                (set! k (len a))))
+            (default (return (.wrong c (+ "unrecognized option: " (subslice a k (+ k 1))))))))))
+    (set! (.-given c) (.-given letters))
+    (when (== file "") (return (.wrong c "")))
+    (let [(values in err) (.open c file)]
+      (range [_ ending (lit (slice string) ".zip" ".ZIP")]
+        (when (!= err nil) (set! (values in err) (.open c (+ file ending))) (when (== err nil) (set! file + ending))))
+      (when (!= err nil) (return (.fail c (+ "can't open " file "[.zip]"))))
+      (set! (.-fd z) (.-fd in))
+      (let [s (lit syscall/Stat_t)
+            why (syscall/Fstat (.-fd in) (addr s))]
+        (if (and (== why nil) (== (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG)) (set! (.-size z) (.-Size s))
+          (do (set! (.-held z) (append (lit (slice byte)) (spread (.Rest in))))
+              (when (!= (.-Err in) nil) (return (.fail c (reason (.-Err in)))))
+              (set! (.-size z) (conv int64 (len (.-held z))))))))
+    (let [makes (not (or (.Has c \l) (.Has c \v) (.Has c \p) (.Has c \t)))
+          why (.list z)]
+      (when (and (not (.Has c \q)) (not (.Has c \p)) (not (.Has c \t))) (.Say (.-Out c) (+ "Archive:  " file "\n")))
+      (let [^{:tag (* placer)} p nil]
+        (when makes
+          (when (and (!= place "") (not (exists place))) (when (not (.folder c place 0777 true false false)) (return 1)))
+          (when (== place "") (set! place "."))
+          (let [(values made err) (placing c place)]
+            (when (!= err nil) (.cant c (+ "change directory to '" place "'") err) (return 1))
+            (set! p made)))
+        (when (== p nil) (set! p (addr (lit placer :Call c))))
+        (set! (values (.-untimed p) (.-numeric p) (.-unowned p)) (values true true true))
+        (set! (values (.-over z) (.-never z)) (values (.Has c \o) (.Has c \n)))
+        (let [whole (.each z p (choose names true) (choose but true) makes why)]
+          (when makes (.end p whole)))))
+    0))
+
+(go/var notZip (errors/New "short read"))
+(go/method list "list reads the list of names.\n" ^error [^{:tag (* zipper)} z]
+  (let [n (min (.-size z) (+ 22 65535))
+        b (make (slice byte) n)
+        (values _ err) (io/ReadFull (giving (.stretch z (- (.-size z) n) n)) b)
+        end -1]
+    (when (and (!= err nil) (!= err io/EOF)) (return err))
+    (for [i (- (conv int n) 22)] (>= i 0) (dec! i)
+      (when (and (== (.Uint32 binary/LittleEndian (subslice b i)) 0x06054b50) (<= (+ i 22 (conv int (.Uint16 binary/LittleEndian (subslice b (+ i 20))))) (conv int n))) (set! end i) (break)))
+    (when (< end 0) (return notZip))
+    (let [many (conv int (.Uint16 binary/LittleEndian (subslice b (+ end 10))))
+          size (conv int64 (.Uint32 binary/LittleEndian (subslice b (+ end 12))))
+          at (conv int64 (.Uint32 binary/LittleEndian (subslice b (+ end 16))))
+          in (.stretch z at size)
+          packed (conv int64 0)]
+      (when (or (== at 0xffffffff) (== size 0xffffffff)) (return (errors/New "archives of more than 4 GB aren't read here")))
+      (range [many]
+        (let [h (.Peek in 46)]
+          (when (or (< (len h) 46) (!= (.Uint32 binary/LittleEndian h) 0x02014b50)) (return notZip))
+          (let [n16 (fn ^uint16 [^int i] (.Uint16 binary/LittleEndian (subslice h i)))
+                n32 (fn ^uint32 [^int i] (.Uint32 binary/LittleEndian (subslice h i)))
+                name (conv int (n16 28))
+                rest (+ (conv int (n16 30)) (conv int (n16 32)))
+                e (lit zipped :flags (n16 8) :method (n16 10) :time (n16 12) :date (n16 14) :sum (n32 16) :packed (conv int64 (n32 20)) :size (conv int64 (n32 24)) :rights (>> (n32 38) 16) :at (conv int64 (n32 42)) :unix (== (>> (n16 4) 8) 3))]
+            (when (or (== (.-size e) 0xffffffff) (== (.-packed e) 0xffffffff)) (return (errors/New "files of more than 4 GB aren't read here")))
+            (.Skip in 46)
+            (let [b (.Peek in (+ name rest))]
+              (when (< (len b) (+ name rest)) (return notZip))
+              (set! (.-name e) (conv string (subslice b _ name)))
+              (.Skip in (+ name rest)))
+            (set! packed + (.-packed e))
+            (set! (.-all z) (append (.-all z) e)))))
+      (when (and (> packed (.-size z)) (> many 1)) ; then some lie one upon the other: so a few bytes would unpack to any amount
+        (return (errors/New "the names have more packed bytes than the archive holds")))
+      nil)))
+
+(go/func spoken "spoken is a time as unzip's list has it.\n" ^string [^zipped e]
+  (let [two (fn ^string [^uint16 v] (zeroed (conv int64 v) 2))]
+    (+ (two (bit-and (>> (.-date e) 5) 15)) "-" (two (bit-and (.-date e) 31)) "-" (zeroed (+ 1980 (conv int64 (>> (.-date e) 9))) 4) " " (two (>> (.-time e) 11)) ":" (two (bit-and (>> (.-time e) 5) 63)))))
+(go/func spared "spared is how many of a hundred bytes the packing saved.\n" ^string [^int64 size ^int64 packed]
+  (when (== size 0) (return "  0%"))
+  (+ (padded (decimal (max 0 (/ (* 100 (- size packed)) size))) 3) "%"))
+(go/method each "each lists the names asked for, or unpacks them; false when it had to end before the last.\n" ^bool [^{:tag (* zipper)} z ^{:tag (* placer)} p ^chooser wanted ^chooser but ^bool makes ^error why]
+  (let [c (.-Call z)
+        out (.-Out c)
+        lists (or (.Has c \l) (.Has c \v))
+        more (.Has c \v)
+        quiet (.Has c \q)
+        (values many size packed) (values 0 (conv int64 0) (conv int64 0))]
+    (when (and lists (not (and quiet (> (.times c \q) 1))))
+      (if more (.Say out " Length   Method    Size  Cmpr    Date    Time   CRC-32   Name\n--------  ------  ------- ---- ---------- ----- --------  ----\n")
+        (.Say out "  Length      Date    Time    Name\n---------  ---------- -----   ----\n")))
+    (when (!= why nil) (.complain c (reason why)) (return false))
+    (range [i (.-all z)]
+      (let [e (addr (aget (.-all z) i))
+            (values in err) (.header z e)]
+        (when (!= err nil) (.complain c (reason err)) (return false))
+        (inc! many)
+        (let [name (.inner p (.-name e))]
+          (when (or (and (> (len (.-tests wanted)) 0) (not (.fits wanted name))) (.fits but name)) (continue))
+          (when lists
+            (set! size + (.-size e))
+            (set! packed + (.-packed e))
+            (if (not more) (.Say out (+ (padded (decimal (.-size e)) 9) "  " (spoken (deref e)) "   " (masked name) "\n"))
+              (.Say out (+ (padded (decimal (.-size e)) 8) "  " (methodName (.-method e)) "  " (padded (decimal (.-packed e)) 7) " " (spared (.-size e) (.-packed e)) " " (spoken (deref e)) " " (sixteens (.-sum e)) "  " (masked name) "\n")))
+            (continue))
+          (cond (.Has c \p) (when (and (not (strings/HasSuffix (.-name e) "/")) (not (.hold z e in out))) (return false))
+                (.Has c \t) (when (not (.hold z e in (addr (lit Out :into io/Discard)))) (return false))
+                (not (.unpack z p e in name)) (return false)))))
+    (when (and lists (not (and quiet (> (.times c \q) 1))))
+      (if more (.Say out (+ "--------          ------- ----                            ----\n" (padded (decimal size) 8) "          " (padded (decimal packed) 7) " " (spared size packed) "                            " (decimal (conv int64 many)) " files\n"))
+        (.Say out (+ " --------                     -------\n" (padded (decimal size) 9) "                     " (decimal (conv int64 many)) " files\n"))))
+    true))
+(go/method times "times is how often an option was given.\n" ^int [^{:tag (* Call)} c ^byte letter]
+  (let [n 0] (range [_ o (.-given c)] (when (== (.-letter o) letter) (inc! n))) n))
+(go/func methodName ^string [^uint16 m]
+  (switch m (case [0] (return "Stored")) (case [8] (return "Defl:N")) (case [12] (return "BZip2 ")) (case [14] (return "LZMA  ")) (case [95] (return "XZ    ")))
+  (padded (decimal (conv int64 m)) 6))
+(go/method header "header looks at the header a name has of its own and is the stream of its packed bytes.\n" [^{:tag (* zipper)} z ^{:tag (* zipped)} e] :results [(* In) error]
+  (let [in (.stretch z (.-at e) 30)
+        h (.Peek in 30)]
+    (when (or (< (len h) 30) (!= (.Uint32 binary/LittleEndian h) 0x04034b50)) (return nil notZip))
+    (let [name (conv int64 (.Uint16 binary/LittleEndian (subslice h 26)))
+          from (+ (.-at e) 30 name (conv int64 (.Uint16 binary/LittleEndian (subslice h 28))))
+          b (.Peek (.stretch z (+ (.-at e) 30) name) (conv int name))]
+      (when (< (conv int64 (len b)) name) (return nil notZip))
+      (set! (.-name e) (fieldOf b))
+      (when (!= (bit-and (bit-or (.-flags e) (.Uint16 binary/LittleEndian (subslice h 6))) 1) 0) (return nil (errors/New "zip flag 1 (encryption) is not supported")))
+      (return (.stretch z from (.-packed e)) nil))))
+(go/method content "content is the stream of what a name holds.\n" [^{:tag (* zipper)} z ^{:tag (* zipped)} e ^{:tag (* In)} in] :results [io/Reader error]
+  (switch (.-method e)
+    (case [0] (return (giving in) nil))
+    (case [8] (return (addr (lit bunzipper (flate/NewReader (giving in)) in)) nil))
+    (case [12] (return (unpacker in "bzip2")))
+    (case [95] (return (unpacker in "xz")))
+    (case [14] ; two bytes of a version, two of how many follow, and these begin a file of lzma's, which has the size behind them
+      (let [h (.Peek in 9)]
+        (when (or (< (len h) 9) (!= (aget h 2) 5) (!= (aget h 3) 0)) (return nil spoiled))
+        (let [front (.AppendUint64 binary/LittleEndian (append (lit (slice byte)) (spread (subslice h 4 9))) (conv uint64 (.-size e)))]
+          (.Skip in 9)
+          (return (lzmaOf (Through (io/MultiReader (bytes/NewReader front) (giving in)))))))))
+  (return nil (errors/New (+ "unsupported method " (decimal (conv int64 (.-method e)))))))
+(go/type weigher "What is read from a name, weighed: no more than it says it has, and with the sum it says.\n" (struct ^io/Reader of ^{:tag (* zipped)} e ^int64 had ^uint32 sum ^error err ^bool late)) ; late: what came before a fault is given, else not
+(go/method Read [^{:tag (* weigher)} w ^{:tag (slice byte)} b] :results [int error]
+  (when (!= (.-err w) nil) (return 0 (.-err w)))
+  (let [(values n err) (.Read (.-of w) b)
+        ^{:tag (array 1 byte)} one (zero (array 1 byte))]
+    (while (and (== err nil) (== (+ (.-had w) (conv int64 n)) (.-size (.-e w)))) ; is that all?
+      (let [(values more why) (.Read (.-of w) (subslice one _))]
+        (set! err why)
+        (when (> more 0) (set! (.-had w) + 1))))
+    (set! (.-sum w) (crc32/Update (.-sum w) crc32/IEEETable (subslice b _ n)))
+    (set! (.-had w) + (conv int64 n))
+    (cond (> (.-had w) (.-size (.-e w))) (set! err (errors/New "bad length"))
+          (and (== err io/EOF) (!= (.-had w) (.-size (.-e w)))) (set! err (errors/New "bad length"))
+          (and (== err io/EOF) (!= (.-sum w) (.-sum (.-e w)))) (set! err (errors/New "crc error")))
+    (when (and (!= err nil) (!= err io/EOF) (not (.-late w))) (set! n 0))
+    (set! (.-err w) err)
+    (return n err)))
+(go/method weighed [^{:tag (* zipper)} z ^{:tag (* zipped)} e ^{:tag (* In)} in ^bool late] :results [(* In) error]
+  (let [(values of err) (.content z e in)]
+    (return (Through (addr (lit weigher :of of :e e :late late))) err)))
+(go/method hold "hold writes what a name holds to TO.\n" ^bool [^{:tag (* zipper)} z ^{:tag (* zipped)} e ^{:tag (* In)} in ^{:tag (* Out)} to]
+  (let [(values from err) (.weighed z e in true)]
+    (when (== err nil) (set! err (pour from to)))
+    (when (!= err nil) (.complain z (reason err)))
+    (== err nil)))
+(go/method unpack "unpack makes the file of a name.\n" ^bool [^{:tag (* zipper)} z ^{:tag (* placer)} p ^{:tag (* zipped)} e ^{:tag (* In)} in ^string name]
+  (let [c (.-Call z)
+        m (addr (lit member :name name :kind \- :mode 0666 :size (.-size e)))]
+    (when (.-unix e) (set! (.-mode m) (conv int64 (.-rights e))))
+    (when (strings/HasSuffix (.-name e) "/")
+      (when (or (.Has c \j) (== name "")) (return true))
+      (let [(values fd last err) (.below p name false)
+            there true]
+        (if (== err nil) (let [(values _ none) (statAt fd last)] (set! there (== none nil))) (set! there false))
+        (when (or there (== last "")) (when (== err nil) (return (or (== last "") (.folderThere p name)))))
+        (set! (.-kind m) \d)
+        (when (or (not (.-unix e)) (== (bit-and (.-mode m) 0777) 0)) (set! (.-mode m) 0777))
+        (when (not (.Has c \q)) (.Say (.-Out c) (+ "   creating: " (masked name) "\n")))
+        (return (.make p m nil))))
+    (when (.Has c \j) (set! (.-name m) (base name)))
+    (while true ; until it is clear what becomes of a file that is there
+      (let [(values fd last err) (.below p (.-name m) false)]
+        (when (or (!= err nil) (== last "")) (break))
+        (let [(values there none) (statAt fd last)]
+          (when (and (== none nil) (!= (bit-and (.-Mode there) syscall/S_IFMT) syscall/S_IFREG)) (.complain c (+ "'" (masked (.-name m)) "' exists but is not a regular file")) (return false))
+          (when (or (!= none nil) (.-over z)) (break))
+          (when (.-never z) (return true))
+          (.Say (.-Out c) (+ "replace " (masked (.-name m)) "? [y]es, [n]o, [A]ll, [N]one, [r]ename: "))
+          (flush (.-Out c))
+          (let [(values line _ ok) (.Line (.-In c) \newline)
+                said (conv string line)]
+            (when (not ok) (.complain c "can't read standard input") (return false))
+            (cond (strings/HasPrefix said "A") (set! (.-over z) true)
+                  (strings/HasPrefix said "N") (set! (.-never z) true)
+                  (strings/HasPrefix said "y") (break)
+                  (strings/HasPrefix said "n") (return true)
+                  (strings/HasPrefix said "r")
+                  (do (.Say (.-Out c) "new name: ")
+                      (flush (.-Out c))
+                      (let [(values line _ ok) (.Line (.-In c) \newline)]
+                        (when (not ok) (.complain c "can't read standard input") (return false))
+                        (set! (.-name m) (.inner p (conv string line)))))
+                  :else (.Say (.-Out c) (+ "error: invalid response [" (masked said) "]\n")))))))
+    (when (not (.Has c \q)) (.Say (.-Out c) (+ "  inflating: " (masked (.-name m)) "\n")))
+    (let [(values from err) (.weighed z e in false)]
+      (when (== err nil) (.Peek from 1) (set! err (.-Err from)))
+      (when (!= err nil) (.complain c (reason err)) (return false))
+      (when (and (.-unix e) (== (look/Kind (.-mode m)) \l))
+        (when (> (.-size m) longest) (.complain c "bad length") (return false))
+        (let [b (.Rest from)]
+          (when (!= (.-Err from) nil) (.complain c (reason (.-Err from))) (return false))
+          (set! (values (.-kind m) (.-link m) (.-size m)) (values \l (fieldOf b) 0))
+          (return (.make p m nil))))
+      (return (.make p m from)))))
+(go/method folderThere "folderThere says whether what is in a folder's place is one.\n" ^bool [^{:tag (* placer)} p ^string name]
+  (let [(values fd err) (.enter p (+ "./" name) 010000000)]
+    (when (!= err nil) (.complain p (+ "'" (masked name) "' exists but is not a directory")) (return false))
+    (syscall/Close fd)
+    true))

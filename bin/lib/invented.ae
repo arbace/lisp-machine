@@ -1,0 +1,8 @@
+;; invented.ae FROM TO: a package's machine.edn with the monitor's invented network where FROM has a real one, and the closed monitor for it (bin/stranger claude): no start of TO can reach anything.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns invented (:require [host]))
+(defn- closed [way]
+  (if-not (some #(= "-net" %) (:args way)) way
+    (assoc way :run "monitor" :args (loop [[a & more] (:args way), out []] (case a nil out "-net" (recur (rest more) (conj out "-net" "inside")) "-net-names" (recur (rest more) out) (recur more (conj out a)))))))
+(let [[from to] *command-line-args*] (host/write! to (pr-str (update (read-string (host/text from)) :ways #(mapv closed %)))))
+(host/end 0)

@@ -88,11 +88,29 @@
     (press line other) (see line second-prompt) (enter line "(inc x)") (see line "42\r\n") (see line second-prompt)
     (say "a program that takes no keys doesn't stop the other prompt")))
 
+(defn- writes "How many write calls the program has made, as the kernel counts them." [{:keys [pid]}] (parse-long (second (re-find #"syscw: (\d+)" (host/text (str "/proc/" pid "/io"))))))
+(defn- writing-trial "How an answer leaves, on a LINE at its first prompt." [line say]
+  (let [ask (fn [form] (press line form) (see line form) (see-for line 100) (let [before (writes line)] (press line "\r") (let [seen (see line first-prompt)] [seen (- (writes line) before)])))
+        [forty n] (ask "(dotimes [i 40] (println \"line\" i))"), all (str "\r\n" (apply str (for [i (range 40)] (str "line " i "\r\n"))) "nil\r\n" first-prompt)]
+    (when (not= all forty) (fail "not forty lines, each ended by CR LF: " (tail forty)))
+    (when (> n 20) (fail n " writes for forty lines"))
+    (let [[seen n] (ask "(print (apply str (repeat 9000 \"\\u00fc\\n\")))")]
+      (when (not= seen (str "\r\n" (apply str (repeat 9000 "\u00c3\u00bc\r\n")) "nil\r\n" first-prompt)) (fail "9000 lines came otherwise, " (count seen) " bytes: " (tail seen))))
+    (say "what is printed line by line leaves in few writes, whole and each line ended by CR LF"))
+  (enter line "(defn cut [] (Thread/sleep 100) (.interrupt (Thread/currentThread)))") (see line "#'user/cut") (see line first-prompt) ; (after the pause nothing else is gathered)
+  (enter line "(do (cut) (println \"said\" x) (Thread/interrupted))") (with "said 41\r\ntrue\r\n" (see line first-prompt))
+  (say "who was interrupted and goes on prints as ever")
+  (enter line "(dotimes [i 3] (println \"step\" i) (let [end (+ 700 (System/currentTimeMillis))] (while (< (System/currentTimeMillis) end))))")
+  (let [at (mapv #(do (see line (str "step " % "\r\n")) (now)) (range 3)), over (do (see line first-prompt) (now))]
+    (when-not (every? #(< 350 %) (map - (rest (conj at over)) at)) (fail "the lines of a computation that goes on came together: " (pr-str (map - (conj at over) at)))))
+  (say "a computation that goes on shows each line when it is printed"))
+
 (defn- prompt-trial "Types and reads through all that must hold of the two prompts, on a LINE at its first one, in the directory AT." [line at say]
   (enter line "(def x 41)") (see line "#'user/x") (see line first-prompt)
   (press line other) (with "second prompt" (see line second-prompt))
   (enter line "(inc x)") (see line "42\r\n") (see line second-prompt)
   (say "what is defined at one prompt is there at the other")
+  (press line other) (see line first-prompt) (writing-trial line say) (press line other) (see line second-prompt)
 
   (press line "(+ 1") (see line "(+ 1") (press line other) (see line (str "\r" first-prompt))
   (enter line "(do (Thread/sleep 1500) (println \"la\" \"te\") :over)") (begun line ":over)")
@@ -134,11 +152,16 @@
   (try (in-a-directory #(trial init program? % say)) nil (catch Exception e (if (:seen (ex-data e)) (ex-message e) (throw e)))))
 
 (def controls "[WHAT, FILE of init/, a TEXT of it, what stands there instead]"
-  [["what a prompt writes behind the other is lost" "prompt.ae" "(.append b s)" "nil"]
+  [["each print is a write" "prompt.ae" "(<= most (.length gathered)) (send!)" "true (send!)"]
+   ["what was printed waits for the end" "prompt.ae" "(Thread/sleep 2)" "(Thread/sleep 5000)"]
+   ["who was interrupted can't print" "prompt.ae" "(.offer ^java.util.concurrent.LinkedBlockingQueue begun" "(.put ^java.util.concurrent.LinkedBlockingQueue begun"]
+   ["a line's end is LF alone" "prompt.ae" "(.replace s \"\\n\" \"\\r\\n\")" "s"]
+   ["the kernel's own line ends stay off" "prompt.ae" "(finally (field! t \"Oflag\" #(bit-or % sc/OPOST))" "(finally nil"]
+   ["what a prompt writes behind the other is lost" "prompt.ae" "(.append b s)" "nil"]
    ["Ctrl-C is for the first prompt alone" "prompt.ae" "(.interrupt t)" "(.interrupt ^Thread @(:asker (first terminals)))"]
    ["the line of the prompt that comes back is not drawn" "prompt.ae" "(char 0xE000))" "(char 0))"]
-   ["the program's terminal is not its own" "pty.ae" ":Setctty true" ":Setctty false"]
-   ["a program's line ends are changed" "prompt.ae" "(when plain " "(when false "]
+   ["the program's terminal is not its own" "pty.ae" "\"Setctty\" true" "\"Setctty\" false"]
+   ["a program's line ends are changed" "prompt.ae" "(if plain " "(if false "]
    ["the screen isn't given back" "program.ae" "(if (= v \"h\") \"l\" \"h\")" "v"]
    ["a second Ctrl-X is the prompt's too" "prompt.ae" "(.startsWith ^String s \"\\u0018\\u0018\")" "false"]
    ["the prompt waits until the terminal is free" "program.ae" "(let [t @over]" "(let [t nil]"]

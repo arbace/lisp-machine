@@ -192,7 +192,7 @@
              (println (count cases) "cases," (count made) "of them made by hand"))
     ;; the prompt's own (init/commands.ae): the same forms, not compiled, in this process, for the cases that name no file; compared with what our program gave
     "prompt" (let [cases (read-string (slurp (str dir "/cases"))), plain? (fn [s] (every? #(< (int %) 128) s))
-                   named (into #{"in" "nofile" "-" "l" "round" "shut" "unread" "d/" "d/link" "one/x"} (concat (map #(str/replace % #"/.*" "") (keys (files))) (keys (files))))
+                   named (into #{"in" "nofile" "-" "l" "round" "shut" "unread" "half" "d/" "d/link" "one/x"} (concat (map #(str/replace % #"/.*" "") (keys (files))) (keys (files))))
                    _ (load-file (str here "/../init/commands.ae")), run (resolve 'commands/run)
                    tried (for [[i {:keys [cmd args in env own]}] (map-indexed vector cases)
                                :let [input (raw (str dir "/files/" in)), [out err status] (map #(raw (str dir "/ours/" i %)) [".o" ".e" ".s"])]

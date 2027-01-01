@@ -1,0 +1,219 @@
+(in-ns 'go.lispm.shell)
+(go/file "redirect.go" :imports [[strings "strings"] [syscall "syscall"] [time "time"] [text "lispm/text"] [unsafe "unsafe"]])
+
+;; The script's descriptors are a table of the shell's own. What they lead to is counted, and closed with the last that leads there.
+(go/type desc (struct ^int fd ^int refs ^{:tag (* capture)} into)) ; fd: the process's own; into: what is written is kept in memory
+(go/type capture "capture is the output of a $( ): in memory, and from the first program on that writes there through a pipe as well.\n" (struct ^{:tag (slice byte)} b ^int from ^int to))
+
+(go/func usable "usable says whether the descriptor is open and was left to us.\n" ^bool [^int fd]
+  (let [(values flags _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) syscall/F_GETFD 0)]
+    (when (or (!= e 0) (and (> fd 2) (!= (bit-and flags syscall/FD_CLOEXEC) 0))) (return false))
+    (syscall/CloseOnExec fd)
+    true))
+(go/func opened "opened gives a new descriptor of the shell's own, above the first three: those are never used again once they are closed.\n" ^{:tag (* desc)} [^int fd]
+  (when (< fd 3)
+    (let [(values n _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr fd) 1030 10)] ; F_DUPFD_CLOEXEC
+      (when (== e 0) (syscall/Close fd) (set! fd (conv int n)))))
+  (addr (lit desc :fd fd)))
+(go/method at ^{:tag (* desc)} [^{:tag (* Shell)} s ^int n] (when (>= n (len (.-table s))) (return nil)) (aget (.-table s) n))
+(go/method drop "drop lets one go that led to D.\n" [^{:tag (* Shell)} s ^{:tag (* desc)} d]
+  (when (== d nil) (return))
+  (dec! (.-refs d))
+  (when (and (== (.-refs d) 0) (== (.-into d) nil)) (syscall/Close (.-fd d))))
+
+(go/type undone (struct ^int n ^{:tag (* desc)} was)) ; what a place in the table held
+(go/method place "place puts D at the place N, nil for none; what was there is kept for undo.\n" ^{:tag (slice undone)} [^{:tag (* Shell)} s ^{:tag (slice undone)} kept ^int n ^{:tag (* desc)} d]
+  (when (!= d nil) (inc! (.-refs d)))
+  (while (>= n (len (.-table s))) (set! (.-table s) (append (.-table s) nil)))
+  (set! kept (append kept (lit undone n (aget (.-table s) n))))
+  (set! (aget (.-table s) n) d)
+  kept)
+(go/method undo_ [^{:tag (* Shell)} s ^{:tag (slice undone)} kept]
+  (for [i (- (len kept) 1)] (>= i 0) (dec! i)
+    (let [k (aget kept i)]
+      (.drop s (aget (.-table s) (.-n k)))
+      (set! (aget (.-table s) (.-n k)) (.-was k)))))
+
+(go/method stay "stay lets redirections stand: what they replaced is let go.\n" [^{:tag (* Shell)} s ^{:tag (slice undone)} kept] (range [_ k kept] (.drop s (.-was k))))
+
+;; ---- writing, and what the programs write meanwhile
+(go/type pollFd (struct ^int32 fd ^int16 want ^int16 got))
+(go/method waits "waits says whether a program may be writing into the memory of this process.\n" ^bool [^{:tag (* Shell)} s]
+  (range [_ c (.-open (.-all s))] (when (>= (.-from c) 0) (return true)))
+  false)
+(go/method await "await returns when FD is ready for WANT, and takes meanwhile what programs write into our memory.\n" [^{:tag (* Shell)} s ^int fd ^int16 want]
+  (while true
+    (let [all (lit (slice pollFd) (lit pollFd (conv int32 fd) want 0))
+          ^{:tag (slice (* capture))} whose (lit (slice (* capture)) nil)]
+      (range [_ c (.-open (.-all s))]
+        (when (>= (.-from c) 0)
+          (set! all (append all (lit pollFd (conv int32 (.-from c)) 1 0)))
+          (set! whose (append whose c))))
+      (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr (aget all 0)))) (conv uintptr (len all)) 0 0 0 0)]
+        (when (and (!= e 0) (!= e syscall/EINTR)) (return))
+        (when (!= e 0) (continue)))
+      (range [i p all] (when (and (> i 0) (!= (.-got p) 0)) (.take_ (aget whose i))))
+      (when (!= (.-got (aget all 0)) 0) (return)))))
+(go/method take_ "take_ reads what is there, and says whether more can come.\n" ^bool [^{:tag (* capture)} c]
+  (let [b (make (slice byte) 65536)]
+    (while true
+      (let [(values n err) (syscall/Read (.-from c) b)]
+        (cond (== err syscall/EINTR) (continue)
+              (<= n 0) (return (!= err nil)))
+        (set! (.-b c) (append (.-b c) (spread (subslice b _ n))))
+        (return true)))))
+(go/method drained "drained takes what has been written so far.\n" [^{:tag (* capture)} c]
+  (while (>= (.-from c) 0)
+    (let [p (lit pollFd (conv int32 (.-from c)) 1 0)
+          ^syscall/Timespec none (zero syscall/Timespec)
+          (values n _ _) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr p))) 1 (conv uintptr (conv unsafe/Pointer (addr none))) 0 0 0)]
+      (when (or (!= n 1) (== (bit-and (.-got p) 1) 0) (not (.take_ c))) (return)))))
+(go/method real "real is the process's own descriptor that D stands for; for memory the pipe into it.\n" ^int [^{:tag (* Shell)} s ^{:tag (* desc)} d]
+  (when (== d nil) (return -1))
+  (when (== (.-into d) nil) (return (.-fd d)))
+  (when (< (.-from (.-into d)) 0) (set! (values (.-from (.-into d)) (.-to (.-into d))) (pipe)))
+  (.-to (.-into d)))
+(go/func pipe [] :results [int int]
+  (let [^{:tag (array 2 int)} p (zero (array 2 int))]
+    (when (!= (syscall/Pipe2 (subslice p _) syscall/O_CLOEXEC) nil) (return -1 -1))
+    (range [i fd p]
+      (when (< fd 3) (set! (aget p i) (.-fd (opened fd)))))
+    (return (aget p 0) (aget p 1))))
+
+(go/method put "put writes to the script's descriptor N. A subshell whose reader has gone ends, as by SIGPIPE, and the shell itself does end by it.\n" ^error [^{:tag (* Shell)} s ^int n ^{:tag (slice byte)} b]
+  (let [d (.at s n)]
+    (when (== d nil) (return syscall/EBADF))
+    (when (!= (.-into d) nil)
+      (.drained (.-into d))
+      (set! (.-b (.-into d)) (append (.-b (.-into d)) (spread b)))
+      (return nil))
+    (while (> (len b) 0)
+      (let [most (len b)]
+        (when (.waits s) (.await s (.-fd d) 4) (set! most (min most 4096)))
+        (when (> (.-sub s) 0) (action syscall/SIGPIPE 1))
+        (let [(values n err) (syscall/Write (.-fd d) (subslice b _ most))]
+          (when (and (> (.-sub s) 0) (not (.ignores s 13))) (action syscall/SIGPIPE 0))
+          (cond (== err syscall/EINTR) (continue)
+                (and (== err syscall/EPIPE) (> (.-sub s) 0) (not (.ignores s 13))) (.leave s 141)
+                (!= err nil) (return err))
+          (set! b (subslice b n)))))
+    nil))
+
+;; ---- $( )
+(go/method output "output is what a list writes, without the ends of its last lines.\n" ^string [^{:tag (* Shell)} s ^{:tag (* Form)} list]
+  (let [c (addr (lit capture :from -1 :to -1))
+        all (.-all s)
+        d (addr (lit desc :fd -1 :into c))]
+    (set! (.-open all) (append (.-open all) c))
+    (set! (.-last s)
+      (.inside s (fn [^{:tag (* Shell)} sub]
+                   (let [kept (.place sub nil 1 d)]
+                     (.drop sub (.-was (aget kept 0))))
+                   (set! (.-shown sub) (.-traps s))
+                   (set! (aget (.-opts sub) \e) false)
+                   (set! (values (.-tested sub) (.-status sub)) (values 0 (.-status s)))
+                   (.walk sub list))))
+    (when (>= (.-to c) 0)
+      (syscall/Close (.-to c))
+      (while (.take_ c) (do)) ; others may still have it open
+      (syscall/Close (.-from c)))
+    (set! (.-open all) (subslice (.-open all) _ (- (len (.-open all)) 1)))
+    (let [n (len (.-b c))]
+      (while (and (> n 0) (== (aget (.-b c) (- n 1)) \newline)) (dec! n))
+      (let [t (conv string (subslice (.-b c) _ n))]
+        (when (>= (strings/IndexByte t 0) 0) (set! t (strings/ReplaceAll t "\u0000" "")))
+        t))))
+
+;; ---- redirections
+(go/method redirect "redirect does those of F's parts that are redirections; what the table held is returned for undo, and false when one can't be done, which has been told.\n" [^{:tag (* Shell)} s ^{:tag (slice (* Form))} parts] :results [(slice undone) bool]
+  (let [^{:tag (slice undone)} kept nil]
+    (range [_ f parts]
+      (when (== (.-Kind f) To)
+        (let [why (.to s (addr kept) f)]
+          (when (!= why "")
+            (when (!= why told) (.complain s why))
+            (.undo_ s kept)
+            (return nil false)))))
+    (return kept true)))
+(go/const told "told") ; the reason has been said
+(go/method to "to does one redirection; why it can't be.\n" ^string [^{:tag (* Shell)} s ^{:tag (* (slice undone))} kept ^{:tag (* Form)} f]
+  (let [sign (strings/TrimLeft (.-Text f) "0123456789")
+        n -1
+        word (aget (.-Parts f) 0)]
+    (when (!= sign (.-Text f)) (set! n (numbered (subslice (.-Text f) _ (- (len (.-Text f)) (len sign))))))
+    (when (< n 0) (set! n 1) (when (== (aget sign 0) \<) (set! n 0)))
+    (switch sign
+      (case ["<<"]
+        (let [b ""]
+          (if (== (.-Kind word) HereRaw) (when (> (len (.-Parts word)) 0) (set! b (.-Text (aget (.-Parts word) 0)))) (when (.caught s (fn [^{:tag (* Shell)} s] (set! b (.flat s (.-Parts word) true)))) (return told))) ; only this command is not done
+          (set! @kept (.place s @kept n (document b)))
+          (return "")))
+      (case ["<<<"] (set! @kept (.place s @kept n (document (+ (.single s word false) "\n")))) (return "")))
+    (let [name (.single s word false)]
+      (when (or (== sign ">&") (== sign "<&"))
+        (when (== name "-") (set! @kept (.place s @kept n nil)) (return ""))
+        (let [from (numbered name)]
+          (cond (and (< from 0) (== sign ">&") (== (.-Text f) ">&")) (set! sign "&>")
+                (< from 0) (.fatal s "redir error")
+                :else
+                (let [d (.at s from)]
+                  (when (== d nil) (return (+ "dup2(" name "," (decimal n) "): Bad file descriptor")))
+                  (set! @kept (.place s @kept n d))
+                  (return "")))))
+      (let [how syscall/O_RDONLY
+            making (!= sign "<")]
+        (switch sign
+          (case [">" "&>" ">|"] (set! how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC)))
+          (case [">>"] (set! how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_APPEND)))
+          (case ["<>"] (set! how (bit-or syscall/O_RDWR syscall/O_CREAT))))
+        (when (and (aget (.-opts s) \C) (or (== sign ">") (== sign "&>")))
+          (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+            (if (!= (syscall/Stat name (addr st)) nil) (set! how (bit-or (bit-and-not how syscall/O_TRUNC) syscall/O_EXCL))
+              (when (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (return (+ "can't create " name ": File exists"))))))
+        (let [begun (time/Now)
+              (values fd err) (syscall/Open (.named s name) (bit-or how syscall/O_CLOEXEC) 0666)]
+          (when (and (> (len (.-watched (.-all s))) 0) (> (time/Since begun) time/Millisecond)) (.flush s)) ; a pipe with a name has waited
+         
+          (when (!= err nil)
+            (cond (and making (== err syscall/ENOENT)) (return (+ "can't create " name ": nonexistent directory"))
+                  making (return (+ "can't create " name ": " (text/Reason err)))
+                  (== err syscall/ENOENT) (return (+ "can't open " name ": no such file")))
+            (return (+ "can't open " name ": " (text/Reason err))))
+          (let [d (opened fd)]
+            (set! @kept (.place s @kept n d))
+            (when (== sign "&>") (set! @kept (.place s @kept 2 d)))
+            (return "")))))))
+(go/func numbered "numbered is a number of digits alone, else -1.\n" ^int [^string s]
+  (when (or (== s "") (> (len s) 9)) (return -1))
+  (let [n 0]
+    (for [i 0] (< i (len s)) (inc! i)
+      (when (not (digit (conv int (aget s i)))) (return -1))
+      (set! n (+ (* n 10) (conv int (- (aget s i) \0)))))
+    n))
+(go/method named "named is the file that a name means: /dev/stdin and the like are the script's own.\n" ^string [^{:tag (* Shell)} s ^string name]
+  (when (not (strings/HasPrefix name "/dev/")) (return name))
+  (let [n (numbered (strings/TrimPrefix name "/dev/fd/"))]
+    (switch name
+      (case ["/dev/stdin"] (set! n 0))
+      (case ["/dev/stdout"] (set! n 1))
+      (case ["/dev/stderr"] (set! n 2)))
+    (when (or (< n 0) (== (.at s n) nil)) (return name))
+    (let [fd (.real s (.at s n))]
+      (when (== fd n) (return name))
+      (+ "/proc/self/fd/" (decimal fd)))))
+(go/func document "document is a file without a name that holds B, to be read from its beginning.\n" ^{:tag (* desc)} [^string b]
+  (let [name (lit (slice byte) \s \h 0)
+        (values n _ e) (syscall/Syscall 319 (conv uintptr (conv unsafe/Pointer (addr (aget name 0)))) 1 0)] ; memfd_create
+    (when (!= e 0)
+      (let [(values from to) (pipe)]
+        (syscall/Write to (conv (slice byte) b))
+        (syscall/Close to)
+        (return (addr (lit desc :fd from)))))
+    (let [d (opened (conv int n))
+          left (conv (slice byte) b)]
+      (while (> (len left) 0)
+        (let [(values n err) (syscall/Write (.-fd d) left)]
+          (when (!= err nil) (break))
+          (set! left (subslice left n))))
+      (syscall/Seek (.-fd d) 0 0)
+      d)))

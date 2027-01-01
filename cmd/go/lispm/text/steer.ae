@@ -1,0 +1,289 @@
+(in-ns 'go.lispm.text)
+(go/file "steer.go" :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+;; What steers running programs, and what starts one in another way. nice, nohup, ionice and setsid only change themselves and then let the program take their place, so it has their number; flock, timeout and watch start it
+;; and wait (start.ae).
+
+;; ---- signals
+(go/var ^{:tag (slice string)} signals (lit (slice string) "EXIT" "HUP" "INT" "QUIT" "ILL" "TRAP" "ABRT" "BUS" "FPE" "KILL" "USR1" "SEGV" "USR2" "PIPE" "ALRM" "TERM" "STKFLT" "CHLD" "CONT" "STOP" "TSTP" "TTIN" "TTOU" "URG" "XCPU" "XFSZ" "VTALRM" "PROF" "WINCH" "POLL" "PWR" "SYS"))
+(go/const [firstReal 35] [lastSignal 64]) ; those without a name of their own, RTMIN to RTMAX; 32 to 34 are the C library's
+(go/func signalOf "signalOf is the signal of a name, with SIG before it or not, or of a number; -1 when there is none.\n" ^int [^string s]
+  (let [name (strings/TrimPrefix (strings/ToUpper s) "SIG")]
+    (when (and (!= s "") (== (digits s) (len s)))
+      (let [(values n err) (strconv/Atoi s)] (if (and (== err nil) (<= n lastSignal)) (return n) (return -1))))
+    (range [i one signals] (when (== one name) (return i)))
+    (switch name
+      (case ["IO"] (return 29))
+      (case ["IOT"] (return 6))
+      (case ["RTMAX"] (return lastSignal)))
+    (when (strings/HasPrefix name "RTMIN")
+      (let [(values n err) (strconv/Atoi (+ "0" (strings/TrimPrefix (subslice name 5) "+")))]
+        (when (and (== err nil) (<= (+ firstReal n) lastSignal)) (return (+ firstReal n)))))
+    -1))
+(go/func signalName ^string [^int n]
+  (cond (and (>= n 0) (< n (len signals))) (return (aget signals n))
+        (== n firstReal) (return "RTMIN")
+        (== n lastSignal) (return "RTMAX"))
+  (numeral n))
+(go/method listSignals "listSignals writes the signals there are, or for each of WORDS the name of a number, which may be a status, and the number of a name.\n" ^int [^{:tag (* Call)} c ^{:tag (slice string)} words]
+  (when (== (len words) 0)
+    (for [i 1] (<= i lastSignal) (inc! i)
+      (when (or (< i (len signals)) (== i firstReal) (== i lastSignal)) (.Say (.-Out c) (+ (padded (numeral i) 2) ") " (signalName i) "\n")))))
+  (range [_ w words]
+    (if (and (!= w "") (== (digits w) (len w)))
+      (let [(values v _) (strconv/Atoi w) n (bit-and v 127)]
+        (if (< n (len signals)) (.Say (.-Out c) (+ (aget signals n) "\n")) (.Say (.-Out c) (+ (numeral n) "\n"))))
+      (let [n (signalOf w)]
+        (when (< n 0) (return (.fail c (+ "unknown signal '" w "'"))))
+        (.Say (.-Out c) (+ (numeral n) "\n")))))
+  0)
+(go/method signalFirst "signalFirst takes the signal from the front of the words, -9, -KILL or -s KILL, else it is TERM; false when it is none, which it has told.\n" [^{:tag (* Call)} c] :results [syscall/Signal bool]
+  (let [words (.-Args c) s "TERM"]
+    (when (== (len words) 0) (return syscall/SIGTERM true))
+    (let [w (aget words 0)]
+      (cond (== w "--") (set! (.-Args c) (subslice words 1))
+            (and (== w "-s") (> (len words) 1)) (do (set! s (aget words 1)) (set! (.-Args c) (subslice words 2)))
+            (and (> (len w) 1) (== (aget w 0) \-)) (do (set! s (subslice w 1)) (set! (.-Args c) (subslice words 1))))
+      (let [n (signalOf s)]
+        (when (< n 0) (.fail c (+ "bad signal name '" s "'")) (return 0 false))
+        (return (conv syscall/Signal n) true)))))
+
+(go/func kill ^int [^{:tag (* Call)} c]
+  (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "-l")) (return (.listSignals c (subslice (.-Args c) 1))))
+  (let [(values s ok) (.signalFirst c) status 0]
+    (when (not ok) (return 1))
+    (when (== (len (.-Args c)) 0) (return (.fail c "you need to specify whom to kill")))
+    (range [_ w (.-Args c)]
+      (let [(values n err) (strconv/ParseInt w 10 32)] ; below zero: a group
+        (if (or (!= err nil) (strings/HasPrefix w "+")) (do (.complain c (+ "invalid number '" w "'")) (set! status 1))
+          (let [err (syscall/Kill (conv int n) s)]
+            (when (!= err nil) (.complain c (+ "can't kill pid " w ": " (reason err))) (set! status 1))))))
+    status))
+(go/func killall ^int [^{:tag (* Call)} c]
+  (let [status 0 quiet false]
+    (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "-l")) (return (.listSignals c (subslice (.-Args c) 1))))
+    (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "-q")) (set! quiet true) (set! (.-Args c) (subslice (.-Args c) 1)))
+    (let [(values s ok) (.signalFirst c)]
+      (when (not ok) (return 1))
+      (when (== (len (.-Args c)) 0) (return (.fail c "you need to specify whom to kill")))
+      (let [all (everyone)]
+        (range [_ name (.-Args c)]
+          (let [found false]
+            (range [i _ all]
+              (let [p (addr (aget all i))]
+                (when (or (not (answers p name)) (== (.-number p) (conv int64 (syscall/Getpid)))) (continue))
+                (set! found true)
+                (let [err (syscall/Kill (conv int (.-number p)) s)]
+                  (when (!= err nil) (.complain c (+ "can't kill pid " (decimal (.-number p)) ": " (reason err))) (set! status 1)))))
+            (when (not found)
+              (set! status 1)
+              (when (not quiet) (.complain c (+ name ": no process killed"))))))))
+    status))
+(go/func pkill ^int [^{:tag (* Call)} c]
+  (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "-l")) (return (.listSignals c nil)))
+  (let [s syscall/SIGTERM status 0]
+    (when (> (len (.-Args c)) 0) ; -9 or -KILL may stand first; other words of - are options
+      (let [w (aget (.-Args c) 0)]
+        (when (and (> (len w) 1) (== (aget w 0) \-))
+          (let [n (signalOf (subslice w 1))] (when (>= n 0) (set! s (conv syscall/Signal n)) (set! (.-Args c) (subslice (.-Args c) 1)))))))
+    (when (not (.options c "xfvnoes:P:u:U:")) (return 1))
+    (let [(values found texts bad) (.chosen c)]
+      (when (!= bad 0) (return bad))
+      (when (== (len found) 0) (return 1))
+      (range [i p found]
+        (let [err (syscall/Kill (conv int (.-number p)) s)]
+          (cond (!= err nil) (do (.complain c (+ "can't kill pid " (decimal (.-number p)) ": " (reason err))) (set! status 1))
+                (.Has c \e) (.Say (.-Out c) (+ (aget texts i) " killed (pid " (decimal (.-number p)) ")\n")))))
+      status)))
+
+;; ---- how nice a process is, and in which order the disks serve it
+(go/func priorityOf [^int which ^int who] :results [int error]
+  (let [(values n err) (syscall/Getpriority which who)] (when (!= err nil) (return 0 err)) (return (- 20 n) nil))) ; the kernel's answer is above zero
+(go/func renice ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) more false which 0 status 0]
+    (when (and (> (len words) 0) (== (aget words 0) "-n")) (set! (values more words) (values true (subslice words 1))))
+    (when (== (len words) 0) (return (.wrong c "")))
+    (let [(values by err) (strconv/Atoi (aget words 0))]
+      (when (!= err nil) (return (.fail c (+ "invalid number '" (aget words 0) "'"))))
+      (range [_ w (subslice words 1)]
+        (switch w
+          (case ["-p"] (do (set! which 0) (continue)))
+          (case ["-g"] (do (set! which 1) (continue)))
+          (case ["-u"] (do (set! which 2) (continue))))
+        (let [(values who err) (strconv/Atoi w) to by]
+          (if (== which 2)
+            (let [(values p ok) (personOf w)]
+              (when (not ok) (.complain c (+ "unknown user " w)) (set! status 1) (continue))
+              (set! who (conv int (.-user p))))
+            (when (or (!= err nil) (< who 0)) (.complain c (+ "invalid number '" w "'")) (set! status 1) (continue)))
+          (when more
+            (let [(values now err) (priorityOf which who)]
+              (when (!= err nil) (.complain c (+ "getpriority: " (reason err))) (set! status 1) (continue))
+              (set! to + now)))
+          (let [bad (syscall/Setpriority which who to)] (when (!= bad nil) (.complain c (+ "setpriority: " (reason bad))) (set! status 1))))))
+    status))
+(go/method instead "instead lets the program that words name take this one's place; the status when that fails.\n" ^int [^{:tag (* Call)} c ^{:tag (slice string)} words]
+  (.replaced c words "can't execute '" "': "))
+(go/method replaced "replaced is instead; BEFORE and AFTER stand around the program's name when it can't be.\n" ^int [^{:tag (* Call)} c ^{:tag (slice string)} words ^string before ^string after]
+  (when (.inMemory c) (return 126))
+  (flush (.-Out c))
+  (flush (.-Err c))
+  (let [err (become words (syscall/Environ))]
+    (.fail c (+ before (aget words 0) after (reason err)))
+    (if (== err syscall/ENOENT) (return 127) (return 126))))
+(go/method inMemory "inMemory says whether the command's streams are texts at the prompt, where no program may take its place, and tells it.\n" ^bool [^{:tag (* Call)} c]
+  (when (>= (.-fd (.-Out c)) 0) (return false))
+  (.fail c "a program would take the place of this one: ask the shell for it")
+  true)
+(go/func nice ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) by "10"
+        (values now _) (priorityOf 0 0)]
+    (when (== (len words) 0) (.Say (.-Out c) (+ (numeral now) "\n")) (return 0))
+    (let [w (aget words 0)]
+      (when (and (> (len w) 1) (== (aget w 0) \-))
+        (set! (values by words) (values (strings/TrimPrefix (subslice w 1) "n") (subslice words 1)))
+        (when (and (== by "") (> (len words) 0)) (set! (values by words) (values (aget words 0) (subslice words 1))))))
+    (let [(values n err) (strconv/Atoi by)]
+      (when (!= err nil) (return (.fail c (+ "invalid number '" by "'"))))
+      (when (== (len words) 0) (return (.wrong c "")))
+      (when (.inMemory c) (return 126))
+      (let [bad (syscall/Setpriority 0 0 (+ now n))] (when (!= bad nil) (return (.fail c (+ "setpriority(" (numeral (+ now n)) "): " (reason bad)))))))
+    (.instead c words)))
+(go/func ionice ^int [^{:tag (* Call)} c]
+  (let [(values class level who) (values 0 0 (conv int64 0))
+        quiet (.Has c \t) ask (and (not (.Has c \c)) (not (.Has c \n)))
+        words (.-Args c)]
+    (range [_ o (.-given c)]
+      (when (== (.-letter o) \t) (continue))
+      (let [(values n ok) (.numbered c (.-value o))]
+        (when (not ok) (return 1))
+        (switch (.-letter o)
+          (case [\c] (do (when (> n 3) (return (.fail c (+ "bad class " (.-value o))))) (set! class (conv int n))))
+          (case [\n] (set! level (conv int n)))
+          (case [\p] (set! who n)))))
+    (when ask
+      (when (and (not (.Has c \p)) (> (len words) 0))
+        (let [(values n ok) (.numbered c (aget words 0))] (when (not ok) (return 1)) (set! who n)))
+      (let [(values now _ err) (syscall/Syscall syscall/SYS_IOPRIO_GET 1 (conv uintptr who) 0)]
+        (when (!= err 0) (return (.fail c (+ "ioprio_get: " (reason err)))))
+        (let [name (aget (lit (slice string) "none" "realtime" "best-effort" "idle") (bit-and (>> now 13) 3))]
+          (if (== name "idle") (.Say (.-Out c) "idle\n") (.Say (.-Out c) (+ name ": prio " (numeral (conv int (bit-and now 0x1fff))) "\n"))))
+        (return 0)))
+    (when (and (> (len words) 0) (.inMemory c)) (return 126))
+    (when (== class 3) (set! level 7))
+    (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOPRIO_SET 1 (conv uintptr who) (conv uintptr (bit-or (<< class 13) level)))]
+      (when (and (!= err 0) (not quiet)) (return (.fail c (+ "ioprio_set: " (reason err))))))
+    (when (== (len words) 0) (return 0))
+    (.instead c words)))
+
+;; ---- a program apart from the terminal
+(go/func nohup ^int [^{:tag (* Call)} c]
+  (let [out (.-Out c) words (.-Args c)]
+    (when (== (len words) 0) (.wrong c "") (return 127))
+    (when (.inMemory c) (return 126))
+    (let [(values none err) (syscall/Open "/dev/null" syscall/O_RDONLY 0)]
+      (when (and (== err nil) (isTerminal 0)) (syscall/Dup3 none 0 0))
+      (when (== err nil) (syscall/Close none)))
+    (when (isTerminal 1)
+      (let [name "nohup.out" flags (bit-or syscall/O_CREAT syscall/O_WRONLY syscall/O_APPEND)
+            (values to err) (syscall/Open name flags 0600)]
+        (when (!= err nil)
+          (set! name (+ (variable "HOME") "/nohup.out"))
+          (set! (values to err) (syscall/Open name flags 0600)))
+        (when (!= err nil) (.fail c (+ "can't open '" name "': " (reason err))) (return 127))
+        (syscall/Dup3 to 1 0)
+        (syscall/Close to)
+        (.Say (.-Err c) (+ "nohup: appending output to " name "\n"))
+        (flush (.-Err c))))
+    (when (isTerminal 2) (syscall/Dup3 1 2 0))
+    (flush out)
+    (ignore syscall/SIGHUP)
+    (.instead c words)))
+(go/func setsid ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c)]
+    (when (== (len words) 0) (return (.wrong c "")))
+    (when (.inMemory c) (return 126))
+    (if (== (syscall/Getpgrp) (syscall/Getpid)) ; the first of its group can't begin a session: one that it starts can
+      (let [err (.apart c words (.Has c \c))]
+        (when (!= err nil)
+          (.fail c (+ "can't execute '" (aget words 0) "': " (reason err)))
+          (if (== err syscall/ENOENT) (return 127) (return 126)))
+        (return 0))
+      (do (syscall/Setsid)
+          (when (.Has c \c) (syscall/Syscall syscall/SYS_IOCTL 0 syscall/TIOCSCTTY 1))))
+    (.instead c words)))
+
+;; ---- a program under a watch
+(go/func flock ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) how syscall/LOCK_EX]
+    (when (.Has c \s) (set! how syscall/LOCK_SH))
+    (when (.Has c \u) (set! how syscall/LOCK_UN))
+    (when (.Has c \n) (set! how bit-or syscall/LOCK_NB))
+    (when (== (len words) 0) (return (.wrong c "")))
+    (let [fd -1 name (aget words 0)]
+      (if (== (len words) 1)
+        (let [(values n err) (strconv/Atoi name)]
+          (when (or (!= err nil) (!= (digits name) (len name))) (return (.fail c (+ "invalid number '" name "'"))))
+          (set! (values fd name) (values n "")))
+        (let [(values n err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_NOCTTY syscall/O_CREAT) 0666)]
+          (when (== err syscall/EISDIR) (set! (values n err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_NOCTTY) 0)))
+          (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+          (defer (syscall/Close n))
+          (set! fd n)))
+      (set! words (subslice words 1))
+      (when (and (> (len words) 0) (== (aget words 0) "-c"))
+        (when (!= (len words) 2) (return (.fail c "-c takes only one argument")))
+        (set! words (lit (slice string) (shell) "-c" (aget words 1))))
+      (while true
+        (let [err (syscall/Flock fd how)]
+          (cond (== err syscall/EINTR) (continue)
+                (== err syscall/EWOULDBLOCK) (return 1)
+                (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+          (break)))
+      (when (== (len words) 0) (return 0))
+      (let [(values status err) (.launch c words)]
+        (when (!= err nil) (.fail c (+ (aget words 0) ": " (reason err))) (return 255))
+        status))))
+(go/func shell "shell is the one that a person has chosen, or sh.\n" ^string [] (let [s (variable "SHELL")] (when (!= s "") (return s))) "/bin/sh")
+(go/func timeout ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) s (signalOf (.Last c \s "TERM"))
+        (values more ok) (values (conv float64 -1) true)]
+    (when (.Has c \k) (set! (values more ok) (.seconds c (.Last c \k ""))))
+    (when (not ok) (return 1))
+    (when (< (len words) 1) (return (.wrong c "")))
+    (when (< s 0) (return (.fail c (+ "unknown signal '" (.Last c \s "") "'"))))
+    (when (strings/HasPrefix (aget words 0) "inf") (return (.fail c (+ "invalid number '" (aget words 0) "'"))))
+    (let [(values after ok) (.seconds c (aget words 0))]
+      (when (not ok) (return 1))
+      (when (< (len words) 2) (return (.wrong c "")))
+      (when (.inMemory c) (return 126))
+      (let [(values status by err) (.limited c (subslice words 1) after (conv syscall/Signal s) more)]
+        (when (!= err nil)
+          (.fail c (+ "can't execute '" (aget words 1) "': " (reason err)))
+          (if (== err syscall/ENOENT) (return 127) (return 126)))
+        (when (!= by 0) (syscall/Kill (syscall/Getpid) by)) ; ends as the program did, so the shell tells the same
+        status))))
+(go/func watches ^int [^{:tag (* Call)} c]
+  (let [words (.-Args c) out (.-Out c)
+        (values every ok) (.seconds c (.Last c \n "2"))]
+    (when (not ok) (return 1))
+    (when (== (len words) 0) (return (.wrong c "")))
+    (when (.inMemory c) (return 126))
+    (let [said (+ "Every " (strconv/FormatFloat every \f 1 64) "s: " (strings/Join words " "))]
+      (when (not (.Has c \x)) (set! words (lit (slice string) "sh" "-c" (strings/Join words " "))))
+      (while true
+        (.Say out "\u001b[H\u001b[J")
+        (when (not (.Has c \t))
+          (let [(values _ columns) (sizeOf (.-fd out))
+                at (stamp "%F %T" (.at (zoneNow) (.Unix (time/Now))) 0)
+                head said room 0]
+            (when (<= columns 0) (set! columns 80))
+            (set! room (max 0 (- columns 1 (len at))))
+            (range [i r said] (set! room - (breadth r)) (when (< room 0) (set! head (subslice said _ i)) (set! room 0) (break)))
+            (.Say out (+ head (strings/Repeat " " room) at "\n\n"))))
+        (let [(values _ err) (.launch c words)]
+          (when (!= err nil) (.complain c (+ "can't execute '" (aget words 0) "': " (reason err)))))
+        (flush out)
+        (flush (.-Err c))
+        (sleepFor every)))
+    0))

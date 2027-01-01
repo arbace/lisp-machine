@@ -7,7 +7,8 @@
 ;;   - a program of init/ calls what amd64's Linux and arm64's both have, by name: a name of amd64 alone ends in a panic there, a bare number is another call (176, amd64's delete_module, is
 ;;     arm64's getgid: it would say that all went well). init/kexload.ae, whose segments are laid for x86-64, refuses any other machine before it defines anything;
 ;;   - what is arm64's alone, vmm/arm64/first/ in the initramfs and vmm/arm64/prompt/init.ae, mounts and ends the machine; the first does nothing but as process 1;
-;;   - no script here does more with the two files than lay them on a guest's disk, and none loads a module into the kernel it runs on.
+;;   - no script here does more with the two files than lay them on a guest's disk, and none loads a module into the kernel it runs on; test/commands-machine-guest, test/commands-root-guest and test/commands-full-guest alone do, in a guest, and refuse
+;;     anywhere else before it does anything.
 ;; The controls: the same faults planted, each of which must be told.
 (load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
 (ns guest-only-test (:require [arbace.string :as str] [host]))
@@ -59,9 +60,9 @@
   (let [question (str/index-of text (str "(when-not " started-for-init)), end (str/index-of text "(System/exit 2))"), server (str/index-of text "(ServerSocket.")]
     (not (and question end server (< question end server) (re-matches #"(?s)\s*\(ns web .*\)\s*" (subs text 0 question))))))
 (def own-names "The calls of each of the two files that load, by name." {"kexload.ae" #{"SYS_KEXEC_LOAD"} "load.ae" #{"SYS_INIT_MODULE" "SYS_DELETE_MODULE"}})
-(def arm64s "What stands in arm64's guest alone." #{"vmm/arm64/first/go/first.ae" "vmm/arm64/prompt/init.ae" "vmm/arm64/mac3/init.ae"})
+(def arm64s "What stands in arm64's guest alone." #{"vmm/arm64/first/go/first.ae" "vmm/arm64/prompt/init.ae"})
 (defn- program-faults [path text]
-  (let [nm (file-name path), text (code text), called (filter numbers (map second (re-seq #"Syscall6? (?:\(conv uintptr )?(\d+)" text)))
+  (let [nm (file-name path), text (code text), called (filter numbers (map second (re-seq #"(?:Syscall6?|\((?:kernel-call/)?call) (?:\(conv uintptr )?(\d+)" text)))
         by-name (re-find #"SYS_(?:KEXEC_LOAD|INIT_MODULE|DELETE_MODULE)\b" text)]
     (concat
       (if (#{"kexload.ae" "load.ae"} nm)
@@ -70,24 +71,28 @@
         [(when (seq called) (str nm " makes system call " (str/join ", " called)))])
       (when-not (or (= nm "user.ae") (arm64s path)) (for [what [names still-or-flags] :let [found (first (remove (get own-names nm #{}) (re-seq what text)))] :when found] (str nm ": " found)))
       (when (or (str/starts-with? path "init/") (arm64s path))
-        [(when-let [found (re-find amd64s text)] (str nm ": " found ", which arm64 has not")) (when-let [found (re-find #"Syscall6? (?:\(conv uintptr )?\d+" text)] (str nm ": " found ", a call by its number"))])
+        [(when-let [found (re-find amd64s text)] (str nm ": " found ", which arm64 has not")) (when-let [found (re-find #"(?:Syscall6?|\((?:kernel-call/)?call) (?:\(conv uintptr )?\d+" text)] (str nm ": " found ", a call by its number"))])
       [(when (and (= nm "first.ae") (not (has? text "(go/func main []\n  (when (!= (os/Getpid) 1)\n    (os/Exit 1))\n"))) "first.ae does not ask first whether it is process 1")
        (when (and (has? text "ServerSocket.") (listens-first? text)) (str nm " listens and does not refuse first"))])))
 
 (defn- user-faults "init/user.ae: whether each thing it does to a machine stands behind first?, and what that asks." [text]
   (let [text (code text), once? #(= 1 (times text %))]
-    [(when-not (and (once? "(go.disk/Loopback)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?    \(let \[e \(go\.disk/Loopback\)\]" text)) "user.ae: it sets lo up without asking first?")
-     (when-not (and (once? "(go.disk/Ether)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?  \(when \(some #\{\"outside\"\} \*command-line-args\*\)\n    \(let \[e \(go\.disk/Ether\)\]" text))
+    [(when-not (and (once? "(disk/loopback!)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?    \(let \[e \(disk/loopback!\)\]" text)) "user.ae: it sets lo up without asking first?")
+     (when-not (and (once? "(disk/ether!)") (re-find #"(?d)\n\(when first\?\n(?:  .*\n)*?  \(when \(some #\{\"outside\"\} \*command-line-args\*\)\n    \(let \[e \(disk/ether!\)\]" text))
        "user.ae: it gives a card its address without asking first?")
      (when-not (re-find #"(?s)\(def first\?.*?\(and \(= 1 \(sc/Getpid\)\) \(or \(not \(\.exists \(File\. \"/proc/cmdline\"\)\)\) \(some\? \(re-find #\" -- /init" text) "user.ae: first? asks no longer for the kernel's command line")
      (when-not (re-find #"(?s)\(defn- end!.*?\n  \[said how\]\n  \(when-not first\? .*?\(\.halt " text) "user.ae: end! does not ask first?")
      (when-not (has? text "\n(when first?\n  (doseq [[_ at :as p] places]") "user.ae: it mounts without asking first?")]))
 
+(defn- guest-script "How each of the three scripts begins that load modules, those of their own guest: behind its comments stands this, word for word." [script]
+  (str "b=/bin/busybox p=$1\n[ \"$($b id -u)\" = 0 ] && [ -f /init.ae ] && $b grep -qw " script " /proc/cmdline && [ -x \"$p\" ] ||\n"
+       "  { echo '" script ": this is no machine of its own that was started for it: nothing is done' >&2; exit 3; }\n"))
+(defn- in-a-guest? [path text] (and (#{"test/commands-machine-guest" "test/commands-root-guest" "test/commands-full-guest"} path) (str/starts-with? (str/replace text #"(?d)^(?:#.*\n)+" "") (guest-script (file-name path)))))
 (defn- script-faults [path text]
   (mapcat (fn [line]
             (let [told #(str (file-name path) % (subs (str/trim line) 0 (min 120 (count (str/trim line)))))]
-              [(when (and (re-find #"init/(?:kex)?load\.ae|/kexload\.ae|relink/child" (str/replace line #"(?d)#.*" "")) (not (re-find #"\bcp \"\$repo/init/[^;]*\"\$t/src/\"" line))) (told ": "))
-               (when (re-find #"(?:^|[\s;&|('\"/])(?:insmod|modprobe|kmod|finit_module|init_module)(?:$|[\s;'\")])" (str/replace line #"(?d)^\s*#.*|\s# .*" "")) (told " loads a module: "))]))
+              [(when (and (re-find #"init/(?:kex)?load(?![\w-])|/kexload(?![\w-])|relink/child" (str/replace line #"(?d)#.*" "")) (not (re-find #"\bcp \"\$repo/init/[^;]*\"\$t/src/\"" line))) (told ": "))
+               (when (and (not (in-a-guest? path text)) (re-find #"(?:^|[\s;&|('\"/])(?:insmod|modprobe|kmod|finit_module|init_module)(?:$|[\s;'\")])" (str/replace line #"(?d)^\s*#.*|\s# .*" ""))) (told " loads a module: "))]))
           (host/lines text)))
 
 (def file-faults "What is wrong in one file; asked once of the same text: a control changes one of them."
@@ -104,18 +109,20 @@
    ["a word that does not ask" "init/klink.ae" "[u]\n  (in-the-machine!)\n" "[u]\n"]
    ["a child that does not ask" "init/relink.ae" "[ask]\n  (in-the-machine!)\n" "[ask]\n"]
    ["a writer open to all" "init/relink.ae" "(defn- compile! " "(defn compile! "]
-   ["a script that links here" "bin/check" "rows=()" "arbace -e \"(relink/child 1)\"\nrows=()"]
+   ["a script that links here" "bin/boot-user" "\nmain \"$@\"\n" "\narbace -e \"(relink/child 1)\"\nmain \"$@\"\n"]
+   ["a command that links here" "bin/lib/check.ae" "(def logs " "(relink/child 1)\n(def logs "]
    ["a server that does not ask" "init/web.ae" "(when-not (re-find #\" -- /init" "(when-not (or true (re-find #\" -- /init"]
    ["a server elsewhere" "init/net.ae" "(defn- no-net " "(defn listen [] (ServerSocket. 1))\n(defn- no-net "]
    ["a card given an address unasked" "init/user.ae" "\n  (when (some #{\"outside\"}" ")\n(do\n  (when (some #{\"outside\"}"]
    ["a way elsewhere" "init/net.ae" "(defn- no-net " "(def way \"SIOCADDRT\")\n(defn- no-net "]
-   ["the file system held still elsewhere" "init/prompt.ae" "(go/func Raw" "(go/var x 0xC0045877)\n(go/func Raw"]
+   ["the file system held still elsewhere" "init/prompt.ae" "(defn raw! " "(def x 0xC0045877)\n(defn raw! "]
    ["no guard" "init/kexload.ae" (subs refusal (count "(require 'arbace.string)\n")) "(when false (throw (ex-info "]
    ["the process alone asked" "init/load.ae" " (re-find #\" -- /init" " (or true (re-find #\" -- /init"]
    ["the guard behind the call" "init/kexload.ae" "(require 'arbace.string)\n" "(ns early)\n"]
    ["the call elsewhere" "init/kexec.ae" "(ns kexec " "(go/func K [] (syscall/Syscall6 246 0 0 0 0 0 0))\n(ns kexec "]
-   ["a call that arm64 has not" "init/prompt.ae" "syscall/SYS_PPOLL" "syscall/SYS_POLL"]
-   ["a call by its number" "init/pty.ae" "syscall/SYS_PPOLL" "271"]
+   ["a call that arm64 has not" "init/look.ae" "sc/SYS_PPOLL" "sc/SYS_POLL"]
+   ["a call by its number" "init/load.ae" "syscall/SYS_DELETE_MODULE" "179"]
+   ["a call by its number in Lisp" "init/look.ae" "sc/SYS_PPOLL" "271"]
    ["a module given up by amd64's number" "init/load.ae" "syscall/SYS_DELETE_MODULE" "176"]
    ["another kernel on another machine" "init/kexload.ae" "(when-not (= \"amd64\" " "(when-not (string? "]
    ["arm64's first program on any host" "vmm/arm64/first/go/first.ae" "(!= (os/Getpid) 1)" "(== (os/Getpid) 0)"]
@@ -124,8 +131,14 @@
    ["a reboot unasked" "init/user.ae" "(when-not first? " "(when-not true "]
    ["process 1 enough for user.ae" "init/user.ae" "(= 1 (sc/Getpid)) (or" "(= 1 (sc/Getpid)) #_(or"]
    ["mounts unasked" "init/user.ae" "\n(when first?\n" "\n(when true\n"]
-   ["a script that loads a module" "bin/check" "rows=()" "insmod \"$t/x.ko\"\nrows=()"]
-   ["a script that loads it" "bin/check" "rows=()" "arbace \"$repo/init/kexload.ae\"\nrows=()"]])
+   ["the guest's script on any host" "test/commands-machine-guest" "$b grep -qw commands-machine-guest /proc/cmdline && " ""]
+   ["the guest's script before it has asked" "test/commands-machine-guest" "b=/bin/busybox p=$1\n" "b=/bin/busybox p=$1\n$b insmod /m/1.ko\n"]
+   ["the other guest's script on any host" "test/commands-root-guest" "$b grep -qw commands-root-guest /proc/cmdline && " ""]
+   ["the full disk's script on any host" "test/commands-full-guest" "$b grep -qw commands-full-guest /proc/cmdline && " ""]
+   ["a script that loads a module" "bin/boot-user" "\nmain \"$@\"\n" "\ninsmod \"$t/x.ko\"\nmain \"$@\"\n"]
+   ["a command that loads a module" "bin/lib/check.ae" "(def logs " "(host/pass {} \"insmod\" \"x.ko\")\n(def logs "]
+   ["a script that loads it" "bin/boot-user" "\nmain \"$@\"\n" "\narbace \"$repo/init/kexload.ae\"\nmain \"$@\"\n"]
+   ["a command that loads it" "bin/lib/check.ae" "\"/host.ae\"))" "\"/../../init/kexload.ae\"))"]])
 (defn- planted [path from to] (assert (has? (files path) from) from) (update files path str/replace-first from to))
 
 (let [found (faults files), untold (for [[what path from to] controls :when (= (set found) (set (faults (planted path from to))))] what)]

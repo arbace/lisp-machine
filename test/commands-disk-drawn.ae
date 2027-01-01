@@ -1,0 +1,13 @@
+;; The cases that test/commands-archive.ae draws with SET=disk.
+(in-ns 'commands-archive)
+(defn word [] (one ["-a" "-b" "-c" "-ab" "-bx" "-cx" "-acx" "--" "-" "x" "'y z'" "--one" "--on" "--two" "--two=3" "--three" "--three=4" "--th" "-d" "''" "--one=5" "--t"]))
+(def drawn
+  {"dd" (fn [] (str "text " (n< 300) " > a; text 50 > b; % dd if=a of=b status=noxfer" (one ["" (str " bs=" (inc (n< 700))) (str " ibs=" (inc (n< 300)) " obs=" (inc (n< 300)))]) (maybe 2 (str " count=" (n< 9))) (maybe 2 (str " skip=" (n< 5))) (maybe 2 (str " seek=" (n< 5)))
+                    (maybe 3 (str " conv=" (one ["notrunc" "sync" "notrunc,sync" "fsync"]))) (maybe 4 (str " iflag=" (one ["skip_bytes" "count_bytes" "fullblock" "skip_bytes,count_bytes"]))) (maybe 4 (str " oflag=" (one ["append" "seek_bytes"])))))
+   "getopt" (fn [] (str "% getopt " (maybe 4 "-a ") (maybe 5 "-u ") (maybe 6 "-s csh ") "-o " (one ["" "+" "-"]) (one ["ab:c::" "abc" "a::b:"]) " " (maybe 2 "-l one,two:,three:: ") "-- " (str/join " " (some-of 6 [(word) (word) (word) (word) (word) (word)])) " x"))
+   "ipcalc" (fn [] (str "% ipcalc -" (one ["bnmp" "n" "b" "p" "m"]) " " (n< 256) "." (n< 256) "." (n< 256) "." (n< 256) (one [(str "/" (n< 34)) (str " 255." (n< 256) "." (n< 256) ".0") ""])))
+   "dos2unix" (fn [] (str "head -c " (n< 300000) " /bin/busybox | tail -c " (n< 150000) " > a; % dos2unix " (one ["-d" "-u" ""]) " a"))
+   "makemime" (fn [] (str "head -c " (n< 9000) " /bin/busybox | tail -c " (n< 3000) " > a; % makemime a | reformime -x b-; cmp a b-a"))
+   "reformime" (fn [] (str "head -c " (n< 9000) " /bin/busybox | tail -c " (n< 3000) " > a; makemime a | % reformime -x b-; cmp a b-a"))
+   "truncate" (fn [] (str "text " (n< 2000) " > a; % truncate -s " (n< 5000) " a"))})
+(defn spoilt "None here." [_] nil)

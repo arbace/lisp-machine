@@ -1,0 +1,29 @@
+;; test/no-mount-test, which says what it is: bin/ read as text for what mounts or makes a namespace.
+(load-file (str (.getParent (.getParentFile (java.io.File. ^String *file*))) "/bin/lib/host.ae"))
+(ns no-mount (:require [arbace.string :as str] [host]))
+
+(def way "How a line mounts or makes a namespace, in a shell, in Python, in C and in our forms."
+  #"\b(unshare|nsenter|losetup|pivot_root)\b|\bu?mount +-|(^|[;&|({] *|\b(sudo|exec|then|do|else|busybox) +)u?mount +[\"$/.a-z]|[\"']u?mount[\"']|bin/u?mount\b|\bmount\(|CLONE_NEW|\bsyscall/(Mount|Unmount|Unshare|Setns|PivotRoot)\b|:(Clone|Unshare)flags\b")
+(defn- found "The lines of a text that do, [NUMBER LINE]." [text] (keep-indexed (fn [i l] (when (re-find way l) [(inc i) l])) (host/lines text)))
+(def ways ["exec unshare -m --propagation private \"$0\"" "  mount --bind \"$a\" \"$b\"" "mount -t overlay overlay -o ro \"$b\"" "[ -d x ] && mount \"$img\" \"$dir\"" "umount \"$dir\""
+           "subprocess.run(['mount', '--bind', a, b], check=True)" "libc.mount(a, b, None, 4096, None)" "/bin/mount a b" "os.unshare(os.CLONE_NEWNS)" "dev=$(losetup -f --show \"$img\")"
+           "(syscall/Mount a b \"\" syscall/MS_BIND \"\")" "(lit syscall/SysProcAttr :Cloneflags n)" "(host/run {} \"mount\" \"--bind\" a b)"])
+(def words ["# a tmpfs and the disk's ext2 mounted again read-only and back" "services=\"boot/sysctl shutdown/mount-ro\"" "awk '$2 == \"/\" { print $3 }' /proc/mounts"])
+
+(def without-a-network "The one line that may: bin/stranger's judge is started in a network namespace with nothing in it, so that no trial can reach a network. Nothing is mounted." ["lib/strangers.ae" "  (apply steps/step opts \"unshare\" \"-n\" words))"])
+(defn- places-of "The lines of bin/FILE that do and may not: that one line may, once in its file." [file text]
+  (let [all (found text), mine (first (filter #(= without-a-network [file (second %)]) all))] (remove #(= mine %) all)))
+(def near "What is next to that line and is none: [WHAT FILE OLD NEW], each to be told." ; in a copy of its file's text, or behind another's
+  (let [[file line] without-a-network, with #(str/replace line "\"-n\"" %)]
+    [["a mount namespace" file line (with "\"-m\"")] ["both in one word" file line (with "\"-nm\"")] ["a user namespace" file line (with "\"-r\"")] ["more behind it" file line (with "\"-n\" \"-m\"")]
+     ["a second one there" file line (str line "\n" line)] ["the same elsewhere" "lib/packing.ae" nil (str "\n" line "\n")]]))
+
+(let [tool (host/text (str host/repo "/bin/lib/store.bash"))
+      bad (doall (concat (for [l ways :when (not= (count (found (str tool l "\n"))) (inc (count (found tool))))] (host/say (str "no-mount-test: control not found: " l)))
+                         (for [l words :when (seq (found l))] (host/say (str "no-mount-test: words taken for a mount: " l)))
+                         (for [[what file old new] near :let [text (host/text (str host/repo "/bin/" file)), planted (if old (str/replace text old new) (str text new))] :when (or (= text planted) (not= 1 (count (places-of file planted))))] (host/say (str "no-mount-test: not told: " what)))))
+      places (doall (for [f (sort (host/files-under (str host/repo "/bin"))) :let [text (host/text (str host/repo "/bin/" f))] :when (not (str/includes? text "\u0000")), [n l] (places-of f text)] (str "bin/" f ":" n ":" l)))
+      controls (+ (count ways) (count words) (count near))]
+  (doseq [p places] (host/say (subs p 0 (min 160 (count p)))))
+  (host/say (str "no-mount-test: " (count places) " places in bin/ that mount or make a namespace, but for the one network namespace of bin/stranger, " (- controls (count bad)) " of " controls " controls as they must be"))
+  (host/end (if (and (empty? places) (empty? bad)) 0 1)))

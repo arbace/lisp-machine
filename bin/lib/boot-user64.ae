@@ -1,0 +1,90 @@
+;; The steps of bin/boot-user64, whose head says what each does.
+(let [lib (.getParent (java.io.File. ^String *file*))] (load-file (str lib "/host.ae")) (binding [*command-line-args* nil] (with-out-str (doseq [f ["disk" "diskfs" "journal" "machine"]] (load-file (str lib "/../../init/" f ".ae"))))))
+(ns boot-user64 (:require [arbace.string :as str] [host] [disk] [journal] [machine]) (:import (java.io RandomAccessFile)))
+
+(defn- die [& why] (host/die (str "boot-user64: " (apply str why))))
+(def env host/said-of)
+(def steps #{"image" "lasting" "outside"})
+(let [[a & more :as args] *command-line-args*, own? (or (nil? a) (steps a))] (def dir (if own? (str (env "LISPM_STORE") "/vmm64/user") a)) (def asked (if own? args more)))
+(def at (str host/repo "/vmm/arm64"))
+(def process1 (env "VMM64_ARBACE" (str (env "ARBACE") "/target/seed/arm64/arbace")))
+(def linux (env "VMM64_LINUX" ""))
+(def img (str dir "/disk.img"))
+(defn- of "A file of DIR." [& name] (apply str dir "/" name))
+(def running "The monitor that `lasting` kills." (atom nil))
+
+(defn- whole? [image as] (zero? (host/pass {:log (of as ".fsck")} "e2fsck" "-fn" image)))
+(defn- image! "The disk: :own, the machine's own files, or :small, the small prompt's." [what]
+  (.delete (host/file img)) (when-not (zero? (host/pass {} (str host/repo "/bin/vmm64") "--first" (of "first.cpio"))) (die "no first program"))
+  (let [init (env "INIT" (str host/repo "/init")), files (if (= what :own) (concat (for [[n f] machine/root-files] [n (str init "/" f)]) (machine/repo-commands host/repo)) [["init.ae" (str at "/prompt/init.ae")]])]
+    (host/say (disk/make img (disk/dir (into {"init" (disk/host-file process1 :mode 0755)} (concat (machine/nested files) (for [d ["proc" "sys" "dev" "tmp" "exe"]] [d (disk/dir {})]))))
+                         {:size (* 1048576 (+ 16 (quot (.length (host/file process1)) 1048576) (parse-long (env "ROOM" "256")))) :block-size 4096 :inodes 4096 :label "arbace" :time 0}))
+    (host/say (journal/lay! img)) (when-not (whole? img "image") (die "the image: " (of "image.fsck")))))
+(defn- command "The words of one start on that disk, its SESSION typed, its kernel given WORDS for the first program, with the monitor's OPTIONS." [mem session words & options]
+  (concat [(str host/repo "/bin/vmm64") "-mem" (str mem) "-idregs" (env "VMM64_IDS" (str at "/idregs-apple-m2max.txt")) "-disk-file" img "-initrd" (of "first.cpio") "-session" session "-timeout" (env "TIMEOUT" "20m")] options
+          ["-cmdline" (str "console=ttyAMA0 panic=-1 GOMEMLIMIT=" (quot (* mem 6) 10) "MiB -- /init.ae " words) linux]))
+(defn- start! "WORDS run to their end, or begun where :on is asked for; what the machine says is in NAME.txt, the monitor's in NAME.err." [name words & [on]]
+  (let [p (.start (doto (ProcessBuilder. ^java.util.List (vec words)) (.redirectOutput (host/file (of name ".txt"))) (.redirectError (host/file (of name ".err")))))] (if on p (.waitFor p))))
+
+(defn- txt [name] (str/replace (host/text (of name ".txt")) "\r" ""))
+(defn- plain "A line without Arbace's version and the evaluator's numbers." [l]
+  (-> l (str/replace #"^Arbace .* is process 1$" "Arbace VERSION is process 1") (str/replace #"^(init: process 1 is Arbace) [^ ,]*" "$1 VERSION") (str/replace #"(at user/eval)[0-9]*" "$1")))
+(defn- said "What was typed and answered from the first program's line on, without the kernel's lines and the times." [name]
+  (->> (host/lines (txt name)) (drop-while #(not (re-find #"^(init: process 1 is Arbace|Arbace .* is process 1$)" %))) (remove #(re-find #"^\[ *[0-9]+\.[0-9]+\] |^;; .* ms(;|,|$)" %)) (map plain)))
+(defn- held! "NAME's session is that of the file RECORD; with RECORD=1 it becomes it." [name record]
+  (let [ours (said name), text (str/join (map #(str % "\n") ours))]
+    (host/write! (of name ".said") text)
+    (if (env "RECORD") (do (host/write! record text) (host/say (str "recorded: " record)))
+        (let [want (map plain (host/lines (host/text record)))]
+          (when-not (= want ours) (host/pass {} "diff" record (of name ".said")) (die name ": the session isn't the recorded one"))))))
+(defn- in-use? "Whether the superblock says that the journal is to be read first." [] (with-open [r (RandomAccessFile. ^String img "r")] (.seek r 1120) (bit-test (.read r) 2)))
+(defn- recovered? "The kernel's own word that it has read the journal." [name] (str/includes? (txt name) "EXT4-fs (vda): recovery complete"))
+
+(defn- lasting []
+  (let [p (str at "/prompt/"), mem (parse-long (env "MEM" "512")), files (parse-long (env "FILES" "12")), kept #(keep (fn [l] (some-> (re-matches #"kept ([0-9]+)" l) second parse-long)) (host/lines (txt "lasting-2"))),
+        ran! (fn [name session word] (when-not (zero? (start! name (command mem session ""))) (die "the " word " start: " (of name ".txt"))))]
+    (image! :small)
+    (ran! "lasting-1" (str p "lasting-1.session") "first") (held! "lasting-1" (str p "lasting-1.txt"))
+    (when-not (in-use?) (die "the first start had a file open at its end, and its disk says nothing of it"))
+    (let [^Process m (start! "lasting-2" (command mem (str p "lasting-2.session") "") :on), _ (reset! running m)
+          _ (loop [i 0] (when (and (< i 9000) (< (count (kept)) files)) (when-not (.isAlive m) (die "the second start ended by itself: " (of "lasting-2.err"))) (Thread/sleep 100) (recur (inc i))))
+          late (env "KILL" (str "0." (rand-int 10))), _ (Thread/sleep (long (* 1000 (parse-double late)))), _ (doto m (.destroyForcibly) (.waitFor)), _ (reset! running nil), n (or (last (kept)) 0), third (of "lasting-3.session")]
+      (when (< n files) (die "the second start wrote no " files " files: " (of "lasting-2.txt")))
+      (when-not (some (fn [[a b]] (and (str/includes? a "(slurp \"/note\")") (= b "\"before\""))) (partition 2 1 (host/lines (txt "lasting-2")))) (die "the second start doesn't find what the first wrote"))
+      (when-not (in-use?) (die "the kill left a disk that wasn't in use"))
+      (host/say (str "the kill: " late " s after the file " files " was named (KILL=" late "), the last named one " n))
+      (host/write! third (str/replace (host/text (str p "lasting-3.session")) "FILES" (str n)))
+      (ran! "lasting-3" third "third")
+      (host/write! (of "lasting-3.txt") (str/join (for [l (host/lines (host/text (of "lasting-3.txt")))] (str (if (str/starts-with? l "user=> ") (-> l (str/replace (str "(inc " n ")") "(inc FILES)") (str/replace (re-pattern (str "\\(\\+ ([0-9]*) " n "\\)")) "(+ $1 FILES)")) l) "\n"))))
+      (held! "lasting-3" (str p "lasting-3.txt"))
+      (when-not (recovered? "lasting-3") (die "the third start: the kernel read no journal: " (of "lasting-3.txt")))
+      (when (or (in-use?) (not (whole? img "lasting-3"))) (die "the third start left a disk with faults: " (of "lasting-3.fsck")))
+      ;; the controls: a disk that nobody had in use has no journal to read; the judge of the disk tells a planted fault; the third session has its own, a file that isn't there
+      (when (recovered? "lasting-1") (die "control: the first start reads a journal"))
+      (with-open [r (RandomAccessFile. ^String img "rw")] (.seek r 4108) (.write r (byte-array [-1 127]))) (when (whole? img "control") (die "control: a group's count of free blocks that is wrong isn't told"))
+      (host/say (str "boot-user64: ok: lasting: " n " files named before the kill, all there after it; the disk is sound; 3 of 3 controls told")))))
+(defn- outside []
+  (let [session (str host/repo "/init/outside.session"), watch (of "outside.watch")]
+    ;; (the prompt's editor draws a line again that reaches the last of its 160 columns, its prompt with it, and then the next would be typed one prompt early)
+    (when-let [l (first (filter #(and (not (str/starts-with? % "#")) (<= 152 (count %))) (host/lines (host/text session))))] (die "outside: a line too long for the prompt: " l))
+    (image! :own) (.delete (host/file watch))
+    (let [st (start! "outside" (concat [(str host/repo "/bin/net-watch") watch "inside"] (command (parse-long (env "MEM" "1024")) session "outside cols=160" "-net" "inside"))), saw (last (host/lines (host/text watch)))]
+      (doseq [l (take-last 3 (host/lines (host/text (of "outside.err"))))] (host/warn l)) (when-not (zero? st) (die "outside: status " st ": " (of "outside.txt")))
+      (if (str/starts-with? (str saw) "ok: ") (host/say saw) (die "outside: a socket: " watch)))
+    (held! "outside" (str host/repo "/results/user/outside.txt"))
+    (when-not (whole? img "outside") (die "outside left a disk with faults: " (of "outside.fsck")))
+    (host/say (str "boot-user64: ok: outside: the session as the x86-64 machine's, " (count (said "outside")) " lines; no socket; the disk is sound"))))
+
+(when (empty? asked) (die "image, lasting or outside"))
+(doseq [s asked] (when-not (steps s) (die "no step " s)))
+(when-not (.isFile (host/file linux)) (die "VMM64_LINUX names no Image"))
+(when-not (.canExecute (host/file process1)) (die "no Arbace for arm64 at " process1 " (VMM64_ARBACE)"))
+(.mkdirs (host/file dir))
+(def stays "Whether the image does when this ends: it is what `image` is for." (atom false))
+(.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn [] (some-> ^Process @running .destroyForcibly) (when-not (or (env "KEEP") @stays) (.delete (host/file img))))))
+(doseq [s asked]
+  (reset! stays (= s "image"))
+  (case s
+    "image" (do (image! :own) (host/say (str img " " (.length (host/file img)) " bytes, " (quot (parse-long (str/trim (host/out-of {} "stat" "-c" "%b" img))) 2048) " MiB of them on this disk; " (of "first.cpio"))))
+    "lasting" (lasting) "outside" (outside)))
+(host/end 0)

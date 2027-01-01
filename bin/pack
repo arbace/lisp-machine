@@ -1,0 +1,9 @@
+#!/bin/bash
+# bin/pack DIR OUT: the download (plan/PACK.md): one file for Linux on x86-64, OUT/lisp-machine-x86_64, made of the parts that DIR/machine.edn names, and OUT/lisp-machine.sh, which fetches and starts it.
+#   The same parts make the same bytes. It refuses parts that hold a key, a certificate nobody has counted, or a word of this host's (pack/allowed is what is let through).
+# bin/pack parts NAME DIR: the parts of a machine that this repository can start, NAME one: the one machine (plan/ONE.md); b4c: Arbace alone on its own disk, the kernel with sockets. ARBACE_EXE as everywhere; ARBACE_RELEASE: the address
+#   of the release that it is from, where its sources lie.
+# bin/pack sources OUT: what the GPL asks for beside it, OUT/lisp-machine-sources.tar: Linux's archive and Alpine's recipe with its patches by their pins (pin/), and this repository as it is committed.
+# PACK_BLOCKS: where packed blocks of before lie, this checkout's .tmp/pack-blocks. PACK_FORMS: other forms of the two programs, for the controls of bin/stranger.
+# bin/pack --test: the tests of the two programs, pack/go. bin/pack --build: built, and their paths printed. (bin/lib/packing.ae, and pack.ae for the download itself)
+exec "${0%/*}/lib/tool" --makes packing "$@"

@@ -1,0 +1,328 @@
+(in-ns 'go.lispm.text)
+(go/file "viline.go" :imports [[bytes "bytes"] [fmt "fmt"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+;; vi: files, and the commands behind a colon.
+
+;; ---- files
+(go/func load1 "load1 is the text of the file NAME; whether it is there.\n" [^string name] :results [(slice byte) error]
+  (let [^syscall/Stat_t st (zero syscall/Stat_t)
+        err (syscall/Stat name (addr st))]
+    (when (!= err nil) (return nil err))
+    (when (!= (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (return nil (notRegular)))
+    (let [(values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+      (when (!= err nil) (return nil err))
+      (let [b (make (slice byte) 0 (+ (conv int (.-Size st)) 512))]
+        (while true
+          (when (== (len b) (cap b)) (set! b (subslice (append b 0) _ (len b))))
+          (let [(values n err) (read fd (subslice b (len b) (cap b)))]
+            (when (!= err nil) (syscall/Close fd) (return nil err))
+            (when (<= n 0) (break))
+            (set! b (subslice b _ (+ (len b) n)))))
+        (syscall/Close fd)
+        (return b nil)))))
+(go/type odd (struct))
+(go/method Error ^string [^odd o] "is not a regular file")
+(go/func notRegular ^error [] (lit odd))
+(go/func whole1 "whole1 is the text B with a newline at its end.\n" ^{:tag (slice byte)} [^{:tag (slice byte)} b]
+  (when (or (== (len b) 0) (!= (aget b (- (len b) 1)) 10)) (return (append b 10)))
+  b)
+(go/method trouble "trouble says why nothing can be done with the file NAME.\n" [^{:tag (* sheet)} e ^string name ^error err] (.cry e (+ "'" name "' " (reason err))))
+(go/method measured "measured says how long a text is that was read or written.\n" [^{:tag (* sheet)} e ^string name ^string more ^{:tag (slice byte)} b]
+  (.say e (fmt/Sprintf "'%s'%s %dL, %dC" name more (bytes/Count b (lit (slice byte) 10)) (len b))))
+(go/method load "load begins with the text of the file NAME; what there is to say of it is said when SAID.\n" [^{:tag (* sheet)} e ^string name ^bool said]
+  (let [(values b err) (load1 name)
+        more ""]
+    (set! b (whole1 b))
+    (set! (.-name e) name)
+    (set! (.-text e) b)
+    (set! (.-dot e) 0) (set! (.-top e) 0) (set! (.-left e) 0) (set! (.-from e) 0)
+    (set! (.-steps e) nil)
+    (set! (.-changes e) 0)
+    (set! (.-marks e) (lit (map byte int)))
+    (set! (.-kept e) nil)
+    (set! (.-sealed e) (and (!= name "") (== err nil) (!= (syscall/Access name 2) nil)))
+    (when (== name "") (return))
+    (cond (== err syscall/ENOENT) (set! more " [New file]")
+          (!= err nil) (do (.trouble e name err) (set! (.-sealed e) (== err syscall/EACCES)) (return)))
+    (when (and (== more "") (or (.-locked e) (.-sealed e))) (set! more " [Readonly]"))
+    (set! (.-said e) "")
+    (when said (.measured e name more b))))
+(go/method store "store writes B into the file NAME, so that what stands there goes only when there is room for what comes: first what is longer than the old text, then over it.\n" ^error [^{:tag (* sheet)} e ^string name ^{:tag (slice byte)} b]
+  (let [^syscall/Stat_t st (zero syscall/Stat_t)
+        (values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_EXCL syscall/O_CLOEXEC) 0666)
+        ours (== err nil)
+        old 0]
+    (when (not ours) (set! (values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_CLOEXEC) 0666)))
+    (when (!= err nil) (return err))
+    (hold tooLarge true) ; a file that grows too large for ulimit is told like any other trouble
+    (syscall/Fstat fd (addr st))
+    (when (== (bit-and (.-Mode st) syscall/S_IFMT) syscall/S_IFREG) (set! old (min (conv int (.-Size st)) (len b))))
+    (set! err (put1 fd (subslice b old) old))
+    (if (!= err nil)
+      (do (syscall/Ftruncate fd (.-Size st)) (when ours (syscall/Unlink name)))
+      (do (set! err (put1 fd (subslice b _ old) 0))
+          (when (and (== err nil) (> (.-Size st) (conv int64 (len b)))) (set! err (syscall/Ftruncate fd (conv int64 (len b)))))))
+    (let [end (syscall/Close fd)] (when (== err nil) (set! err end)))
+    err))
+(go/const tooLarge (<< 1 24)) ; the signal 25, XFSZ
+(go/func put1 "put1 writes all of B at the place AT.\n" ^error [^int fd ^{:tag (slice byte)} b ^int at]
+  (while (> (len b) 0)
+    (let [(values n err) (syscall/Pwrite fd b (conv int64 at))]
+      (when (== err syscall/ESPIPE) (set! (values n err) (syscall/Write fd b)))
+      (cond (== err syscall/EINTR) (continue)
+            (!= err nil) (return err)
+            (== n 0) (return syscall/ENOSPC))
+      (set! b (subslice b n))
+      (set! at + n)))
+  nil)
+
+;; ---- the commands behind a colon
+(go/method start "start begins with the first file: what -c says is done, or else the variable EXINIT, or else the file .exrc at home.\n" [^{:tag (* sheet)} e ^{:tag (slice string)} first]
+  (let [name ""]
+    (when (> (len (.-files e)) 0) (set! name (aget (.-files e) 0)))
+    (.load e name false))
+  (when (== (len first) 0)
+    (let [(values text there) (syscall/Getenv "EXINIT")
+          home (variable "HOME")]
+      (when (and (not there) (!= home ""))
+        (let [^syscall/Stat_t st (zero syscall/Stat_t)
+              path (+ home "/.exrc")]
+          (when (== (syscall/Stat path (addr st)) nil)
+            (if (and (== (conv int (.-Uid st)) (syscall/Getuid)) (== (bit-and (.-Mode st) 0022) 0)) ; only one's own, that no other may write
+              (let [(values b _) (load1 path)] (set! text (conv string b)))
+              (do (.cry e ".exrc: permission denied") (return))))))
+      (set! first (strings/Split text "\n"))))
+  (range [_ line first] (when (not (.-over e)) (.colon e line) (standing e))))
+
+(go/func cutWord "cutWord parts a line behind its first word.\n" [^string s] :results [string string]
+  (set! s (strings/TrimLeft s " \t"))
+  (let [i (strings/IndexAny s " \t")]
+    (when (< i 0) (return s ""))
+    (return (subslice s _ i) (strings/Trim (subslice s i) " \t"))))
+(go/method address "address reads where a command is to work at the beginning of S: the line's number, what follows it, and whether there was one; the line -1 when it has been told that there is none.\n" [^{:tag (* sheet)} e ^string s ^int here] :results [int string bool]
+  (set! s (strings/TrimLeft s " \t"))
+  (when (== s "") (return here s false))
+  (let [line here
+        some true
+        c (aget s 0)
+        n (digits s)]
+    (cond (> n 0) (do (set! (values line _) (strconv/Atoi (subslice s _ n))) (set! line (max 1 line)) (set! s (subslice s n)))
+          (== c \.) (set! s (subslice s 1))
+          (== c \$) (do (set! line (.lines e)) (set! s (subslice s 1)))
+          (== c \') (do (when (< (len s) 2) (return -1 s true))
+                        (let [(values p there) (aget (.-marks e) (aget s 1))]
+                          (when (not there) (.cry e "Mark not set") (return -1 s true))
+                          (set! line (.number e (min p (- (len (.-text e)) 1))))
+                          (set! s (subslice s 2))))
+          (or (== c \/) (== c \?))
+          (let [i (strings/IndexByte (subslice s 1) c)
+                what (subslice s 1)
+                was (.-dot e)]
+            (if (< i 0) (set! s "") (do (set! what (subslice s 1 (+ i 1))) (set! s (subslice s (+ i 2)))))
+            (when (!= what "") (set! (.-search e) what))
+            (set! (.-back e) (== c \?))
+            (when (== c \/) (set! (.-dot e) (.end e was)))
+            (let [(values p how) (.look e (== c \/) 1)]
+              (set! (.-dot e) was)
+              (when (== how failed) (return -1 s true))
+              (set! (.-said e) "")
+              (set! line (.number e p))))
+          :else (set! some (or (== c \+) (== c \-))))
+    (while (and (!= s "") (or (== (aget s 0) \+) (== (aget s 0) \-)))
+      (let [sign 1
+            n (digits (subslice s 1))
+            by 1]
+        (when (== (aget s 0) \-) (set! sign -1))
+        (when (> n 0) (set! (values by _) (strconv/Atoi (subslice s 1 (+ n 1)))))
+        (set! line + (* sign by))
+        (set! s (subslice s (+ n 1)))))
+    (return line s some)))
+
+(go/var colonWords (lit (slice string) "delete" "edit" "file" "features" "list" "next" "prev" "quit" "read" "rewind" "set" "version" "write" "wn" "wq" "x" "yank"))
+(go/method colon "colon does one command that was typed behind a colon.\n" [^{:tag (* sheet)} e ^string s]
+  (set! s (strings/TrimLeft s ": \t"))
+  (let [here (.number e (.-dot e))
+        all (.lines e)
+        top (strings/HasPrefix s "0")
+        (values from to some) (values here here false)]
+    (if (strings/HasPrefix s "%")
+      (do (set! from 1) (set! to all) (set! some true) (set! s (subslice s 1)))
+      (while true
+        (let [(values line rest there) (.address e s to)]
+          (when (< line 0) (when (== (.-said e) "") (.cry e "Invalid range")) (return))
+          (set! s (strings/TrimLeft rest " \t"))
+          (when there (when (not some) (set! from line)) (set! to line) (set! some true))
+          (when (or (== s "") (and (!= (aget s 0) \,) (!= (aget s 0) \;))) (break))
+          (set! from to)
+          (set! to here)
+          (set! some true)
+          (set! s (subslice s 1)))))
+    (when (and some (or (< from 1) (> to all) (> from to) (> from all))) (.cry e "Invalid range") (return))
+    (when (== s "") (when some (set! (.-from e) (.-dot e)) (set! (.-dot e) (.lineAt e to))) (return))
+    (when (== (aget s 0) \") (return))
+    (when (== (aget s 0) \!) (.outside e (subslice s 1)) (return))
+    (when (== s "s") (if (== (.-search e) "") (.cry e "No previous search") (.exchange e (+ "\u0000\u0000" (.-swap e)) from to)) (return))
+    (when (and (== (aget s 0) \s) (not (strings/HasPrefix s "se")) (not (wordly (aget s 1)))) (.exchange e (subslice s 1) from to) (return))
+    (let [(values word args) (cutWord s)
+          name (strings/TrimSuffix word "!")
+          force (!= name word)
+          what ""]
+      (when (== word "=") (if some (.say e (numeral to)) (.say e (numeral here))) (return))
+      (when (!= name "") (range [_ k colonWords] (when (strings/HasPrefix k name) (set! what k) (break))))
+      (let [a (.begin e (.lineAt e from))
+            b (+ (.end e (.lineAt e to)) 1)]
+        (when (and (not force) (!= (.-changes e) 0) (or (== what "edit") (== what "next") (== what "prev") (== what "rewind") (== what "quit")))
+          (.cry e (+ "No write since last change (:" name "! overrides)"))
+          (return))
+        (switch what
+          (case ["delete"]
+            (.keepIn e (subslice (.-text e) a b) true)
+            (.cut e a b)
+            (if (>= a (len (.-text e))) (set! (.-dot e) (- (len (.-text e)) 1)) (set! (.-dot e) (.first e a))))
+          (case ["yank"]
+            (let [name (.-shelf e)]
+              (when (== name 0) (set! name \D))
+              (.keepIn e (subslice (.-text e) a b) true)
+              (.say e (fmt/Sprintf "Yank %d lines (%d chars) into [%c]" (+ (- to from) 1) (- b a) name))))
+          (case ["edit"]
+            (when (== args "") (set! args (.-name e)))
+            (when (== args "") (.cry e "No current filename") (return))
+            (.load e args true))
+          (case ["file"] (when (!= args "") (set! (.-name e) args)))
+          (case ["features"] (.goTo (.-t e) (.-rows (.-t e)) 1) (.Say (.-to (.-t e)) (+ "\u001b[K" features)) (pauseHere e))
+          (case ["list"]
+            (let [^strings/Builder out (zero strings/Builder)]
+              (range [_ c (subslice (.-text e) a b)]
+                (cond (== c 10) (.WriteString (addr out) "$")
+                      (> c 127) (.WriteByte (addr out) \.)
+                      :else (.WriteString (addr out) (keyName (conv int c)))))
+              (.say e (.String out))))
+          (case ["next" "prev" "rewind"]
+            (let [i (+ (.-file e) 1)]
+              (when (== what "prev") (set! i (- (.-file e) 1)))
+              (when (== what "rewind") (set! i 0))
+              (cond (< i 0) (.cry e "No previous files to edit")
+                    (>= i (max 1 (len (.-files e)))) (.cry e "No more files to edit")
+                    :else (do (set! (.-file e) i) (when (< i (len (.-files e))) (.load e (aget (.-files e) i) false))))))
+          (case ["quit"] (when (or force (not (.others e))) (set! (.-over e) true)))
+          (case ["write" "wn" "wq" "x"]
+            (when (and (== what "x") (== args "") (not force) (or (.-locked e) (.-sealed e))) (.cry e (+ "'" (.-name e) "' is read only")) (return))
+            (when (or (!= what "x") (!= (.-changes e) 0))
+              (when (not (.save e args (subslice (.-text e) (.part e some a 0) (.part e some b (len (.-text e)))) some force)) (return)))
+            (cond (== what "write") (return)
+                  (and (== what "wn") (< (+ (.-file e) 1) (len (.-files e)))) (do (inc! (.-file e)) (.load e (aget (.-files e) (.-file e)) false))
+                  (and (!= what "wn") (not force) (.others e)) (return)
+                  :else (set! (.-over e) true)))
+          (case ["read"]
+            (when (== args "") (set! args (.-name e)))
+            (when (== args "") (.cry e "No current filename") (return))
+            (let [(values in err) (load1 args)]
+              (when (!= err nil) (.trouble e args err) (return))
+              (when (== (len in) 0) (.measured e args "" in) (return))
+              (when (and top (== to 1)) (set! b 0)) ; :0r, before the first line
+              (.change e b 0 (whole1 in) false 0)
+              (set! (.-dot e) b)
+              (.measured e args "" in)))
+          (case ["set"] (.choose e args))
+          (case ["version"] (.say e "vi in Arbace's forms"))
+          (default (.cry e (+ "'" word "' is not implemented"))))))))
+(go/const features "\r\nThese features are available:\r\n\tPattern searches with / and ?\r\n\tLast command repeat with .\r\n\tLine marking with 'x\r\n\tNamed buffers with \"x\r\n\tSome colon mode commands with :\r\n\tSettable options with \":set\"\r\n\tSignal catching- ^C\r\n\tJob suspend and resume with ^Z\r\n\tAdapt to window re-sizes\r\n")
+(go/func wordly ^bool [^byte c] (or (== c \space) (== c \tab) (== (sort3 c) 1)))
+(go/method part ^int [^{:tag (* sheet)} e ^bool some ^int given ^int otherwise] (when some (return given)) otherwise)
+(go/method lineAt "lineAt is the first place in the line N that isn't blank.\n" ^int [^{:tag (* sheet)} e ^int n] (let [(values p _) (.down e 0 (- n 1))] (return (.first e p))))
+(go/method others "others says that there are more files, and whether.\n" ^bool [^{:tag (* sheet)} e]
+  (let [n (- (len (.-files e)) (.-file e) 1)]
+    (when (<= n 0) (return false))
+    (.cry e (fmt/Sprintf "%d more file(s) to edit" n))
+    true))
+(go/method save "save writes B into the file NAME, or into that of the text; false when it can't.\n" ^bool [^{:tag (* sheet)} e ^string name ^{:tag (slice byte)} b ^bool some ^bool force]
+  (let [own (or (== name "") (== name (.-name e)))]
+    (when own (set! name (.-name e)))
+    (when (== name "") (.cry e "No current filename") (return false))
+    (when (and own (not force) (or (.-locked e) (.-sealed e))) (.cry e (+ "'" name "' is read only")) (return false))
+    (when (and (not own) (not force)) ; another file's text isn't lost by a slip
+      (let [^syscall/Stat_t st (zero syscall/Stat_t)]
+        (when (== (syscall/Stat name (addr st)) nil) (.cry e "File exists (:w! overrides)") (return false))))
+    (let [err (.store e name b)]
+      (when (!= err nil) (.trouble e name err) (return false)))
+    (when (== (.-name e) "") (set! (.-name e) name) (set! own true))
+    (when (and own (or (not some) (== (len b) (len (.-text e))))) (set! (.-changes e) 0))
+    (.measured e name "" b)
+    true))
+(go/method exchange "exchange is :s, its text from the sign on that parts it, for the lines FROM to TO.\n" [^{:tag (* sheet)} e ^string s ^int from ^int to]
+  (let [(values old s1 ok) (partedAt (subslice s 1) (aget s 0))
+        (values new flags _) (partedAt s1 (aget s 0))
+        every (strings/HasPrefix flags "g")
+        n (digits flags)
+        which 1]
+    (when (not ok) (.say e ":s expression missing delimiters") (return))
+    (when (== old "") (set! old (.-search e)) (when (== old "") (.cry e "No previous search") (return)))
+    (set! (.-search e) old)
+    (set! (.-swap e) new)
+    (set! (.-back e) false)
+    (when (> n 0) (set! (values which _) (strconv/Atoi (subslice flags _ n))) (set! every (strings/HasPrefix (subslice flags n) "g")))
+    (let [a (.begin e (.lineAt e from))
+          b (+ (.end e (.lineAt e to)) 1)
+          begins -1 ; where the first change is
+          ends 0
+          ^{:tag (slice byte)} out (zero (slice byte))
+          last 0
+          p a
+          have 0]
+      (while (< p b)
+        (let [q (.matches e p old true)]
+          (when (or (< q 0) (>= q b)) (break))
+          (when (> q (.end e p)) (set! have 0)) ; in a later line
+          (inc! have)
+          (set! p (+ q (len old)))
+          (when (or (== have which) (and every (> have which)))
+            (when (< begins 0) (set! begins q) (set! ends q))
+            (set! out (append out (spread (subslice (.-text e) ends q))))
+            (set! last (len out))
+            (set! out (append out (spread new)))
+            (set! ends p))
+          (when (and (not every) (>= have which)) (set! p (+ (.end e q) 1)) (set! have 0))))
+      (when (< begins 0) (.cry e "No match") (return))
+      (.change e begins (- ends begins) out false 0)
+      (set! (.-dot e) (.first e (+ begins last))))))
+(go/func partedAt "partedAt is S up to the sign BY, and what follows that; the sign itself stands there behind a backslash.\n" [^string s ^byte by] :results [string string bool]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (for [i 0] (< i (len s)) (inc! i)
+      (cond (== (aget s i) by) (return (.String b) (subslice s (+ i 1)) true)
+            (and (== (aget s i) \\) (< (+ i 1) (len s)) (== (aget s (+ i 1)) by)) (inc! i))
+      (.WriteByte (addr b) (aget s i)))
+    (return (.String b) "" false)))
+(go/method choose "choose is :set.\n" [^{:tag (* sheet)} e ^string s]
+  (let [all (lit (slice string) "ai" "autoindent" "et" "expandtab" "fl" "flash" "ic" "ignorecase" "sm" "showmatch")
+        which (lit (slice (* bool)) (addr (.-indents e)) (addr (.-spaces e)) (addr (.-flash e)) (addr (.-folds e)) (addr (.-pairs e)))]
+    (when (or (== s "") (== s "all"))
+      (let [now ""]
+        (range [i p which] (when (not (deref p)) (set! now + "no")) (set! now + (+ (aget all (+ (* i 2) 1)) " ")))
+        (.cry e (+ now "tabstop=" (numeral (.-tab e))))
+        (return)))
+    (range [_ o (strings/Fields s)]
+      (let [(values name value has) (strings/Cut o "=")
+            bare (strings/TrimPrefix name "no")
+            known false]
+        (if has
+          (when (or (== name "ts") (== name "tabstop"))
+            (let [n (numberOr value 0)] (when (and (> n 0) (<= n 32)) (set! (.-tab e) n) (set! known true))))
+          (range [i k all] (when (== k bare) (set! (deref (aget which (/ i 2))) (== bare name)) (set! known true))))
+        (when (not known) (.cry e (+ "bad option: " o)))))))
+(go/method outside "outside has the shell do TEXT, on the terminal as it was.\n" [^{:tag (* sheet)} e ^string text]
+  (let [t (.-t e)]
+    (.goTo t (.-rows t) 1)
+    (.Say (.-to t) "\u001b[K")
+    (let [(values leave) (.-leave t)]
+      (set! (.-leave t) nil)
+      (setBack t)
+      (set! (.-leave t) leave))
+    (when (!= text "")
+      (hold (bit-or held tooLarge) false)
+      (let [(values status err) (.launch (.-c e) (byShell text))]
+        (hold held true)
+        (cond (!= err nil) (.Say (.-to t) (+ "\r\n" (reason err) "\r\n"))
+              (!= status 0) (.Say (.-to t) (+ "\r\nshell returned " (numeral status) "\r\n\r\n")))))
+    (setRaw t)
+    (takeMeasure t)
+    (pauseHere e)))

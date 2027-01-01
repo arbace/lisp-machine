@@ -6,6 +6,7 @@
   ["one" "grep" "foo" "one/x"] ["one" "grep" "foo" "d"] ["one" "grep" "-r" "foo" "d"] ["one" "grep" "-R" "foo" "d"] ["one" "grep" "-r" "foo" "d/"] ["one" "grep" "-rh" "foo" "d"] ["one" "grep" "-rc" "foo" "d"] ["one" "grep" "-rl" "foo" "d"] ["one" "grep" "-rL" "foo" "d"] ["one" "grep" "-rn" "a" "d" "t1"]
   ["one" "grep" "-r" "foo" "one"] ["one" "grep" "-r" "foo"] ["one" "grep" "-r" "foo" "-"] ["one" "grep" "-rH" "foo" "one"] ["one" "grep" "-r" "foo" "d/link"] ["one" "grep" "-r" "foo" "nofile" "d"] ["one" "grep" "-r" "foo" "l"] ["one" "grep" "-R" "foo" "l"] ["one" "grep" "-rs" "foo" "l"] ["one" "grep" "-r" "foo" "shut"]
   ["one" "grep" "foo" "shut" "unread" "one"] ["one" "grep" "-R" "foo" "round"] ["one" "grep" "-c" "foo" "-" "list"] ["one" "grep" "-H" "foo"] ["one" "grep" "-l" "foo"] ["one" "grep" "-Hn" "foo" "-"]
+  ["one" "grep" "-r" "foo" "half"] ["one" "grep" "-rs" "foo" "half"] ["one" "grep" "-r" "xyzzy" "half"] ["one" "grep" "-rs" "xyzzy" "half"] ["one" "grep" "-rl" "foo" "half"] ["one" "grep" "-rL" "foo" "half"] ["one" "grep" "-rc" "foo" "half"] ["one" "grep" "-rv" "foo" "half"] ["one" "grep" "-rq" "foo" "half"] ["one" "grep" "-rq" "xyzzy" "half"] ["one" "grep" "-R" "foo" "half" "one"] ["one" "grep" "-r" "foo" "one" "half"] ["one" "fgrep" "-r" "foo" "half"] ["one" "grep" "-rm1" "foo" "half" "one"]
   ["t0" "grep" "-m1" "-A3" "a"] ["t1" "grep" "-m2" "-A9" "o" "t0" "t2"] ["t1" "grep" "-m" "0" "a" "t1"] ["t1" "grep" "-c" "-m0" "a" "t1"] ["t1" "grep" "-L" "-m0" "a" "t1"] ["t1" "grep" "-m" "-1" "a"] ["t1" "grep" "-A" "x" "a"] ["t1" "grep" "-B" "" "a"] ["t1" "grep" "-C" "99999999999" "a"] ["t1" "grep" "-A" "+1" "a"]
   ["t1" "grep" "-A" "010" "a"] ["t1" "grep" "-C2" "a" "t3" "t4"] ["t1" "grep" "-C0" "-A1" "a"] ["t1" "grep" "-A1" "-C0" "a"] ["t1" "grep" "-nC1" "foo" "t1" "t2" "t3" "t4"] ["t1" "grep" "-o" "-A1" "o" "t1" "t2"] ["t1" "grep" "-A1" "-c" "a"] ["t1" "grep" "-A1" "-v" "a"] ["t1" "grep" "-ov" "a"] ["t1" "grep" "-onb" "a"]
   ["one" "grep" "a\\{"] ["one" "grep" "a\\{1"] ["one" "grep" "\\(a"] ["one" "grep" "a\\)"] ["one" "grep" "["] ["one" "grep" "[a"] ["one" "grep" "[[:foo:]]"] ["one" "grep" "[b-a]"] ["one" "grep" "\\"] ["one" "grep" "\\(a\\)\\2"] ["one" "grep" "-E" "*a"] ["one" "grep" "-E" "a{99999}"] ["one" "grep" "-E" "a{2,1}"] ["one" "grep" "-e" "foo" "-e" "a\\{" "one"]
@@ -162,6 +163,8 @@
   ["one" "sed" "-n" "l" "odd" := "a\\tb\\\\c/d$\n"] ["one" "sed" "-n" "N;l" "xy" := "x\\ny$\n"] ["one" "sed" "-n" "l" "accents" := "\\303\\251a$\n\\303\\211$\ne$\n"]]
  ["sed: a } ends the label of b and t, as GNU's has it; busybox looks for a label with it"
   ["one" "sed" ":a;$!{N;ba};s/\\n/,/g" "num" := "one,two,three,four,five\n"] ["one" "sed" "{:a;n;ba}" "num" := "one\ntwo\nthree\nfour\nfive\n"]]
+ ["sed: a label that isn't there is told before the first line is read, as GNU's does; busybox tells it when it would go there"
+  ["one" "sed" "t end" "xy" := ""] ["one" "sed" "5b end;s/x/z/" "xy" := ""]]
  ["sed: two w of one file, or w of standard output, write its lines apart also when the last has no end"
   ["one" "sed" "w /dev/stdout" "xy" := "x\nx\ny\ny"] ["one" "sed" "w o1\nw o1" "xy" := "x\ny" "==> ./o1 <==\nx\nx\ny\ny"]]
  ["sed -i with q: the file ends there and the next files stay as they are; busybox writes lines that are left over somewhere"

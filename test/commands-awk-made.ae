@@ -1,0 +1,274 @@
+;; The cases made by hand of test/commands-awk, in groups, each behind the name of what it is about: once for the busybox installed here and once for ours, each case in a folder of its own with the files f, g, t and p.
+;; [WORD...]: awk with those words. {:in TEXT :words [WORD...]}: with TEXT, as printf has it, on standard input. With :why and :want ours differs on purpose, and must write :want, as printf has it.
+[["numbers"
+  ["BEGIN{print 1e6,1e5,123456789,1234567.5,0.1,1/3,1e300,2^53,2^53+1,-0,1e17,1e18,1e19,2^63,2^64}"]
+  ["BEGIN{x=-0;print x; print -x, 0*-1, 1/3 \"\"; print 1e30 \"\"; print 2^31, 2^31 \"\", 100000000000 \"\"}"]
+  ["BEGIN{OFMT=\"%.2f\";print 3.14159,3.14159 \"\",17; CONVFMT=\"%.3f\";print 3.14159,(3.14159 \"\"); a[3.14159]=1; for(k in a)print k}"]
+  ["BEGIN{CONVFMT=\"%d\";a[12.7]=\"x\";for(k in a)print k;x=0.1;y=x \"\";print y;CONVFMT=\"%.6g\";print 1e6 \"\",1e-5 \"\",123456789012 \"\",0.1+0.2 \"\"}"]
+  ["BEGIN{print 010, 0x10, \"0x10\"+0, \"010\"+0, 1e3, \"1e3\"+0, \".5\"+0, \"+5\"+0, \"- 5\"+0,\"inf\"+0,\"nan\"+0,\"0x\"+0, 1e, \"1e\"+0, \"1e+\"+1, \"--1\"+0, \"\"+0, \" 7x\"+0}"]
+  ["BEGIN{print log(-1), log(0), exp(1000), exp(1), int(-3.7), int(\"3abc\"), sqrt(-1), sin(1), cos(1), atan2(1,2), 5%3, -5%3, 5.5%2, 2**3, -2^2, 2^0.5, 0^0, 2^-1, 2^(3^2)}"]
+  ["BEGIN{print 3/2, int(3/2), 1e15/3, 1000000*1000000, 0.1+0.2==0.3, 1e300*10==1e301, 1e-320, 1.7976931348623157e308, 100/3, 123456.5, 1234567.8, 0.00001234, 0.0001234, 999999.5, 99999.95}"]
+  ["BEGIN{print 1e300*1e300, -(1e300*1e300), 1e300*1e300-1e300*1e300; print length(1/3), length(12345), length(1e6)}"]
+  ["BEGIN{print 1/0}"]
+  ["BEGIN{print 1%0}"]
+  ["BEGIN{x=5;x/=0;print x}"]
+  ["BEGIN{x=5;x%=0;print x}"]
+  ["BEGIN{print and(12,10),or(12,10),xor(12,10),lshift(1,4),rshift(16,2),compl(0),and(-1,255),lshift(1,40),or(4294967296,1)}"]
+  ["BEGIN{print srand(5),srand(7);x=rand();print (x>=0&&x<1);srand(7);print x==rand();print int(rand()*0);for(i=0;i<1000;i++){r=rand();if(r<0||r>=1)b++;if(r<.5)l++};print b+0,(l>400&&l<600)}"]
+  ["BEGIN{print srand(),(srand()>1000)}"]
+  ["BEGIN{x=\"A\";y=x++;print x,y;a=\"x\"; a = a \"y\"; a+=2; print a; a^=3; print a; a**=2;print a; a%=5; print a; a-=1;a*=4;print a;print a++ + ++a, a--, --a}"]
+  {:why "2^3^2 is 2^9: POSIX binds to the right" :want "512 512 0.00195312\\n" :words ["BEGIN{print 2^3^2, 2**3**2, 2^-3^2}"]}
+  ["BEGIN{for(i=1;i<300;i++)s=s sprintf(\"%.17g \",(i*1.37)^3) sprintf(\"%.17g \",(i/7)^9) (i%7)^(i%5);print s;printf \"%g %g %g %.17g\\n\",10^64,2^-3,(-2)^5,1.1^64}"]]
+
+ ["comparison"
+  {:in "10 9 abc 1e1 0x10 010 +5 \\n" :words ["{print ($1<$2),($1==10),($4==10),($5==16),($6==10),($7==5),($3<$1),($8==0),($8==\"\")}"]}
+  {:in " 10 | 10|10x\\n" :words ["-F|" "{print ($1==$2),($1==10),($3==10)}"]}
+  ["BEGIN{print 1==1.0, \"a\"<\"b\", \"10\"<\"9\", 10<9, \"10\"<9, 2<\"10\", \"abc\"<1, \"a\"==\"a \", \"A\"<\"a\", \"é\">\"z\"}"]
+  ["BEGIN{print x==0,x==\"\",length(x),x+0,\"[\" x \"]\"; if(!x)print \"no\"; if(!\"0\")print \"s0\"; if(\"0\")print \"str0 true\"; if(!y[1])print \"none\";print length(y)}"]
+  {:in "0\\n0.0\\n\\nx\\n 0 \\n+0\\n-0\\n0x0\\n.\\n-\\ninf\\nnan\\n" :words ["{if($0)print \"t[\" $0 \"]\";else print \"f[\" $0 \"]\"}"]}
+  {:in "0\\n;\\n0;0 \\t;5\\r" :words ["BEGIN{RS=\";\"}{print ($0?\"y\":\"n\"),($0==0),($0==5),$0+1}"]}
+  ["BEGIN{print ($0==0),($0==\"\"),($1==0);printf \"%g %g\\n\",(-x)^3,(-x)^2}END{print ($0==0)}" "/dev/null"]
+  {:in " ; \\t;x; 5;+;-;.;\\n" :words ["BEGIN{RS=\";\"}{print ($0?\"y\":\"n\"),($0==0),($0==\"\")}"]}
+  {:in "0\\n" :words ["{print !$0;$1=$1;print !$0,($0==0.0),($1==0.0);$0=\"0\";print !$0,($0==0.0),!$1;$0=0;print !$0;$0=\"x\";sub(/x/,\"0\");print !$0,!$1;$1=\"0\";print !$1,!$0;x=$0;print !x;NF=1;print !$0,!$1;$2=\"\";print !$0}"]}
+  {:in "inf 1 nano -inf\\n" :words ["{print ($1>1e300), $2==1, $3==0, $4<0, $4==$1, $1!=0}"]}
+  {:why "an infinite number is the same as itself, and nan is neither less nor more than another" :want "1 1 0 0 0 1\\n" :in "inf inf nan nan\\n" :words ["{print $1==$2, $1<=$2, $3<1, ($3>1), $3==$4, $3!=$4}"]}
+  ["-v" "x=10" "BEGIN{print x<9, x==\"10.0\", x==10.0}"]
+  ["BEGIN{\"echo 5\" | getline x;if(x==5)print \"num\";if(x==\"5.0\")print \"str\";x=\"5\";if(x==5.0)print \"n5\";a[\"k\"]=\"10\";if(a[\"k\"]<9)print \"str cmp\"; $0=\"10 9\"; if ($1>$2) print \"numcmp\"; split(\"10 9\",q); if (q[1]>q[2]) print \"splitnum\"; if (ENVIRON[\"N\"]<10) print \"env\"; if (substr(\"10\",1)<9) print \"sub str\"}"]
+  ["BEGIN { if (x = 5) print \"as\", x; print x ~ 5, \"abc\" ~ \"b\", \"abc\" ~ /^b/, \"a\" ~ /a/ ~ 1; $0=\"foo\"; print /foo/, !/foo/, /foo/ + 1; r=\"^f\"; print $0 ~ r }"]
+  ["BEGIN { IGNORECASE=1; print \"ABC\" ~ /b/, \"B\"==\"b\", (\"B\" ~ \"b\"); $0=\"aXbxc\"; print split($0,z,/x/); IGNORECASE=0; print \"ABC\" ~ /b/, \"B\"==\"b\"; print gsub(/X/,\"-\"), $0 }"]
+  ["BEGIN{a[\"10\"];for(k in a){print (k==10),(k==\"10.0\"),(k<9);split(\"0x0a 9\",p);print (k==p[1]),(k<p[2]),(p[1]==10);b=k;print (b<9),k+1}}"]
+  {:in "10\\n9\\n100\\n" :words ["$1>m{m=$1}END{print m}"]}
+  {:in "a 1\\nb\\n" :words ["{print ($2==0), ($2==\"\"), ($2<1), ($2 ? \"y\" : \"n\"), $2+0}"]}]
+
+ ["formats"
+  ["BEGIN{printf \"%d %i %x %X %o %u\\n\",-1,3.99,-1,255,8,-1;printf \"%d %d\\n\",\"0x1f\",\"1e3\"; printf \"%s %5s|%-5s|%05d|%+d|% d|%#o|%#x\\n\",1,2,3,4,5,6,8,255}"]
+  ["BEGIN{printf \"%c%c%c%c|%c|\\n\",65,\"hello\",256,233,\"\";printf \"%c%c\",0,\"x\";printf \"%5c|%-5c|%5s|%-5s|%.2s\\n\",\"ab\",\"ab\",\"é\",\"é\",\"éèà\"}"]
+  {:in "65 x 300\\n" :words ["{printf \"%c%c%c%c\\n\",$1,$2,$3,$1 \"\"}"]}
+  ["BEGIN{printf \"%s %s\\n\",\"a\";printf \"%d %s|\\n\";printf \"%s\";printf \"%z\\n\",1;printf \"%5.3d\\n\",4;printf \"100%\\n\";printf \"%\"}"]
+  ["BEGIN{printf \"%e %g %G %E %a\\n\",1.5,1e-10,1e20,3,1;printf \"%5.1f%%|%i%s\\n\",99.55,3,4;printf \"%.0f %.0f %.0f %.3e %010.3f %-10.2f| %+.1f\\n\",0.5,1.5,2.5,12345.678,-3.14159,2.5,7}"]
+  ["BEGIN{printf \"a\\tb\\\\n\\x41\\101\\/\\\"\\q\\n\";printf \"%s\\n\",1e6; printf \"%s %s\\n\",0.1,1234567.891;printf(\"%s-%s\\n\",\"a\",\"b\");printf(\"%d%%\\n\", 5)}"]
+  ["BEGIN{x=sprintf(\"%03d\",7);y=sprintf(\"x\");z=sprintf(\"%s%s\",x,y);print x,y,z,sprintf(\"%.3s|%5.1s|\",\"abcdef\",\"xyz\"),sprintf(\"%i\",-7.9)}"]
+  ["BEGIN { printf \"%s\", 1 > \"/dev/null\"; printf \"%s %s %s\\n\", \"a\" \"b\", 1+1, (2>1); printf \"%s %s\\n\", \"a\", \"b\" > \"/dev/stdout\" }"]
+  ["BEGIN{printf \"%d %d %d %d\\n\", 2147483647, -2147483648, \"abc\", \"\"; printf \"%.2f %.10g %g\\n\", 2/3, 1/3, 100000; printf \"%g %g %g\\n\", 1e5, 1e6, 123456789}"]
+  {:why "%d of a number beyond 32 bits is that number" :want "2147483648 9007199254740992 9223372036854775807 -9223372036854775808 ffffffff 3000000000\\n" :words ["BEGIN{printf \"%d %d %d %d %x %u\\n\",2^31,2^53+1,2^63,-2^63,2^32-1,3e9}"]}
+  {:why "a width or a precision may be *" :want "   42|42   |3.14|42   |\\n" :words ["BEGIN{printf \"%*d|%-*d|%.*f|%*d|\\n\",5,42,5,42,2,3.14159,-5,42}"]}
+  {:why "l, ll and h before the letter, as in C, change nothing" :want "1 2 3 0x1\\n" :words ["BEGIN{printf \"%ld %lld %hd %#lx\\n\",1,2,3,1}"]}
+  {:why "%5% is a percent sign, as in C" :want "%%\\n" :words ["BEGIN{printf \"%5%\\n\"}"]}]
+
+ ["fields"
+  {:in "  a  b\\tc \\n" :words ["{print NF;print $1 \"|\" $2 \"|\" $NF;$2=\"X\";print;print NF}"]}
+  {:in "a:b::c:\\n" :words ["-F:" "{print NF;$1=$1;print;OFS=\"-\";$1=$1;print;NF=3;print;NF=6;print;$8=\"z\";print NF,$0}"]}
+  {:in "a b c\\n" :words ["{NF=2;print;print $3 \"|\";$0=\"x y z w\";print NF,$4;$(NF+2)=\"q\";print;print NF}"]}
+  {:in "a b c\\n" :words ["{$0=$2;print NF,$1}END{print $0,NF}"]}
+  {:in "a b c\\n" :words ["{print $(1)$(2);print $NF-1;print $(NF-1);print $1 $2 $3}"]}
+  {:in "a b c\\n" :words ["{print \"x\";$-1=\"a\";print \"y\"}"]}
+  {:in "\\n" :words ["{print \"x\";NF--;print \"y\"}"]}
+  {:in "abc def\\n" :words ["-F" "" "{print NF,$1,$2,$4 \"|\"}"]}
+  {:in "abc\\n" :words ["BEGIN{FS=\"\"}{print NF,$1,$2}"]}
+  {:in "a|b|c\\n" :words ["-F|" "{print $2}"]}
+  {:in "a.b.c\\n" :words ["-F." "{print $2}"]}
+  {:in "atbtc\\ta\\n" :words ["-Ft" "{print $2}"]}
+  {:in "a\\tb c\\td\\n" :words ["-F\\t" "{print $2}"]}
+  {:in "a1b22c\\n" :words ["-F[0-9]+" "{print NF,$1,$2,$3}"]}
+  {:in "a  b c\\n" :words ["-F +" "{print NF,$1,$2,$3}"]}
+  {:in " a  b c \\n" :words ["-F[ ]" "{print NF;for(i=1;i<=NF;i++)printf \"<%%s>\",$i}"]}
+  {:in "a\\\\\\\\b\\n" :words ["-F\\\\" "{print NF,$1,$2}"]}
+  {:in "a|b\\n" :words ["-F" "\\\\|" "{print FS,$2}"]}
+  {:in "a^b$c+d*e\\n" :words ["BEGIN{FS=\"^\"}{print $2;FS=\"$\"}"]}
+  {:in "a$b\\na$b\\n" :words ["BEGIN{FS=\"$\"}{print $2;FS=\"a\"}"]}
+  {:in "aXbxc\\n" :words ["-FX" "{print NF}"]}
+  {:in "a b\\nc d\\n" :words ["{FS=\":\";print $1}"]}
+  {:in "a:b c\\na:b c\\n" :words ["{print $1;FS=\":\"}"]}
+  {:in "a:b c\\n" :words ["{FS=\":\";$0=$0;print $1}"]}
+  {:in "a\\rb\\vc\\fd e\\n" :words ["{print NF}"]}
+  {:in ", a,b , c\\n" :words ["-F *, *" "{print NF;for(i=1;i<=NF;i++)printf \"<%%s>\",$i}"]}
+  {:in "\\n\\n" :words ["{print NF,length}"]}
+  {:in "" :words ["{print \"never\"}END{print NR,$0,NF}"]}
+  {:in "a b c\\n" :words ["{$2=\"\";print NF,$0;$0=\"a b c\";NF=5;print $0 \"|\";$7=\"x\";print;NF++;print NF;$(1)=3;print $1+1;$3+=2;print;$2=0.1+0.2;print}"]}
+  {:in "a b c\\n" :words ["{$2=\"x\";OFS=\"-\";print;$2=\"y\";print;OFS=\"+\";print $0,NF}"]}
+  {:in "a b c\\n" :words ["{OFS=\"-\";print $1,$2;print;$1=$1;print;$3=\"\";print;print NF}"]}
+  ["BEGIN{$3=\"c\"; print; print NF; $0=\"a b\"; $5=\"\"; print $0 \"|\" NF; $0=\"\"; print NF; $0=12.50; print $0, $1*2}"]
+  {:in "3 4 5\\n" :words ["{i=1;print $i++,i,$++i,$NF-1,$NF^2,-$1,!$1,$i $1;print $$1 \"|\"}"]}
+  {:in "x 5\\ny 7\\n" :words ["{$2*=2;print;s+=$2}END{print s, $0, NF}"]}]
+
+ ["records"
+  {:in "a b\\nc\\n\\n\\n\\nd e\\nf\\n\\n" :words ["BEGIN{RS=\"\"}{print NR \":\" $0 \";\" NF;for(i=1;i<=NF;i++)printf \"<%%s>\",$i;print \"\"}"]}
+  {:in "\\n\\n a:b\\nc:d\\n\\ne:f\\n\\n" :words ["-F:" "BEGIN{RS=\"\"}{print NR \":\" $0 \";\" NF;for(i=1;i<=NF;i++)printf \"<%%s>\",$i;print \"\"}"]}
+  {:in "a1b22c3" :words ["BEGIN{RS=\"[0-9]+\"}{print NR,$0,RT}"]}
+  {:in "a;b;c\\n" :words ["BEGIN{RS=\";\"}{print NR,$0 \"|\" RT}"]}
+  {:in "axbxc\\n" :words ["BEGIN{RS=\"x\"}{print NR,$0 \"|\"}"]}
+  {:in "a|b|c\\n" :words ["BEGIN{RS=\"|\"}{print NR,$0 \"|\"}"]}
+  {:in "a.b.c" :words ["BEGIN{RS=\".\"}{print NR,$0 \"|\"}"]}
+  {:in "aABbABc" :words ["BEGIN{RS=\"AB\"}{print NR,$0 \"|\"}"]}
+  {:in "a\\nb" :words ["{print NR,$0}"]}
+  {:in "a,b\\n" :words ["BEGIN{RS=\"\\n\";ORS=\"!\";OFS=\"-\"}{$1=$1;print $0,1}"]}
+  {:in "one\\ntwo;three;four\\nfive\\n" :words ["NR==2{RS=\";\"}{print NR,$0 \"|\"}"]}
+  {:in "a\\n--\\nb\\n--\\nc" :words ["-v" "RS=\\n--\\n" "{print NR,$0}"]}
+  ["{print FILENAME,FNR,NR}" "f" "g"]
+  ["{print x, $0}" "x=1" "g" "x=2" "g"]
+  ["END{print NR, x}" "x=3" "/dev/null" "x=4"]
+  ["{print FILENAME \"|\" $1}" "./g" "FS=z" "g"]
+  ["FNR==2{nextfile}{print FILENAME,$0}END{print FILENAME}" "f" "g"]
+  ["NR==2{next}1;END{print $0}" "f"]
+  ["BEGIN{ARGV[1]=\"g\";ARGC=2}1" "f" "f"]
+  ["BEGIN{ARGV[1]=\"\"}1" "f" "g"]
+  ["BEGIN{delete ARGV[1]}1" "f" "g"]
+  ["{print}" "nofile" "f"]
+  ["{print}" "."]
+  ["END{print NR}" "f" "nofile"]
+  {:in "in\\n" :words ["1" "g" "-" "f"]}
+  ["BEGIN{print ARGC,ARGV[0],ARGV[1],ARGV[2]}" "a" "b=1"]
+  ["NR==2{exit}1" "f"]
+  {:why "RS empty: split cuts only where it is told" :want "2 a\\nb" :words ["BEGIN{RS=\"\";n=split(\"a\\nb:c\",q,\":+\");printf \"%s %s\",n,q[1]}"]}
+  {:why "% is the C library's fmod, as POSIX has it" :want "0.1 3 -1 0\\n" :words ["BEGIN{printf \"%g %g %g %g\\n\",5.5%.1,1e19%7,-7%-3,6%3}"]}
+  {:why "what match gives is a value of its own" :want "21\\n" :words ["BEGIN{print match(\"ab\",\"b\") match(\"ab\",\"a\")}"]}
+  {:why "a zero byte belongs to the line" :want "3 a\\0b|1 c|" :in "a\\0b\\nc\\n" :words ["{printf \"%s %s|\",length($0),$0}"]}
+  {:why "RS empty: the line's end before the end of the file isn't the record's" :want "1 a;1 2 b;1 " :in "a\\n\\nb\\n" :words ["-F:" "BEGIN{RS=\"\"}{printf \"%s %s;%s \",NR,$0,NF}"]}]
+
+ ["text"
+  ["BEGIN{s=\"hello\";print substr(s,2,3),substr(s,0),substr(s,0,2),substr(s,-1,3),substr(s,2),substr(s,5,9),substr(s,6) \"|\",substr(s,1.5,2),substr(s,2,-1) \"|\",substr(s,1.4,1.6),substr(s,2.5),substr(s,2,1e9),substr(s,\"2\"),substr(s,-1e9),substr(s,nan),substr(12345,2,2),substr(\"\",1,1) \"|\"}"]
+  ["BEGIN{print length(\"éa\"),length(),index(\"aéb\",\"b\"),substr(\"aéb\",2,1),toupper(\"éa z\"),tolower(\"ÀB Z\"),match(\"aéb\",/b/),RSTART,RLENGTH;print match(\"éé\",/é+/),RLENGTH; n=split(\"aéb\",x,\"\");print n,x[2];s=\"é\";gsub(/./,\"x\",s);print s}"]
+  ["BEGIN{print index(\"abc\",\"\"),index(\"\",\"a\"),match(\"abc\",/x/),RSTART,RLENGTH,match(\"abc\",/$/),RSTART,RLENGTH,match(\"abc\",\"b*\"),RLENGTH,index(12345,34);match(\"xfooy\",\"fo+\");print substr(\"xfooy\",RSTART,RLENGTH)}"]
+  ["BEGIN{n=split(\"a b  c\",x);print n,x[1],x[3];n=split(\"\",x);print n,length(x);n=split(\"a:b:c\",x,\":\");print n,x[2];n=split(\":a:\",x,\":\");print n;n=split(\"abc\",x,\"\");print n,x[2];n=split(\" a b \",x,\" \");print n,x[1];n=split(\"a1b2\",x,/[0-9]/);print n,x[3] \"|\";n=split(\"a.b\",x,\".\");print n;n=split(\" a \",x,/ /);print n}"]
+  ["BEGIN{s=\"aaa\";print gsub(/a/,\"b\",s),s;s=\"hello\";gsub(/l/,\"[&]\",s);print s;s=\"hello\";gsub(/l/,\"[\\\\&]\",s);print s;s=\"hello\";gsub(/l/,\"\\\\\\\\&\",s);print s;s=\"abab\";print sub(/b/,\"X\",s),s;s=\"foo\";sub(/o+/,\"[\\\\\\\\&]\",s);print s; s=\"foo\";sub(/o/,\"a\\\\b\",s);print s;s=\"x/y\";sub(\"/\",\"\\\\/\",s);print s}"]
+  ["BEGIN{s=\"abc\";gsub(//,\"-\",s);print s;s=\"abc\";gsub(/x*/,\"-\",s);print s;s=\"a b c\";gsub(\" \",\"\",s);print s;s=\"a.b.c\";gsub(\".\",\"x\",s);print s;s=\"a.b.c\";gsub(\"\\\\.\",\"x\",s);print s;s=\"aéa\";gsub(/é/,\"e\",s);print s;s=\"aaa\";gsub(/^a/,\"x\",s);print s;s=\"a\\nb\";gsub(/b$/,\"x\",s);print s}"]
+  {:in "a b c\\n" :words ["{gsub(/b/,\"x y\");print $0,NF,$3;sub(/a/,\"q\",$1);print;n=gsub(/z/,\"\",$2);print n,NF;gsub(/[a-z]/,\"<&&>\",$3);print}"]}
+  ["BEGIN{print gensub(/(a)(b)/,\"\\\\2\\\\1\",\"g\",\"abab\"),gensub(/a/,\"x\",2,\"aaa\"),gensub(/b/,\"[\\\\0&]\",\"G\",\"abc\"),gensub(/z/,\"y\",\"g\",\"abc\"),gensub(/(x)?b/,\"<\\\\1>\",1,\"abc\")}"]
+  ["BEGIN{print toupper(x) \"|\",tolower(\"ABC\"),int(\"\"),int(\" 12 \");a[\"x\"]=\"aXa\";print gsub(\"a\",\"b\",a[\"x\"]),a[\"x\"]}"]
+  ["BEGIN{print \"\\.\" \"\\/\" \"\\\"\" \"\\a\\b\\v\\f\\r\" \"\\1\" \"\\052\" \"\\x2a\" \"\\x2ag\" \"\\e\" \"\\8\" \"a\\\nb\"}"]
+  {:in "a  b\\tc\\n" :words ["{n=gsub(/z/,\"\",$9);print n,NF;print}"]}
+  {:in "a  b\\tc\\n" :words ["{sub(/z/,\"\");print;sub(/z/,\"\",$2);print}"]}
+  ["BEGIN{x=10;print (x<9);sub(/z/,\"\",x);print (x<9);gsub(/z/,\"\",y);print (y==0),(y==\"\");$3=\"\";gsub(/z/,\"\");print NF}"]
+  {:why "%c of 0 is a byte like another, in a text too" :want "1 \\0x|" :words ["BEGIN{x=sprintf(\"%c\",0);printf \"%s %s|\",length(x),x \"x\"}"]}
+  {:why "an empty match right behind another one doesn't count, as POSIX has it; one at the end does" :want "XbXcX\\nabc-\\n-é-a-\\n" :words ["BEGIN{s=\"baaac\";gsub(/a*/,\"X\",s);print s;s=\"abc\";gsub(/$/,\"-\",s);print s;s=\"éa\";gsub(/x*/,\"-\",s);print s}"]}]
+
+ ["expressions"
+  ["BEGIN{print \"a+b\"~/a\\+b/,\"ab\"~/a{1}b/,\"a\\\\b\"~/\\\\/, \"ab\" ~ /a|/, \"]\" ~ /[]]/, \"a\\nb\" ~ /a.b/, \"a\\nb\"~/^b/, \"\\\\\" ~ \"\\\\\\\\\", \"a/b\" ~ /a\\/b/,\"a\\tb\"~/\\t/,\"a\\\"b\"~/\\\"/, \"axb\" ~ \"a\\.b\",\"axb\" ~ \"a\\\\.b\"}"]
+  ["BEGIN{print \"ab\" ~ /\\<ab\\>/, \"a b\" ~ /\\sb/, \"a1\" ~ /\\d/, \"a_\" ~ /\\w\\w/, \"ab\" ~ /(a)\\1/, \"aa\" ~ /(a)\\1/;print \"t\" ~ /[\\t]/, \"\\t\" ~ /[\\t]/, \"\\\\\" ~ /[\\/]/, \"A\" ~ /\\x41/, \"A\" ~ /[\\101]/, \"n\" ~ \"[\\\\n]\", \".\" ~ /[\\.]/}"]
+  ["BEGIN{print \"x\" ~ /(/}"]
+  ["BEGIN{r=\"(\";print \"x\" ~ r, \"(\" ~ r, \"a*\" ~ \"*\"}"]
+  ["BEGIN{print \"x\" ~ /[a/}"]
+  ["BEGIN{r=\"[\";print \"x\" ~ r}"]
+  ["BEGIN{i=4;print i++ /2/ 1, i-- / 5, i, (i)/2, $0/1, a[1]/1}"]
+  ["BEGIN{x=\"a/b\"; print x ~ \"a/b\"; n = split(\"a/b/c\", p, \"/\"); print n / 1 / 3; y=6; print y /2/ 3; print /=/ ~ 0}"]
+  {:in "foo\\nbar\\nxfoo\\n" :words ["/^foo/,/bar/{print NR;next}!/x/;$0 ~ \"x\" \"f\"{print \"xf\"}"]}
+  ["/1/,/1/{print \"s\" $0}NR==2,NR==3{print \"r\" $0}!/2/{print \"n\" $0}" "f"]
+  {:why "a / in brackets belongs to the expression" :want "1 0\\n" :words ["BEGIN{print \"a/b\" ~ /[/]/, \"ab\" ~ /[/]/}"]}]
+
+ ["grammar"
+  ["BEGIN{x=2;print !x~0,(!x)~0,1+2~3,-x^2,2*-x,1<2~1,1==1==1;print 1 - 1 \" \" 2;print 2 \" \" 3*4 5;print 1+1 \" \" 3*2, -1 \" \" -1, 1 - 1, 1 -1; print !x+1, !\"a\", - -3, !1==0, 1\" \"-1,2 -1}"]
+  ["BEGIN{x=1;y=x==1?\"a\":x==2?\"b\":\"c\";print y;z=x+=3;print z,x;print x=7,x;print (x=3)+1,x;print 1<2?\"y\":\"n\"; print (1,2) in a; print 2 in a, !(3 in a);print 1==1?\"a\":\"b\" \"c\";x=y=4;print x y}"]
+  ["BEGIN{print 1 in a;if(!(\"q\" in a)&&!(1 in a))print \"none\";a[\"q\"];print \"q\" in a&&1,length(a);for(i=0;i<1;i++);print i}"]
+  ["function f(a,b){a[1]=5;b=7;return b*2}BEGIN{b=1;print f(x,b),x[1],b}"]
+  ["function f(n){return n<=1?1:n*f(n-1)}BEGIN{print f(10)} function g(){} BEGIN{x=g();print \"[\" x \"]\",x+0}"]
+  ["function f(x){x[1]=2} function g(y){f(y);return y[1]} BEGIN{print g(u),u[1],length(u)}\nfunction h(a,\nb) { return a+b } BEGIN{print h(1,2),h(1),h(1, 2)}"]
+  ["function f(a){a=5;return a} BEGIN{x=1;f(x);print x;print f()} func z(){return 3} BEGIN{print z()}"]
+  ["BEGIN{print f(3)} function f(x){return x*2}"]
+  ["function f(a,i){for(i=0;i<3;i++)a=a i;return a}BEGIN{i=9;print f(\"x\"),i}"]
+  ["function f(n,l){l[n]=n;if(n)f(n-1);return length(l) l[n]}BEGIN{print f(5)}"]
+  ["function f(){exit 4}BEGIN{f();print \"no\"}END{print \"end\"}"]
+  ["function f(){if(NR==2)next}{f();print}" "f"]
+  ["BEGIN{for(i=0;i<5;i++){if(i==1)continue;if(i==3)break;print i};do{i++}while(i<9);print i;while(1){if(++i>12)break};print i;do print \"once\";while(0)}"]
+  ["BEGIN{if(1)print \"a\";else print \"b\";if(0);else print \"c\"; if(1){print \"d\"}else print \"e\"; while(i<3)i++;print i; do i--; while(i>0);print i;for(;;){if(j++>3)break};print j}"]
+  ["BEGIN{a[\"x\"]=1;a[\"y\"];delete a[\"x\"];print length(a),(\"x\" in a),(\"y\" in a);delete a;print length(a);a[1,2]=3;for(k in a){split(k,p,SUBSEP);print p[1],p[2]}if((1,2) in a)print \"in\"}"]
+  ["BEGIN{a[01]=1;a[\"1\"]++;a[1.0]++;print a[1];a[0.1+0.2]=5;print a[\"0.3\"]; if (a[\"new\"]==\"\")print length(a);for(k in a)delete a[k];print length(a);delete a[\"nope\"]}"]
+  ["BEGIN{x[1]=1;print x;y=1;y[1]=2;print y[1],y;print length(x[1]), (1 in x)}"]
+  ["BEGIN{print 1;;print 2}\n;\nBEGIN\t{ print \"x\"   # comment\n}\n# c\nBEGIN { a = 1 + \\\n2; print a; if (a) \n print \"y\"\nelse\n print \"n\"; if(0) print 1; else if (1) print 2; else print 3 }"]
+  ["BEGIN{printf(\"%s\\n\",1)\nprintf \"%s %d\\n\",\"a\",\n 2; print \"x\" , \n \"y\"; x = 1 &&\n 0 || \n 1; print x }\nEND{print \"e\"}\n"]
+  ["\nBEGIN {\n  # comment\n  x[\"a\"] = 1\n\n  for (k in x)\n  {\n    print k\n  }\n  if (x[\"a\"] == 1)\n  {\n    print \"one\"\n  }\n  else if (2)\n    print \"two\"\n  while (i < 2)\n  {\n    i++\n    continue\n  }\n}\n\nEND { }\nfunction q(a) { return } ; function r(a)\n{ return a }"]
+  ["BEGIN{print 1,2 ,3;print(1,2)>\"/dev/stdout\";print -1,-1\" \"-1;print 1==1,1!=1;print \"a\">\"/dev/stdout\";print 1;print;print(1)(2); print (1)(2),3;print (1)+1}"]
+  ["BEGIN { a=\"A\"; b=\"B\"; print a b > \"/dev/stdout\"; print a, b; print a\" \"b; print(a)b; print length + 1;$0=\"ab cd\"; print length, length * 2, length($1); print a(b) }"]
+  ["BEGIN{exit 3}END{print \"end\"}"]
+  ["BEGIN{exit 3}END{exit}"]
+  ["BEGIN{exit 300}"]
+  ["BEGIN{exit -1}"]
+  {:in "a\\n" :words ["{exit 4}END{print \"E\"; exit 5; print \"no\"}"]}
+  ["BEGIN{while(i<3){i++;if(i==2)continue;print i}; exit; print \"no\"} END{print \"end \" i}"]
+  ["BEGIN { print substr(\"x\") }"]
+  ["BEGIN { print nofun(1) }"]
+  ["BEGIN { print foo( }"]
+  ["BEGIN { print \"abc }"]
+  ["BEGIN { print /abc }"]
+  ["BEGIN { print 1 ] }"]
+  ["{ print"]
+  ["BEGIN { break }"]
+  ["{"]
+  ["BEGIN{x=}"]
+  ["@"]
+  ["BEGIN{print 1}}"]
+  ["function f("]
+  ["function (x){}"]
+  ["BEGIN{for(;;){break}}END"]
+  ["BEGIN"]
+  ["BEGIN{f(1)=2}"]
+  ["BEGIN{1=2}"]
+  ["BEGIN{print 1,}"]
+  ["/a/,{print}"]
+  ["BEGIN{if}"]
+  ["BEGIN{$1++ ++}"]
+  ["BEGIN{\"a\"++}"]
+  ["BEGIN{\nx=1\n\nprint 1/0}"]
+  {:why "two length side by side are joined" :want "00\\n5ab\\n" :words ["BEGIN{print length length;$0=\"ab cd\";print length $1}"]}
+  ["BEGIN{n=1;a[n++]=n;print a[1],n;a[length(a)+1]=length(a);print a[2];a[\"q\"]=(\"q\" in a);print a[\"q\"];i=1;b[i++]+=i;print b[1];i=1;$(i++)=i \"x\";print;i=1;c[1]=\"xx\";print gsub(/x/,\"y\",c[i++]),i,c[1];$0=\"a b\";i=1;sub(/a/,\"c\",$(i++));print i,$0}"]
+  ["BEGIN{printf \"%g %g %g %.1f\\n\",int(-0.5),-x,0*-1,int(\"-0\")}"]
+  {:why "a variable without a value is both 0 and empty in a function too" :want "1 1\\n" :words ["function f(x){print (x==0),(x==\"\")}BEGIN{f(u)}"]}
+  {:why "a value whose making empties the array is put into it all the same" :want "2 1\\n" :words ["function f(){delete a;a[\"z\"]=3;return 1}BEGIN{a[\"k\"]=f();print length(a),a[\"k\"]}"]}]
+
+ ["options"
+  ["-v" "x=a\\tb\\\\n" "BEGIN{print x}"]
+  ["-v" "1x=2" "BEGIN{print 1}"]
+  ["-v" "x" "BEGIN{print 1}"]
+  ["-vx=1" "-F:" "BEGIN{print x,FS}"]
+  ["--" "BEGIN{print \"dd\"}"]
+  ["-W" "version" "BEGIN{print 1}"]
+  ["-F" "\\t" "BEGIN{print (FS==\"\\t\")}"]
+  ["-F," "-v" "OFS=-" "{$1=$1}1" "t"]
+  []
+  ["-f" "nofile"]
+  ["-E" "nofile"]
+  ["-F"]
+  ["-Z"]
+  ["-v"]
+  ["-f" "p" "x"]
+  ["-f" "p" "-e" "BEGIN{print \"e\"}"]
+  ["-e" "BEGIN{print \"e1\"}" "-e" "BEGIN{print \"e2\"}"]
+  ["-v" "NR=5" "{print NR}" "f"]
+  ["-v" "a=1" "-v" "b=x y" "BEGIN{print a+1,b}"]
+  ["BEGIN{print ENVIRON[\"N\"], length(ENVIRON)}"]
+  ["BEGIN{print NR,NF,FNR,FILENAME \"|\",RSTART,RLENGTH,FS \"|\",OFS \"|\",RS \"|\",ORS \"|\",SUBSEP \"|\",CONVFMT,OFMT}"]
+  ["-f" "-" "f"]
+  {:in "BEGIN{print \"in\"}" :words ["-f" "-"]}
+  {:in "{print \"p\" $0}" :words ["-f" "-" "f"]}]
+
+ ["streams"
+  ["{getline;print NR,$0}END{getline;print \"e\",$0}" "f"]
+  ["{getline x;print NR,$0,x}" "f"]
+  ["NR==1{getline l < FILENAME;print l}1" "f"]
+  ["BEGIN{while((getline l < \"f\")>0)n+=l;print n,NR;close(\"f\");getline < \"g\";print $1,NF,NR;print (getline z < \"nofile\"), (getline < \"nofile\"), (getline < \".\")}"]
+  ["BEGIN{\"echo hi; echo ho\" | getline;print;\"echo hi; echo ho\" | getline x;print x,NR;r=close(\"echo hi; echo ho\");print r; \"echo \" \"a\" | getline y; print y}"]
+  ["BEGIN{print \"b\\na\" | \"sort\";print \"c\" | \"sort\";r=close(\"sort\");print \"after\",r;print system(\"exit 3\"),system(\"\"),system(\"exit 200\")}"]
+  ["BEGIN{\"exit 5\" | getline;print close(\"exit 5\"); \"kill -9 $$\" | getline; print close(\"kill -9 $$\"); print close(\"nothing\")}"]
+  ["BEGIN{printf \"a\";system(\"printf b\");printf \"c\"; print \"\"; print \"x\" | \"cat\"; print \"y\"}"]
+  ["BEGIN{print \"x\" | \"cat\"; close(\"cat\"); print \"y\"; print \"z\" | \"cat; exit 7\"; print close(\"cat; exit 7\")}"]
+  ["BEGIN{print \"1\" > \"o1\";print \"2\" > \"o1\";close(\"o1\");while((getline l<\"o1\")>0)print l;close(\"o1\");print \"3\" >> \"o1\";print \"4\" > \"o2\" \".txt\"; print \"q\" > \"o3\"; print fflush(), fflush(\"o3\"), close(\"o3\"), close(\"o3\")}"]
+  ["BEGIN{print \"3\" >> \"f\"; print \"a\" > \"g\"}"]
+  ["BEGIN{print \"a\" > \"/nodir/x\";print \"b\"}"]
+  ["BEGIN{print \"a\" > \"\";print \"b\"}"]
+  ["BEGIN{print > \"o\"; printf \"%s\" , 5 > \"o\"}"]
+  ["{print > (\"out\" NR)}" "f"]
+  ["{print $1, NR > FILENAME \".new\"}" "f" "g"]
+  ["BEGIN{while((\"echo a b;echo c\" | getline a[n++])>0);print n,a[0],a[1]}"]
+  ["BEGIN{getline x < \"f\" ; print x; getline x < \"f\" \".no\"; print x; \"echo 7\" | getline z; print z+1, z==7.0}"]
+  {:in "in1\\nin2\\n" :words ["BEGIN{getline;print \"B\" $0}{print \"r\" $0}END{print NR}"]}
+  {:in "in1\\nin2\\n" :words ["BEGIN{\"cat\" | getline x;print x;getline;print $0}"]}
+  ["BEGIN { getline line < \"f\"; print line; if ((getline line < \"f\") > 0) print \"more\" line; while ((\"cat g\" | getline line) > 0) print \"c\" line; \"wc -l < f\" | getline n; print n + 0 }"]
+  ["BEGIN{printf \"abc\"; print \"x\" > \"/dev/stderr\"; print \"d\"; printf \"%s\\n\", \"y\" > \"/dev/stderr\"; system(\"echo out; echo err >&2\")}"]
+  ["BEGIN{print 1>2 ? \"a\" : \"b\"; print (1>2) ? \"a\" : \"b\"}"]
+  ["BEGIN{for(i=0;i<50;i++){c=\"echo \" i;c|getline x;s+=x;close(c)};print s;for(i=0;i<30;i++)print i > (\"many\" i);for(i=0;i<30;i++)close(\"many\" i);while((\"cat many*\"|getline x)>0)t+=x;print t}"]
+  ["BEGIN{while(i++<30000)print \"line\", i | \"tail -n 1\"; close(\"tail -n 1\"); while((\"seq 50000\"|getline x)>0)n++; print n, x}"]
+  ["BEGIN{print \"1 2\" > \"o\";system(\"cat o\")}"]
+  {:why "a program that a signal ended: 128 and the signal, as a shell has it" :want "137\\n" :words ["BEGIN{print system(\"kill -9 $$\")}"]}]
+
+ ["time"
+  ["BEGIN{print strftime(\"%Y-%m-%d %H:%M:%S\",0);print strftime(\"%H\",3661,1);print mktime(\"1970 01 02 00 00 00\"),mktime(\"x\"),mktime(\"1970 1 1 0 0 0 0\");print (systime()>1000),length(strftime())}"]
+  ["BEGIN{for(t=0;t<2e9;t+=123456789)print strftime(\"%a %b %e %j %U %p %I %y %Z\",t), mktime(strftime(\"%Y %m %d %H %M %S\",t))==t}"]]]

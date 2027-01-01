@@ -18,26 +18,32 @@
     (when (and (> (len (.-Args c)) 0) (== (aget (.-Args c) 0) "--")) (set! (.-Args c) (subslice (.-Args c) 1)))
     (when (== (len (.-Args c)) 0) (return (.wrong c "")))
     (range [_ a (.-Args c)]
-      (when (strings/HasPrefix a "inf") (set! all (math/Inf 1)) (continue))
-      (let [n (digits a)
-            (values times ending) (values 1.0 (subslice a n))]
-        (when (strings/HasPrefix ending ".")
-          (set! n + (+ 1 (digits (subslice a (+ n 1)))))
-          (set! ending (subslice a n)))
-        (switch ending
-          (case ["" "s"])
-          (case ["m"] (set! times 60))
-          (case ["h"] (set! times 3600))
-          (case ["d"] (set! times 86400))
-          (default (set! n 0)))
-        (let [(values v err) (strconv/ParseFloat (subslice a _ n) 64)
-              dotted (strings/Contains a ".")]
-          (when (or (!= err nil) (and (not dotted) (>= v (<< 1 64)))) (return (.fail c (+ "invalid number '" a "'"))))
-          (set! all + (* v times)))))
-    (.Flush (.-Out c))
-    (while (> all 1000000000) (pause 1000000000000000000) (set! all - 1000000000))
-    (pause (conv int64 (* all 1000000000)))
+      (let [(values v ok) (.seconds c a)]
+        (when (not ok) (return 1))
+        (set! all + v)))
+    (flush (.-Out c))
+    (sleepFor all)
     0))
+(go/func sleepFor [^float64 seconds]
+  (while (> seconds 1000000000) (pause 1000000000000000000) (set! seconds - 1000000000))
+  (pause (conv int64 (* seconds 1000000000))))
+(go/method seconds "seconds reads a time as sleep has it: 3, 0.5, 2m, 1h, 1d; false when it is none, which it has told.\n" [^{:tag (* Call)} c ^string a] :results [float64 bool]
+  (when (strings/HasPrefix a "inf") (return (math/Inf 1) true))
+  (let [n (digits a)
+        (values times ending) (values 1.0 (subslice a n))]
+    (when (strings/HasPrefix ending ".")
+      (set! n + (+ 1 (digits (subslice a (+ n 1)))))
+      (set! ending (subslice a n)))
+    (switch ending
+      (case ["" "s"])
+      (case ["m"] (set! times 60))
+      (case ["h"] (set! times 3600))
+      (case ["d"] (set! times 86400))
+      (default (set! n 0)))
+    (let [(values v err) (strconv/ParseFloat (subslice a _ n) 64)
+          dotted (strings/Contains a ".")]
+      (when (or (!= err nil) (and (not dotted) (>= v (<< 1 64)))) (.fail c (+ "invalid number '" a "'")) (return 0 false))
+      (return (* v times) true))))
 (go/func usleep ^int [^{:tag (* Call)} c]
   (when (== (len (.-Args c)) 0) (return (.wrong c "")))
   (let [a (aget (.-Args c) 0)
@@ -118,7 +124,7 @@
       (when (!= d n) (return d)))))
 
 ;; ---- test
-(go/type tester (struct (* Call) ^{:tag (slice string)} left ^bool wrong)) ; left: the words not read yet
+(go/type tester (struct (* Call) ^{:tag (slice string)} left ^bool wrong ^bool double)) ; left: the words not read yet; double: it is [[, where = compares with a pattern, and && and || stand for -a and -o
 (go/method no "no says what is wrong with a word; nothing counts any more.\n" ^bool [^{:tag (* tester)} t ^string word ^string why]
   (when (not (.-wrong t))
     (when (!= word "") (set! why (+ word ": " why)))
@@ -128,8 +134,8 @@
 (go/method next "next is the word I places on, and whether there is one.\n" [^{:tag (* tester)} t ^int i] :results [string bool]
   (when (>= i (len (.-left t))) (return "" false))
   (return (aget (.-left t) i) true))
-(go/func compares "compares says whether the word stands between two and compares them.\n" ^bool [^string w]
-  (switch w (case ["=" "==" "!=" "<" ">" "-eq" "-ne" "-lt" "-le" "-gt" "-ge" "-nt" "-ot" "-ef"] (return true)))
+(go/method compares "compares says whether the word stands between two and compares them.\n" ^bool [^{:tag (* tester)} t ^string w]
+  (switch w (case ["=~"] (return (.-double t))) (case ["=" "==" "!=" "<" ">" "-eq" "-ne" "-lt" "-le" "-gt" "-ge" "-nt" "-ot" "-ef"] (return true)))
   false)
 (go/func asks "asks says whether the word asks something of the one behind it.\n" ^bool [^string w] (and (== (len w) 2) (== (aget w 0) \-) (strings/Contains "rwxefdcbpugkstznhOGLS" (subslice w 1))))
 
@@ -140,7 +146,8 @@
       (let [end (strings/Repeat "]" (len name))
             n (- (len (.-left t)) 1)]
         (when (or (< n 0) (!= (aget (.-left t) n) end)) (return (.fail c (+ "missing " end))))
-        (set! (.-left t) (subslice (.-left t) _ n))))
+        (set! (.-left t) (subslice (.-left t) _ n))
+        (set! (.-double t) (== name "[["))))
     (let [yes (.whole t)]
       (cond (.-wrong t) (return 2)
             yes (return 0))
@@ -151,22 +158,22 @@
     (while (and (< nots (len w)) (== (aget w nots) "!")) (inc! nots))
     (cond (== (len w) 0) (return false)
           (>= nots (- (len w) 1)) (return (== (!= (aget w (- (len w) 1)) "") (== (% (- (len w) 1) 2) 0))) ; one word, whatever it is, behind some !
-          (and (== (len w) 3) (compares (aget w 1))) (return (.compare t (aget w 0) (aget w 1) (aget w 2)))
+          (and (== (len w) 3) (.compares t (aget w 1))) (return (.compare t (aget w 0) (aget w 1) (aget w 2)))
           (and (== (len w) 3) (== (aget w 0) "(") (== (aget w 2) ")")) (return (!= (aget w 1) ""))
-          (and (== (len w) 4) (== (aget w 0) "!") (compares (aget w 2))) (do (set! (.-left t) (subslice w 1)) (return (not (.whole t))))
+          (and (== (len w) 4) (== (aget w 0) "!") (.compares t (aget w 2))) (do (set! (.-left t) (subslice w 1)) (return (not (.whole t))))
           (and (== (len w) 4) (== (aget w 0) "(") (== (aget w 3) ")")) (do (set! (.-left t) (subslice w 1 3)) (return (.whole t))))
     (let [yes (.either t)]
       (when (> (len (.-left t)) 0) (.no t "" (+ (aget (.-left t) 0) ": unknown operand")))
       yes)))
 (go/method either ^bool [^{:tag (* tester)} t]
   (let [yes (.both t)]
-    (when [(values w _) (.next t 0)] (== w "-o")
+    (when [(values w _) (.next t 0)] (or (and (== w "-o") (not (.-double t))) (and (== w "||") (.-double t)))
       (set! (.-left t) (subslice (.-left t) 1))
       (return (or (.either t) yes)))
     yes))
 (go/method both ^bool [^{:tag (* tester)} t]
   (let [yes (.not t)]
-    (when [(values w _) (.next t 0)] (== w "-a")
+    (when [(values w _) (.next t 0)] (or (and (== w "-a") (not (.-double t))) (and (== w "&&") (.-double t)))
       (set! (.-left t) (subslice (.-left t) 1))
       (return (and (.both t) yes)))
     yes))
@@ -189,10 +196,10 @@
             (when (!= end ")") (return (.no t "" "closing paren expected")))
             (set! (.-left t) (subslice (.-left t) 1))
             (return yes))
-          (and (asks w) more (not (and (compares second) there)))
+          (and (asks w) more (not (and (.compares t second) there)))
           (do (set! (.-left t) (subslice (.-left t) 1))
               (return (.ask t (aget w 1) second)))
-          (compares second)
+          (.compares t second)
           (do (when (not there) (return (.no t second "argument expected")))
               (set! (.-left t) (subslice (.-left t) 2))
               (return (.compare t w second third))))
@@ -207,10 +214,17 @@
       (cond (!= err nil) (.no t w "out of range")
             (!= (unblanked (subslice s n)) "") (.no t w "bad number"))
       v)))
+(go/method same ^bool [^{:tag (* tester)} t ^string a ^string b]
+  (when (.-double t) (return (.Fits (regex/ParseWild b (lit regex/Signs :Bytes (byBytes) :Within true)) a)))
+  (== a b))
 (go/method compare ^bool [^{:tag (* tester)} t ^string a ^string how ^string b]
   (switch how
-    (case ["=" "=="] (return (== a b)))
-    (case ["!="] (return (!= a b)))
+    (case ["=" "=="] (return (.same t a b)))
+    (case ["!="] (return (not (.same t a b))))
+    (case ["=~"]
+      (let [(values p wrong) (regex/Compile b (lit regex/How :Extended true :Bytes (byBytes)))]
+        (when (!= wrong "") (set! (.-wrong t) true) (return false))
+        (return (.Has p a false))))
     (case ["<"] (return (< a b)))
     (case [">"] (return (> a b)))
     (case ["-nt" "-ot" "-ef"]

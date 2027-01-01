@@ -1,0 +1,58 @@
+;; The key that signs a kernel's modules, and its certificate, in one file as the kernel's build wants it (certs/signing_key.pem): RSA of 4,096 bits, signed by itself with SHA-256, for a hundred years.
+;; It is made once and kept in the store; the kernel that holds the certificate takes modules signed with the key. Written from RFC 8017 (the numbers and the signature), 5208 (the key),
+;; 5280 (the certificate) and X.690 (how both are written as bytes). For a kernel of one's own in a guest: the arithmetic takes no care that its time tells nothing.
+(when-not (find-ns 'host) (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae")))
+(ns certificate (:require [arbace.string :as str] [host])
+  (:import (java.math BigInteger) (java.nio.file Files) (java.nio.file.attribute FileAttribute PosixFilePermissions) (java.security MessageDigest SecureRandom) (java.time Instant ZoneOffset) (java.util Base64)))
+
+;; ---- bytes: a kind, a length, what it holds
+(defn- all ^bytes [& parts] (let [o (java.io.ByteArrayOutputStream.)] (doseq [^bytes p parts] (.write o p 0 (alength p))) (.toByteArray o)))
+(defn- some-bytes ^bytes [& ns] (byte-array (map unchecked-byte ns)))
+(defn- piece ^bytes [kind & parts]
+  (let [b (apply all parts), n (alength b)]
+    (all (if (< n 128) (some-bytes kind n) (let [size (remove nil? [(when (> n 0xffff) (bit-shift-right n 16)) (when (> n 0xff) (bit-shift-right n 8)) n])] (apply some-bytes kind (+ 128 (count size)) size))) b)))
+(defn- listed [& parts] (apply piece 0x30 parts))
+(defn- number [n] (piece 0x02 (.toByteArray (biginteger n))))
+(defn- text-piece [s] (piece 0x0c (.getBytes ^String s "UTF-8")))
+(defn- bits [b] (piece 0x03 (some-bytes 0) b))
+(defn- named "An object identifier, by its bytes." [& ns] (piece 0x06 (apply some-bytes ns)))
+(def ^:private rsa (listed (named 0x2a 0x86 0x48 0x86 0xf7 0x0d 1 1 1) (piece 0x05)))
+(def ^:private rsa-sha256 (listed (named 0x2a 0x86 0x48 0x86 0xf7 0x0d 1 1 11) (piece 0x05)))
+(def ^:private sha256-name (listed (named 0x60 0x86 0x48 1 0x65 3 4 2 1) (piece 0x05)))
+(defn- digest ^bytes [kind ^bytes b] (.digest (MessageDigest/getInstance kind) b))
+
+;; ---- the key
+(defn- key-of "{:n :e :d :p :q} of BITS bits." [bits]
+  (let [r (SecureRandom.), half (quot bits 2), e (biginteger 65537)
+        prime (fn [] (loop [p (BigInteger/probablePrime half r)] (if (and (.testBit p (- half 2)) (= BigInteger/ONE (.gcd e (.subtract p BigInteger/ONE)))) p (recur (BigInteger/probablePrime half r))))) ; (the two highest bits set: the product has all its bits)
+        a (prime), b (loop [b (prime)] (if (< (.bitLength (.abs (.subtract ^BigInteger a b))) (- half 100)) (recur (prime)) b)), p (.max ^BigInteger a b), q (.min ^BigInteger a b)
+        [p' q'] (map #(.subtract ^BigInteger % BigInteger/ONE) [p q])]
+    {:n (.multiply p q) :e e :p p :q q :d (.modInverse e (.divide (.multiply ^BigInteger p' q') (.gcd ^BigInteger p' q')))}))
+(defn- private-bytes [{:keys [n e d p q]}]
+  (let [less (fn [^BigInteger x] (.mod ^BigInteger d (.subtract x BigInteger/ONE)))]
+    (listed (number 0) rsa (piece 0x04 (apply listed (map number [0 n e d p q (less p) (less q) (.modInverse ^BigInteger q p)]))))))
+(defn- signature "PKCS #1's, version 1.5: the digest behind ones, to the power d; held to the public key before it goes out." [{:keys [^BigInteger n ^BigInteger e d]} b]
+  (let [size (quot (+ 7 (.bitLength n)) 8), told (listed sha256-name (piece 0x04 (digest "SHA-256" b)))
+        block (all (some-bytes 0 1) (byte-array (repeat (- size 3 (alength told)) (unchecked-byte 0xff))) (some-bytes 0) told), m (BigInteger. 1 block), s (.modPow m d n)
+        _ (when-not (= m (.modPow s e n)) (throw (ex-info "the signature is not the key's" {}))), raw (.toByteArray s), out (byte-array size), k (min size (alength raw))]
+    (System/arraycopy raw (- (alength raw) k) out (- size k) k) out))
+
+;; ---- the certificate
+(defn- moment "A time: with two digits of the year until 2049, with four from then on." [^Instant at]
+  (let [t (.atOffset at ZoneOffset/UTC), rest (format "%02d%02d%02d%02d%02dZ" (.getMonthValue t) (.getDayOfMonth t) (.getHour t) (.getMinute t) (.getSecond t)), y (.getYear t)]
+    (if (< y 2050) (piece 0x17 (.getBytes ^String (str (format "%02d" (rem y 100)) rest) "ISO-8859-1")) (piece 0x18 (.getBytes ^String (str y rest) "ISO-8859-1")))))
+(defn- certificate-bytes [{:keys [n e] :as k} {:keys [organisation name days]}]
+  (let [now (Instant/ofEpochSecond (quot (System/currentTimeMillis) 1000)), who (listed (piece 0x31 (listed (named 0x55 4 10) (text-piece organisation))) (piece 0x31 (listed (named 0x55 4 3) (text-piece name))))
+        public (listed (number n) (number e)), more (fn [id critical? value] (listed (apply named id) (if critical? (piece 0x01 (some-bytes 0xff)) (byte-array 0)) (piece 0x04 value)))
+        body (listed (piece 0xa0 (number 2)) (number (.setBit (BigInteger. 158 (SecureRandom.)) 158)) rsa-sha256 who (listed (moment now) (moment (.plusSeconds now (* 86400 (long days))))) who (listed rsa (bits public))
+                     (piece 0xa3 (listed (more [0x55 0x1d 0x13] true (listed)) ; it certifies no other
+                                         (more [0x55 0x1d 0x0f] false (piece 0x03 (some-bytes 7 0x80))) ; it signs
+                                         (more [0x55 0x1d 0x0e] false (piece 0x04 (digest "SHA-1" public)))))) ] ; its own number, by which a module's signature names it
+    (listed body rsa-sha256 (bits (signature k body)))))
+
+(defn- pem [what ^bytes b] (str "-----BEGIN " what "-----\n" (str/join (map #(str (str/join %) "\n") (partition-all 64 (.encodeToString (Base64/getEncoder) b)))) "-----END " what "-----\n"))
+(defn make! "Writes the key and its certificate as PATH, for its owner's eyes alone from the first byte on; :organisation and :name are whose it is." [path {:keys [bits days] :or {bits 4096 days 36500} :as whose}]
+  (let [k (key-of bits), new (str path ".new"), mine (into-array FileAttribute [(PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rw-------"))])]
+    (Files/deleteIfExists (.toPath (host/file new))) (Files/createFile (.toPath (host/file new)) mine)
+    (host/write! new (str (pem "PRIVATE KEY" (private-bytes k)) (pem "CERTIFICATE" (certificate-bytes k (assoc whose :days days)))))
+    (Files/move (.toPath (host/file new)) (.toPath (host/file path)) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))))

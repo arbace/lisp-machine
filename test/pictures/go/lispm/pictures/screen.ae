@@ -1,0 +1,198 @@
+(in-ns 'go.lispm.pictures)
+(go/file "screen.go" :doc "A terminal as a person sees it: what is written to it makes a picture of cells.\n" :imports [[fmt "fmt"] [regexp "regexp"] [strconv "strconv"] [strings "strings"] [utf8 "unicode/utf8"]])
+
+(go/type cell "A character, 0 behind a wide one; a byte that is no character is beyond those, and its look: 1 reversed, 2 bold, 4 underlined, and 16 times a colour from 1, black, to 8; over: what stands on top of it, an accent.\n" (struct ^rune r ^uint8 look ^rune over))
+(go/type screen "A terminal's screen. late: the beginning of a sequence, or of a character, whose end hasn't come; odd: a sequence this terminal doesn't know; asked: for the cursor's place; apart: the first screen while the second is shown.\n"
+  (struct ^int rows ^int cols ^{:tag (slice (slice cell))} grid ^int y ^int x ^uint8 look ^{:tag (slice byte)} late ^int bells ^string odd ^bool hidden ^bool asked ^{:tag (* screen)} apart ^int keptY ^int keptX))
+(go/func clean ^{:tag (slice cell)} [^int n] (let [row (make (slice cell) n)] (range [i row] (set! (aget row i) (lit cell \space 0 0))) row))
+(go/func newScreen ^{:tag (* screen)} [^int rows ^int cols]
+  (let [s (addr (lit screen :rows rows :cols cols))]
+    (while (< (len (.-grid s)) rows) (set! (.-grid s) (append (.-grid s) (clean cols))))
+    s))
+(go/method size "size makes it larger or smaller: what fits stays, from the top.\n" [^{:tag (* screen)} s ^int rows ^int cols]
+  (let [n (newScreen rows cols)]
+    (range [y row (.-grid s)] (when (< y rows) (copy (aget (.-grid n) y) row)))
+    (set! (values (.-rows s) (.-cols s) (.-grid s) (.-y s) (.-x s)) (values rows cols (.-grid n) (min (.-y s) (- rows 1)) (min (.-x s) (- cols 1))))
+    (when (!= (.-apart s) nil) (.size (.-apart s) rows cols))))
+(go/method down [^{:tag (* screen)} s]
+  (if (< (.-y s) (- (.-rows s) 1)) (inc! (.-y s))
+    (do (copy (.-grid s) (subslice (.-grid s) 1)) (set! (aget (.-grid s) (- (.-rows s) 1)) (clean (.-cols s))))))
+(go/method up "up goes a line up; on the first one all move down.\n" [^{:tag (* screen)} s]
+  (if (> (.-y s) 0) (dec! (.-y s))
+    (do (copy (subslice (.-grid s) 1) (.-grid s)) (set! (aget (.-grid s) 0) (clean (.-cols s))))))
+(go/func breadth ^int [^rune r]
+  (cond (or (and (>= r 0x300) (<= r 0x36f)) (and (>= r 0x200b) (<= r 0x200f))) (return 0)
+        (or (and (>= r 0x1100) (<= r 0x115f)) (and (>= r 0x2e80) (<= r 0xa4cf) (!= r 0x303f)) (and (>= r 0xac00) (<= r 0xd7a3)) (and (>= r 0xf900) (<= r 0xfaff)) (and (>= r 0xfe30) (<= r 0xfe6f))
+            (and (>= r 0xff00) (<= r 0xff60)) (and (>= r 0xffe0) (<= r 0xffe6)) (and (>= r 0x1f300) (<= r 0x1f64f)) (and (>= r 0x1f900) (<= r 0x1f9ff)) (and (>= r 0x20000) (<= r 0x3fffd)))
+        (return 2))
+  1)
+(go/method put "put shows a character; x may stand behind the last column until the next one comes.\n" [^{:tag (* screen)} s ^rune r]
+  (let [w (breadth r)]
+    (when (== w 0)
+      (for [x (- (min (.-x s) (.-cols s)) 1)] (>= x 0) (dec! x)
+        (when (!= (.-r (aget (aget (.-grid s) (.-y s)) x)) 0) (set! (.-over (aget (aget (.-grid s) (.-y s)) x)) r) (return)))
+      (return))
+    (when (> (+ (.-x s) w) (.-cols s)) (set! (.-x s) 0) (.down s))
+    (set! (aget (aget (.-grid s) (.-y s)) (.-x s)) (lit cell r (.-look s) 0))
+    (when (and (== w 2) (< (+ (.-x s) 1) (.-cols s))) (set! (aget (aget (.-grid s) (.-y s)) (+ (.-x s) 1)) (lit cell 0 (.-look s) 0)))
+    (set! (.-x s) + w)))
+(go/method wipe [^{:tag (* screen)} s ^int y ^int from ^int to] (for [x from] (< x to) (inc! x) (set! (aget (aget (.-grid s) y) x) (lit cell \space 0 0))))
+(go/method order "order does one whole sequence: its sign, its numbers, its letter.\n" [^{:tag (* screen)} s ^byte sign ^{:tag (slice int)} ps ^byte c]
+  (let [first (fn ^int [^int instead] (when (or (== (len ps) 0) (== (aget ps 0) 0)) (return instead)) (aget ps 0))
+        kind (first 0)
+        (values n x y) (values (first 1) (min (.-x s) (- (.-cols s) 1)) (.-y s))]
+    (when (== sign \?)
+      (range [_ p ps]
+        (cond (== p 25) (set! (.-hidden s) (== c \l))
+              (and (== p 1049) (== c \h) (== (.-apart s) nil))
+              (let [was @s second (newScreen (.-rows s) (.-cols s))] (set! (values (.-y second) (.-x second) (.-bells second) (.-apart second)) (values (.-y was) (.-x was) (.-bells was) (addr was))) (set! @s @second))
+              (and (== p 1049) (== c \l)) (when (!= (.-apart s) nil) (let [bells (.-bells s)] (set! @s @(.-apart s)) (set! (.-bells s) bells)))
+              (== p 5) (inc! (.-bells s)) ; the screen flashes
+              (or (== p 2004) (== p 1)) (do)
+              :else (set! (.-odd s) (fmt/Sprint "?" p (string c)))))
+      (return))
+    (switch c
+      (case [\H]
+        (let [column 1]
+          (when (and (> (len ps) 1) (> (aget ps 1) 0)) (set! column (aget ps 1)))
+          (set! (values (.-y s) (.-x s)) (values (min (- n 1) (- (.-rows s) 1)) (min (- column 1) (- (.-cols s) 1))))))
+      (case [\J]
+        (when (== kind 0) (.wipe s y x (.-cols s)))
+        (range [i (.-rows s)] (when (or (== kind 2) (and (== kind 0) (> i y))) (.wipe s i 0 (.-cols s))))
+        (when (== kind 1) (.wipe s y 0 (+ x 1)) (range [i y] (.wipe s i 0 (.-cols s)))))
+      (case [\K]
+        (cond (== kind 0) (.wipe s y x (.-cols s)) (== kind 1) (.wipe s y 0 (+ x 1)) :else (.wipe s y 0 (.-cols s))))
+      (case [\A] (set! (.-y s) (max 0 (- y n))))
+      (case [\B] (set! (.-y s) (min (- (.-rows s) 1) (+ y n))))
+      (case [\C] (set! (.-x s) (min (- (.-cols s) 1) (+ x n))))
+      (case [\D] (set! (.-x s) (max 0 (- x n))))
+      (case [\m]
+        (when (== (len ps) 0) (set! ps (lit (slice int) 0)))
+        (range [_ p ps]
+          (switch p
+            (case [0] (set! (.-look s) 0)) (case [39] (set! (.-look s) bit-and 15)) (case [30 31 32 33 34 35 36 37] (set! (.-look s) (bit-or (bit-and (.-look s) 15) (<< (conv uint8 (- p 29)) 4)))) (case [7] (set! (.-look s) bit-or 1)) (case [1] (set! (.-look s) bit-or 2)) (case [4] (set! (.-look s) bit-or 4))
+            (case [27] (set! (.-look s) bit-and-not 1)) (case [22] (set! (.-look s) bit-and-not 2)) (case [24] (set! (.-look s) bit-and-not 4))
+            (default (set! (.-odd s) (fmt/Sprint p "m"))))))
+      (case [\n] (set! (.-asked s) true))
+      (case [\t] (when (and (!= kind 22) (!= kind 23)) (set! (.-odd s) (fmt/Sprint ps "t")))) ; the window's title kept and brought back: nothing on the screen
+      (case [\r] (if (== (len ps) 0) (set! (values (.-y s) (.-x s)) (values 0 0)) (set! (.-odd s) (fmt/Sprint ps "r")))) ; all rows move, and the cursor goes to the first
+      (default (set! (.-odd s) (fmt/Sprint ps (string c)))))))
+(go/method write "write is what a program writes to the terminal.\n" [^{:tag (* screen)} s ^{:tag (slice byte)} b]
+  (let [t (append (.-late s) (spread b))]
+    (set! (.-late s) nil)
+    (while (> (len t) 0)
+      (let [c (aget t 0)
+            n 1]
+        (cond (== c 27)
+              (do
+                (when (== (len t) 1) (set! (.-late s) t) (return))
+                (switch (aget t 1)
+                  (case [\[]
+                    (let [i 2
+                          ^byte sign 0
+                          ^{:tag (slice int)} ps (zero (slice int))]
+                      (when (and (< i (len t)) (>= (aget t i) \<) (<= (aget t i) \?)) (set! sign (aget t i)) (inc! i))
+                      (while (and (< i (len t)) (< (aget t i) 0x40))
+                        (let [d (aget t i)]
+                          (cond (== d \;) (do (when (== (len ps) 0) (set! ps (append ps 0))) (set! ps (append ps 0)))
+                                (and (>= d \0) (<= d \9)) (do (when (== (len ps) 0) (set! ps (append ps 0))) (let [k (- (len ps) 1)] (set! (aget ps k) (+ (* 10 (aget ps k)) (conv int (- d \0))))))
+                                :else (set! (.-odd s) (string d))))
+                        (inc! i))
+                      (when (== i (len t)) (set! (.-late s) t) (return))
+                      (.order s sign ps (aget t i))
+                      (set! n (+ i 1))))
+                  (case [\= \>] (set! n 2))
+                  (case [\M] (.up s) (set! n 2))
+                  (case [\7] (set! (values (.-keptY s) (.-keptX s)) (values (.-y s) (.-x s))) (set! n 2))
+                  (case [\8] (set! (values (.-y s) (.-x s)) (values (min (.-keptY s) (- (.-rows s) 1)) (.-keptX s))) (set! n 2))
+                  (case [\c] (let [(values rows cols bells) (values (.-rows s) (.-cols s) (.-bells s))] (set! @s @(newScreen rows cols)) (set! (.-bells s) bells) (set! n 2)))
+                  (case [\( \)]
+                    (when (< (len t) 3) (set! (.-late s) t) (return))
+                    (set! n 3))
+                  (default (set! (.-odd s) (fmt/Sprintf "Esc %q" (aget t 1))) (set! n 2))))
+              (== c \return) (set! (.-x s) 0)
+              (== c \newline) (.down s)
+              (== c \backspace) (set! (.-x s) (max 0 (- (min (.-x s) (- (.-cols s) 1)) 1)))
+              (== c 7) (inc! (.-bells s))
+              (== c \tab) (set! (.-x s) (min (- (.-cols s) 1) (* 8 (+ 1 (/ (.-x s) 8)))))
+              (< c 32) (set! (.-odd s) (fmt/Sprintf "byte %d" c))
+              (< c 127) (.put s (conv rune c))
+              :else
+              (let [(values r k) (utf8/DecodeRune t)]
+                (when (and (== r utf8/RuneError) (not (utf8/FullRune t))) (set! (.-late s) (append (conv (slice byte) nil) (spread t))) (return))
+                (when (and (== r utf8/RuneError) (<= k 1)) (set! r (+ 0x110000 (conv rune c))))
+                (when (!= c 127) (.put s r))
+                (set! n k)))
+        (set! t (subslice t n))))))
+(go/var place (regexp/MustCompile "^[-IR] .* ([0-9]+)/([0-9]+) [0-9]+%$"))
+(go/method atLast "atLast says whether vi's last row says that the cursor is in the last line, or doesn't say where it is.\n" ^bool [^{:tag (* screen)} s]
+  (let [b (make (slice rune) 0 (.-cols s))]
+    (range [_ c (aget (.-grid s) (- (.-rows s) 1))] (set! b (append b (.-r c))))
+    (let [m (.FindStringSubmatch place (strings/TrimRight (string b) " "))]
+      (or (== m nil) (== (aget m 1) (aget m 2))))))
+(go/var counted (regexp/MustCompile "^([-IR] .*) [0-9]+/[0-9]+ [0-9]+%$"))
+(go/method foot "foot is the last row without the line and what else there is to tell of the text, where vi tells that; else empty.\n" ^string [^{:tag (* screen)} s]
+  (let [b (make (slice rune) 0 (.-cols s))]
+    (range [_ c (aget (.-grid s) (- (.-rows s) 1))] (set! b (append b (.-r c))))
+    (let [all (strings/TrimRight (string b) " ")
+          m (.FindStringSubmatch counted all)]
+      (when (== all "Already at oldest change") (return "- f")) ; the one here says it, too, when the step was the oldest and of several lines
+      (when (== m nil) (return ""))
+      (strings/TrimSuffix (aget m 1) " [Modified]"))))
+(go/type manner "How two are compared. loose: no matter what the last row says of the line and of changes, for the vi here tells at times what was so before; deaf: no matter how often it rings; free: no matter where the cursor is;
+plain: the text alone, without the looks, the clock of watch and the percentage of more, which each counts in its own way; near: hundredths of memory in top's list may be somewhat apart, where the other counts them with few bits;
+kept: ours alone must leave the terminal as it was; ends: how ours must end, no matter how the other does.\n"
+  (struct ^bool loose ^bool deaf ^bool free ^bool plain ^bool near ^bool kept ^int ends))
+(go/func textOf ^string [^{:tag (slice cell)} row]
+  (let [b (make (slice rune) 0 (len row))] (range [_ c row] (when (!= (.-r c) 0) (set! b (append b (.-r c))))) (conv string b)))
+(go/var share (regexp/MustCompile "^(.*--More-- \\()\\d+(% of .*?) *$"))
+(go/var clock (regexp/MustCompile "\\d\\d\\d\\d-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d"))
+(go/func timeless ^string [^{:tag (slice cell)} row] (.ReplaceAllString clock (.ReplaceAllString share (textOf row) "${1}N$2") "<now>"))
+(go/var listed (regexp/MustCompile "^( *\\d+ +\\d+ \\S+ +\\S+ +\\S+ +)(\\d+)(% +\\d+ +)(\\d+)(%.*)$"))
+(go/func nearly "nearly says whether two rows of top's list are alike but for a little of their hundredths.\n" ^bool [^{:tag (slice cell)} a ^{:tag (slice cell)} b]
+  (let [(values p q) (values (.FindStringSubmatch listed (textOf a)) (.FindStringSubmatch listed (textOf b)))]
+    (when (or (== p nil) (== q nil)) (return false))
+    (range [i c a] (when (!= (.-look c) (.-look (aget b i))) (return false)))
+    (range [i s p]
+      (let [t (aget q i)]
+        (cond (== i 0) (continue) (!= (len s) (len t)) (return false)
+              (or (== i 2) (== i 4)) (let [(values m _) (strconv/Atoi s) (values n _) (strconv/Atoi t) by (+ 1 (/ n 20))] (when (or (> (- m n) by) (> (- n m) by)) (return false)))
+              (!= s t) (return false))))
+    true))
+(go/func seen "seen is a cell as a person sees it: a blank is neither bold nor coloured.\n" ^cell [^cell c] (when (== (.-r c) \space) (set! (.-look c) bit-and 5)) c)
+(go/method same "same says whether the two look alike.\n" ^bool [^{:tag (* screen)} a ^{:tag (* screen)} b ^manner how]
+  (when (or (!= (.-rows a) (.-rows b)) (!= (.-cols a) (.-cols b))) (return false))
+  (when (and (not (.-free how)) (or (!= (.-y a) (.-y b)) (!= (min (.-x a) (- (.-cols a) 1)) (min (.-x b) (- (.-cols b) 1))) (!= (.-hidden a) (.-hidden b)) (!= (== (.-apart a) nil) (== (.-apart b) nil)))) (return false))
+  (range [y row (.-grid a)]
+    (let [other (aget (.-grid b) y)
+          alike true]
+      (when (and (.-loose how) (== (+ y 1) (.-rows a)) (!= (.foot a) "")) (return (== (.foot a) (.foot b))))
+      (when (.-plain how) (when (!= (timeless row) (timeless other)) (return false)) (continue))
+      (range [x c row] (when (!= (seen c) (seen (aget other x))) (set! alike false)))
+      (when (and (not alike) (not (and (.-near how) (nearly row other)))) (return false))))
+  true)
+(go/method text "text shows it to a person: reversed between << and >>, bold between **; underlined between __, coloured behind {31}; the cursor's place below; only the rows that aren't as those of OTHER.\n" ^string [^{:tag (* screen)} s ^{:tag (* screen)} other]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (range [y row (.-grid s)]
+      (let [^uint8 look 0
+            alike (and (!= other nil) (< y (.-rows other)) (== (.-cols s) (.-cols other)))]
+        (when alike (range [x c row] (when (!= c (aget (aget (.-grid other) y) x)) (set! alike false))))
+        (when alike (continue))
+        (fmt/Fprintf (addr b) "%3d|" (+ y 1))
+        (let [turn (fn [^uint8 to]
+                     (when (!= (bit-and (bit-xor look to) 1) 0) (if (!= (bit-and to 1) 0) (.WriteString b "<<") (.WriteString b ">>")))
+                     (when (!= (bit-and (bit-xor look to) 2) 0) (.WriteString b "**"))
+                     (when (!= (bit-and (bit-xor look to) 4) 0) (.WriteString b "__"))
+                     (when (!= (>> (bit-xor look to) 4) 0) (if (== (>> to 4) 0) (.WriteString b "{}") (fmt/Fprintf (addr b) "{%d}" (+ (>> to 4) 29))))
+                     (set! look to))]
+          (range [_ c row]
+            (when (!= (.-look c) look) (turn (.-look c)))
+            (cond (== (.-r c) 0) (continue) (>= (.-r c) 0x110000) (fmt/Fprintf (addr b) "{%02x}" (- (.-r c) 0x110000)) :else (.WriteRune b (.-r c)))
+            (when (!= (.-over c) 0) (.WriteRune b (.-over c))))
+          (turn 0))
+        (.WriteString b "|\n")))
+    (fmt/Fprintf (addr b) "    cursor %d %d" (+ (.-y s) 1) (+ (min (.-x s) (- (.-cols s) 1)) 1))
+    (when (.-hidden s) (.WriteString b ", hidden"))
+    (when (!= (.-apart s) nil) (.WriteString b ", the second screen"))
+    (.WriteString b "\n")
+    (.String b)))

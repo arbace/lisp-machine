@@ -1,0 +1,148 @@
+;; The parts made of the download's blocks, several at a time, while the rest is still coming. The folder gets its name when all of it is on the disk, so it is there whole or not at all.
+(in-ns 'go.start)
+
+(go/file "unpack.go"
+  :imports [[bytes "bytes"] [sha256 "crypto/sha256"] [hex "encoding/hex"] [errors "errors"] [fmt "fmt"] [io "io"] [os "os"] [runtime "runtime"] [strings "strings"] [atomic "sync/atomic"] [time "time"]])
+
+(go/type damaged "damaged is a block that isn't what the list says.\n" (struct ^int64 at))
+(go/method Error ^string [^{:tag (* damaged)} e]
+  (fmt/Sprintf "a piece of the download is damaged, at %d MB" (/ (.-at e) 1000000)))
+
+(go/func unpack "unpack makes the folder DIR of the parts of L.\n" ^error [^{:tag (* source)} s ^{:tag (* list)} l ^string dir]
+  (let [part (+ dir ".part")]
+    (when [err (os/RemoveAll part)] (!= err nil)
+      (return err))
+    (when [err (os/Mkdir part 8r700)] (!= err nil)
+      (return err))
+    (when [err (fill s l part)] (!= err nil)
+      (os/RemoveAll part)
+      (return err))
+    (os/Rename part dir)))
+
+(go/type job (struct ^block b ^{:tag (* os/File)} to))
+
+(go/func fill ^error [^{:tag (* source)} s ^{:tag (* list)} l ^string dir]
+  (let [workers (max 1 (min 4 (runtime/NumCPU)))
+      (values jobs ends) (values (make (chan job)) (make (chan error) workers))
+      ^atomic/Bool bad (zero atomic/Bool)
+      ^{:tag (slice (* os/File))} files nil
+      ^error err nil]
+    (range [workers]
+      (go ((fn []
+            (let [^error first nil
+                ^{:tag (slice byte)} room nil]
+              (range [j jobs]
+                (when (== first nil)
+                  (when [(set! first (one s j (addr room)))] (!= first nil)
+                    (.Store bad true))))
+              (>! ends first))))))
+    (label :each
+      (range [_ p (.-parts l)]
+        (let [(values f e) (os/OpenFile (+ dir "/" (.-name p)) (bit-or os/O_RDWR os/O_CREATE os/O_EXCL) (modeOf (.-name p)))]
+          (when (== e nil)
+            (set! files (append files f))
+            (set! e (.Truncate f (.-size p))))
+          (when (!= e nil)
+            (set! err e)
+            (break :each))
+          (range [_ b (.-blocks p)]
+            (when [(set! err (.wait s (+ (.-at b) (.-packed b))))] (or (!= err nil) (.Load bad))
+              (break :each))
+            (>! jobs (lit job b f))))))
+    (close jobs)
+    (range [workers]
+      (when [e (<! ends)] (!= e nil) ; what a block says goes before the end of the download
+        (set! err e)))
+    (range [_ f files]
+      (when [e (.Sync f)] (and (!= e nil) (== err nil))
+        (set! err e))
+      (.Close f))
+    err))
+
+(go/func modeOf "modeOf is a part's right: a monitor is started, the others are read.\n" ^os/FileMode [^string part]
+  (when (strings/HasPrefix part "monitor")
+    (return 8r700))
+  8r600)
+
+(go/func one "one unpacks a block into its place; ROOM is the worker's own memory.\n" ^error [^{:tag (* source)} s ^job j ^{:tag (* (slice byte))} room]
+  (let [(values in b) (values (make (slice byte) (.-packed (.-b j))) (.-b j))]
+    (while true
+      (let [(values _ err) (.ReadAt (.-f s) in (.-at b))]
+        (when (== err nil)
+          (break))
+        (when (!= err io/EOF)
+          (return err)))
+      (time/Sleep (* 50 time/Millisecond)) ; the download began anew
+      (when [err (.wait s (+ (.-at b) (.-packed b)))] (!= err nil)
+        (return err)))
+    (when (< (conv int64 (cap @room)) (.-size b))
+      (set! @room (make (slice byte) (.-size b))))
+    (let [out (subslice @room _ (.-size b))
+        (values n err) (unxz in out)
+        sum (sha256/Sum256 out)]
+      (when (or (!= err nil) (!= (conv int64 n) (.-size b)) (!= (hex/EncodeToString (subslice sum)) (.-sum b)))
+        (return (addr (lit damaged (.-at b)))))
+      (sparse (.-to j) out (.-to b)))))
+
+(go/var nothing (make (slice byte) (<< 64 10)))
+
+(go/func sparse "sparse writes b at AT, and leaves out what is zeros: the file has them already.\n" ^error [^io/WriterAt f ^{:tag (slice byte)} b ^int64 at]
+  (while (> (len b) 0)
+    (let [n (min (len b) (len nothing))]
+      (when (not (bytes/Equal (subslice b _ n) (subslice nothing _ n)))
+        (when [(values _ err) (.WriteAt f (subslice b _ n) at)] (!= err nil)
+          (return err)))
+      (set! (values b at) (values (subslice b n) (+ at (conv int64 n))))))
+  nil)
+
+(go/func bring "bring has the folder DIR of the parts there, out of the download FILE. A damaged piece is fetched again, once; not where FILE is ME, a download that somebody carried here.\n"
+  ^error [^{:tag (* list)} l ^string dir ^string file ^string me ^bool shown]
+  (for [again false] _ (set! again true)
+    (let [(values s err) (open file (.-from l) me (.-whole l))]
+      (when (!= err nil)
+        (return err))
+      (let [^{:tag (* meter)} m nil]
+        (when shown
+          (set! m (newMeter s (.-whole l))))
+        (set! err (unpack s l dir))
+        (when (!= m nil)
+          (.stop m)))
+      (.end s)
+      (let [^{:tag (* damaged)} d nil]
+        (when (and (errors/As err (addr d)) (!= file me))
+          (when [e (os/Truncate file (.-at d))] (!= e nil)
+            (return e))
+          (when (not again)
+            (fmt/Fprintf os/Stderr "  %v; it is fetched again from there.\n" err)
+            (continue))))
+      (return err))))
+
+(go/func copyDisk "copyDisk is a file FROM as the file TO, whole or not at all.\n" ^error [^string from ^string to]
+  (let [(values in err) (os/Open from)]
+    (when (!= err nil)
+      (return err))
+    (defer (.Close in))
+    (let [(values st ^:assign err) (.Stat in)
+        (values out ^:assign err) (os/OpenFile (+ to ".part") (bit-or os/O_RDWR os/O_CREATE os/O_TRUNC) 8r600)]
+      (when (!= err nil)
+        (return err))
+      (defer (.Close out))
+      (let [(values b at) (values (make (slice byte) (<< 1 20)) (conv int64 0))]
+        (while (== err nil)
+          (when [(values data e) (.Seek in at 3)] (and (== e nil) (> data at)) ; SEEK_DATA: a new disk is mostly a hole, and many GB long
+            (set! at data))
+          (let [(values n e) (.ReadAt in b at)]
+            (set! err (sparse out (subslice b _ n) at))
+            (set! at + (conv int64 n))
+            (when (and (!= e nil) (== err nil))
+              (when (!= e io/EOF)
+                (set! err e))
+              (break)))))
+      (when (== err nil)
+        (set! err (.Truncate out (.Size st))))
+      (when (== err nil)
+        (set! err (.Sync out)))
+      (when (!= err nil)
+        (os/Remove (+ to ".part"))
+        (return err))
+      (os/Rename (+ to ".part") to))))

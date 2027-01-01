@@ -45,7 +45,7 @@
             (when (!= (len x) (len y))
               (set! differ 1)
               (when (> (len x) 0) (set! names (subslice names 1)))
-              (when (not silent) (.Flush (.-Out c)) (.Say (.-Err c) (+ "cmp: EOF on " (aget names 0) "\n"))))
+              (when (not silent) (flush (.-Out c)) (.Say (.-Err c) (+ "cmp: EOF on " (aget names 0) "\n"))))
             (break))
           (set! (values x y) (values (subslice x _ n) (subslice y _ n)))
           (when (not (bytes/Equal x y))
@@ -318,8 +318,7 @@
     (when (!= name "")
       (let [(values fd err) (create name)]
         (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
-        (.Flush (.-Out c))
-        (set! (.-fd (.-Out c)) fd)))
+        (.turn (.-Out c) fd)))
     (if texts ; the first of a mixture that is only thought of: moved holds what no longer stands at its place
       (let [moved (make (map uint64 uint64))]
         (for [i (conv uint64 0)] (and (< i size) (< i (conv uint64 most)) (== (.-Err (.-Out c)) nil)) (inc! i)
@@ -388,9 +387,9 @@
                     (dec! left)
                     (when (== left 0) (set! k at))))))
             (.Write to (subslice b _ k))
-            (when (== left 0) (.Flush to) (set! over (== places 0)))
+            (when (== left 0) (flush to) (set! over (== places 0)))
             (when (!= (.-Err to) nil) (return (.fail c (+ "write error: " (reason (.-Err to))))))
             (set! (.-at in) + k))))
-      (when (!= to nil) (.Flush to) (when (!= (.-Err to) nil) (return (.fail c (+ "write error: " (reason (.-Err to)))))))
+      (when (!= to nil) (flush to) (when (!= (.-Err to) nil) (return (.fail c (+ "write error: " (reason (.-Err to)))))))
       (.unread c in)
       0)))
