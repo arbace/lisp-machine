@@ -316,8 +316,12 @@
   []
   (let [kept (place :kept), after (str kept ".after")]
     (when (.isFile (File. after))
-      (if (and (exists? (str kept ".boot")) (= (slurp (str kept ".boot")) (boot-id)) (nil? (kept-why after)) (try (kept-place after) true (catch Exception e (err "boot-user: " (.getMessage e)) false)))
-        true
+      (if (and (exists? (str kept ".boot")) (= (slurp (str kept ".boot")) (boot-id)) (nil? (kept-why after)))
+        (try (kept-place after) true
+             (catch Exception e
+               (when (exists? after)
+                 (err "boot-user: the disk that the machine left is whole and could not take your disk's place: it stays as " after ", and the next start tries again: " (.getMessage e)))
+               false))
         (do (delete! after) false)))))
 
 (defn- kept-lock "One machine at a time: two would each write its own. The monitor inherits the lock, so it holds as long as the machine runs." []
@@ -374,6 +378,7 @@
   (let [{:keys [dir kept]} @places
         fd (kept-lock)]
     (when (kept-adopt) (say "boot-user: the disk of your last machine, which halted, is kept"))
+    (when (exists? (str kept ".after")) (die "boot-user: no machine is started: it would write over what your last one left"))
     (spit (str kept ".boot") (boot-id))
     (when-not (exists? kept)
       (copy! (str dir "/prompt.img") (str kept ".new"))
@@ -429,6 +434,7 @@
           (do (say) (print (slurp (str dir "/tty.err"))) (flush)
               (when keep?
                 (cond adopted (say "boot-user: your disk is kept: " kept)
+                      (exists? (str kept ".after")) (say "boot-user: the machine halted; its disk is " kept ".after (above)")
                       (not= (stamp kept) was) (say "boot-user: the machine did not halt: your disk is as the last (keep) or save in the editor left it, at "
                                                    (.format (java.time.format.DateTimeFormatter/ofPattern "HH:mm:ss")
                                                             (.atZone (.toInstant (Files/getLastModifiedTime (path kept) (make-array LinkOption 0))) java.time.ZoneOffset/UTC))

@@ -43,7 +43,7 @@ find_pinned() {
     [ -f "$f" ] && [ ! "$f" -ef "$3" ] || continue
     if [ "$(digest "$f")" = "$2" ]; then
       mkdir -p "${3%/*}"
-      cp "$f" "$3.$$"; mv -f "$3.$$" "$3"
+      cp "$f" "$3.$$" && mv -f "$3.$$" "$3" || { rm -f "$3.$$"; echo "fetch: $f could not be copied to $3" >&2; return 1; }
       say "$1 from $p"; return 0
     fi
     echo "fetch: $f passed over: not the pin's $1" >&2

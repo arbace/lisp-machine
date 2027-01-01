@@ -34,6 +34,7 @@ commands() { # commands TREE: Alpine's commands in Arbace's forms, in a folder o
 }
 disk() { # disk PROGRAM: the tree, then the ext4 of it
   local t=$disk.root p
+  umask 022 # the tree's modes become the disk's: by the umask of who starts this, /etc/passwd could be anybody's to write in the machine, or nobody's to read
   lispm_disktools
   [ ! -e "$disk" ] || { echo "boot-claude: $disk is there already" >&2; return 1; }
   rm -rf "$t" "$t.tsv"; "$repo/bin/lib/tool" alpine-root "$t" "${packages[@]}"
@@ -52,7 +53,7 @@ disk() { # disk PROGRAM: the tree, then the ext4 of it
     ln -s "/home/lisp/.local/share/claude/versions/${1##*/}" "$t/home/lisp/.local/bin/claude"
   fi
   chown -hR 1000:1000 "$t/home/lisp"; chmod 700 "$t/home/lisp"
-  mke2fs -q -t ext4 -L claude -m 1 -d "$t" "$disk" "${DISK_MIB:-8192}M" && chmod 600 "$disk" && rm -r "$t"
+  (umask 077; mke2fs -q -t ext4 -L claude -m 1 -d "$t" "$disk" "${DISK_MIB:-8192}M") && chmod 600 "$disk" && rm -r "$t"
   ls -ls "$disk"
 }
 initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/initrd, and what an older disk gets
@@ -65,6 +66,7 @@ initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/i
   "$repo/bin/lib/tool" alpine-root "$t.packages" busybox musl > /dev/null
   cp "$t.packages/bin/busybox" "$t/bin/"; cp "$t.packages/lib/ld-musl-x86_64.so.1" "$t/lib/"; ln -s /bin/busybox "$t/bin/sh"; install -m 755 "$repo/init/claude/initrd" "$t/init"
   ours "$t/update/new"; commands "$t/update/new"; install -m 755 "$repo/init/claude/update" "$t/update/update"; install -m 644 "$repo/init/claude/older" "$t/update/older"
+  (cd "$t/update/new" && find . -type f -exec sha256sum {} +) > "$t/update/sums"
   "$repo/bin/lib/tool" archive tree "$t" "$1"; rm -r "$t" "$t.packages" "$t.packages.tsv"
 }
 exe_img=$LISPM_WORK/user/arbace-$(stat -Lc '%s-%Y' "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}").img
@@ -75,7 +77,7 @@ machine() { # machine WORDS OPTION...: the kernel's words of ours, the monitor's
   "${monitor[@]}" -mem "$mem" -cpus "${CPUS:-1}" -disk-file "$disk" "${second[@]}" -acpi full -initrd "$ram" -cmdline "console=ttyS0 quiet $words" "$@" "$img"
 }
 closed() { # whether the machine left its disk closed: a bit of the file system's header, set while its journal is still needed
-  ! (($(od -An -tu4 -j1120 -N4 "$disk") & 4)) || { echo "boot-claude: the machine ended without closing its disk: what was written in its last seconds may be missing. The next start puts the file system in order"; return 1; }
+  local n; n=$(od -An -tu4 -j1120 -N4 "$disk") && [ -n "$n" ] && ! ((n & 4)) || { echo "boot-claude: the machine ended without closing its disk: what was written in its last seconds may be missing. The next start puts the file system in order"; return 1; }
 }
 lost() { # after a machine, whose status is st: 5 is the monitor's word that this host failed to write the disk to its end
   [ "$st" != 5 ] || { echo "boot-claude: this host could not write all of $disk (above): what the machine wrote last may not be on it" >&2; exit 5; }

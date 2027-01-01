@@ -1,0 +1,32 @@
+#!/bin/bash
+# test/machine-left-test: init/machine.ae's kept-adopt and kept-ready, as test/asked-steps-test asks bin/boot-user's: what a machine left is whole and can't take the kept disk's place. It stays,
+# no machine is started that would write over it, and the next start takes it. The planted fault deletes it. No guest; needs Arbace's stage 0 (ARBACE_EXE).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash"
+case $(uname -m) in aarch64) a=arm64 ;; *) a=amd64 ;; esac
+exe=${ARBACE_EXE:-$ARBACE/target/seed/$a/arbace}
+[ -x "$exe" ] || { echo "machine-left-test: no Arbace at $exe (ARBACE_EXE)" >&2; exit 1; }
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/machine-left-test.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+export TMPDIR=$t MACHINE=$repo/init/machine.ae
+cat > "$t/left.ae" <<'A'
+(load-file (System/getenv "MACHINE"))
+(let [t (System/getenv "TMPDIR"), kept (str t "/kept.img"), after (str kept ".after"), place @#'machine/kept-place
+      fails (fn [_] (throw (java.io.IOException. "no room")))
+      fresh (fn [] (spit kept "before") (spit after "after") (spit (str kept ".boot") (slurp "/proc/sys/kernel/random/boot_id")))
+      trial (fn [] (fresh)
+              [(with-redefs-fn {#'machine/kept-place fails} machine/kept-adopt) (slurp kept) (when (.exists (java.io.File. after)) (slurp after))
+               (with-redefs-fn {#'machine/kept-place fails} #(try (machine/kept-ready false) "started" (catch Exception e (if (re-find #"no machine is started" (str (.getMessage e))) "refused" (.getMessage e)))))
+               (machine/kept-adopt) (slurp kept)])]
+  (with-redefs-fn {#'machine/place (fn [_] kept), #'machine/places (atom {:dir t :kept kept}), #'machine/kept-why (constantly nil), #'machine/kept-lock (constantly 0), #'machine/kept-renew (constantly nil)}
+    (fn []
+      (println "whole" (pr-str (trial)))
+      (alter-var-root #'machine/kept-adopt (fn [f] (fn [] (or (f) (do (.delete (java.io.File. after)) false)))))   ; the fault: what could not take the place is deleted
+      (println "planted" (pr-str (trial))))))
+A
+"$exe" "$t/left.ae" > "$t/said" 2> "$t/err" || { echo "machine-left-test: FAIL:"; cat "$t/said" "$t/err"; exit 1; }
+want='whole [false "before" "after" "refused" true "after"]'
+grep -qxF "$want" "$t/said" && grep -q 'the next start tries again' "$t/err" || { echo "machine-left-test: FAIL: not $want:"; cat "$t/said" "$t/err"; exit 1; }
+grep -qF 'planted [false "before" nil ' "$t/said" || { echo "machine-left-test: FAIL: the planted fault isn't told:"; cat "$t/said"; exit 1; }
+echo "machine-left-test: ok: what a machine left stays when it can't take the kept disk's place, no machine is started over it, and the next start takes it; the planted fault told"

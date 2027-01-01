@@ -160,7 +160,7 @@ second=; [ -z "$(command -v e2fsck)" ] || second=" and e2fsck"
 whole() { own check "$1" > "$2" 2>&1 && { [ -z "$second" ] || e2fsck -fn "$1" >> "$2" 2>&1; }; }
 exe_disk() {
   local t=$shared/tree.$$
-  mkdir "$t"; ln "$exe" "$t/arbace" 2>/dev/null || cp -p "$exe" "$t/arbace"      # its own date stays: the link is the file itself
+  (umask 022; mkdir "$t"); ln "$exe" "$t/arbace" 2>/dev/null || cp -p "$exe" "$t/arbace" || { rm -r "$t"; return 1; } # its own date stays: the link is the file itself. (Asked: half an Arbace would stay in the store for every machine)
   touch -d @0 "$t"
   disk_of "$t" "$exe_img.$$" $(($(stat -Lc %s "$exe") / 1048576 + 16)) 16 arbace 8 || { rm -r "$t"; return 1; }
   rm "$t/arbace"; rmdir "$t"; chmod 444 "$exe_img.$$"; mv -f "$exe_img.$$" "$exe_img"
@@ -173,7 +173,8 @@ own_files=(init.ae look.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
 # What makes it failed: that is said and nothing goes on without the disk (exit, for a step in parentheses or behind || is not ended by set -e)
 declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M [cc]=128M)
 image() {
-  local t f
+  local t f mask; mask=$(umask)
+  umask 022 # the tree's modes become the disk's, not the umask's of who starts this; afterwards it is theirs again, for what is kept of their own
   rm -rf "$dir/tree"; t=$dir/tree; mkdir "$t"
   mkdir "$t"/{proc,sys,dev,tmp,exe}; : > "$t/arbace"
   [ -s "$first_exe" ] || first; install -m 755 "$first_exe" "$t/first"
@@ -209,6 +210,7 @@ image() {
     fi
   fi
   find "$t" -exec touch -h -d @0 {} +
+  umask "$mask"
   [ -z "${TREE_ONLY:-}" ] || return 0
   disk_of "$t" "$dir/new.img" "${size[$1]%M}" 16384 user 6 || { echo "boot-user: the disk $1.img is not made" >&2; exit 1; }
   mv -f "$dir/new.img" "$dir/$1.img"
@@ -239,7 +241,11 @@ kept_place() { sync "$1" && mv -f "$1" "$kept" && sync "$(dirname "$kept")"; } #
 # next start, but not after the host itself went down: then what looks whole may lack its blocks
 kept_adopt() {
   [ -f "$kept.after" ] || return 1
-  if cmp -s "$kept.boot" /proc/sys/kernel/random/boot_id && [ -z "$(kept_why "$kept.after")" ] && kept_place "$kept.after"; then return 0; fi
+  if cmp -s "$kept.boot" /proc/sys/kernel/random/boot_id && [ -z "$(kept_why "$kept.after")" ]; then
+    ! kept_place "$kept.after" || return 0
+    [ ! -f "$kept.after" ] || echo "boot-user: the disk that the machine left is whole and could not take your disk's place: it stays as $kept.after, and the next start tries again" >&2
+    return 1
+  fi
   rm -f "$kept.after"; return 1
 }
 kept_lock() { # one machine at a time: two would each write its own. kdvmm inherits the lock, so it holds as long as the machine runs
@@ -247,11 +253,17 @@ kept_lock() { # one machine at a time: two would each write its own. kdvmm inher
   local i; for i in 1 2 3 4 5 6 7 8 9 10; do ! flock -n 7 || return 0; sleep .5; done # (what a machine leaves behind may still be at its end)
   echo "boot-user: another machine runs on your disk, $kept; KEPT=0 bin/boot-user tty starts one with a fresh disk beside it" >&2; exit 1
 }
+# dumped DISK FILE OUT: a file out of a disk, all of it: debugfs says nothing by its status, so its size on the disk is asked
+dumped() {
+  local size; rm -f "$3"; size=$(debugfs -R "stat /$2" "$1" 2>/dev/null | sed -n 's/.*[[:space:]]Size: \([0-9][0-9]*\).*/\1/p' | head -1)
+  debugfs -R "dump /$2 $3" "$1" 2>/dev/null; [ -n "$size" ] && [ -f "$3" ] && [ "$(stat -c %s "$3")" = "$size" ]
+}
 # kept_renew [all]: the machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their date is the image's, 0); with
 # all, those too, the user's as NAME.yours
 kept_renew() {
   local t=$dir/renew f new="" left="" date at forms
-  rm -rf "$t"; mkdir "$t" "$t/image" "$t/yours"; cp "$kept" "$t/disk"
+  rm -rf "$t"; mkdir "$t" "$t/image" "$t/yours"
+  cp "$kept" "$t/disk" && cmp -s "$kept" "$t/disk" || { rm -rf "$t"; echo "boot-user: your disk can't be copied beside $kept to put the machine's newer files on it; it stays as it was: is there room?" >&2; return 1; }
   # the folder of the commands' forms, all at once, for most often nothing in it is new
   debugfs -R "rdump /commands $t/image" "$dir/prompt.img" > /dev/null 2>&1; debugfs -R "rdump /commands $t/yours" "$t/disk" > /dev/null 2>&1
   [ -d "$t/image/commands/text" ] || { echo "boot-user: the commands' forms can't be read from $dir/prompt.img; your disk stays as it was: $kept" >&2; return 1; }
@@ -265,8 +277,9 @@ kept_renew() {
   for f in first "${own_files[@]}" $forms; do
     ! cmp -s "$t/image/$f" "$t/yours/$f" || continue
     at=/; [[ $f != */* ]] || at=/${f%/*} # debugfs writes into the directory that it is in
-    debugfs -R "dump /$f $t/new" "$dir/prompt.img" 2>/dev/null; rm -f "$t/old"; debugfs -R "dump /$f $t/old" "$t/disk" 2>/dev/null
-    if [ -f "$t/old" ]; then
+    dumped "$dir/prompt.img" "$f" "$t/new" || { echo "boot-user: $f can't be read from $dir/prompt.img; your disk stays as it was: $kept" >&2; return 1; }
+    if [[ $(debugfs -R "stat /$f" "$t/disk" 2>/dev/null) == *" Type: "* ]]; then
+      dumped "$t/disk" "$f" "$t/old" || { echo "boot-user: your $f can't be read from your disk, which stays as it was: $kept" >&2; return 1; }
       ! cmp -s "$t/old" "$t/new" || continue
       date=$(debugfs -R "stat /$f" "$t/disk" 2>/dev/null | sed -n 's/^ *mtime: 0x\([0-9a-f]*\).*/\1/p')
       if [ "$date" != 00000000 ]; then
@@ -282,7 +295,9 @@ kept_renew() {
   done
   if [ -n "$new" ]; then
     f=$(kept_why "$t/disk"); [ -z "$f" ] || { echo "boot-user: your disk with the machine's new files: $f; it stays as it was: $kept" >&2; return 1; }
-    cp "$t/disk" "$kept.new"; kept_place "$kept.new"; echo "boot-user: the machine's own files on your disk are the new ones:$new"
+    # (each step asked: behind `|| exit` a function goes on after a failure, and a copy cut short by a full disk would take the place of the only whole one)
+    cp "$t/disk" "$kept.new" && cmp -s "$t/disk" "$kept.new" && kept_place "$kept.new" || { rm -f "$kept.new"; echo "boot-user: your disk with the machine's new files can't be written beside $kept, which stays as it was: is there room?" >&2; return 1; }
+    echo "boot-user: the machine's own files on your disk are the new ones:$new"
   fi
   [ -z "$left" ] || echo "boot-user: these of the machine's files are as you changed them, not the machine's:$left (bin/boot-user kept-renew puts the machine's in, yours beside them)"
   rm -r "$t"
@@ -290,8 +305,12 @@ kept_renew() {
 kept_ready() { # the lock, the disk of a script that was killed, a first disk, a refusal by name, the machine's own files
   kept_lock
   ! kept_adopt || echo "boot-user: the disk of your last machine, which halted, is kept"
+  [ ! -e "$kept.after" ] || { echo "boot-user: no machine is started: it would write over what your last one left" >&2; exit 1; }
   cat /proc/sys/kernel/random/boot_id > "$kept.boot"
-  if [ ! -e "$kept" ]; then cp "$dir/prompt.img" "$kept.new"; tune2fs -L "$kept_label" "$kept.new" > "$kept.fsck"; kept_place "$kept.new"; fi
+  if [ ! -e "$kept" ]; then
+    cp "$dir/prompt.img" "$kept.new" && tune2fs -L "$kept_label" "$kept.new" > "$kept.fsck" && [ -z "$(kept_why "$kept.new")" ] && kept_place "$kept.new" ||
+      { rm -f "$kept.new"; echo "boot-user: your first disk, $kept, can't be made: is there room?" >&2; exit 1; }
+  fi
   local why; why=$(kept_why "$kept")
   [ -z "$why" ] || { echo "boot-user: your disk can't be used, $why: $kept
 boot-user: it is left as it is; KEPT=0 bin/boot-user tty starts with a fresh disk, bin/boot-user kept-reset forgets this one" >&2; exit 1; }
@@ -424,7 +443,7 @@ first() {
   grep -q 'native-obj)' "$at/bin/core-kernel" || { echo "boot-user first: AT=$at has no native-obj (bin/core-kernel)" >&2; return 1; }
   rm -rf "$o"; mkdir "$o"; printf 'first\t%s\t-std=gnu11 -ffreestanding\n' "$repo/init/first.c" > "$o/first.tsv"
   "$at/bin/core-kernel" native-obj "$o/first.tsv" "$o" --skip-rax-setup || return 1
-  (cd "$at" && bin/repr-asm gld -T "$repo/init/first.lds" -o "$o/first" "$o/first.o") 2>&1 | { grep -v "^Reflection warning\|: no digest" || true; }
+  (cd "$at" && bin/repr-asm gld -T "$repo/init/first.lds" -o "$o/first" "$o/first.o") 2>&1 | { grep -v "^Reflection warning\|: no digest" || true; } || return 1
   [ -s "$o/first" ] || return 1
   mv "$o/first" "$first_exe"; rm -r "$o"; ls -l "$first_exe"
 }
@@ -455,6 +474,9 @@ as_c() {
   MADE=$LISPM_WORK/$kernel/user/made "$repo/bin/lib/tool" usersaid "$dir/$disk.edn" "$dir/$1.said" "$dir/$1.session" "$records/kernel.txt" "$records/made.txt" || { cp "$dir/$1.said" "$dir/$1.session"; return 1; }
 }
 
+# strict TEXT: these commands in a shell of their own that stops at the first failure, and bad=1 then. Behind `||`, `&&`, `!` or `if` bash goes on after a failure, whatever set -e says; so it is called by itself, and never so
+strict() { set +e; (set -e; eval "$1"); [ $? = 0 ] || bad=1; set -e; }
+
 while [ $# -gt 0 ]; do
   step=$1; shift
   # your own disk is read, renewed and kept here by the host's e2fsprogs; without them by our own program, which does the same steps
@@ -478,14 +500,14 @@ while [ $# -gt 0 ]; do
   case $step in
     image) image prompt ;;
     image-kernel) image kernel ;;
-    image-klink) (own_klink; image klink) || bad=1 ;;
-    image-next) (own_next; image next) || bad=1 ;;
-    image-kexec) (own_kexec; ENVIRON=$KEXECS; image kexec) || bad=1 ;;
+    image-klink) strict 'own_klink; image klink' ;;
+    image-next) strict 'own_next; image next' ;;
+    image-kexec) strict 'own_kexec; ENVIRON=$KEXECS; image kexec' ;;
     image-cc) image cc ;;
-    image-module) (own_module; image module) || bad=1 ;;
-    first) first || bad=1 ;;
-    first-cpio) (own_module; first_cpio) || bad=1 ;;
-    exe-disk) exe_disk || bad=1 ;;
+    image-module) strict 'own_module; image module' ;;
+    first) strict first ;;
+    first-cpio) strict 'own_module; first_cpio' ;;
+    exe-disk) strict exe_disk ;;
     outside | outside-record)
       ([ -n "$first" ] || { echo "boot-user $step: it needs a kernel with a network card's driver: alp" >&2; exit 2; }
         mods=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
@@ -661,6 +683,7 @@ while [ $# -gt 0 ]; do
       echo; cat "$dir/tty.err"; [ "$st" = 0 ] || bad=1
       if [ -n "$keeps" ]; then
         if [ -n "$adopted" ]; then echo "boot-user: your disk is kept: $kept"
+        elif [ -e "$kept.after" ]; then echo "boot-user: the machine halted; its disk is $kept.after (above)"; bad=1
         elif [ "$(stat -c '%i %y' "$kept")" != "$was" ]; then echo "boot-user: the machine did not halt: your disk is as the last (keep) or save in the editor left it, at $(date -u -r "$kept" +%T) UTC"
         else echo "boot-user: the machine did not halt: your disk is as it was before this start"; fi
         ! grep -q '^kdvmm: panic' "$dir/tty.err" || echo "boot-user: if a change of yours to the machine's own files stops it from starting: bin/boot-user kept-renew"

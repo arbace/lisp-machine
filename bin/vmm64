@@ -105,7 +105,8 @@ archived() {
   local t; t=$(mktemp -d "$TMPDIR/vmm64-cpio.XXXXXX")
   mkdir -p "$t"/tree/{proc,dev}; ln "$1" "$t/tree/init" 2>/dev/null || cp "$1" "$t/tree/init"; cp "$at/prompt/init.ae" "$t/tree/"
   printf '(load-file "%s/init/cpio.ae")\n(cpio/tree (disk/from-host "%s/tree") "%s/out")\n' "$repo" "$t" "$t" > "$t/make.ae"
-  GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$arb" "$t/make.ae" && mv "$t/out" "$2"; rm -rf "$t"
+  GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$arb" "$t/make.ae" && mv "$t/out" "$2" || { rm -rf "$t"; return 1; }
+  rm -rf "$t"
 }
 if [ "$how" = --initramfs ]; then [ $# = 3 ] || die "--initramfs EXE OUT"; archived "$2" "$3"; exit; fi
 # first OUT: the initramfs that starts from a disk: vmm/arm64/first/, and the modules without what a debugger wants of them
@@ -120,7 +121,8 @@ first() {
     strip -g -o "$t/tree/m/$n.ko" "$VMM64_MODULES/$k.ko"
   done
   printf '(load-file "%s/init/cpio.ae")\n(cpio/tree (disk/from-host "%s/tree") "%s/out")\n' "$repo" "$t" "$t" > "$t/make.ae"
-  GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$arb" "$t/make.ae" && mv "$t/out" "$1"; rm -rf "${t:?}"
+  GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$arb" "$t/make.ae" && mv "$t/out" "$1" || { rm -rf "${t:?}"; return 1; }
+  rm -rf "${t:?}"
 }
 if [ "$how" = --first ]; then [ $# = 2 ] && [ -d "${VMM64_MODULES:-}" ] || die "--first OUT, and VMM64_MODULES, the tree of a kernel's build"; first "$2"; exit; fi
 if [ "$how" = --prompt ] || [ "$how" = --prompt-record ] || [ "$how" = --prompt-disk ]; then

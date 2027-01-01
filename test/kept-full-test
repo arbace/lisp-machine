@@ -1,0 +1,42 @@
+#!/bin/bash
+# test/kept-full-test: bin/boot-user's kept_renew, which puts the machine's newer files on a person's kept disk, when the host's disk is full at its first copy or at its last, the one beside the kept disk. debugfs is played by a stub over tar archives, and the full disk
+# by a cp that writes the half and fails; no guest, no image. The kept disk must stay as it was, and with room it must be the new one. The planted fault: the function as it was until 1 January 2027, which then put the half in the place of the whole.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/kept-full-test.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+
+debugfs() { # debugfs [-w] -R "COMMAND A B" DISK, or -w -f - DISK with the commands on standard input
+  local w="" c disk=${*: -1} d=$t/opened at=/ a b
+  [ "$1" != -w ] || { w=1; shift; }
+  rm -rf "$d"; mkdir "$d"; tar xf "$disk" -C "$d"
+  while read -r c a b; do
+    case $c in
+      cd) at=$a ;; rm) rm -f "$d$a" ;; mkdir) mkdir -p "$d$a" ;; write) cp "$a" "$d$at/$b" ;; dump) [ ! -f "$d$a" ] || cp "$d$a" "$b" ;; rdump) [ ! -e "$d$a" ] || cp -r "$d$a" "$b/" ;;
+      stat) [ ! -e "$d$a" ] || printf 'Inode: 12   Type: regular\nUser: 0   Size: %s\n mtime: 0x00000000:0\n' "$(stat -c %s "$d$a")" ;;
+    esac
+  done < <(if [ "$1" = -R ]; then echo "$2"; else cat; fi)
+  [ -z "$w" ] || tar cf "$disk" -C "$d" .
+}
+kept_why() { tar tf "$1" > "$t/whole" 2>&1 || echo "it is cut short"; }
+sync() { :; }
+full= # the host's disk is full for this copy: last, or first
+cp() { case $full:${*: -1} in "last:$kept.new" | "first:$dir/renew/disk") head -c 3000 "$1" > "$2"; return 1 ;; esac; command cp "$@"; }
+
+trial() { # trial SCRIPT: 0 when the kept disk outlives a full disk, and is renewed when there is room
+  local was
+  eval "$(sed -n -e '/^kept_place() {/p' -e '/^dumped() {/,/^}/p' -e '/^kept_renew() {/,/^}/p' "$1")"
+  rm -rf "$t/m"; mkdir -p "$t/m/old/commands/text" "$t/m/new/commands/text" "$t/m/dir"; dir=$t/m/dir kept=$t/m/kept.img own_files=(init.ae)
+  for f in first init.ae commands/text/a.ae; do echo "the old $f" > "$t/m/old/$f"; echo "the new $f" > "$t/m/new/$f"; done; echo "mine" > "$t/m/old/mine"
+  tar cf "$kept" -C "$t/m/old" .; tar cf "$dir/prompt.img" -C "$t/m/new" .; was=$(sha256sum < "$kept")
+  for full in last first; do
+    ! (kept_renew || exit 1) > "$t/said" 2>&1 || return 1
+    [ "$(sha256sum < "$kept")" = "$was" ] && [ ! -e "$kept.new" ] && grep -q 'stays as it was: is there room' "$t/said" || return 1
+  done
+  full=; (kept_renew || exit 1) > "$t/said" 2>&1 && [ "$(tar xOf "$kept" ./init.ae) $(tar xOf "$kept" ./mine)" = "the new init.ae mine" ]
+}
+trial "$repo/bin/boot-user" || { echo "kept-full-test: FAIL: $(cat "$t/said")"; exit 1; }
+awk '/cp "\$t\/disk" "\$kept.new" && cmp/ { print "    cp \"$t/disk\" \"$kept.new\"; kept_place \"$kept.new\""; n++; next } { print } END { exit n != 1 }' "$repo/bin/boot-user" > "$t/faulty" || { echo "kept-full-test: FAIL: reads bin/boot-user wrongly"; exit 1; }
+! trial "$t/faulty" || { echo "kept-full-test: FAIL: the planted fault isn't told"; exit 1; }
+[ "$(sha256sum < "$kept")" != "" ] && [ "$(stat -c %s "$kept")" = 3000 ] || { echo "kept-full-test: FAIL: the planted fault is told for another reason: $(cat "$t/said")"; exit 1; }
+echo "kept-full-test: ok: with the host's disk full, the kept disk stays as it was and that is said; with room it gets the newer files; without the question the half takes its place, which is told"

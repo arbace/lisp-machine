@@ -5,7 +5,7 @@
 # ones are written beside their places first, all of them, and read back; only then each takes its place by a rename. The one that stood there stays, as NAME.before-DIGEST, the first eight of its own digest. A start that is broken off
 # leaves at each place the old file or the new one, whole, and the next start does the rest. Nothing else of the disk is looked at: nothing under /home, no account, no password.
 # The commands in Arbace's forms (bin/commands --install, plan/COMMANDS.md) have no digest in that list: their program has the key of its forms in its name, so another version is another file, and each command
-# is a link to it. A link of ours that is missing or leads to another version is made anew, last of all; anything else at its place, a link to Alpine's busybox for one, is somebody's and stays.
+# is a link to it. One under this version's name with other bytes is a damaged one, and is replaced as an older file is. A link of ours that is missing or leads to another version is made anew, last of all; anything else at its place, a link to Alpine's busybox for one, is somebody's and stays.
 PATH=/bin disk=$1 todo= other= links= new=0 changed=0 why=
 for c in sha256sum cut sort find grep mkdir rmdir cp ln mv rm chmod chown sync readlink; do eval "$c() { /bin/busybox $c \"\$@\"; }"; done
 sum() { sha256sum "$1" 2> /dev/null | cut -c1-64; }
@@ -17,11 +17,30 @@ unfit() {
   e=$(/bin/busybox cat /sys/fs/ext4/vda/errors_count 2> /dev/null); [ "$e" = 0 ] || echo "the kernel has noted errors in it (${e:-unknown})"
 }
 cd /update/new || exit 1
+# what came with this start, by the digests that were taken when it was put together (/update/sums): a damaged one would be laid on the disk as ours, and no later version would know it
+/bin/busybox sha256sum -c -s /update/sums 2> /dev/null || { echo "update: the newer files did not come whole with this start. No file on the disk was changed; the machine starts as it did."; exit 1; }
+# the folders on the way: a link there would be followed from this root in memory, where it leads elsewhere than in the machine
+for f in $(find . -mindepth 1 -type d | sort); do f=${f#./} at=$disk/$f; if [ -L "$at" ] || { [ -e "$at" ] && [ ! -d "$at" ]; }; then other="$other /$f"; fi; done
+# modes: a disk made by an earlier version has them by the umask of who made it. Of these files and their folders, where they are real ones and root's, one that others may write, or that the user can't read, gets the mode of a new disk; of
+# seven more in /etc, written when the disk was made, the same; securetty only loses the right of others to write. The commands' forms (bin/boot-claude, disk) are only on a disk that was made with them, and the prompt loads them with its rights: their three folders are held to the same. Each is said, and nothing else's mode is looked at. What lies behind a link is not ours
+led= forms='./usr/lib/lispm/commands ./usr/lib/lispm/commands/regex ./usr/lib/lispm/commands/text'
+etc='./etc/passwd ./etc/group ./etc/fstab ./etc/hosts ./etc/hostname ./etc/resolv.conf ./etc/shells'
+for f in $(find . -mindepth 1 ! -type l | sort) $forms $etc ./etc/securetty; do
+  f=${f#./} at=$disk/$f want=
+  for d in $led; do case $f in "$d"/*) continue 2 ;; esac; done
+  [ ! -L "$at" ] || { led="$led $f"; continue; }
+  m=$(/bin/busybox stat -c '%u %a' "$at" 2> /dev/null); [ "${m% *}" = 0 ] || continue; m=${m#* }
+  if [ -d "$at" ]; then case " $forms " in *" ./$f "*) want=755 ;; *) [ -d "$f" ] && want=755 || continue ;; esac; elif [ -d "$f" ] || [ ! -f "$at" ]; then continue; elif [ -f "$f" ]; then want=$(/bin/busybox stat -c %a "$f"); else case " $etc " in *" ./$f "*) want=644 ;; esac; fi
+  if [ -n "$want" ]; then [ $((0$m & 022)) != 0 ] || [ $((0$m & 0$want & 0555)) != $((0$want & 0555)) ] || continue
+  else [ $((0$m & 02)) != 0 ] || continue; want=go-w; fi
+  u=$(unfit); [ -z "$u" ] || { echo "update: /$f has the mode $m, which is not as it should be, and stays so: this disk's file system: $u."; continue; }
+  chmod "$want" "$at" && echo "update: /$f had the mode $m, now $(/bin/busybox stat -c %a "$at")$([ $((0$m & 02)) = 0 ] || echo ": any program in this machine could have written there; look whether it is as you know it")."
+done
 for f in $(find . -type f | sort -r); do
   f=${f#./} at=$disk/$f
   if [ -L "$at" ]; then have=link; elif [ -e "$at" ]; then have=$(sum "$at"); else have=-; fi
   [ "$have" != "$(sum "$f")" ] || continue
-  case $f in usr/lib/lispm/bin/commands-*) [ "$have" != - ] || todo="$todo $f"; continue ;; esac
+  case $f in usr/lib/lispm/bin/commands-*) case $have in link | '') other="$other /$f" ;; *) todo="$todo $f" ;; esac; continue ;; esac
   if grep -qxF -e "$have  $f" /update/older; then todo="$todo $f"; else other="$other /$f"; fi
 done
 for f in $(find . -type l | sort); do
@@ -30,15 +49,15 @@ for f in $(find . -type l | sort); do
   [ "$have" != "$(readlink "$f")" ] || continue
   case $have in '' | commands-*) links="$links $f" ;; esac
 done
-[ -z "$other" ] || { echo "update: changed by somebody, or of a version not known here:$other. So none of the newer files was put on the disk, and nothing on it was changed; the machine starts as it did."; exit 1; }
+[ -z "$other" ] || { echo "update: changed by somebody, or of a version not known here:$other. So none of the newer files was put on the disk, and no file on it was changed; the machine starts as it did."; exit 1; }
 [ -n "$todo$links" ] || exit 0
-u=$(unfit); [ -z "$u" ] || { echo "update: this disk's file system: $u. Nothing on the disk was changed; the machine starts as it did."; exit 1; }
+u=$(unfit); [ -z "$u" ] || { echo "update: this disk's file system: $u. No file on the disk was changed; the machine starts as it did."; exit 1; }
 
 # all beside their places (.new-0101: the first version's name for them, so that what a broken-off start of it left is written over), and what stands there by its second name
 linked=
 for f in $todo; do
   at=$disk/$f
-  mkdir -p "${at%/*}" && cp "$f" "$at.new-0101" && chown 0:0 "$at.new-0101" && chmod "$(/bin/busybox stat -c %a "$f")" "$at.new-0101" && /bin/busybox fsync "$at.new-0101" || { why="/$f could not be written"; break; }
+  mkdir -p "${at%/*}" && rm -f "$at.new-0101" && cp "$f" "$at.new-0101" && chown 0:0 "$at.new-0101" && chmod "$(/bin/busybox stat -c %a "$f")" "$at.new-0101" && /bin/busybox fsync "$at.new-0101" || { why="/$f could not be written"; break; }
   [ "$(sum "$at.new-0101")" = "$(sum "$f")" ] || { why="/$f was not written whole"; break; }
   [ ! -e "$at" ] || { changed=$((changed + 1)); was=$(before "$at"); [ -e "$was" ] || { ln "$at" "$was" && linked="$linked $was"; } || { why="/$f could not be kept"; break; }; }
   [ -e "$at" ] || new=$((new + 1))
@@ -49,7 +68,7 @@ if [ -n "$why" ]; then
   for f in $todo; do rm -f "$disk/$f.new-0101"; done
   rm -f $linked
   rmdir "$disk/usr/lib/lispm/bin" "$disk/usr/lib/lispm" 2> /dev/null
-  sync; echo "update: $why. Is the disk full? Nothing on the disk was changed; the machine starts as it did."; exit 1
+  sync; echo "update: $why. Is the disk full? No file on the disk was changed; the machine starts as it did."; exit 1
 fi
 
 for f in $todo; do mv -f "$disk/$f.new-0101" "$disk/$f" || { sync; echo "update: stopped at /$f; the next start goes on with it."; exit 1; }; done

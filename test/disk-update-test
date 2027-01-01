@@ -1,0 +1,120 @@
+#!/bin/bash
+# test/disk-update-test: init/claude/update as it is, run over a small disk of plain files in a directory of this checkout's .tmp, by chroot, as root, no mount and no guest: the busybox is this host's,
+# and /proc/mounts, /dev/vda and /sys are files that say what the script asks. An older disk gets the newer files; the power goes at every fifth of its writing steps, a file half written among them, and the next start has all; and what it must leave alone.
+# Each rule has its planted fault: the same trial over a script that lacks it must be told.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+# what it needs: busybox by musl, and root for chroot. Where that is not to be had it says so, and nothing was tried
+none() { echo "disk-update-test: not run: $1"; exit 0; }
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/disk-update-test.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+jail=(chroot); [ "$(id -u)" = 0 ] || none "chroot needs root"
+loader=$(echo /lib/ld-musl-*.so.1); [ -x /bin/busybox ] && [ -f "$loader" ] || none "no busybox of musl's at /bin/busybox"
+mkdir -p "$t/try"/{bin,lib}; cp /bin/busybox "$t/try/bin/"; cp -L "$loader" "$t/try/lib/"; "${jail[@]}" "$t/try" /bin/busybox true 2> "$t/why" || none "no chroot: $(head -n 1 "$t/why")"
+r=$t/root n=$t/root/new bin=usr/lib/lispm/bin failed=0 told=0 planted=0
+
+lay() { # lay SCRIPT: the first root in memory, with that script, and an older disk in its /new
+  rm -rf "${r:?}"; mkdir -p "$r"/{bin,lib,proc,dev,sys/fs/ext4/vda,new,update/new}
+  cp /bin/busybox "$r/bin/busybox-itself"; cp -L "$loader" "$r/lib/"; ln -s busybox-itself "$r/bin/sh"; cp "$1" "$r/update/update"
+  # in the place of busybox: what writes is counted, and at the one that CUT names the power goes, a copy half done; nothing waits for this host's disk
+  cat > "$r/bin/busybox" <<'W'
+#!/bin/sh
+case $1 in cp | mv | ln | rm | mkdir | rmdir | chmod | chown | fsync | sync)
+  n=$(($(/bin/busybox-itself cat /count) + 1)); echo $n > /count
+  if [ $n = "$CUT" ]; then [ $1 != cp ] || /bin/busybox-itself head -c 7 "$2" > "$3"; kill -9 $PPID; exit 9; fi ;;
+esac
+case $1 in fsync | sync) exit 0 ;; esac
+exec /bin/busybox-itself "$@"
+W
+  chmod 755 "$r/bin/busybox" "$r/update/update"
+  echo '/dev/vda /new ext4 rw,relatime 0 0' > "$r/proc/mounts"; { head -c 1082 /dev/zero; printf '\1\0'; } > "$r/dev/vda"; echo 0 > "$r/sys/fs/ext4/vda/errors_count"
+  (cd "$r/update/new"; mkdir -p etc usr/bin $bin; for f in etc/{inittab,start,console} usr/bin/arbace usr/lib/lispm/{init.ae,path} $bin/commands-bbbb; do echo "the new $f" > $f; done
+    chmod 755 etc/start $bin/commands-bbbb; for f in cat ls sort; do ln -s commands-bbbb $bin/$f; done; find . -type f -exec sha256sum {} + > ../sums)
+  (cd "$n"; mkdir -p etc usr/bin $bin home/lisp; for f in etc/{inittab,start,console} usr/lib/lispm/init.ae $bin/commands-aaaa; do echo "the old $f" > $f; done; for f in cat ls; do ln -s commands-aaaa $bin/$f; done; chmod 755 etc/start
+    { sha256sum etc/* usr/lib/lispm/init.ae; printf -- '-  %s\n' usr/bin/arbace usr/lib/lispm/path; } > ../update/older)
+}
+start() { echo 0 > "$r/count"; "${jail[@]}" "$r" /bin/sh -c "CUT=${1:-none}; export CUT; exec /bin/sh /update/update /new" > "$t/said" 2>&1; } # start [CUT]
+newest() { local f; for f in $(cd "$r/update/new" && find . ! -type d); do { [ ! -L "$r/update/new/$f" ] || [ "$(readlink "$n/$f")" = "$(readlink "$r/update/new/$f")" ]; } && cmp -s "$r/update/new/$f" "$n/$f" || return 1; done; [ -z "$(find "$n" -name '*.new-*')" ]; }
+looks() { (cd "$n" && find . -printf '%p %y %m %l\n' | sort; find . -type f -exec sha256sum {} + | sort); }
+
+# the trials: each lays a disk, and is true when the script did as it should
+t_brought() { lay "$1"; start && newest && [ "$(stat -c %a "$n/etc/start")" = 755 ] && grep -q '3 new, 4 changed' "$t/said" && [ "$(cat "$n"/etc/start.before-*)" = "the old etc/start" ] && start && [ ! -s "$t/said" ]; }
+t_cut() {
+  local c f steps; lay "$1"; start || return 1; steps=$(cat "$r/count")
+  for ((c = 1; c <= steps; c += 5)); do
+    lay "$1"; ! start "$c" 2> /dev/null || return 1
+    for f in etc/{inittab,start,console} usr/lib/lispm/init.ae; do grep -qxE "the (old|new) $f" "$n/$f" || return 1; done
+    for f in usr/bin/arbace usr/lib/lispm/path $bin/commands-bbbb; do [ ! -e "$n/$f" ] || grep -qx "the new $f" "$n/$f" || return 1; done
+    start && newest || return 1
+  done
+}
+refused() { looks > "$t/was"; ! start && looks | cmp -s "$t/was" - && grep -q "$1" "$t/said"; } # refused WORDS: nothing changed, and it is said
+t_changed() { lay "$1"; echo mine >> "$n/etc/start"; refused 'changed by somebody.*: /etc/start\.'; }
+modes() { (cd "$n" && stat -c '%a %n' "$@" | tr '\n' ' '); }
+t_others() { # a disk that was made by umask 000
+  lay "$1"; (cd "$n"; for f in etc/{passwd,group,fstab,securetty,hosts,hostname,resolv.conf,shells,motd}; do echo x > $f; done; chmod 666 etc/{passwd,group,fstab,securetty,hosts,hostname,resolv.conf,shells,motd,inittab}; chmod 777 usr/lib/lispm; echo mine > home/lisp/mine; chmod 777 home/lisp; chmod 666 home/lisp/mine)
+  start && newest && [ "$(modes etc/{passwd,group,fstab,securetty,hosts,hostname,resolv.conf,shells,motd,inittab} usr/lib/lispm home/lisp home/lisp/mine)" = "644 etc/passwd 644 etc/group 644 etc/fstab 644 etc/securetty 644 etc/hosts 644 etc/hostname 644 etc/resolv.conf 644 etc/shells 666 etc/motd 644 etc/inittab 755 usr/lib/lispm 777 home/lisp 666 home/lisp/mine " ] &&
+    [ "$(grep -c ' had the mode ' "$t/said")" = 10 ] && grep -q '^update: /etc/passwd had the mode 666, now 644: any program' "$t/said" && start && [ ! -s "$t/said" ]
+}
+t_forms() { # the folders of the commands' forms, which the prompt loads with its rights
+  local c=usr/lib/lispm/commands; lay "$1"; mkdir -p "$n/$c"/{regex,text,mine}; echo x > "$n/$c/text/a.ae"; chmod 666 "$n/$c/text/a.ae"; chmod 777 "$n/$c" "$n/$c"/*/
+  start && newest && [ "$(modes $c $c/{regex,text,mine,text/a.ae})" = "755 $c 755 $c/regex 755 $c/text 777 $c/mine 666 $c/text/a.ae " ] && [ "$(grep -c '^update: /usr/lib/lispm/commands.* had the mode 777, now 755' "$t/said")" = 3 ] && start && [ ! -s "$t/said" ]
+}
+t_nobody() { lay "$1"; echo x > "$n/etc/passwd"; chmod 700 "$n/usr/lib/lispm" "$n/etc/start"; echo x > "$n/etc/motd"; chmod 600 "$n/etc/passwd" "$n/etc/motd"; start && newest && [ "$(modes etc/start etc/passwd etc/motd usr/lib/lispm)" = "755 etc/start 644 etc/passwd 600 etc/motd 755 usr/lib/lispm " ]; } # one made by umask 077
+t_link() { # a link of somebody's in the place of a file or a folder
+  lay "$1"; echo mine > "$n/home/lisp/mine"; chmod 666 "$n/home/lisp/mine"; ln -s ../home/lisp/mine "$n/etc/passwd"; mv "$n/usr/lib/lispm/bin" "$n/home/lisp/"; chmod 777 "$n/home/lisp/bin"; ln -s ../../../home/lisp/bin "$n/usr/lib/lispm/bin"
+  echo x > "$n/home/lisp/bin/commands-bbbb"; chmod 666 "$n/home/lisp/bin/commands-bbbb"; start || true; [ "$(modes home/lisp/{mine,bin,bin/commands-bbbb})" = "666 home/lisp/mine 777 home/lisp/bin 666 home/lisp/bin/commands-bbbb " ]
+}
+t_theirs() { lay "$1"; echo mine > "$n/etc/fstab"; chmod 666 "$n/etc/fstab"; [ "$(id -u)" != 0 ] || chown 1000 "$n/etc/fstab"; start && { [ "$(id -u)" != 0 ] || [ "$(modes etc/fstab)" = "666 etc/fstab " ]; }; } # a file that isn't root's (only root can make one here)
+t_ro() { lay "$1"; echo x > "$n/etc/passwd"; chmod 666 "$n/etc/passwd"; echo '/dev/vda /new ext4 ro,relatime 0 0' > "$r/proc/mounts"; refused 'passwd has the mode 666, .* stays so: .* not mounted for writing'; }
+t_damaged() { lay "$1"; printf 'the n' > "$r/update/new/etc/start"; refused 'did not come whole'; }
+t_lacking() { lay "$1"; rm "$r/update/new/etc/start"; refused 'did not come whole'; }
+t_folder() { lay "$1"; mkdir "$r/elsewhere"; mv "$n/usr/lib/lispm" "$n/home/lisp/"; ln -s /elsewhere "$n/usr/lib/lispm"; refused ': /usr/lib/lispm ' && [ -z "$(ls "$r/elsewhere")" ]; }
+t_program() { lay "$1"; printf 'the n' > "$n/$bin/commands-bbbb"; start && newest; }
+t_directory() { lay "$1"; mkdir "$n/$bin/commands-bbbb"; refused ": /$bin/commands-bbbb"; }
+t_beside() { lay "$1"; mkdir "$n/etc/start.new-0101"; refused '/etc/start could not be written'; }
+
+without() { # without OLD NEW FILE: FILE with one rule out, in $t/faulty
+  many=$(grep -cF -- "$1" "$3") || true; [ "$many" = 1 ] || { echo "disk-update-test: FAIL: $3 has not once: $1"; exit 1; }
+  OLD=$1 NEW=$2 awk 'i = index($0, ENVIRON["OLD"]) { $0 = substr($0, 1, i - 1) ENVIRON["NEW"] substr($0, i + length(ENVIRON["OLD"])) } { print }' "$3" > "$t/faulty"
+}
+good() { if "$1" "$2"; then :; else echo "disk-update-test: FAIL: $3: $(cat "$t/said")"; failed=1; fi; }        # TRIAL FILE WHAT
+bad() { planted=$((planted + 1)); if "$1" "$t/faulty"; then echo "disk-update-test: FAIL: the planted fault isn't told: $2"; failed=1; else told=$((told + 1)); fi; } # TRIAL WHAT
+update=$repo/init/claude/update
+
+good t_brought "$update" "an older disk gets the newer files, once"
+good t_cut "$update" "the power goes, and the next start does the rest"
+without 'cp "$f" "$at.new-0101"' 'cp "$f" "$at"; cp "$f" "$at.new-0101"' "$update"; bad t_cut "a file written in its place"
+good t_changed "$update" "a file that somebody changed"
+without 'else other="$other /$f"; fi' 'else todo="$todo $f"; fi' "$update"; bad t_changed "a changed file is written over"
+good t_others "$update" "a disk that others may write on"
+without '[ $((0$m & 022)) != 0 ] || ' '' "$update"; bad t_others "a folder of ours that others may write stays so"
+without '[ $((0$m & 02)) != 0 ] || continue; ' 'continue; ' "$update"; bad t_others "/etc/securetty stays everybody's to write"
+without ' ./etc/resolv.conf' '' "$update"; bad t_others "what says where names lead stays everybody's to write"
+without "etc='./etc/passwd " "etc='./etc/motd ./etc/passwd " "$update"; bad t_others "a file that isn't ours to put right is touched"
+good t_forms "$update" "the folders of the commands' forms"
+without '| sort) $forms $etc' '| sort) $etc' "$update"; bad t_forms "the folders of the forms stay everybody's to write"
+without ' ./usr/lib/lispm/commands/text' '' "$update"; bad t_forms "one of them does"
+good t_nobody "$update" "a disk that the user can't read"
+without ' || [ $((0$m & 0$want & 0555)) != $((0$want & 0555)) ]' '' "$update"; bad t_nobody "a folder that the user can't read stays so"
+without 'want=644 ;;' ': ;;' "$update"; bad t_nobody "/etc/passwd stays root's alone to read"
+good t_link "$update" "links where a mode is put right"
+without '[ ! -L "$at" ] || { led="$led $f"; continue; }' ':' "$update"; bad t_link "a mode is changed through a link"
+without 'led="$led $f"; continue' 'continue' "$update"; bad t_link "a mode is changed behind a linked folder"
+good t_theirs "$update" "a file that isn't root's"
+[ "$(id -u)" != 0 ] || { without '[ "${m% *}" = 0 ] || continue; ' '' "$update"; bad t_theirs "a mode of somebody's file is changed"; }
+good t_ro "$update" "a disk that isn't to be written to"
+without '[ -z "$u" ] || { echo "update: /$f has the mode' 'true || { echo "update: /$f has the mode' "$update"; bad t_ro "a mode is changed on such a disk"
+good t_damaged "$update" "a newer file cut short in the first root"
+good t_lacking "$update" "a newer file missing in the first root"
+without '/bin/busybox sha256sum -c -s /update/sums 2> /dev/null ||' 'true ||' "$update"; bad t_damaged "a damaged file is laid"; bad t_lacking "a missing file isn't seen"
+good t_folder "$update" "a link at a folder's place"
+without 'if [ -L "$at" ] || {' 'if {' "$update"; bad t_folder "a link at a folder's place is followed"
+good t_program "$update" "the commands' program cut short"
+without "case \$have in link | '') other=\"\$other /\$f\" ;; *) todo=\"\$todo \$f\" ;; esac" '[ "$have" != - ] || todo="$todo $f"' "$update"; bad t_program "a program cut short is taken for ours"; bad t_directory "a folder is taken for the program"
+good t_directory "$update" "a folder where the commands' program stands"
+good t_beside "$update" "a folder where the new file is written first"
+without 'rm -f "$at.new-0101" && cp "$f"' 'cp "$f"' "$update"; bad t_beside "the new file goes into that folder"
+
+[ "$told" = "$planted" ] && [ "$failed" = 0 ] || exit 1
+echo "disk-update-test: ok: an older disk of Claude's machine gets the newer files whole, also when the power goes, what isn't ours stays, and of an older disk's modes only root's own are put right; $told of $planted planted faults told"
