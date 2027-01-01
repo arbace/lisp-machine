@@ -1,7 +1,7 @@
 # A disk that lasts, and more memory
 
-Every machine of `bin/boot-user` so far starts from a file that is read whole and never written; your own disk (`tty`) is written out as a whole. That is right for 16 MiB and for boots that repeat. A machine that installs
-programs and keeps a repository needs a disk that is read and written in place, can be set back, and has a journal, for nobody is there to run a check. This page is that disk; no step of the everyday uses it yet.
+The machines of `bin/boot-user` but for `claude`, `lasting` and `plug` start from a file that is read whole and never written; your own disk (`tty`) is written out as a whole. That is right for 16 MiB and for boots that repeat. A machine that installs
+programs and keeps a repository needs a disk that is read and written in place, can be set back, and has a journal, for nobody is there to run a check. This page is that disk; Claude's machine has one ([CLAUDE.md](CLAUDE.md)), Arbace's own not yet.
 
     kdvmm -disk-file FILE ...        the file is the disk, read and written in place        (vmm/go/kdvmm/store.ae)
     kdvmm -disk-layers TOP ...       the same in layers, for snapshots                      (vmm/go/kdvmm/layers.ae)
@@ -15,7 +15,7 @@ programs and keeps a repository needs a disk that is read and written in place, 
 - **What isn't provided for**: this host's stop in the middle of writing a layer's first page (4 KiB, at `snap` and `join` alone).
 - **ext4**: `init/disk.ae` makes an ext2, and the host's `tune2fs` lays a journal on it (for arm64's machine, `bin/boot-user64`, our own `init/journal.ae` does, as large as `tune2fs`'s smallest, 1,024 blocks; our own check of such a disk is to come); the modules are built by `bin/gcc-kernel alp disk-modules`. The first program takes ext4 when the kernel has it.
 
-**Memory**: more than 3,328 MiB is given in two pieces, the second from 4 GiB on, for the devices' registers stand between them (`vmm/go/kdvmm/memory.ae`).
+**Memory**: more than 3,328 MiB is given in two pieces, the second from 4 GiB on, for the devices' registers stand between them (`vmm/go/kdvmm/pcmemory.ae`).
 
 ## What tries it
 

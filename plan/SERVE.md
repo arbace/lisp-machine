@@ -8,7 +8,7 @@ Judged in the machine on 2026-12-29: `bin/boot-user serve`, three boots each on 
 - **One terminal, two prompts.** Ctrl-X exchanges them (o), as Alt-F2 does on a screen: the keys and the picture are the other's. The second starts at the first Ctrl-X. What a prompt writes while the other is in front is kept, the last
   64 K characters, and shown when it comes back; an editor is drawn again.
 - **Both are in one world** (o): threads of process 1. What is defined at one is there at the other; each has its line, its history and its namespace, and Ctrl-C is for the one in front. So one compiles while the other looks on.
-- Not a second serial line: that would need a second terminal of the host and a change of the monitor in both its languages. It can come later; the code knows terminals by number.
+- Not a second serial line: that would need a second terminal of the host and a change of the monitor. It can come later; the code knows terminals by number.
 - **Limit**: a program that `(run ...)` starts writes to the line itself, whoever is in front.
 - **Files**: `init/prompt.ae`, the terminal's part of `init/user.ae` moved out; it makes no call that changes a system, so a host can try it at a pseudo-terminal.
 
@@ -43,7 +43,7 @@ is never taken from them. A signal that falls together with another is no loss: 
 A step towards one machine that may open connections (Claude Code needs them). **In it nothing leaves the guest either**: the outside is a few hundred lines in the monitor, and the real one, `vmm/go/kdvmm/outside.ae` (all of the monitor's files named here stand there), is closed
 in the monitor that every other step has (below). `bin/boot-user outside` is the step that tries the card.
 
-    guest: program, its TCP, eth0 (virtio_net)  <->  nic.ae  <->  wire.ae: ARP, names, echo; tcp.ae: the other end of each connection  <->  inside.ae, one day outside.ae
+    guest: program, its TCP, eth0 (virtio_net)  <->  nic.ae  <->  wire.ae: ARP, names, echo; tcp.ae: the other end of each connection  <->  inside.ae or outside.ae
 
 - **No part of the host's network is used**: no interface, no root, no other program. The monitor is the gateway (10.0.2.2) and the name server (10.0.2.3); the guest is 10.0.2.15, set by `init/user.ae` when the word `outside` stands behind `--`.
 - **A connection** begins with the guest's SYN. `policy.ae` is asked: is the port the list's, did a listed name lead to this address in this run, is the address public? Refused, the program is told at once that the host is unreachable. Else the outside is connected to, and only then the SYN answered, so
@@ -56,7 +56,7 @@ in the monitor that every other step has (below). `bin/boot-user outside` is the
   makes a root and a certificate for itself at each start (`secret.ae`), so no key is kept anywhere.
 - **DHCP** (`dhcp.ae`) for Alpine's `udhcpc`: always the one address. Our own first program sets it without asking. `bin/boot-user dhcp` tries it with the host's busybox on the disk.
 
-What tries it: Go's tests of each file, without a guest and without a socket; `test/net-mutants`, faults put into them one at a time, each told; `test/net-outgoing-test`, the monitor's forms read for anything that listens, 25 faults planted; the session
+What tries it: Go's tests of each file, without a guest and without a socket; `test/net-mutants`, faults put into them one at a time, each told; `test/net-outgoing-test`, the monitor's forms read for anything that listens, 36 faults planted; the session
 `init/outside.session`; and beside that session `bin/net-watch`, which looks from the host at the monitor's sockets: there must be none. On 2026-12-30 the whole step also ran once under `strace -f -e trace=%network,io_uring_setup`: not one such call, by the monitor or by any
 program beside it. The 64 MiB came whole, in 0.5 to 1.3 s by Go's executable of the monitor and in 31 s by the forms: the session is the same by both, but such a step stays with Go's (the first thing to try: leave the sums
 to the monitor's trust, VIRTIO_NET_F_GUEST_CSUM, and larger frames).
@@ -74,7 +74,7 @@ nothing installed; what is sent is the request alone, `GET`, `Host` and `User-Ag
 - **At most 64 connections and questions for names at once, then 20 a second**; the rest is left unanswered, and the guest asks again. After 100,000 connections there are no more, so the log stays small. An address counts for an hour after
   its name was asked for.
 - **One monitor can**: `-net outside` is refused by every executable but the one that `bin/kdvmm --outside` links; the linker puts the SHA-256 of that list into it, and it takes no other list. No source has it, and Arbace's interpreter of the forms can't have it.
-  `test/net-outgoing-test` holds that one step of one script asks for it, and that the list is these five.
+  `test/net-outgoing-test` holds that one step of `bin/boot-user` and two of `bin/boot-claude` ask for it, and that the list is these five.
 - **Names** are asked of the servers in the host's `resolv.conf`, in the clear as names are, and only the five; the guest's other questions are answered by the monitor, "no such name".
 - **Watched from the host**: strace has every call of the monitor that touches a network, and `bin/lib/net-calls.ae` holds each to the list: the name in each question, the place of each connection, nothing bound, nothing that listens. `bin/net-watch` looks at its sockets meanwhile, ten
   times a second. The step starts nothing before both have told their planted faults. One thing they see that is no connection: where a name has several addresses Go's resolver joins a datagram socket to each, port 53, to learn the way there, and closes it; that nothing is sent on it is held too.

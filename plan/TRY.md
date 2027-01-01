@@ -7,10 +7,11 @@ A Linux kernel starts, and then there is a Lisp prompt and nothing else: no shel
 | `bin/boot-user tty` | 1: the prompt; its disk is kept |
 | `bin/boot-user tty-kernel`, `tty-module` | 2, 3: the prompt reads its kernel's functions; it puts yours into the running kernel |
 | `bin/boot-user tty-klink`, `tty-kexec`, `tty-next` | 4, 5, 6: a kernel is linked in the machine; the machine goes on in another; both together |
+| `bin/boot-user tty-cc` | 7: a C program is compiled in the machine |
 
 The first line says which kernel it is: the machine's own, by Arbace's tools alone, where `bin/own-kernel` has built it, else gcc's build of the same. `KERNEL=b4 bin/boot-user tty` takes gcc's in any case.
 
-What the editor saves on a kept disk is there again at the next start, whatever ends the machine; other files after `(keep)` or `(halt)`. Under 2 to 6 all is gone at the end. Nothing reaches your own files.
+What the editor saves on a kept disk is there again at the next start, whatever ends the machine; other files after `(keep)` or `(halt)`. Under 2 to 7 all is gone at the end. Nothing reaches your own files.
 **To leave:** `(halt)`. If nothing answers any more, Ctrl-] pulls the plug: then your disk is as last kept. Ctrl-C stops what runs. An open editor is left by Ctrl-Q.
 
 **1. The prompt: `bin/boot-user tty`.** There in 10 to 30 seconds; the machine has 1.5 GiB of memory, the monitor takes 1.1 GiB more (`MONITOR=go` before the command: less memory, some seconds sooner). Tab completes names, the arrows bring back earlier lines.
@@ -63,4 +64,4 @@ A line at the start says where your disk lies. A fresh one, yours untouched: `KE
     (spit "hello.c" "#include <stdio.h>\nint main(void) { printf(\"%d\\n\", 6 * 7); return 0; }\n")
     (cc "hello.c") (run "./hello")                       ; change it and make it again: some seconds
 
-**If it doesn't start:** `no .../bzImage` means a kernel isn't built yet: `bin/gcc-kernel b4 config build`, for 3, 5 and 6 `bin/gcc-kernel alp config build`; the disks of 4 and 6 are made once ([USER.md](USER.md)). The machine needs `/dev/kvm`.
+**If it doesn't start:** `no .../bzImage` means a kernel isn't built yet: `bin/gcc-kernel b4 config build`, for 3, 5 and 6 `bin/gcc-kernel alp config build`, for 4 `bin/gcc-kernel k0 config build` too; the disks of 4 and 6 are made once ([USER.md](USER.md)). The machine needs `/dev/kvm`.

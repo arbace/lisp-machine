@@ -38,8 +38,8 @@ Type `(help)`; `(halt)` ends it. What to type next: [plan/TRY.md](plan/TRY.md). 
 
 | | today | how |
 |---|---|---|
-| **held in forms** | <!-- numbers:forms -->82.3 % of the 2,579,207 bytes of this repository's code are forms; 36.2 % are Arbace's own Lisp, the other forms hold programs in Go<!-- /numbers -->: the monitor, Alpine's commands and what finds out of files and processes for them. The rest is shell, the largest of it `bin/boot-user`, and a little C. A file counts as what its first form is. Not counted: the kernel; Arbace itself | `bin/numbers` |
-| **faithful to Alpine** | the kernel: Alpine's version and patches, not its configuration. Alpine's own busybox, musl and OpenRC, compiled by Arbace, gave in a machine what Alpine's gave: 176 commands typed, no line of 7,469 different (31 December 2026; those disks are not in this repository). Of busybox's 309 commands ninety are written anew in forms and compared with Alpine's, case by case; what differs is meant and listed ([plan/COMMANDS.md](plan/COMMANDS.md)). On the disk of Claude's machine they come before Alpine's, but for `find` (whether it may start programs is not decided yet). Nine commands have a word of the same name at the prompt, which answers with data, by design; `(commands)` there has all ninety as functions | `test/commands-test`, `test/commands-search`, `test/commands-files-test`, `test/commands-small`; the other commands are to come |
+| **held in forms** | <!-- numbers:forms -->82.3 % of the 2,579,808 bytes of this repository's code are forms; 36.2 % are Arbace's own Lisp, the other forms hold programs in Go<!-- /numbers -->: the monitor, Alpine's commands and what finds out of files and processes for them. The rest is shell, the largest of it `bin/boot-user`, and a little C. A file counts as what its first form is. Not counted: the kernel; Arbace itself | `bin/numbers` |
+| **faithful to Alpine** | the kernel: Alpine's version and patches, not its configuration. Alpine's own busybox, musl and OpenRC, compiled by Arbace, gave in a machine what Alpine's gave: 176 commands typed, no line of 7,469 different (31 December 2026; those disks are not in this repository). Of busybox's 309 commands ninety are written anew in forms and compared with Alpine's, case by case; what differs is meant and listed ([plan/COMMANDS.md](plan/COMMANDS.md)). On the disk of Claude's machine they come before Alpine's, but for `find` (whether it may start programs is not decided yet). Eight commands have a word of the same name at the prompt, which answers with data, by design; `(commands)` there has all ninety as functions | `test/commands-test`, `test/commands-search`, `test/commands-files-test`, `test/commands-small`; the other commands are to come |
 | **speed against the original** | <!-- numbers:speed -->24 short lines at the prompt take 1.20 times as long on the machine's own kernel as on gcc's of the same source and configuration<!-- /numbers -->. Our ninety commands take 0.01 to 2.4 times busybox's time over text or a tree of files; the start of one, `echo`, 2.1 times | `bin/prompt-speed`, `test/commands-test --time`, the same of the other three; the first goal is below |
 
 ### Decent speed, a first definition
@@ -52,7 +52,7 @@ The same work takes at most twice as long as on Alpine, and the prompt always fe
 | **the machine's own kernel** against gcc's of the same source and configuration | at most 1.5 times the time | met for the short lines (the table above). The weak spot is a program's start: 4.9 times the kernel's instructions, for our compiler doesn't put small functions in the place of their calls yet |
 | **everyday commands** (listing, searching, sorting) against Alpine's | half of them within 2 times, none above 5 | met for the ninety that are there ([plan/COMMANDS.md](plan/COMMANDS.md)) |
 | **a recorded session of Claude Code**, without the waiting for the model | at most 1.5 times | not possible yet |
-| **the machine's kernel compiled by Arbace** | within an hour | 2 h 50 min on the host it was made on; gcc two and a half minutes there, with eight jobs |
+| **the machine's kernel compiled by Arbace** | within an hour | 2 h 50 min on the host it was made on, with 8 to 14 jobs; gcc two and a half minutes there, with eight jobs |
 
 Until the rounds of optimization, which come once the essentials are in place, forms go before speed: up to ten times slower is written down and kept, more than that blocks the work and is cured first. The figures are a judgment and move with what is measured.
 
@@ -70,7 +70,7 @@ Written by `bin/numbers` from the records. A *session* is what was typed at the 
 | sessions recorded, on kernels built by gcc | 23, 1,334 lines typed and answered | `results/user/` |
 <!-- /numbers -->
 
-Each judge has controls: things with one fault put in that it must refuse. `make check` runs them too.
+Each judge has controls: things with one fault put in that it must refuse. `make check` runs most of them too, `make host` and `make net-tests` others.
 
 ## What there is, and what is to come
 
@@ -78,19 +78,19 @@ Each judge has controls: things with one fault put in that it must refuse. `make
 |---|---|---|
 | **the kernel** | Linux 7.3.11 with the patches of Alpine edge's `linux-virt`, in a smaller configuration of ours. gcc's build of it is what the sessions were recorded on; the one by Arbace's compiler, assembler and linker passes nine of them and is what the prompt starts on, where it has been built | Alpine's whole configuration by our compiler: the machine settles on it. By gcc that kernel is there |
 | **its configuration file** | written from our list of options by the kernel's own program `conf`, which gcc compiled | Alpine's own file; `conf` run by Arbace |
-| **the userland** | a prompt, some thirty words, an editor, a second prompt, services, a network inside the machine, a disk that is kept. All of it Arbace. A network card is there in one trial, with an invented outside inside the monitor ([plan/SERVE.md](plan/SERVE.md)) | first Alpine's own programs (musl, busybox, OpenRC, apk) held in Arbace's forms and compiled by Arbace, as the measure; then words of our own, command by command, compared with them. Not there today: users, logins, a network to outside |
+| **the userland** | a prompt, some thirty words, an editor, a second prompt, services, a network inside the machine, a disk that is kept. All of it Arbace. A network card is there in trials, with an invented outside inside the monitor and once with the real one ([plan/SERVE.md](plan/SERVE.md)) | first Alpine's own programs (musl, busybox, OpenRC, apk) held in Arbace's forms and compiled by Arbace, as the measure; then words of our own, command by command, compared with them. Not there today: users, logins, a network to outside for every day (Claude's machine has a user and five hosts) |
 | **a program from outside** | the Claude Code program, put in by its own installer, on Alpine's own files: from bash, from Arbace's prompt, or, by a word at the start, with Arbace as the first program. No session of a signed-in one is recorded ([plan/CLAUDE.md](plan/CLAUDE.md)) | a whole working session with it, started from the prompt. That program is closed source: it is never shipped here and never counted as held in forms |
 | **a changed kernel** | one C file is changed and compiled in the machine, the kernel linked there, and the machine goes on in it. 807 of its compiled C units are gcc's, one is ours. It starts from Alpine's configuration by gcc, for ours can't start another kernel; so it goes one step, not two | every object ours; from our kernel into our next |
 | **the same bytes** | made in the machine as on the host: the smallest kernel's `bzImage`, and the machine's `vmlinux`. Its `bzImage` differs, for our gzip packs smaller | |
-| **the whole kernel compiled inside** | 14 of the smallest kernel's units, in 65 minutes | all of them |
+| **the whole kernel compiled inside** | 14 of the smallest kernel's units, in 15 minutes of a boot of 22 | all of them |
 | **Arbace compiled inside** | functions at the prompt, as in any Lisp | its own executable. Today Go's toolchain builds that, on a host |
 | **a machine in the machine** | the smallest kernel, on Arbace's own x86-64 processor, a program at the prompt | by `/dev/kvm`, with a prompt of its own |
-| **processors** | amd64 with `/dev/kvm`; everything above ran in a machine that was itself a guest | real hardware; arm64 on macOS, by Apple's Hypervisor.framework. A machine inside the machine can't be tried there yet: that needs an M3 or newer |
+| **processors** | amd64 with `/dev/kvm`; everything above ran in a machine that was itself a guest. arm64: a beginning, `bin/vmm64` | real hardware; the whole machine for arm64 on macOS, by Apple's Hypervisor.framework. A machine inside the machine can't be tried there yet: that needs an M3 or newer |
 
 ## What comes from others
 
 - **Linux and Alpine's patches**: fetched by their pins, never edited, never committed ([LICENSE.md](LICENSE.md)).
-- **Go**: its compiler and runtime are in Arbace's executable. The monitor, the program that is the machine's hardware (`vmm/`), is written as Go forms; Arbace runs them itself for most steps, for the others it prints them as Go and Go's compiler builds that.
+- **Go**: its compiler and runtime are in Arbace's executable. The monitor, the program that is the machine's hardware (`vmm/`), is written as Go forms; Arbace runs them itself for `tty`, `run`, `words` and `klink`, for the other steps it prints them as Go and Go's compiler builds that.
 - **gcc and the host's binutils**: the kernel that ours is compared with, and `conf`. No byte of the kernel by Arbace's tools comes from them; it names gcc in its version line because its configuration file does.
 - **Shell**: the commands of this repository, and a few of its checks. They are to become Arbace, as the judges in `bin/lib` and all that was Python have.
 
@@ -106,7 +106,7 @@ Each judge has controls: things with one fault put in that it must refuse. `make
 ## Rules
 
 - The kernel is fetched, never edited and never committed: no source, no `.config`, no image, no form of it.
-- What mounts, loads into a kernel or replaces one refuses outside the guest, in its first form (`test/guest-only-test`).
+- What mounts, loads into a kernel or replaces one refuses outside the guest, before it does anything (`test/guest-only-test`).
 - Nothing listens on the host. Nothing leaves the guest but in two places, both started by hand: `bin/boot-user internet`, a trial, and `bin/boot-claude`, the machine for the Claude Code program ([plan/CLAUDE.md](plan/CLAUDE.md)). They may connect to the addresses of five named hosts, port 443, and there the first message must ask for one of the five by name. What is encrypted after that can't be seen: a request for another site that the same provider serves at that address would get through ([what the list can't do](plan/SERVE.md#what-the-list-cant-do)).
 - Whatever is claimed has a record, and a record has a check with a control. What hasn't run is said to be to come.
 - Homogeneity goes before speed, unless that blocks the work: more than ten times slower than the original does.
@@ -116,11 +116,11 @@ Each judge has controls: things with one fault put in that it must refuse. `make
 | | |
 |---|---|
 | `init/` | the userland, Arbace's forms: `user.ae` (the start), `prompt.ae`, `program.ae`, `pty.ae`, `who.ae`, `look.ae` (what it finds out of files and processes, shared with `cmd/`), `words.ae`, `editor.ae`, `serve.ae`, `net.ae`, `web.ae`, `kernel.ae`, `module.ae`, `klink.ae`, `kexec.ae`, `inside.ae`, `disk.ae`, `diskfs.ae`; `*.session` is what is typed; the first program is `first.c` |
-| `bin/` | `boot-user` (the machine), `own-kernel`, `gcc-kernel`, `kdvmm` (the monitor), `vmm64` (the beginning of one for arm64, vmm/arm64, once on an M2 Max a Linux with Arbace as its first program; the disk and the card so far on our own processor in Go alone), `boot-user64` (its machine on a disk that lasts), `fetch`, `judge-boot`, `prompt-speed`, `check`, `numbers`; each says at its head what it does |
+| `bin/` | `boot-user` (the machine), `boot-claude` (the one for Claude Code), `own-kernel`, `gcc-kernel`, `kdvmm` (the monitor), `vmm64` (the beginning of one for arm64, vmm/arm64, once on an M2 Max a Linux with Arbace as its first program; the disk and the card so far on our own processor in Go alone), `boot-user64` (its machine on a disk that lasts), `fetch`, `judge-boot`, `prompt-speed`, `check`, `numbers`; each says at its head what it does |
 | `cmd/` | Alpine's commands written anew in Arbace's Go forms, ninety so far (`cat`, `sort`, `ls`, `grep`, `sed`, `cp`, `rm` ...): `bin/commands` builds them, `test/commands-test`, `test/commands-search`, `test/commands-files-test` and `test/commands-small` judge them beside busybox ([how](plan/COMMANDS.md)); Claude's machine has them on its disk, but for `find`, and the prompt has them as functions, by `(commands)` (`init/commands.ae`) |
 | `vmm/` | the monitor, `go/`, in Arbace's Go forms and its tests ([how to change it](plan/MONITOR.md)) |
 | `pin/`, `ref/`, `results/`, `test/` | what is fetched, by digest; the references; the records; the checks |
-| `plan/` | [CLAUDE](plan/CLAUDE.md) (the Claude Code program in a machine), [TRY](plan/TRY.md), [USER](plan/USER.md) (the machine in full), [SERVE](plan/SERVE.md) (prompts, services, network), [OWN](plan/OWN.md) (its own kernel), [SELF](plan/SELF.md) (C compiled at the prompt, and what the machine lacks to build itself), [LASTING](plan/LASTING.md) (a disk that lasts, snapshots, more memory), [MONITOR](plan/MONITOR.md) (the monitor's source), [EDGE](plan/EDGE.md) (the pins, and how they move) |
+| `plan/` | [CLAUDE](plan/CLAUDE.md) (the Claude Code program in a machine), [TRY](plan/TRY.md), [USER](plan/USER.md) (the machine in full), [SERVE](plan/SERVE.md) (prompts, services, network), [OWN](plan/OWN.md) (its own kernel), [SELF](plan/SELF.md) (C compiled at the prompt, and what the machine lacks to build itself), [LASTING](plan/LASTING.md) (a disk that lasts, snapshots, more memory), [MONITOR](plan/MONITOR.md) (the monitor's source), [EDGE](plan/EDGE.md) (the pins, and how they move), [COMMANDS](plan/COMMANDS.md) (Alpine's commands in forms) |
 
 What is built stays out of this directory: in the store, `LISPM_STORE`, by default Arbace's `.tmp/lisp-machine`.
 

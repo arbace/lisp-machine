@@ -5,8 +5,8 @@ On a kernel prepared for it the prompt also knows the kernel under it: it finds 
 A kernel linked at the prompt is booted inside the machine and compared, and another kernel takes the running one's place from the prompt. Typed sessions are recorded and compared byte for byte, with controls.
 
 The kernels, by the names the scripts use: **the machine's kernel**, `b4` by gcc and `b4-own` by Arbace's own tools (`plan/OWN.md`); **the kernel with sockets**, `b4c`; **the smallest kernel**, `k0`; **Alpine's configuration**, `alp`.
-The machine's kernel is meant where no other is named, and what was measured before 2026-12-29 was measured on gcc's build of it. The disk holds one executable, Arbace's stage 0, as
-`/arbace`, our own first program (`init/first.c`), and files of Arbace: `/init.ae` (`init/user.ae`), `/prompt.ae`, the terminal, `/look.ae`, `/words.ae`, `/editor.ae` and others (below).
+The machine's kernel is meant where no other is named, and what was measured before 2026-12-29 was measured on gcc's build of it. The machine has one executable, Arbace's stage 0, as
+`/arbace`, from a disk of its own; on the other are our own first program (`init/first.c`) and files of Arbace: `/init.ae` (`init/user.ae`), `/prompt.ae`, the terminal, `/look.ae`, `/words.ae`, `/editor.ae` and others (below).
 
 ## See it
 
@@ -35,11 +35,11 @@ The session as typed and answered: `results/user/session.txt`. What is typed: `i
 **The control** (`bin/boot-user control`) leaves the reaping out by a word on the kernel's command line: two answers differ and no other, the
 orphan standing there as a zombie, status 7, and nothing taken.
 
-`(halt)` asks for the power off; the machine of `vmm/` has no ACPI, so the kernel says "Power off not available: System halted instead", and the
+`(halt)` asks for the power off; this machine is started without ACPI, so the kernel says "Power off not available: System halted instead", and the
 monitor ends there.
 Before that it ends all programs, closes and names what Arbace itself still has open for writing on the disk, and makes the disk read-only; if the kernel refuses, it holds the file system still, and if that fails too it says in capitals that the disk isn't left clean. A restart asked for in the machine, `reboot -nf`, ends the monitor too.
 
-The monitor has two new options (`vmm/go/kdvmm/session.ae`, its test beside it): `-session FILE` types a line at each prompt, or keys at a screen, `-tty` is a person's. With a disk it refused more than 3,328 MiB, for the
+Two options of the monitor are for this (`vmm/go/kdvmm/session.ae`, its test beside it): `-session FILE` types a line at each prompt, or keys at a screen, `-tty` is a person's. With a disk it refused more than 3,328 MiB, for the
 disk's registers stand there; since 2026-12-31 what is more begins at 4 GiB ([LASTING.md](LASTING.md)).
 
 **Who runs the monitor.** For `tty`, `run`, `words` and `klink` Arbace does, from the monitor's forms, `vmm/go/`: no program of Go's making takes part but Arbace itself. The other steps take Go's executable of the
@@ -50,7 +50,7 @@ The session of `run`, five times each on a busy host: 6.7 to 32 s in the machine
 
 | | |
 |---|---|
-| the executable | 849,113,248 bytes |
+| the executable | 849,113,248 bytes when this was measured; 979 MB on 2026-12-31 |
 | the disks | the machine's own: 16 MiB, 3 MB of them used; the executable's, 825 MiB, one file for every machine and every kernel, mapped and only read (`-disk2`) |
 | from the machine's start to the prompt | 5 to 9 s in the boots with 1 GiB and more, as the host was busy or not |
 | the prompt and no child: least memory | 768 MiB takes 5 s; 640 and 576 still come up, in 16 and 10 s and with a million reads of the disk; 512 gave none in 40 s |
@@ -94,7 +94,7 @@ Arbace (`init/prompt.ae`): it takes each key as it comes (the terminal's setting
 - Ctrl-C at the prompt leaves the line; while something runs, interrupts it. What doesn't heed that in a second (a loop that never waits) goes on behind a new prompt, and the
   init says so: no thread can be stopped from outside.
 
-`bin/boot-user tty` tells the init the window's width at the start; a window made wider later is not noticed. It sets the terminal back at the end, also when the machine or the
+`bin/boot-user tty` tells the init the window's width at the start; of a window made wider later the editor is told by Ctrl-L, the prompt's line not at all. It sets the terminal back at the end, also when the machine or the
 script is killed, and refuses in one line where it can't set it (no terminal, or not in the foreground, as under `timeout` without `--foreground`).
 
 ## The everyday words, and an editor
@@ -106,8 +106,9 @@ script is killed, and refuses in one line where it can't set it (no terminal, or
 |---|---|
 | files | `ls` `cd` `show` `cp` `mv` `rm` `mkdir` `find-name` `find-text` `df` |
 | editing | `edit` |
-| what runs | `ps` `stop` `mem` `run` `reaped` |
+| what runs | `ps` `stop` `mem` `run` `reaped` `services` `serve` `start` `log` |
 | the machine | `machine` `now` `uptime` `messages` `mounts` `kernel` `keep` `halt` |
+| the network | `net` `ports` `fetch`; with a card `lookup` `digest` `trust` |
 | Alpine's commands | `commands`: loads the ninety that are written anew in forms, and prints their names by kind. Then `(commands/sort "-n" "/file")` gives the text; the first of a kind takes some seconds ([COMMANDS.md](COMMANDS.md)). They refuse no more than Alpine's do, `rm` among them |
 
 **The editor**, `(edit "/twice.ae")` (`init/editor.ae`), takes the whole screen. In a text of Arbace's, brackets and quotes come and go in pairs, the partner of the one at the cursor is
@@ -132,12 +133,12 @@ The names above, the keys, `(edit)` without a name, a list as a table and the mo
 
 ## What is on the disk, and what stays
 
-ext2, 16 MiB, `/first`, `/init.ae`, `/look.ae`, `/words.ae`, `/editor.ae` and the empty places of proc, sysfs, devtmpfs, tmpfs and of the executable. **The executable has a disk of its own**, which nobody writes: `/first` (`init/first.c`, 9 KB by our own back end and linker) mounts it at `/exe`, puts `/exe/arbace` at `/arbace` and becomes it. Before, each of the three images held it whole, 2.5 GB together; now it is there once. The monitor holds the disk in memory: what is written at the prompt is
+ext2, 16 MiB, `/first`, `/init.ae`, `/look.ae`, `/words.ae`, `/editor.ae`, `/prompt.ae`, `/serve.ae`, `/net.ae`, `/web.ae`, the folder `/commands` and the empty places of proc, sysfs, devtmpfs, tmpfs and of the executable. **The executable has a disk of its own**, which nobody writes: `/first` (`init/first.c`, 9 KB by our own back end and linker) mounts it at `/exe`, puts `/exe/arbace` at `/arbace` and becomes it. Before, each of the three images held it whole, 2.5 GB together; now it is there once. The monitor holds the disk in memory: what is written at the prompt is
 gone at the end. So every boot starts from the same
 bytes, but for one:
 
 **`tty` keeps a disk of your own** (on by default, decided on 2026-12-27), one file, `kept/user.img` in the store, outside the work of any kernel version. A line at the start says where it lies.
-`KEPT=0 bin/boot-user tty` starts with a fresh disk and leaves it alone; `bin/boot-user kept-reset` forgets it. `tty-kernel`, `tty-module` and `tty-klink` have a fresh disk each time and say so (a choice made while working, not yet decided).
+`KEPT=0 bin/boot-user tty` starts with a fresh disk and leaves it alone; `bin/boot-user kept-reset` forgets it. The other `tty-` steps have a fresh disk each time and say so (a choice made while working, not yet decided).
 
 - **When.** At `(halt)`, at `(keep)`, and at each save in the editor, before it says so. After a pulled plug, a crash, a kill or a closed terminal the file is what the last of these left; a file written by `spit` or `cp`
   since then is lost.
@@ -333,7 +334,7 @@ index's functions none stands in the first kernel where it says and all do in th
   doesn't take that mode over.
 - **Not on a host**: the system call stands in `init/kexload.ae`, on the guest's disk alone, and the file refuses in its first form, before
   anything is defined, unless it is the first program of a kernel whose command line starts `/init.ae`; the word itself asks once more for process 1. The session has it refuse in the guest twice: in another process,
-  and under a command line laid over the real one. `init/load.ae` (modules) has the same; the session of `module` passes with it. `test/guest-only-test` reads, and never runs, that these calls stand there alone; nine planted faults, each told.
+  and under a command line laid over the real one. `init/load.ae` (modules) has the same; the session of `module` passes with it. `test/guest-only-test` reads, and never runs, that these calls stand there alone; twenty-eight planted faults, each told.
 
 ### The machine makes its own next kernel
 
@@ -349,7 +350,7 @@ Alpine's kernel runs first, for it can `kexec`; from the machine's kernel there 
 
 - **Made in the machine**: 548 files by Arbace, 6 programs of the build that Arbace's C interpreter runs, 4 files these make; nothing is refused by our tools. **Copied from the record**: 810, of
   them 807 objects, gcc's machine code of the C units. The changed unit alone is our compiler's.
-- **What it takes**: 3.25 GiB for the machine, the most our monitor gives one with a disk (5 GiB with the monitor and its disks). The first link 520 s with the start of the first tools before it, the unit 166 s,
+- **What it takes**: 3.25 GiB for the machine, the most our monitor gave one with a disk until 2026-12-31 (5 GiB with the monitor and its disks). The first link 520 s with the start of the first tools before it, the unit 166 s,
   the second link 1,180 s for 25 files. Since each has a process of its own (2026-12-29): 478 s, 160 s and 285 s.
 - **Why the second is slower: the collector.** Measured on the host with one processor, as the machine has (2026-12-28): the session's three steps in one process, the collector's own trace read. Both times it is the
   same 25 files, the whole kernel's links among them; the other 1,344 files of the first link are the small ones.
@@ -363,7 +364,7 @@ Alpine's kernel runs first, for it can `kexec`; from the machine's kernel there 
   | in a process of its own that never loaded the back end | 1,500 MiB | 462 s | 108 | 139 s |
 
   With the back end loaded 1.3 to 1.8 GB of the heap are in use for good, and at 2,560 MiB nothing is left between that and the limit: one collection after another. The limit now follows the machine's memory (768 MiB below
-  it), but that is what it was: the machine has the most it can have. With 1.5 GiB more a third of the time goes, and the process then held 4.8 GB. A process of its own
+  it), but that is what it was: the machine had the most it could have then. With 1.5 GiB more a third of the time goes, and the process then held 4.8 GB. A process of its own
   for `(unit ...)`, whose heap goes with it, promises more: below.
 - **A link broken off** (Ctrl-C, or its process killed): what it had begun counts as changed, so the next `(kernel)` makes that again; a first link that was broken off begins from the start. Tried in a machine with a unit's process ended by Ctrl-C and links ended for want of memory (`apart`); going on after half a link was not.
 - **A source edited by hand on the disk is seen**: `(kernel)` asks of each file whether a source of it was written since (`arbace.asm.recorded/touched`; the record says which the compiler read). What Arbace makes of it is made again;
@@ -400,7 +401,7 @@ Written 2026-12-28, judged in the machine on 2026-12-29: `klink` (686 s in all, 
 
 `bin/own-kernel` makes it from its configuration file, no other program in the build (`plan/OWN.md`); it takes hours. The sessions and their records are those of gcc's kernel. Only
 answers that tell of the image itself differ: where a function stands, how large it is, who compiled the unit. `bin/lib/usersaid.ae` holds each of those to the image's own symbols and objects and then puts the
-recorded answer in its place, and the judge compares the rest byte for byte. Its controls: `test/usersaid-test`, fourteen changes, each told. A unit without a compiler's name in it is Arbace's: gcc writes its own.
+recorded answer in its place, and the judge compares the rest byte for byte. Its controls: `test/usersaid-test`, fifteen changes, each told. A unit without a compiler's name in it is Arbace's: gcc writes its own.
 Where our kernel has a function of ours that gcc's has not (`__ffs64` in `lib/clz_ctz`), its size is held to the host's own object of the recorded sum.
 
 Judged on 2026-12-29, and again on 2026-12-31 for `kernel`, `look`, `made`, `kexec` and `klink`, `results/user/own-b4-own.txt`. `klink` ran there on the 29th with the monitor from its forms: 768 s for the 686 on gcc's kernel with Go's monitor (one run each, another load), the `bzImage` made inside the host's byte for byte.
@@ -415,6 +416,6 @@ The machine's kernel has no KEXEC, so from it the prompt can't replace its own k
 
 ## What it does not do
 
-- Users and logins, a network that leaves the machine: none, but for one trial (`bin/boot-user internet`, `plan/SERVE.md`) and the machine for Claude Code (`plan/CLAUDE.md`). A program started from the prompt gets no keys. (A second prompt, services and a network inside: `plan/SERVE.md`.)
+- Users and logins, a network that leaves the machine: none, but for one trial (`bin/boot-user internet`, `plan/SERVE.md`) and the machine for Claude Code (`plan/CLAUDE.md`). A program started by `(run ...)` gets no keys; `(sh ...)`, on a disk with a shell, gives it the terminal (`plan/CLAUDE.md`). (A second prompt, services and a network inside: `plan/SERVE.md`.)
 - The init waited for orphans by looking at `/proc` four times a second; since 2026-12-28 it looks when the kernel says that a child ended: over ten idle seconds not once.
 - The runtime writes a small cache at the root (`/.cache/arbace`), `HOME` being `/`.

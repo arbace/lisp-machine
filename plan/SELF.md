@@ -103,7 +103,7 @@ enough: units of Alpine's configuration held 1.9 to 2.4 GB with a limit of 1.6 o
 | the smallest kernel: 541 C files in its image | 7.0 hours for the 537 that the larger one has too, by its times; many are shorter in the smaller configuration | not reckoned further; the best first try |
 | the rest: assembler's units, headers, the build's own programs, links | | measured there: the first link 478 s, 548 files made by Arbace |
 | disk | 1.6 GB for the whole tree, 96,007 files | fits: the C units read 2,939 files of it, 38 MB; the disk of `next`, 640 MB, holds what the build needs and gcc's 807 objects. Our code is about twice as large |
-| memory | the largest units of Alpine's kernel held 5.0 and 5.3 GB with a limit of 7, and 1.9 to 2.4 with a limit of 2 | 3.25 GiB is the most our monitor gives a machine with a disk; one unit at a time |
+| memory | the largest units of Alpine's kernel held 5.0 and 5.3 GB with a limit of 7, and 1.9 to 2.4 with a limit of 2 | tried with 3.25 GiB, one unit at a time; since 2026-12-31 the monitor gives more |
 
 Missing:
 - **Going on where it stopped.** A build of a night or more must outlive a halt: a disk that is kept, and each object written when it is made, with what it was made of. The library's units have this already.

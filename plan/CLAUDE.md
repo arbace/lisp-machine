@@ -3,7 +3,7 @@
 The machine's application is to be the Claude Code program (`claude`), beside Arbace. This page is the first state: the program runs in a machine of its own, on Alpine's files, put in by its own installer.
 The program is closed source. Neither it, its installer's text nor Alpine's packages are in this repository, and none of them counts as held in forms.
 
-    bin/boot-user claude             a machine with the internet, five hosts, and you at its console; the disk stays
+    bin/boot-user claude             a machine with the internet, five hosts, and you at its console; the disk stays. It is made first, by `bin/boot-claude disk` (without one the script says where)
     bin/boot-user claude-reset       that disk deleted, and a sign-in with it
     GUEST_INIT=arbace bin/boot-user claude      the same machine and disk with Arbace as its first program (below)
     bin/boot-claude disk FILE [PROGRAM] | session FILE NAME DIR | tty FILE       a disk of your own, without a network
