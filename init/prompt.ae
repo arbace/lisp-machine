@@ -3,12 +3,17 @@
 (ns go.term (:require [arbace.go :as go]))
 (go/file "term.go" :imports [[syscall "syscall"] [time "time"] [unsafe "unsafe"]])
 
+(go/var ^{:tag (* syscall/Termios) :doc "found is how the terminal was set before the first Raw, nil until then.\n"} found (zero (* syscall/Termios)))
+(go/func Back "Back sets the terminal as Raw found it, once all that was written is out.\n" []
+  (when (!= found nil) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 0x5403 (conv uintptr (conv unsafe/Pointer found)))))
+
 (go/func Raw
-  "Raw has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number.\n"
+  "Raw has the kernel hand over each key as it comes, unechoed, a line's end still written as CR LF; 0, or the error's number. Back undoes it.\n"
   ^int []
   (let [t (lit syscall/Termios)
         (values _ _ e) (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) 0 (conv uintptr syscall/TCGETS) (conv uintptr (conv unsafe/Pointer (addr t))))]
     (when (!= e 0) (return (conv int e)))
+    (when (== found nil) (let [was (addr (lit syscall/Termios))] (set! (deref was) t) (set! found was)))
     (set! (.-Lflag t) (bit-and-not (.-Lflag t) (bit-or syscall/ICANON syscall/ECHO syscall/ISIG syscall/IEXTEN)))
     (set! (.-Iflag t) (bit-and-not (.-Iflag t) (bit-or syscall/ICRNL syscall/INLCR syscall/IGNCR syscall/IXON syscall/ISTRIP)))
     (set! (aget (.-Cc t) syscall/VMIN) 1)
@@ -70,6 +75,7 @@
 (defonce ^{:doc "Whether the machine is being halted."} ending (atom false))
 (def cols (or (some #(some-> (re-matches #"cols=(\d+)" %) second parse-long) *command-line-args*) 80))
 
+(def no-more "What Ctrl-D on an empty line of the first prompt does, the end of what is typed: nothing, unless init/user.ae has put its end there." (atom nil))
 (def ^:private most "How much of what a prompt writes behind the other is kept." 65536)
 (def ^:private line "Held by whoever writes to the line, or changes who is in front." (Object.))
 (defn- out! "The text S to the line, or kept while the other prompt is in front or a program has the terminal; not kept of an editor, which is drawn anew." [t ^String s]
@@ -126,7 +132,8 @@
           at (fn [l p] (redraw l p) [l p])
           act (case k 27 (escape) 1 :home 5 :end 2 :left 6 :right 16 :up 14 :down 11 :kill 21 :kill-back 23 :rub-word 12 :clear 9 :tab 4 :delete 0xE000 :again
                 (127 8) :rub (13 10) :enter 3 :leave (if (< k 32) :none :self))]
-      (case act
+      (case (if (and (= k 4) (= "" l) (= 1 (:n *terminal*)) @no-more) :no-more act)
+        :no-more (do (show "^D\n") (@no-more) nil)                                      ; (when it comes back, the prompt is there again)
         :enter (do (reset! (:editing *terminal*) false) (when (not= p n) (redraw l n)) (show "\n")
                    (when-not (or (str/blank? l) (= l (peek @(:history *terminal*)))) (swap! (:history *terminal*) conj l))
                    (if (.contains (typed) \u0003) (do (.clear (typed)) (show "^C\n") nil) l))      ; it came before the line was begun
@@ -185,6 +192,7 @@
   (let [t *terminal*, w (writer t)
         th (Thread. nil (fn []
                          (binding [*terminal* t *out* w *err* w]
+                           (@words/thread-begins)
                            (while (mine?)
                              (try (binding [*in* (lines)]
                                     (main/repl :init #(do (in-ns (ns-name ns)) nil) :caught caught

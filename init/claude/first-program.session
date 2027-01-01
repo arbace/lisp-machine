@@ -1,0 +1,36 @@
+# Arbace as the first program of Claude's machine, no network (GUEST_INIT=arbace): who may do what. The last list is what does not hold: it must be empty. A file stays open for writing at (halt): e2fsck finds the disk clean all the same
+(def all (atom []))
+(defn holds [what ok] (swap! all conj [what (boolean ok)]) (boolean ok))
+(defn refused? [f] (try (f) false (catch java.io.IOException _ true)))
+(defn sh? [line & more] (zero? (apply sh line more)))
+(holds "a program reaches nothing it must not" (sh? "/usr/lib/lispm/reach"))
+(holds "the same as root does" (< 40 (sh "n=$(/usr/lib/lispm/reach); s=$?; echo \"$n\" | tail -1; exit $s" :as "root")))
+(do (sh "ln -s /etc/planted trap") (as-root (spit "/etc/planted" "whole\n")) (slurp "trap"))
+(holds "the prompt's hand isn't led by a link" (refused? #(spit "trap" "x")))
+(holds "nor a future's" (refused? #(try @(future (spit "trap" "x")) (catch java.util.concurrent.ExecutionException e (throw (.getCause e))))))
+(holds "nor an agent's" (let [a (agent 0)] (send a (fn [_] (spit "trap" "x"))) (Thread/sleep 300) (agent-error a)))
+(holds "the file is whole" (= "whole\n" (slurp "/etc/planted")))
+(holds "shadow stays unread" (refused? #(slurp "/etc/shadow")))
+(do (doto (Thread. (fn [] (spit "trap" "a bare thread is root\n"))) (.start) (.join)) (slurp "/etc/planted"))
+(do (mkdir "w") (spit "w/a" "1\n") (as-root (spit "w/b" "1\n")) (ls "w"))
+(holds "what the prompt makes is the user's" (sh? "[ \"$(stat -c %u . a b | tr '\\n' ' ')\" = '1000 1000 0 ' ]" :in "w"))
+(serve "who" "/bin/sh" "-c" "id; exec sleep 1000")
+(serve "root" "/bin/sh" "-c" "id; exec sleep 1001" :as "root")
+(do (Thread/sleep 1000) (holds "a service is the user's" (= "uid=1000(lisp) gid=1000(lisp) groups=1000(lisp)\n" (with-out-str (log "who")))))
+(holds "and root's where that is said" (= "uid=0(root) gid=0(root)\n" (with-out-str (log "root"))))
+(do (serve "who") (serve "root"))
+(def odd "ls -l /proc/[0-9]*/fd 2> /dev/null | sed -n 's/.* -> //p' | sort | uniq -c; ls -l /proc/[0-9]*/fd 2> /dev/null | grep -- '->' | grep -vqE '/dev/(pts/[0-9]+|tty|null)$|pipe:|/proc/'")
+(def one "sh -c 'trap \"echo goes on\" CONT; echo begins; while :; do sleep 1; done'")
+(sh one)
+#keys "begins\r\n" "\x1a"
+(holds "a stopped program has its own terminal alone" (= 1 (sh odd)))
+(fg)
+#keys "goes on\r\n" "\x18"
+(holds "and one that goes on" (= 1 (sh odd)))
+(count @all)
+#keys "\r\n2 user=> " "\x18"
+#keys "\x1b8" "\x03"
+(holds "what is written stays" (= :kept (keep)))
+(do (def left (java.io.FileOutputStream. "left")) (.write left 65))
+[(count @all) (vec (remove second @all))]
+(halt)

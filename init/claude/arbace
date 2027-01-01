@@ -1,0 +1,12 @@
+#!/bin/sh
+# arbace, typed in the machine's bash: Arbace's prompt in this terminal, (sh "claude") there; (halt) or Ctrl-D comes back. With arguments: the program itself, /arbace, as it is
+[ $# = 0 ] || exec /arbace "$@"
+# The prompt has the terminal hand over each key unechoed. This script stays behind it and sets the terminal back as it was, however the prompt ends, a kill included. A signal for both is only noted here:
+# a trap that does something, unlike one that ignores, isn't handed on, so the prompt and its programs have the signals as they should be
+was=$(stty -g 2> /dev/null)
+trap : HUP INT QUIT TERM
+set -- $(stty size 2> /dev/null)
+/arbace /usr/lib/lispm/init.ae "rows=${1:-24}" "cols=${2:-80}"
+s=$?
+[ -z "$was" ] || stty "$was"
+exit $s

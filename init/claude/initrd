@@ -1,9 +1,21 @@
 #!/bin/sh
-# /init of the first root in memory (bin/boot-claude): the disk's modules, the network card's where they are there, then the disk in this root's place and Alpine's init on it.
+# /init of the first root in memory (bin/boot-claude): the disk's modules, the network card's where they are there, then this repository's newer files on a disk
+# made before them (update), then the disk in this root's place and the first program on it: Alpine's init, or Arbace where the start says so.
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t devtmpfs dev /dev
 for m in /m/*.ko; do /bin/busybox insmod "$m" || echo "initrd: $m did not go in"; done
-/bin/busybox mount -t ext4 /dev/vda /new || exec /bin/busybox sh
+words=" $(/bin/busybox cat /proc/cmdline) "
+word() { echo "$words" | /bin/busybox sed -n "s/.* lispm\.$1=\([A-Za-z0-9._-]*\) .*/\1/p"; }
+# lispm.init=arbace: Arbace is the first program (init/user.ae), and nothing on that disk raises a program's rights. Without the word it is Alpine's init, as ever
+first=$(word init) rights=; [ "$first" != arbace ] || rights="-o nosuid"
+/bin/busybox mount -t ext4 $rights /dev/vda /new || exec /bin/busybox sh
+/bin/busybox mount -t sysfs sys /sys && /update/update /new; /bin/busybox umount /sys
+if [ "$first" = arbace ]; then
+  /bin/busybox mount -t ext2 -o ro,nosuid,nodev /dev/vdb /new/exe || exec /bin/busybox sh
+  set -- user=lisp kept "rows=$(word rows)" "cols=$(word cols)" "term=$(word term)" "color=$(word color)"
+  ! /bin/busybox grep -q '^ *eth0:' /proc/net/dev || set -- "$@" outside   # there is a card only where the host's start gave one
+fi
 /bin/busybox mount --move /dev /new/dev
 /bin/busybox umount /proc
+[ "$first" != arbace ] || exec /bin/busybox switch_root /new /exe/arbace /usr/lib/lispm/init.ae "$@"
 exec /bin/busybox switch_root /new /sbin/init

@@ -6,7 +6,7 @@
 (go/func TestEnds
   "What the guest sends, a piece at a time, and why it has ended after each.\n"
   [^{:tag (* testing/T)} t]
-  (let [(values ^:const panics ^:const halted) (values "panic end marker" "system halted")]
+  (let [(values ^:const panics ^:const halted ^:const restart) (values "panic end marker" "system halted" "powered off (the guest asked for a restart)")]
     (range [_ c (lit (slice (struct
               ^string what
               ^{:tag (slice string)} sent
@@ -16,6 +16,8 @@
           (lit _ "split within the clock" (lit (slice string) "boot\n[    1." "555787] reboot: System halted\n") (lit (slice string) "" halted))
           (lit _ "without a clock, a byte at a time" (strings/Split "reboot: System halted\n" "") (append (make (slice string) 21) halted))
           (lit _ "the longer one" (lit (slice string) "[ 9.1] reboot: Power off not available: System halted instead\n") (lit (slice string) halted))
+          (lit _ "a restart asked for" (lit (slice string) "[ 9.1] reboot: Restarting system\n") (lit (slice string) restart))
+          (lit _ "the same with words" (lit (slice string) "[ 9.1] reboot: Restarting system with command 'now'\n") (lit (slice string) restart))
           (lit _ "two lines in one write" (lit (slice string) "a\n[ 2.0] reboot: System halted\nb") (lit (slice string) halted))
           (lit _ "inside a program's own line" (lit (slice string) "it said reboot: System halted\n" "\"---[ end Kernel panic\"\n") (lit (slice string) "" ""))
           (lit _ "no end of the line yet" (lit (slice string) "reboot: System halted") (lit (slice string) "")))]

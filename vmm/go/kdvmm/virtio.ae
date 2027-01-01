@@ -6,7 +6,7 @@
 ;; of a ring share one word, and Go's are sequentially consistent. That word must stand at a multiple of 4, which the specification doesn't ask of
 ;; the available ring and Linux does; one that doesn't is refused by name.
 ;;
-;; Nothing of the guest's is believed: a queue's size and places can't be written while it is ready, for they were looked at when it became so; a descriptor outside memory, a chain with a loop or a register's value out of its range ends the run by name (exit 4).
+;; Nothing of the guest's is believed: a queue's size and places can't be written while it is ready, for they were looked at when it became so; a descriptor outside memory, a chain with a loop or a register's value out of its range ends the run by name (of kdvmm: exit 4).
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "virtio.go"
@@ -89,6 +89,8 @@
         (return (.-isr m)))
       (case [0x070]
         (return (.-status m)))
+      (case [0x0b0 0x0b4 0x0b8 0x0bc] ; the length and the place of a region of shared memory: there is none, and one that isn't there reads as all ones (4.2.2)
+        (return 0xffffffff))
       (case [0x0fc]
         (return 0)))
     (when (>= off 0x100)

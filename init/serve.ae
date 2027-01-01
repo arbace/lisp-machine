@@ -14,7 +14,8 @@
 (defn- fault "What is wrong with the row R, or nil." [r]
   (cond (not (map? r)) "a row that is no map" (not (and (string? (:name r)) (not= "" (:name r)))) (str "a row without a :name: " (pr-str r))
         (not (and (sequential? (:run r)) (seq (:run r)) (every? string? (:run r)))) (str (:name r) ": :run isn't the words of a program")
-        (seq (dissoc r :name :run :again)) (str (:name r) ": unknown: " (str/join " " (keys (dissoc r :name :run :again))))))
+        (seq (dissoc r :name :run :again :as)) (str (:name r) ": unknown: " (str/join " " (keys (dissoc r :name :run :again :as))))
+        (not (or (nil? (:as r)) (string? (:as r)))) (str (:name r) ": :as isn't the name of a user")))
 (defn rows "The table as the file has it; one with a fault is refused by name." []
   (let [f (File. ^String @at)]
     (if-not (.exists f) []
@@ -23,7 +24,7 @@
               :else (do (when-let [w (some fault rs)] (refuse @at (str "- " w))) (when-not (or (empty? rs) (apply distinct? (map :name rs))) (refuse @at "- one name twice")) rs))))))
 (defn- rows! "The table made RS, on the disk." [rs]
   (@#'words/may-change! (File. ^String @at) false)
-  (spit @at (str ";; what runs beside the prompt, from the top (plan/SERVE.md)\n[" (str/join "\n " (map pr-str rs)) "]\n")))
+  (@words/rooted #(spit @at (str ";; what runs beside the prompt, from the top (plan/SERVE.md)\n[" (str/join "\n " (map pr-str rs)) "]\n"))))
 (defn- row [nm] (or (first (filter #(= nm (:name %)) (rows))) (refuse "no service" (str nm ";") "(services) lists them")))
 
 (defn- note! [nm f & xs] (apply swap! running update nm f xs))
@@ -43,7 +44,7 @@
 
 (defn- begin! "The program of the row R started, its lines read and its end waited for by threads of their own." [{:keys [name run] :as r}]
   (when @over (refuse "the machine ends"))
-  (let [p (.start (.redirectErrorStream (ProcessBuilder. ^java.util.List (vec run)) true))
+  (let [p (.start (.redirectErrorStream (ProcessBuilder. ^java.util.List (vec (@words/begun-as (:as r) run))) true))
         aside (fn [f] (doto (Thread. ^Runnable f (str "service " name)) (.setDaemon true) (.start)))]
     (.close (.getOutputStream p))
     (note! name merge {:state :runs :pid (.pid p) :process p :wanted true :began (words/now)}) (note! name update :times (fnil inc 0))
@@ -65,9 +66,9 @@
                     {:name name :state (or state :stopped) :pid pid :times (or times 0) :status status :since (when (= :runs state) began) :again (boolean again) :run (str/join " " run)}))
              {:words/columns [:name :state :pid :times :status :since :run]}))
 
-(defn serve "Puts the program of these WORDS into the table on the disk under NAME, to be started now, again whenever it ends, and at each start of the machine. Without words it is stopped and taken out of the table."
+(defn serve "Puts the program of these WORDS into the table on the disk under NAME, to be started now, again whenever it ends, and at each start of the machine. Without words it is stopped and taken out of the table. Where there is an ordinary user, the program is theirs; :as \"root\" behind the words makes it root's."
   [name & words]
-  (let [others (filterv #(not= name (:name %)) (rows)), r {:name name :run (vec words) :again true}]
+  (let [[words [k as & more]] (split-with string? words), _ (when (or more (not (contains? #{nil :as} k)) (and k (not (string? as)))) (refuse "behind the words only :as and the name of a user")), others (filterv #(not= name (:name %)) (rows)), r (cond-> {:name name :run (vec words) :again true} as (assoc :as as))]
     (if (seq words)
       (do (when-let [w (fault r)] (refuse w)) (when (= :runs (:state (@running name))) (halt-one name))
           (rows! (conj others r)) (start name))

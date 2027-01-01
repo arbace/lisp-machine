@@ -185,7 +185,10 @@
                 (set! err (fmt/Errorf "%s is sealed: a snapshot, which others may stand on" at))
                 (break))
               (when (and write (!= (names f) 1))
-                (set! err (fmt/Errorf "%s has a second name: a snapshot begun and not finished (kdvmm layers snap, again)" at))
+                (let [cure ""]
+                  (when (== program "kdvmm") ; the one that has the word
+                    (set! cure " (kdvmm layers snap, again)"))
+                  (set! err (fmt/Errorf "%s has a second name: a snapshot begun and not finished%s" at cure)))
                 (break)))
             (when [(set! err (.lay last l))] (!= err nil)
               (.Close f)

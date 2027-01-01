@@ -1,6 +1,6 @@
 ;; A program with the terminal, started at the prompt (plan/CLAUDE.md): (sh "claude"). It has a terminal of its own (init/pty.ae); the prompt alone reads the keys and hands them on as bytes, and what the
 ;; program writes comes to the line as the bytes it wrote. So Ctrl-X goes to the other prompt while it runs, and Ctrl-Z back to this one. Loaded behind prompt.ae, only where there is a shell.
-(load-file (str (or (.getParent (File. ^String *file*)) ".") "/pty.ae"))
+(doseq [f ["pty.ae" "who.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
 (in-ns 'init)
 
 ;; ---- what a program has told the terminal: undone when its screen goes away, said again when it comes back
@@ -34,7 +34,7 @@
 (def ^:private told? "Whether the keys were told of." (atom false))
 (def ^:private watched
   "What the shell does with a program: it gives it the terminal as a job of its own, for a program that Ctrl-Z is to stop needs somebody above it; when it is stopped it stops itself, which is seen here."
-  "set -m; (eval \"$1\"); s=$?; while [ $s = 148 ] || [ $s = 147 ]; do kill -STOP $$; fg > /dev/null; s=$?; done; exit $s")
+  "c=$1; [ -z \"$2\" ] || [ ! -r ~/.profile ] || . ~/.profile; set -m; (eval \"$c\"); s=$?; while [ $s = 148 ] || [ $s = 147 ]; do kill -STOP $$; fg > /dev/null; s=$?; done; exit $s")
 (defn- daemon! [nm f] (doto (Thread. nil f nm) (.setDaemon true) (.start)))
 
 (defn- written "What the program P wrote: to the line, or kept while the other prompt is in front." [{:keys [n state ^StringBuilder kept]} s]
@@ -84,14 +84,20 @@
 
 (defn sh
   "Runs COMMAND, a line for the shell, with the terminal to itself: (sh \"claude\"); its exit status, when it has ended. Without COMMAND a shell. Ctrl-X goes to the other prompt and back meanwhile, twice at once it is
-  the program's; Ctrl-Z stops the program and comes back here, where (jobs) names it and (fg) goes on with it."
+  the program's; Ctrl-Z stops the program and comes back here, where (jobs) names it and (fg) goes on with it. Behind COMMAND: :in \"DIRECTORY\", where it begins; :as \"root\", in a machine
+  whose programs are an ordinary user's."
   ([] (sh nil))
-  ([command]
+  ([command & {:keys [in as] :as more}]
+   (when-let [k (first (keys (dissoc more :in :as)))] (throw (ex-info (str "behind the command only :in and :as, no " k) {})))
+   (when (and as (nil? @ordinary)) (throw (ex-info "there is one user here" {})))
+   (when-not (or (nil? in) (.isDirectory (#'words/file in))) (throw (ex-info (str in " is no directory") {})))
    (when-not (.canExecute (File. "/bin/sh")) (throw (ex-info "there is no shell here: /bin/sh" {})))
    (let [[r c] (asked), [ours its] (or (go.terminal/Open r c) (throw (ex-info "there is no terminal to give: /dev/ptmx, /dev/pts" {})))
-         own (System/getenv "SHELL"), own (if (and own (re-find #"/(ba|a)?sh$" own)) own "/bin/sh")
-         pid (go.terminal/Start its (str/join "\u0000" (if command ["/bin/sh" "-c" watched "sh" command] [own "-i"]))
-               (str/join "\u0000" (for [[k v] (System/getenv)] (str k "=" v))))]
+         user (when @ordinary (if as (account as) @ordinary)), environment (if user (environment user) (System/getenv))
+         own (get environment "SHELL"), own (if (and own (re-find #"/(ba|a)?sh$" own)) own "/bin/sh")
+         words (cond command ["/bin/sh" "-c" watched "sh" command (if user "as" "")] user [own "-l" "-i"] :else [own "-i"])
+         pid (rooted #(do (when user (go.terminal/Given its (:uid user) (:gid user)))
+                          (go.terminal/StartAs its (str/join "\u0000" words) (str/join "\u0000" (for [[k v] environment] (str k "=" v))) (if in (str (#'words/file in)) "") (or (:uid user) -1) (or (:gid user) -1))))]
      (go.terminal/Close its)
      (when (neg? pid) (go.terminal/Close ours) (throw (ex-info "the shell can't be started" {})))
      (when (compare-and-set! told? false true) (show ";; Ctrl-X: the other prompt and back; twice at once: one for the program. Ctrl-Z: back to this prompt\n"))

@@ -10,13 +10,17 @@
 (def first?
   "Whether this is the first program of a kernel started for it; only then it mounts, reaps and ends the machine. A namespace of a host has a process 1 too, but the host's command line
   (where there is a /proc; the machine has none yet)."
-  (and (= 1 (sc/Getpid)) (or (not (.exists (File. "/proc/cmdline"))) (some? (re-find #" -- /init\.ae( |$)" (str/trim (slurp "/proc/cmdline")))))))
+  (and (= 1 (sc/Getpid)) (or (not (.exists (File. "/proc/cmdline"))) (some? (re-find #" -- /init\.ae( |$)|(^| )lispm\.init=arbace( |$)" (str/trim (slurp "/proc/cmdline")))))))
 
 ;; ---- what is mounted
-(def places [["proc" "/proc" "proc"] ["sysfs" "/sys" "sysfs"] ["devtmpfs" "/dev" "devtmpfs"] ["tmpfs" "/tmp" "tmpfs"]])
+(def person "The ordinary user, in a machine that has one (`user=NAME`, plan/CLAUDE.md): programs are theirs, and need some places more." (some #(second (re-matches #"user=(.+)" %)) *command-line-args*))
+(def places "What, where, the file system, its flags (2 nosuid, 4 nodev, 8 noexec) and options."
+  (into [["proc" "/proc" "proc" (if person 14 0)] ["sysfs" "/sys" "sysfs" (if person 14 0)] ["devtmpfs" "/dev" "devtmpfs"] ["tmpfs" "/tmp" "tmpfs" (if person 6 0) (if person "mode=1777" "")]]
+        (when person [["devpts" "/dev/pts" "devpts" 10 "gid=5,mode=620,ptmxmode=666"] ["shm" "/dev/shm" "tmpfs" 6 "mode=1777"]])))
 
-(defn- mount! [[what at fs]]
-  (sc/Mount what at fs 0 ""))
+(defn- mount! [[what at fs flags options]]
+  (when-not (.isDirectory (File. ^String at)) (.mkdirs (File. ^String at)))
+  (sc/Mount what at fs (or flags 0) (or options "")))
 
 ;; ---- processes
 (defn- stat
@@ -68,34 +72,14 @@
 
 (defn kernel "The running kernel, in its own words." [] (str/trim (slurp "/proc/version")))
 
-;; ---- the end
-(def ending "Whether the machine is being halted." (atom false))
-(def at-end "What is to be done first at the end: the services aren't started again." (atom (fn [])))
-(defn- end! "Ends what runs, writes the disk, leaves it clean, and asks the kernel for HOW, a number of reboot(2). Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
-  [said how]
-  (when-not first? (println "init: not a machine's first program: this program alone ends") (flush) (.halt (Runtime/getRuntime) 0))
-  (reset! ending true) (@at-end) (println said) (flush)
-  (doseq [sig [15 9]]
-    (doseq [p (all) :when (not= 1 (:pid p))] (try (sc/Kill (:pid p) sig) (catch Throwable _)))
-    (Thread/sleep 200))
-  (sc/Sync)
-  (doseq [at ["/tmp" "/sys"]] (sc/Unmount at 0))
-  (when-let [e (sc/Mount "" "/" "" 33 "")]              ; MS_REMOUNT and MS_RDONLY
-    (println "init: the disk stays writable:" (str e)) (flush))
-  (sc/Sync)
-  (Thread/sleep 100)                                     ; the serial line's last bytes
-  (sc/Reboot how))
-(defn halt "Ends what runs, writes the disk, leaves it clean, and asks for the power off. Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
-  [] (end! "init: the end" 0x4321fedc))                    ; LINUX_REBOOT_CMD_POWER_OFF
-
 ;; ---- the disk kept, and the network inside
 (ns go.disk (:require [arbace.go :as go]))
-(go/file "disk.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
+(go/file "disk.go" :imports [[os "os"] [strconv "strconv"] [syscall "syscall"] [unsafe "unsafe"]])
 
 (go/func Keep
   "Keep holds the root's file system still, which leaves it whole and marked clean on the disk, and has the disk flushed: the monitor answers that when the host's file
-   has it. 0, -1 when the file system isn't whole, or the error's number.\n"
-  ^int []
+   has it. 0, -1 when the file system isn't whole, or the error's number. Unless it goes on it stays still, for the machine's end.\n"
+  ^int [^bool goes-on]
   (let [(values disk e0) (syscall/Open "/dev/vda" syscall/O_RDONLY 0)]
     (when (!= e0 nil) (return 2))
     (defer (syscall/Close disk))
@@ -109,9 +93,32 @@
               r (conv syscall/Errno 0)]
           (when (and (== n 2) (== (bit-and (aget state 0) 1) 1))
             (let [(values _ _ e3) (syscall/Syscall (conv uintptr syscall/SYS_FSYNC) (conv uintptr disk) 0 0)] (set! r e3)))
-          (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045878 0) ; FITHAW
+          (when goes-on (syscall/Syscall (conv uintptr syscall/SYS_IOCTL) (conv uintptr root) 0xc0045878 0)) ; FITHAW
           (when (or (!= n 2) (!= (bit-and (aget state 0) 1) 1)) (return -1))
           (return (conv int r)))))))
+
+(go/func Shut
+  "Shut closes each file of the root's file system that this program itself still has open for writing, or has open though it was removed, and gives their names, a blank before each:
+   while there is one the kernel refuses to make the file system read-only.\n"
+  ^string []
+  (let [^syscall/Stat_t root (zero syscall/Stat_t) said ""
+        (values list e0) (os/ReadDir "/proc/self/fd")]
+    (when (or (!= e0 nil) (!= (syscall/Stat "/" (addr root)) nil)) (return ""))
+    (range [_ d list]
+      (let [^syscall/Stat_t s (zero syscall/Stat_t)
+            (values n e1) (strconv/Atoi (.Name d))]
+        (when (or (!= e1 nil) (< n 3) (!= (syscall/Fstat n (addr s)) nil) (!= (.-Dev s) (.-Dev root)) (!= (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG)) (continue))
+        (let [(values flags _ e2) (syscall/Syscall (conv uintptr syscall/SYS_FCNTL) (conv uintptr n) (conv uintptr syscall/F_GETFL) 0)]
+          (when (or (!= e2 0) (and (== (bit-and flags syscall/O_ACCMODE) syscall/O_RDONLY) (!= (.-Nlink s) 0))) (continue))
+          (let [(values at _) (os/Readlink (+ "/proc/self/fd/" (.Name d)))]
+            (syscall/Close n)
+            (set! said (+ said " " at))))))
+    said))
+
+(go/func ReadOnly "ReadOnly makes the root's file system read-only, which leaves it whole and marked clean; \"\", or why the kernel doesn't.\n"
+  ^string []
+  (when [e (syscall/Mount "" "/" "" (bit-or syscall/MS_REMOUNT syscall/MS_RDONLY) "")] (!= e nil) (return (.Error e)))
+  "")
 
 (go/func Loopback
   "Loopback sets the device lo up, the kernel's own network inside the machine, to which it gives 127.0.0.1 by itself; 0, or the error's number.\n"
@@ -152,14 +159,39 @@
       (return (ask-net s (conv uintptr syscall/SIOCADDRT) r)))))
 
 (in-ns 'init)
+;; ---- the end
+(def ending "Whether the machine is being halted." (atom false))
+(def at-end "What is to be done first at the end: the services aren't started again; or, not as process 1, the terminal is set back." (atom (fn [])))
+(defn- end! "Ends what runs, writes the disk, leaves it clean, and asks the kernel for HOW, a number of reboot(2). Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
+  [said how]
+  (when-not first? (println "init: not a machine's first program: this program alone ends") (@at-end) (flush) (.halt (Runtime/getRuntime) 0))
+  (reset! ending true) (@at-end) (println said) (flush)
+  (doseq [sig [15 9]]
+    (doseq [p (all) :when (not= 1 (:pid p))] (try (sc/Kill (:pid p) sig) (catch Throwable _)))
+    (Thread/sleep 200))
+  (sc/Sync)
+  (doseq [at ["/tmp" "/sys"]] (sc/Unmount at 0))
+  (let [open (go.disk/Shut)] (when-not (= "" open) (println (str "init: still open here, and closed now:" open))))
+  (let [why (go.disk/ReadOnly)]
+    (cond (= "" why) (sc/Sync)
+          (zero? (@words/rooted #(go.disk/Keep false))) (println (str "init: the disk can't be made read-only (" why ") and is held still instead: it is whole"))
+          :else (println (str "init: THE DISK IS NOT LEFT CLEAN (" why "): what was written last may be missing, and the next start has to put it in order"))))
+  (flush)
+  (Thread/sleep 100)                                     ; the serial line's last bytes
+  (sc/Reboot how))
+(defn halt "Ends what runs, writes the disk, leaves it clean, and asks for the power off. Where this isn't process 1, in a trial on a system that runs, it ends this program alone."
+  [] (end! "init: the end" 0x4321fedc))                    ; LINUX_REBOOT_CMD_POWER_OFF
+
 (load-file (str (or (.getParent (File. ^String *file*)) ".") "/prompt.ae"))
 (let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/program.ae"))] (when (.exists f) (load-file (str f)))) ; (sh): on a disk that has a shell
+(let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/cc.ae"))] ; (cc): on a disk that has the compiler's sources
+  (when (.exists f) (load-file (str f)) (words/add! "programs in C" (resolve 'cc/cc))))
 (doseq [f ["serve.ae" "net.ae"]] (load-file (str (or (.getParent (File. ^String *file*)) ".") "/" f)))
 (defn settle "Waits until process 1 has no running child but the services, then a second more."
   [] (while (let [own (set (map :pid (serve/services)))] (some #(and (= 1 (:parent %)) (not= "Z" (:state %)) (not (own (:pid %)))) (all))) (Thread/sleep 100)) (Thread/sleep 1000))
 (words/add! "what runs" #'run #'reaped)
 (when (some #{"kept"} *command-line-args*)               ; the monitor has a disk file for this machine
-  (reset! words/keeper #(let [e (go.disk/Keep)] (case e 0 nil -1 "a file that was removed is still open in a program" 5 "the host could not write its file" (str "error " e)))))
+  (reset! words/keeper #(let [e (@words/rooted (fn [] (go.disk/Keep true)))] (case e 0 nil -1 "a file that was removed is still open in a program" 5 "the host could not write its file" (str "error " e)))))
 (defn keep "Has this machine's disk on the host's file now, whole, as (halt) does at the end: what is written stays, even if the machine is cut off right after. The editor does it
   at each save. With a function it is the language's own keep."
   ([] (if-let [f @words/keeper]
@@ -181,6 +213,7 @@
     (let [e (go.disk/Ether)]
       (if (zero? e) (do (.mkdirs (File. "/etc")) (spit "/etc/resolv.conf" "nameserver 10.0.2.3\n")) (println "init: eth0 stays down, error" e))))
   (reset! at-end #(reset! serve/over true))
+  (when person ((resolve 'init/begin-for) person))        ; init/who.ae, which Arbace's own disk has not
   (serve/begin-all))
 (println (str "init: process " (sc/Getpid) " is Arbace " (:describe (read-string (str (System/getProperty "arbace.version")))) ", on Linux "
               (str/trim (slurp "/proc/sys/kernel/osrelease"))))
@@ -190,6 +223,11 @@
 (refer 'init)
 (refer 'serve :only '[services serve start log]) (refer 'net :only '[digest fetch lookup net ports trust])
 (refer 'words :only (into '[help draw add!] (for [[_ vs] @words/words v vs :when (= "words" (str (:ns (meta v))))] (:name (meta v)))))
+(when (find-ns 'cc) (refer 'cc :only '[cc]))
+(when-not init/first?                                    ; whoever started this has the terminal back as it was, however it ends; but for a kill, which leaves nobody here to do it
+  (reset! init/at-end #(go.term/Back))
+  (.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (go.term/Back))))
+  (reset! init/no-more #(if (seq (when-let [f (resolve 'init/jobs)] (f))) (println ";; programs run here or are stopped, (jobs): (halt) ends them too") (init/halt))))
 (let [e (go.term/Raw)] (when-not (zero? e) (println "init: the terminal keeps its own ways, error" e)))
 (#'init/prompt-thread *ns*)
 (#'init/console)

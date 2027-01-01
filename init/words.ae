@@ -236,3 +236,8 @@
          (println "no word of this prompt:" (str w)))))
 
 (defn tabled? "Whether the prompt draws V as a table." [v] (boolean (::columns (meta v))))
+
+;; where there is an ordinary user beside root (init/who.ae), these say who does what; else nothing is different
+(def thread-begins "What a prompt's thread does first." (atom (fn [])))
+(def rooted "Does F with root's rights over files." (atom (fn [f] (f))))
+(def begun-as "The words that run RUN, a service's, as the user AS." (atom (fn [as run] (when as (throw (ex-info "there is one user here" {}))) run)))

@@ -15,7 +15,8 @@ writes it came in, and never again. (Until 2026-12-29 the whole transcript was s
 
 (go/func newEnder ^{:tag (* ender)} []
   (addr (lit ender :marks (lit (slice mark) (lit _ "---[ end Kernel panic" "panic end marker") (lit _ "reboot: System halted" "system halted")
-        (lit _ "reboot: Power off not available: System halted instead" "system halted")))))
+        (lit _ "reboot: Power off not available: System halted instead" "system halted")
+        (lit _ "reboot: Restarting system" "powered off (the guest asked for a restart)"))))) ; its last word before the reset; a machine here starts once
 
 (go/method next
   "next is why the guest has ended, \"\" while it has not. A marker begins its line, or follows the kernel's clock there (PRINTK_TIME): a program may

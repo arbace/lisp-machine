@@ -374,7 +374,13 @@ something that was written to it since.\n"
             (when (or (!= (at 1 0 0) 0) (!= (.-syncs p) 0) (!= (flush) 0) (!= (.-syncs p) 1))
               (.Error t "a flush doesn't wait for the disk"))
             (set! (.-err p) syscall/EIO)
-            (when (or (!= (flush) 1) (!= (flush) 1) (!= (at 1 0 0) 1) (!= (at 0 0 2) 0) (!= (.-syncs p) 1))
+            (when (or (!= (.end d 0) 5) (!= (flush) 1) (!= (.end d 3) 3))
+              (.Error t "the machine's end when the last flush fails"))
+            (set! (values (.-broken d) (.-err p)) (values false nil))
+            (when (or (!= (.end d 0) 0) (!= (.end d 124) 124) (!= (.-syncs p) 3))
+              (.Error t "the machine's end"))
+            (set! (.-err p) syscall/EIO)
+            (when (or (!= (flush) 1) (!= (flush) 1) (!= (at 1 0 0) 1) (!= (at 0 0 2) 0) (!= (.-syncs p) 3) (!= (.end d 0) 5))
               (.Error t "after a flush that failed"))))))))
 
 (go/func TestDiskRefusal [^{:tag (* testing/T)} t]

@@ -60,6 +60,11 @@
 #               disk, DIR/next.img (PROGRAMS as for image-klink)
 #   image-klink the disk of both, DIR/klink.img, made anew; PROGRAMS: a directory with xz (made by Arbace's bin/lib/kernel-xz), cirun (Arbace's C
 #               interpreter), the build's own programs read by it, NAME.nodes (bin/lib/kernel-hostprog), and x86m, that processor (Arbace's bin/repr-asm x86m light)
+#   cc          C at the prompt (init/cc.ae, plan/SELF.md): programs written, compiled, linked and run in the machine by Arbace alone, the C library's units made there too, from their sources (init/cc.session);
+#               judged against results/user/cc.txt, and the programs against the host's, byte for byte (cc-host). Ten minutes or more. cc-control: a fault planted in the compiler, which must be told
+#   cc-host     the same programs made on this host: results/user/cc-host.tsv
+#   tty-cc      you at the prompt, on the disk that session left, its C library made; without one, the first program makes it. image-cc: the disk before it. MUSL: a directory with musl-1.2.6, as Arbace's
+#               `bin/ci musl ensure` leaves it, and forms/index.edn (default: Arbace's .tmp/ci-musl)
 #   kernel-record, look-record, made-record, module-record, apart-record, inside-record, kexec-record, next-record   the same, recorded instead
 # KERNEL, before any step: which kernel. Its sessions are recorded on gcc's; an answer that tells of the image is held to the running image's own symbols first (bin/lib/usersaid.ae)
 #   own         the machine's configuration by Arbace's own compiler, assembler and linker, no other program in its build (bin/own-kernel; OWN=DIR, default the store's own/b4-own)
@@ -112,6 +117,26 @@ b4_rev=89746a755907600346eeca19aafdf7045aefcc18 c2r_rev=${C2R_ARBACE:-89746a7559
 # what links a kernel at the prompt (klink, next): it tells a source that was written since (arbace.asm.recorded/touched)
 link_rev=89746a755907600346eeca19aafdf7045aefcc18
 
+# the C compiler for programs (cc): the first commit whose native back end makes ordinary ones
+cc_rev=${CC_ARBACE:-0d878a84badff294237d2e23a3febfec005bdb30}
+# cc_tree DIR: what compiles C at the prompt, beside the prompt: the compiler's sources, the headers, musl's sources
+cc_tree() {
+  local m=${MUSL:-$ARBACE/.tmp/ci-musl} a=$1.arbace
+  [ -f "$m/musl-1.2.6/obj/include/bits/alltypes.h" ] && [ -f "$m/forms/index.edn" ] || { echo "boot-user: no C library's sources in $m (Arbace's bin/ci musl ensure; MUSL=DIR)" >&2; return 1; }
+  rm -rf "$a"; mkdir -p "$1" "$a"
+  git -C "$ARBACE" archive "$cc_rev" arbace/c arbace/kernel arbace/kernel.ae arbace/repr/c.ae arbace/repr/c arbace/asm arbace/repr/asm arbace/repr/asm.ae arbace/repr/kept.ae arbace/datafile.ae \
+    test/core/flat.edn test/c/gcc-macros.edn test/c/gcc-options.edn asm/amd64 | tar x -C "$1" || return 1
+  git -C "$ARBACE" archive "$cc_rev" c/include c/target bin/lib/core/static-amd64.lds | tar x -C "$a" || return 1
+  ARBACE_PATH=$1 "$exe" "$repo/bin/lib/usercc.ae" "$a" "$m/musl-1.2.6" "$m/forms/index.edn" "$1" 2>&1 | { grep -v 'recur arg\|^Reflection\|^Auto-boxing' || true; }
+  [ "${PIPESTATUS[0]}" = 0 ] && [ -s "$1/names.edn" ] && rm -r "$a"
+}
+
+# the disk cc.img is there, of the machine's files as they are now and of that Arbace
+cc_present() {
+  local f; [ -f "$dir/cc.img" ] && [ "$(cat "$dir/cc.of" 2>/dev/null)" = "$cc_rev" ] || return 1
+  for f in cc.ae user.ae "${own_files[@]:1}" first.c ../bin/lib/usercc.ae; do [ ! "$repo/init/$f" -nt "$dir/cc.img" ] || return 1; done
+}
+
 # the disk of the executable, by its size and date (its content is Arbace's to pin); a machine maps it, so it is never written in place
 shared=$LISPM_WORK/user; mkdir -p "$shared"
 exe_img=$shared/arbace-$(stat -Lc '%s-%Y' "$exe").img
@@ -144,7 +169,7 @@ exe_disk() {
 own_files=(init.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
 # image prompt|kernel|module|klink|kexec|next: DIR/NAME.img (the prompt's was user.img until 2026-12-28; that name is left to a checkout of before, for each puts the files of its own image on your disk).
 # What makes it failed: that is said and nothing goes on without the disk (exit, for a step in parentheses or behind || is not ended by set -e)
-declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M)
+declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M [cc]=128M)
 image() {
   local t f
   rm -rf "$dir/tree"; t=$dir/tree; mkdir "$t"
@@ -155,6 +180,9 @@ image() {
     mkdir "$t"/{bin,lib,etc}; cp -L "${BUSYBOX:-/bin/busybox}" "$t/bin/busybox"; cp -L /lib/ld-musl-x86_64.so.1 "$t/lib/"
     printf '%s\n' '#!/bin/busybox sh' '[ "$1" = bound ] || exit 0' '/bin/busybox ifconfig eth0 "$ip" netmask "$subnet" && /bin/busybox route add default gw "$router" && echo "nameserver $dns" > /etc/resolv.conf' > "$t/lease"
     chmod 755 "$t/lease" "$t/bin/busybox" "$t/lib/ld-musl-x86_64.so.1"
+  elif [ "$1" = cc ]; then
+    cc_tree "$t/src" || { echo "boot-user: the disk cc.img is not made" >&2; exit 1; }
+    cp "$repo/init/cc.ae" "$t/"
   elif [ "$1" != prompt ] && [ "$1" != lasting ]; then
     mkdir "$t/src"
     git -C "$ARBACE" archive "$c2r_rev" arbace/c arbace/kernel arbace/kernel.ae arbace/repr/c.ae arbace/repr/c arbace/repr/rust arbace/repr/rust.ae test/c/host \
@@ -183,6 +211,7 @@ image() {
   disk_of "$t" "$dir/new.img" "${size[$1]%M}" 16384 user 6 || { echo "boot-user: the disk $1.img is not made" >&2; exit 1; }
   mv -f "$dir/new.img" "$dir/$1.img"
   rm -r "$t"
+  [ "$1" != cc ] || echo "$cc_rev" > "$dir/cc.of"
   ls -l "$dir/$1.img"
 }
 
@@ -309,10 +338,11 @@ lasting_modules() {
 }
 # lasted NAME SESSION RAW: one machine on a disk that lasts, its session in NAME.session; then its bytes, taken from RAW or the layers, without a fault by e2fsck
 lasted() {
-  local raw=$3
-  boot "$1" "kept cols=160" -timeout "${TIMEOUT:-300s}" -session "$repo/init/$2.session" -prompt 'user=> ' > "$dir/$1.txt" 2> "$dir/$1.err" || true
+  local raw=$3 st=0
+  boot "$1" "kept cols=160" -timeout "${TIMEOUT:-300s}" -session "$repo/init/$2.session" -prompt 'user=> ' > "$dir/$1.txt" 2> "$dir/$1.err" || st=$?
   session "$dir/$1.txt" > "$dir/$1.session"; cat "$dir/$1.err"
   grep -qE '^kdvmm: (system halted|powered off);' "$dir/$1.err" || { echo "FAIL: $1: the machine did not halt: $dir/$1.txt"; return 1; }
+  [ "$st" = 0 ] || { echo "FAIL: $1: the disk may not be whole on this host (kdvmm $st): $dir/$1.err"; return 1; }
   if [ -z "$raw" ]; then raw=$dir/lasting.raw; rm -f "$raw"; "$repo/bin/kdvmm" layers raw "$dir/lasting.top" "$raw" || return 1; fi
   e2fsck -fn "$raw" > "$dir/$1.fsck" 2>&1 || { echo "FAIL: $1: the disk has faults: $dir/$1.fsck"; return 1; }
   echo "ok: $1: the machine halted, and e2fsck finds the disk clean"
@@ -322,6 +352,7 @@ lasted() {
 want=$records/session.txt disk=prompt talk=user
 # the disk that holds the kernel's sources too, and what c2r needs of memory and environment
 own_kernel() { disk=kernel mem=${USER_MEM:-2048} ENVIRON="GOMEMLIMIT=1500MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn"; }
+own_cc() { disk=cc mem=${USER_MEM:-3328}; ENVIRON="TMPDIR=/tmp GOMEMLIMIT=$((mem - 800))MiB ARBACE_PATH=/src REPR_ASM_TABLE=/src/asm/amd64/table.edn ARBACE_C_HOST=/src/target ARBACE_C_SYSROOT=/src/sysroot"; }
 # same_arbace AT STEP: the checkout AT compiles as the disk's Arbace does
 same_arbace() {
   git -C "$1" diff --quiet "$c2r_rev" -- arbace asm bin test/core test/c || { echo "boot-user $2: AT=$1 isn't $c2r_rev" >&2; return 1; }
@@ -420,7 +451,7 @@ while [ $# -gt 0 ]; do
   if [ -n "$other" ]; then
     # the records are of gcc's; the steps of the other kernels have nothing to do with this one
     no() { echo "boot-user: KERNEL=$asked: no step $step: $1" >&2; exit 2; }
-    case $step in tty | run | words | control | kept-take) ;;
+    case $step in tty | run | words | control | kept-take | cc | cc-control | tty-cc | image-cc) ;;
       *record | made-host | first | exe-disk) no "it is of the reference's" ;;
       module | tty-module | image-module | first-cpio | *next) [ -n "$first" ] || no "it begins on Alpine's configuration (KO=DIR)" ;;
       serve*) no "it needs a kernel with sockets (b4c, alp)" ;;
@@ -429,13 +460,14 @@ while [ $# -gt 0 ]; do
       *) [ "$name" = own ] || no "it tells nothing of this kernel" ;; esac
   fi
   monitor_of "$step"
-  [[ $step = first* || $step = exe-disk || $step = module* || $step = klink* || $step = apart* || $step = inside* || $step = kexec* || $step = next* || $step = image* || $step = tty* || $step = kept* ]] || present || image prompt
+  [[ $step = first* || $step = exe-disk || $step = module* || $step = klink* || $step = apart* || $step = inside* || $step = kexec* || $step = cc* || $step = next* || $step = image* || $step = tty* || $step = kept* ]] || present || image prompt
   case $step in
     image) image prompt ;;
     image-kernel) image kernel ;;
     image-klink) (own_klink; image klink) || bad=1 ;;
     image-next) (own_next; image next) || bad=1 ;;
     image-kexec) (own_kexec; ENVIRON=$KEXECS; image kexec) || bad=1 ;;
+    image-cc) image cc ;;
     image-module) (own_module; image module) || bad=1 ;;
     first) first || bad=1 ;;
     first-cpio) (own_module; first_cpio) || bad=1 ;;
@@ -530,6 +562,30 @@ while [ $# -gt 0 ]; do
         [ "$rec" = kexec ] || cp "$dir/kexec.session" "$repo/results/user/kexec.txt"
         want=$repo/results/user/kexec.txt; judge kexec || st=1
         exit $st) || bad=1 ;;
+    cc | cc-record)
+      (own_cc; talk=cc; rec=$step; step=cc; TIMEOUT=${TIMEOUT:-3000s}; cc_present || image cc > /dev/null
+        KEEP=1 typed cc "" || exit 1
+        grep '^;; ' <(sed 's/\r//g' "$dir/cc.txt") | grep ' ms\(;\|$\)' || true
+        st=0; while IFS=$'\t' read -r p sum; do
+          [ "$(own cat "$dir/cc.after" "/work/$p" | sha256sum | cut -c1-64)" = "$sum" ] && echo "ok: cc: the program $p made in the machine is the host's, byte for byte" || { echo "FAIL: cc: the program $p isn't the host's (cc-host)"; st=1; }
+        done < <(grep -v '^;;' "$repo/results/user/cc-host.tsv")
+        [ "$rec" = cc ] || cp "$dir/cc.session" "$repo/results/user/cc.txt"
+        want=$repo/results/user/cc.txt; judge cc || st=1
+        [ $st = 0 ] && mv "$dir/cc.after" "$dir/cc-made.img"; exit $st) || bad=1 ;;
+    cc-control)
+      (own_cc; talk=cc; disk=cc-made; TIMEOUT=${TIMEOUT:-1500s}; [ -f "$dir/cc-made.img" ] || { echo "boot-user cc-control: it begins on the disk that cc leaves" >&2; exit 1; }
+        # the question in mean(), whether there was a word at all, the wrong way round in what the compiler writes
+        typed cc-control "fault=words.c=branch:mean:2" || exit 1
+        want=$repo/results/user/cc.txt; if judge cc-control > "$dir/cc-control.judge"; then echo "FAIL: cc-control: with a fault in the compiler the session passes"; exit 1; fi
+        # beside the library, there already, only what ./words prints may differ, and it must
+        grep '^[<>]' "$dir/cc-control.diff" | grep -vE '^[<>] (true|false|-?(nan|[0-9.]+) letters on average)$' && { echo "FAIL: cc-control: something else differs"; exit 1; }
+        grep -qE '^[<>] -?(nan|[0-9.]+) letters on average$' "$dir/cc-control.diff" && echo "ok: cc-control: the planted fault is told, by the lines of ./words alone:" || { echo "FAIL: cc-control: ./words prints what it should"; exit 1; }
+        cat "$dir/cc-control.diff") || bad=1 ;;
+    cc-host)
+      (h=$dir/cc-host; rm -rf "$h"; mkdir -p "$h/work" "$h/tmp"; cc_tree "$h/src" > /dev/null || exit 1
+        cd "$h/work" && ARBACE_PATH=$h/src REPR_ASM_TABLE=$h/src/asm/amd64/table.edn ARBACE_C_HOST=$h/src/target ARBACE_C_SYSROOT=$h/src/sysroot CC_SRC=$h/src CC_WORK=$h/tmp CC_LIBC=${CC_LIBC:-$h/libc} \
+          GOMEMLIMIT=${GOMEMLIMIT:-1700MiB} "$exe" "$repo/bin/lib/cc-host.ae" "$repo/init/cc.session" > "$h/said" 2> "$h/err" || { tail -5 "$h/err" >&2; exit 1; }
+        grep '^;;' "$h/said"; { echo ";; Arbace's commit $cc_rev"; grep -v '^;;' "$h/said"; } > "$repo/results/user/cc-host.tsv"; cat "$repo/results/user/cc-host.tsv") || bad=1 ;;
     module | module-record)
       own_module; talk=module TIMEOUT=${TIMEOUT:-1200s}
       [ -f "$dir/first.cpio" ] || first_cpio; [ -f "$dir/module.img" ] || image module
@@ -560,12 +616,12 @@ while [ $# -gt 0 ]; do
         then echo "ok: control: without the reaping the orphan stays, and only that differs:"; cat "$dir/control.diff"
         else echo "FAIL: control: it differs otherwise than by the orphan:"; cat "$dir/control.diff"; bad=1; fi
       else echo "FAIL: control: without the reaping the session passes"; bad=1; fi ;;
-    tty | tty-kernel | tty-module | tty-klink | tty-kexec | tty-next)
+    tty | tty-kernel | tty-module | tty-klink | tty-kexec | tty-next | tty-cc)
       # a terminal, and this program in its foreground: behind a wrapper that isn't (timeout without --foreground), stty would stop here for ever
       [ -t 0 ] && [ -t 1 ] || { echo "boot-user tty: no terminal to type at" >&2; exit 1; }
       read -r pgrp fore < <(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f3,6)
       [ "$pgrp" = "$fore" ] || { echo "boot-user tty: this isn't the terminal's foreground program (a wrapper as timeout needs --foreground): the terminal can't be set" >&2; exit 1; }
-      case $step in tty-kernel) own_kernel ;; tty-klink) own_klink ;; tty-kexec) own_kexec; ENVIRON=$KEXECS ;; tty-next) own_next ;; tty-module) own_module; [ -f "$dir/first.cpio" ] || first_cpio ;; esac
+      case $step in tty-kernel) own_kernel ;; tty-klink) own_klink ;; tty-kexec) own_kexec; ENVIRON=$KEXECS ;; tty-next) own_next ;; tty-cc) own_cc; [ -f "$dir/cc-made.img" ] || cc_present || image cc > /dev/null; [ ! -f "$dir/cc-made.img" ] || disk=cc-made ;; tty-module) own_module; [ -f "$dir/first.cpio" ] || first_cpio ;; esac
       [ -f "$dir/$disk.img" ] || image "$disk"
       out=() own="" keeps=""
       case ${KEPT:-1} in 0 | 1) ;; *) echo "boot-user tty: KEPT=$KEPT: 0, a fresh disk, or 1, your own" >&2; exit 1 ;; esac

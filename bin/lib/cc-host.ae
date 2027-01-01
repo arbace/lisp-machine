@@ -1,0 +1,12 @@
+;; The programs of init/cc.session made on this host: cc-host.ae SESSION, in an empty directory. The session's lines that write a file or compile, by the same init/cc.ae on the same sources (CC_SRC); nothing made is
+;; started, and what the session refuses is refused here. Then a line a program: its name and its SHA-256, which the machine's must be (bin/boot-user cc).
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(load-file (str host/repo "/init/cc.ae"))
+(refer 'cc :only '[cc])
+(when (seq (.list (java.io.File. "."))) (host/die "cc-host: this directory isn't empty"))
+(let [made (atom #{})]
+  (doseq [l (host/lines (slurp (first *command-line-args*))) :when (re-find #"^\((spit|cc|lines|defn|doseq) " l)]
+    (try (let [r (eval (read-string l))] (when (map? r) (swap! made conj (:program r)) (println ";;" r)))
+         (catch Exception e (println (str ";; " (.replace (str (.getMessage e)) "\n" "\n;; "))))))
+  (doseq [p (sort @made)] (host/say (str p "\t" (host/sha256 (host/bytes-of p))))))
+(host/end 0)

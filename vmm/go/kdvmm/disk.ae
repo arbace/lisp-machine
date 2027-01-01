@@ -14,10 +14,10 @@
 ;;
 ;; With -disk-file FILE, or -disk-layers TOP, in place of -disk the disk lasts (store.ae): what the guest writes goes into the file at once, and a flush waits for this
 ;; host's disk. What this host can't do is an I/O error for the guest, said on stderr; after a flush that failed nothing more is written, for
-;; nobody knows then what is on the disk. These two offer requests of many pieces too.
+;; nobody knows then what is on the disk, and the program ends with 5 where it would have ended with 0. These two offer requests of many pieces too.
 ;;
 ;; A request is served in the exit that notifies the queue, on the vCPU's thread: complete before the guest's next instruction, so
-;; at the same place of its run each time. A request of another shape ends the run by name (exit 4), as what virtio.ae refuses does.
+;; at the same place of its run each time. A request of another shape ends the run by name (of kdvmm: exit 4), as what virtio.ae refuses does.
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "disk.go"
@@ -32,6 +32,8 @@
   [featSegMax (<< 1 2)] ; VIRTIO_BLK_F_SEG_MAX: -disk-dma's
   [featAccess (<< 1 33)] ; VIRTIO_F_ACCESS_PLATFORM: -disk-dma's
   [diskPieces (- diskQueue 2)])
+
+(go/var ^{:doc "program is who says on stderr what this host can't do; a program that shares this file sets its own name at its start.\n"} program "kdvmm")
 
 (go/type disk (struct
     mmio
@@ -67,8 +69,19 @@
 (go/method failed
   "failed says an error of this host's on stderr, and is the status of the request.\n"
   ^byte [^{:tag (* disk)} d ^string what ^error err]
-  (fmt/Fprintf os/Stderr "kdvmm: the disk can't be %s: %v\n" what err)
+  (fmt/Fprintf os/Stderr "%s: the disk can't be %s: %v\n" program what err)
   1)
+
+(go/method end
+  "end has all that was written last, flushed or not, for the machine's end is no pulled plug. It is the program's exit status: code, but 5 in place of 0\nwhen the disk may not be whole on this host.\n"
+  ^int [^{:tag (* disk)} d ^int code]
+  (when (and (!= (.-s d) nil) (not (.-broken d)))
+    (when [err (.sync (.-s d))] (!= err nil)
+      (.failed d "flushed" err)
+      (set! (.-broken d) true)))
+  (when (and (.-broken d) (== code 0))
+    (return 5))
+  code)
 
 (go/method ring ^{:tag (* vring)} [^{:tag (* disk)} d ^uint32 i]
   (when (!= i 0)
@@ -150,7 +163,7 @@
           (when (and (!= (.-keep d) nil) (.whole d))
             (let [t (time/Now)]
               (if [err ((.-keep d))] (!= err nil) (do
-                  (fmt/Fprintf os/Stderr "kdvmm: the disk is not kept: %v\n" err)
+                  (fmt/Fprintf os/Stderr "%s: the disk is not kept: %v\n" program err)
                   (set! status ioerr))
                 (set! (.-kept d) (append (.-kept d) (.Milliseconds (time/Since t)))))))
           (if (.-broken d)

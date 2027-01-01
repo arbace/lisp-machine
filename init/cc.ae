@@ -1,0 +1,138 @@
+;; C at the prompt (plan/SELF.md): a C program compiled, linked and run in the machine, by Arbace alone: its preprocessor, its C compiler with the native back end, its assembler and
+;; its linker, on the disk's /src as sources that this prompt loads at the first use, or compiled into the machine's /arbace. The C library is musl, whose C sources are on the disk:
+;; the units a program comes to need are compiled here too, once, and kept.
+;;   (cc "hello.c")  (run "./hello")  (cc "main.c" "list.c" :to "list" :with ["-DN=3"])
+;; init/user.ae loads this where the disk has it. bin/lib/usercc.ae makes what is on the disk; none of it is in this repository. On a host the same file, with CC_SRC, CC_WORK and CC_LIBC, as an ordinary user.
+(ns cc (:require [arbace.string :as str]) (:import (java.io File)))
+
+(def ^:private src "Where the compiler's and the library's sources are." (or (System/getenv "CC_SRC") "/src"))
+(def ^:private work "The objects and texts of the programs made." (or (System/getenv "CC_WORK") "/tmp/cc"))
+(def ^:private libc "The library's objects made so far, a directory for each state of the compiler and of musl." (or (System/getenv "CC_LIBC") "/libc"))
+
+(defn- the [sym] (deref (or (resolve sym) (throw (ex-info (str "no " sym) {})))))
+(defn- refuse [& ws] (throw (ex-info (str/join " " ws) {})))
+(defn- file ^File [& p] (File. ^String (apply str p)))
+(defn- bytes-of ^bytes [^File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+(defn- write-whole! "The bytes B as the file F, which has them all or isn't there: written beside it, then named." [^File f ^bytes b]
+  (let [t (file (str f) ".new")]
+    (with-open [o (java.io.FileOutputStream. t)] (.write o b))
+    (when-not (.renameTo t f) (refuse (str f) "can't be written"))))
+(defn- hex [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) b)))
+
+(def ^:private tools
+  (delay
+    (when-not (.isDirectory (file src "/musl")) (refuse "there is no C library's source on this disk:" (str src "/musl")))
+    (let [t0 (System/currentTimeMillis)]
+      (println ";; the C compiler is loaded, once") (flush)
+      (binding [*err* (java.io.StringWriter.)]           ; the compiler's remarks on speed, some hundred lines
+        (run! require '[arbace.kernel.native.obj arbace.kernel.native.program arbace.asm.gld arbace.asm.amd64.obj arbace.repr.c.host]))
+      (println (str ";; the compiler is there: " (- (System/currentTimeMillis) t0) " ms")) (flush))))
+
+;; ---- what an object of the library was made by: the compiler's sources, musl's, the options. Another state has a directory of its own
+(def ^:private kept-by "The directory of the library's objects for this state of the sources."
+  (delay
+    (let [t0 (System/currentTimeMillis), d (java.security.MessageDigest/getInstance "SHA-256")
+          under (fn [p ends] (sort (for [^File f (file-seq (file src p)) :when (and (.isFile f) (some #(str/ends-with? (.getName f) %) ends))] (str f))))]
+      (doseq [f (concat (mapcat #(under % [".ae"]) ["/arbace/c" "/arbace/kernel" "/arbace/asm" "/arbace/repr"]) (under "/musl" [".c" ".h" ".s"]) (under "/target" [""]))]
+        (.update d (.getBytes (subs f (count src)))) (.update d (bytes-of (file f))))
+      (let [k (file libc "/" (subs (hex (.digest d)) 0 16))]
+        (.mkdirs k) (println (str ";; the sources of the compiler and the library read: " (- (System/currentTimeMillis) t0) " ms")) (flush)
+        (str k)))))
+
+;; ---- one unit, one object
+(def ^:private host (delay ((the 'arbace.repr.c.host/load-host) (str src "/target"))))
+(def ^:private defs (delay ((the 'arbace.kernel.passes/read-defs) src)))
+(def ^:private how "How a program's unit is compiled: Arbace's own road for programs (its bin/core-kernel native-build)." ["--hosted" "--regs" "body" "--place-always"])
+(def ^:private fault "A planted fault of the compiler's in one C file, for the session's control alone (`fault=words.c=branch:mean:2` behind /init.ae): [FILE FAULT], or nil."
+  (some #(next (re-matches #"fault=([^=]+)=(\S+)" %)) *command-line-args*))
+
+(defn- object "The object of the C file PATH, INTO/ID.o; nil when it is made, else why not. PLANTED: a fault." [^String path opts into id planted]
+  (.mkdirs (file into))
+  (let [[state :as r] (with-bindings {(resolve 'arbace.kernel.passes/*defs*) @defs
+                                      (resolve 'arbace.kernel.native.obj/*opts*) (cond-> ((the 'arbace.kernel.native.obj/with-options) (the 'arbace.kernel.native.obj/*opts*) how) planted (assoc :mutant planted))
+                                      (resolve 'arbace.c.check/*alone-kept*) (the 'arbace.c.check/*alone-kept*)}
+                        ((the 'arbace.kernel.native.obj/build-unit) @host into id path (vec opts)))]
+    (cond (not= "ok" state) (last r) (not (.isFile (file into "/" id ".o"))) "no object was written")))
+
+(defn- assembled "The object of the assembler's file PATH, INTO/ID.o; nil, or why not." [path into id]
+  (let [r ((the 'arbace.asm.amd64.obj/assemble-file) path)]
+    (if (:bytes r) (do (write-whole! (file into "/" id ".o") (:bytes r)) nil) (str (or (:error r) (:what r))))))
+
+(defn- at-once "(F X) of each X, as many at a time as there are processors; in the order of XS." [f xs]
+  (let [pool (java.util.concurrent.Executors/newFixedThreadPool (.availableProcessors (Runtime/getRuntime)))]
+    (try (mapv deref (mapv (fn [x] (let [^Callable one (bound-fn* #(f x))] (.submit pool one))) xs)) (finally (.shutdown pool)))))
+
+;; ---- the library: musl's units that the objects ask for, and those that these ask for
+(def ^:private musl-options (delay (into ["-std=c99" "-nostdinc" "-ffreestanding" "-D_XOPEN_SOURCE=700"]
+                                         (map #(str "-I" src "/musl/" %)) ["arch/x86_64" "arch/generic" "obj/src/internal" "src/include" "src/internal" "obj/include" "include"])))
+(def ^:private providers "{NAME [KIND PATH]}: which unit of musl has a name; made with the disk." (delay (read-string (slurp (str src "/names.edn")))))
+(defn- id-of [path] (str/replace (str/replace path #"^src/|\.[cs]$" "") "/" "_"))
+
+;; Who waits sees which unit is in work: its name as it is begun, the time behind it as it is done; where several are made at once, a whole line for each that is done
+(def ^:private made-now "How many units of the library were made for the program in work." (atom 0))
+(def ^:private alone? (delay (= 1 (.availableProcessors (Runtime/getRuntime)))))
+(defn- told "Does F, the making of the library's unit PATH, and says so." [path f]
+  (let [t0 (System/currentTimeMillis), line #(str ";; the C library, unit " (swap! made-now inc) ": " (str/replace path #"^src/" "")), done #(str ", " (- (System/currentTimeMillis) t0) " ms")]
+    (if @alone? (do (print (line)) (flush) (f) (println (done))) (do (f) (locking made-now (println (str (line) (done))))))
+    (flush)))
+
+(defn- library-object "The object of musl's unit [KIND PATH], made if it isn't kept yet: [its file, whether it was made now]." [[kind path]]
+  (let [id (id-of path) f (file @kept-by "/" id ".o")]
+    (if (.isFile f) [(str f) false]
+      (let [t (str work "/libc"), from (str src "/musl/" path)]
+        (.mkdirs (file t))
+        (told path #(when-let [why (if (= "S" kind) (assembled from t id) (object from @musl-options t id nil))] (refuse "the C library's" (str path ":") why)))
+        (write-whole! f (bytes-of (file t "/" id ".o"))) (run! #(.delete (file t "/" id %)) [".o" ".s"])
+        [(str f) true]))))
+
+(defn- closure "The library's objects that the program's OBJECTS need, the start first, and how many were made now." [objects]
+  (loop [todo [["C" "crt/crt1.c"]], have [], made 0]
+    (let [new (at-once library-object todo), have (into have (map vector todo new)), made (+ made (count (filter second new)))
+          held (set (map first have)), more (remove held ((the 'arbace.kernel.native.program/needs) @providers (concat objects (map (comp first second) have))))]
+      (if (seq more) (recur (vec more) have made) [(mapv (comp first second) have) made]))))
+
+;; ---- the program
+(defn- linked! "OBJECTS as the program OUT." [out objects]
+  (let [script (str src "/program.lds"), text (slurp script)
+        ;; (the header of the threads' template only where an object has one: musl takes an empty one for a template of its own)
+        threads? (some (fn [o] (some #(re-find #"^\.t(data|bss)" (str (:name %))) (:sections ((the 'arbace.asm.elf/read-file) o)))) objects)
+        lds (if threads? script (let [f (str work "/plain.lds")] (spit f (str/replace (str/replace text #"(?m)^  threads PT_TLS.*\n" "") " :threads" "")) f))
+        t (str out ".new")]
+    ((the 'arbace.asm.gld/run) (concat ["-static" "-T" lds "-o" t] objects))
+    (.setExecutable (file t) true false)
+    (when-not (.renameTo (file t) (file out)) (refuse out "can't be written"))))
+
+(defn- here ^String [] (str (java.nio.file.Files/readSymbolicLink (.toPath (File. "/proc/self/cwd")))))
+(defn- whole "The name P made whole by the directory the prompt is in (words/cd)." [^String p] (if (str/starts-with? p "/") p (let [h (here)] (str (if (= "/" h) "" h) "/" p))))
+
+;; What the compiler says of a file, as gcc puts it: file, line, and the line itself. Its own words name the line alone in the file it was given, and the file too in another.
+(defn- said [f why]
+  (if-let [[_ all] (re-matches #"(?s)(?:check-error|read-error): (.*)" (str why))]
+    (str/join "\n" (for [one (str/split all #"; (?=(?:[^\s:;]+:)?\d+:)") :let [[_ at n words] (re-matches #"(?s)(?:([^\s:;]+):)?(\d+):(?:\d+:)? ?(.*)" one)]]
+                     (if-not n (str f ": error: " one)
+                       (let [at (if (or (nil? at) (= (.getName (file at)) (.getName (file f)))) f at), g (file (whole at)), ls (when (.isFile g) (str/split-lines (slurp g))), l (get ls (dec (parse-long n)))]
+                         (str at ":" n ": error: " (str/replace words #"^error: " "") (when l (str "\n" (format "%5s" n) " | " (str/replace l "\t" "    "))))))))
+    (str f ": not compiled: " why)))
+
+(defn cc
+  "Compiles C files and links them with the C library: (cc \"hello.c\") makes ./hello, (run \"./hello\") starts it. More files than one: (cc \"main.c\" \"list.c\" :to \"list\"); the compiler's options: :with [\"-DN=3\"].
+  The first program waits for the compiler, and for the units of the library that it needs; those are kept."
+  [& words]
+  (let [[files more] (split-with string? words) {:keys [to with]} (apply hash-map more)]
+    (when-not (and (seq files) (every? #(str/ends-with? % ".c") files)) (refuse "(cc \"hello.c\"): one C file or more, whose names end in .c"))
+    (when-let [f (first (remove #(.isFile (file (whole %))) files))] (refuse "there is no" f))
+    (when-let [k (first (remove #{:to :with} (keys (apply hash-map more))))] (refuse "no word" (str k) "here: :to, :with"))
+    (let [out (or to (subs (first files) 0 (- (count (first files)) 2)))
+          _ (when (some #(= (whole out) (whole %)) files) (refuse out "is a source: nothing is written over it"))
+          _ @tools
+          t0 (System/currentTimeMillis), own (str work "/own"), ids (map-indexed (fn [i f] (str (inc i) "-" (id-of (.getName (file f))))) files)
+          whys (at-once (fn [[f id]] (.delete (file own "/" id ".o")) (when-let [why (object (whole f) with own id (when (= f (first fault)) (second fault)))] (said f why))) (map vector files ids))]
+      (when-let [w (seq (remove nil? whys))] (refuse (str/join "\n" w)))
+      (let [t1 (System/currentTimeMillis), _ (reset! made-now 0), objects (mapv #(str own "/" % ".o") ids), [library made] (closure objects), t2 (System/currentTimeMillis)
+            [start & others] library, ends (mapv #(first (library-object ["S" (str "crt/x86_64/" %)])) ["crti.s" "crtn.s"])]
+        (try (linked! (whole out) (concat [(ends 0) start] objects others [(ends 1)]))
+             (catch arbace.lang.ExceptionInfo e            ; a name that nobody defines, most often: said of the C file, not of its object
+               (refuse (str out " is not linked:") (reduce (fn [m [f o]] (str/replace m o f)) (ex-message e) (map vector files objects)))))
+        (println (str ";; compiled " (- t1 t0) " ms; the library, " made " of " (count library) " units made now, " (- t2 t1) " ms; linked " (- (System/currentTimeMillis) t2) " ms"
+                      "; this process has held " (quot (parse-long (second (re-find #"VmHWM:\s+(\d+)" (slurp "/proc/self/status")))) 1024) " MiB"))
+        {:program out :bytes (.length (file (whole out))) :files (count files) :library (count library)}))))

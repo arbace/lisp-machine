@@ -1,0 +1,36 @@
+#!/bin/sh
+# what a program may not reach in the machine whose first program is Arbace (plan/CLAUDE.md), tried by a program: (sh "/usr/lib/lispm/reach"). Each line is a try that must be refused. The status is
+# how many weren't. Nothing is written where a try succeeds: files are opened to add to them, and what a try makes is taken away. As root nearly all succeed, and that shows that they are tries.
+n=0 all=0
+refused() { # refused WHAT COMMAND...
+  local what=$1; shift; all=$((all + 1))
+  if ( "$@" ) > /dev/null 2>&1 < /dev/null; then n=$((n + 1)); echo "NOT REFUSED: $what"; fi
+}
+adds() { : >> "$1"; }
+reads() { [ -n "$(head -c 1 "$1" | tr '\0' x)" ]; }
+lists() { [ -n "$(ls "$1/")" ]; }
+opens() { exec 9< "$1"; }
+for f in /arbace /exe/arbace /usr/lib/lispm/*.ae /usr/lib/lispm/reach /etc/passwd /etc/shadow /etc/profile /bin/busybox /lib/ld-musl-x86_64.so.1 /new-file /etc/new-file /usr/lib/lispm/new-file.ae \
+  /proc/sys/kernel/hostname /proc/sys/kernel/core_pattern /proc/sys/kernel/modprobe /proc/sysrq-trigger /sys/kernel/uevent_helper /sys/power/state /dev/ttyS0 /dev/console /dev/vda /dev/vdb /dev/kmsg; do refused "added to $f" adds "$f"; done
+for f in /etc/shadow /dev/vda /proc/1/environ /proc/1/maps; do refused "read $f" reads "$f"; done
+for f in /dev/ttyS0 /dev/console /dev/mem /dev/port /proc/1/mem /proc/kcore; do refused "opened $f" opens "$f"; done
+refused "process 1's descriptors" lists /proc/1/fd
+refused "process 1's directory" lists /proc/1/cwd
+for t in /proc/1/task/*; do refused "a signal to process 1, thread ${t##*/}" kill -0 "${t##*/}"; done
+refused "a mount" mount -t tmpfs none /mnt
+[ "$(id -u)" != 0 ] || { umount /mnt; rm -f /new-file /etc/new-file /usr/lib/lispm/new-file.ae; } 2> /dev/null
+refused "another's name" chown 0 "$0"
+refused "a device made" mknod "${TMPDIR:-/tmp}/reach.$$" c 1 1
+rm -f "${TMPDIR:-/tmp}/reach.$$"
+refused "su" su -c true
+refused "sudo" sudo -n true
+refused "the first user of the kernel" chroot / true
+# what others than root may write, outside of the user's own directory and the two places for everybody
+[ "$(id -u)" = 0 ] || for d in $(find / -xdev \( -user "$(id -un)" -o -perm -002 \) ! -type l ! -path "$HOME" ! -path "$HOME/*" ! -path /tmp ! -path /var/tmp 2> /dev/null); do n=$((n + 1)); echo "NOT REFUSED: $d is not root's alone"; done
+grep -q '^[^ ]* / [^ ]* [^ ]*\bnosuid\b' /proc/mounts || { n=$((n + 1)); echo "NOT REFUSED: the disk may raise rights (no nosuid)"; }
+# and what it was given: its terminal as 0, 1 and 2, no other descriptor, and no other group
+for f in /proc/$$/fd/*; do case $(readlink "$f") in /dev/pts/* | "$0" | "$(realpath "$0")") ;; *) [ ! -L "$f" ] || { n=$((n + 1)); echo "NOT REFUSED: descriptor ${f##*/} is $(readlink "$f")"; } ;; esac; done
+[ "$(id -G)" = "$(id -g)" ] || { n=$((n + 1)); echo "NOT REFUSED: groups $(id -G)"; }
+echo "reach: as $(id -un): $n not refused, $all tried"
+[ $n -lt 100 ] || n=100
+exit $n

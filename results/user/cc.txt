@@ -1,0 +1,97 @@
+init: process 1 is Arbace arbace-core-plan-v1-21-gb7e9ae05d02b, on Linux 7.3.11
+user=> (mkdir "/work")
+"/work"
+user=> (cd "/work")
+"/work"
+user=> (.exists (java.io.File. "/libc"))
+false
+user=> (spit "hello.c" "#include <stdio.h>\n\nint main(void)\n{\n\tprintf(\"Hello from C, %d\\n\", 6 * 7);\n\treturn 0;\n}\n")
+nil
+user=> (cc "hello.c")
+;; the C compiler is loaded, once
+{:program "hello", :bytes 47560, :files 1, :library 38}
+user=> (run "./hello")
+Hello from C, 42
+0
+user=> (spit "hello.c" (.replace (slurp "hello.c") "Hello from C, %d" "Changed, and made again: %d"))
+nil
+user=> (cc "hello.c")
+{:program "hello", :bytes 47560, :files 1, :library 38}
+user=> (run "./hello")
+Changed, and made again: 42
+0
+user=> (spit "hello.c" (.replace (slurp "hello.c") "6 * 7" "6 * seven"))
+nil
+user=> (cc "hello.c")
+Execution error (ExceptionInfo) at cc/refuse (cc.ae:13).
+hello.c:5: error: 'seven' undeclared
+    5 |     printf("Changed, and made again: %d\n", 6 * seven);
+user=> (run "./hello")
+Changed, and made again: 42
+0
+user=> (spit "hello.c" (.replace (slurp "hello.c") "int main" "enum { seven = 7 };\n\nint main"))
+nil
+user=> (cc "hello.c")
+{:program "hello", :bytes 47560, :files 1, :library 38}
+user=> (run "./hello")
+Changed, and made again: 42
+0
+user=> (defn lines [f & more] (spit f (apply str (map #(str % "\n") more)) :append true))
+#'user/lines
+user=> (doseq [f ["words.h" "words.c" "main.c"]] (spit f ""))
+nil
+user=> (lines "words.h" "/* a list of words that keeps itself in order */" "struct word { struct word *next; int times; char text[]; };")
+nil
+user=> (lines "words.h" "struct word *put(struct word *list, const char *text);" "double mean(const struct word *list);")
+nil
+user=> (lines "words.c" "#include <stdlib.h>" "#include <string.h>" "#include \"words.h\"" "")
+nil
+user=> (lines "words.c" "struct word *put(struct word *list, const char *text)" "{" "\tint order = list ? strcmp(text, list->text) : -1;")
+nil
+user=> (lines "words.c" "\tif (order == 0) {" "\t\tlist->times++;" "\t\treturn list;" "\t}" "\tif (order > 0) {")
+nil
+user=> (lines "words.c" "\t\tlist->next = put(list->next, text);" "\t\treturn list;" "\t}")
+nil
+user=> (lines "words.c" "\tstruct word *w = malloc(sizeof *w + strlen(text) + 1);" "\tw->next = list;" "\tw->times = 1;")
+nil
+user=> (lines "words.c" "\tstrcpy(w->text, text);" "\treturn w;" "}" "" "double mean(const struct word *list)" "{" "\tdouble letters = 0;")
+nil
+user=> (lines "words.c" "\tint n = 0;" "\tfor (; list; list = list->next, n++)" "\t\tletters += strlen(list->text);")
+nil
+user=> (lines "words.c" "\treturn n ? letters / n : 0;" "}")
+nil
+user=> (lines "main.c" "#include <stdio.h>" "#include \"words.h\"" "" "int main(int argc, char **argv)" "{" "\tstruct word *list = NULL;")
+nil
+user=> (lines "main.c" "\tfor (int i = 1; i < argc; i++)" "\t\tlist = put(list, argv[i]);" "\tfor (struct word *w = list; w; w = w->next)")
+nil
+user=> (lines "main.c" "\t\tprintf(\"%-8s %d\\n\", w->text, w->times);" "\tprintf(\"%.3f letters on average\\n\", mean(list));")
+nil
+user=> (lines "main.c" "\treturn list ? 0 : NONE;" "}")
+nil
+user=> (cc "main.c" "words.c" :to "words" :with ["-DNONE=3"])
+{:program "words", :bytes 48488, :files 2, :library 44}
+user=> (run "./words" "pear" "apple" "fig" "apple" "quince")
+apple    2
+fig      1
+pear     1
+quince   1
+4.500 letters on average
+0
+user=> (run "./words")
+0.000 letters on average
+3
+user=> (spit "words.c" (.replace (slurp "words.c") "strcmp(text, list->text)" "strcmp(list->text, text)"))
+nil
+user=> (cc "main.c" "words.c" :to "words" :with ["-DNONE=3"])
+{:program "words", :bytes 48488, :files 2, :library 44}
+user=> (run "./words" "pear" "apple" "fig" "apple" "quince")
+quince   1
+pear     1
+fig      1
+apple    2
+4.500 letters on average
+0
+user=> (cd "/")
+"/"
+user=> (halt)
+init: the end

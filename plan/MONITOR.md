@@ -69,7 +69,7 @@ The monitor for arm64 is a program of its own. What isn't a PC's in this one, it
 flush for Linux, and twelve of their tests. Each program lists and loads them where they lie, `(load "../../go/kdvmm/disk")` from `vmm/arm64/go/`. Such a file belongs to whichever package loads it.
 Arbace's printer and `bin/kdvmm --forms` go by the package's head and pass over an `in-ns`; a `(require 'go.vmm64)` at Arbace's prompt doesn't, and with one would put the declarations into `go.kdvmm`. No name is exported for it, and nothing moved.
 
-The shared files take from their program: `fail`, `started`. That is `(fail format ...)`, which ends the program before there is a guest, and the time of the start. And the program gives `show`, `typist` and `windows` (with a terminal, the window's size for a guest that asks) its serial line as a `serial` (`session.ae`): `said`, `typed`, `left`. A machine that waits is woken in `typed`
+The shared files take from their program: `fail`, `started`. That is `(fail format ...)`, which ends the program before there is a guest, and the time of the start. What they say on stderr themselves they say as `program` (`disk.ae`), which is "kdvmm" until a program sets its own name. And the program gives `show`, `typist` and `windows` (with a terminal, the window's size for a guest that asks) its serial line as a `serial` (`session.ae`): `said`, `typed`, `left`. A machine that waits is woken in `typed`
 and `left`: here by the interrupt's line, for KVM waits in the kernel (`uart.ae`); a machine that waits in Go changes the state under its lock, then puts a token into a channel of one place, and kicks its processor. The
 devices get their memory (`mapMemory`), place and interrupt line as arguments. `test/shared-test` holds all this with a small program, `test/shared/go/`, whose guests' memory begins at 0x40000000.
 
@@ -99,4 +99,4 @@ The last form of a function is what it returns; `(return ...)` leaves it before.
 - **A device's rule**: what comes from the guest is never believed; what it does wrong ends the run by name, with exit 4. An address of the guest's is no index: `ram` (`memory.ae`) gives the bytes that are there,
   or says that none are.
 - **The tests** stand beside what they test, `*_test.ae`, and are in no list: `bin/kdvmm --test` takes all there are, `bin/kdvmm --test -run TestWindow` the one of that name.
-  `test/net-mutants` puts 102 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.
+  `test/net-mutants` puts 109 faults in and wants each told, some eight minutes; after a change of `acpi.ae`: `test/acpi-test --record`.

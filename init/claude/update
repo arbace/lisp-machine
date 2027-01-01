@@ -1,0 +1,49 @@
+#!/bin/sh
+# update DISK: this repository's own files on a disk made before them, brought up to date by the start itself (init/claude/initrd), while nothing else runs in the machine; DISK is where its root is mounted.
+# /update/new has the files as a new disk gets them (bin/boot-claude, ours); /update/older the digests that each may have had before, `-` for a file that wasn't there yet.
+# Each is compared by its digest. Are all the ones that they should be: nothing is said or written. Is one neither that nor an older one of ours: nothing is written either, and it is said. Otherwise the new
+# ones are written beside their places first, all of them, and read back; only then each takes its place by a rename. The one that stood there stays, as NAME.before-DIGEST, the first eight of its own digest. A start that is broken off
+# leaves at each place the old file or the new one, whole, and the next start does the rest. Nothing else of the disk is looked at: nothing under /home, no account, no password.
+PATH=/bin disk=$1 todo= other= new=0 changed=0 why=
+for c in sha256sum cut sort find grep mkdir rmdir cp ln mv rm chmod chown sync; do eval "$c() { /bin/busybox $c \"\$@\"; }"; done
+sum() { sha256sum "$1" 2> /dev/null | cut -c1-64; }
+before() { echo "$1.before-$(sum "$1" | cut -c1-8)"; }
+# unfit: why this file system is not to be written to; nothing when it is mounted for writing, its superblock's state (s_state) says whole and without an error, and the kernel has counted none
+unfit() {
+  grep -q "^/dev/vda $disk ext4 rw[, ]" /proc/mounts || { echo "it is not mounted for writing"; return; }
+  s=$(/bin/busybox od -An -tu2 -j1082 -N2 /dev/vda 2> /dev/null | /bin/busybox tr -d ' '); [ "$s" = 1 ] || { echo "it is not marked clean (${s:-unknown})"; return; }
+  e=$(/bin/busybox cat /sys/fs/ext4/vda/errors_count 2> /dev/null); [ "$e" = 0 ] || echo "the kernel has noted errors in it (${e:-unknown})"
+}
+cd /update/new || exit 1
+for f in $(find . -type f | sort -r); do
+  f=${f#./} at=$disk/$f
+  if [ -L "$at" ]; then have=link; elif [ -e "$at" ]; then have=$(sum "$at"); else have=-; fi
+  [ "$have" != "$(sum "$f")" ] || continue
+  if grep -qxF -e "$have  $f" /update/older; then todo="$todo $f"; else other="$other /$f"; fi
+done
+[ -z "$other" ] || { echo "update: changed by somebody, or of a version not known here:$other. So none of the newer files was put on the disk, and nothing on it was changed; the machine starts as it did."; exit 1; }
+[ -n "$todo" ] || exit 0
+u=$(unfit); [ -z "$u" ] || { echo "update: this disk's file system: $u. Nothing on the disk was changed; the machine starts as it did."; exit 1; }
+
+# all beside their places (.new-0101: the first version's name for them, so that what a broken-off start of it left is written over), and what stands there by its second name
+linked=
+for f in $todo; do
+  at=$disk/$f
+  mkdir -p "${at%/*}" && cp "$f" "$at.new-0101" && chown 0:0 "$at.new-0101" && chmod "$(/bin/busybox stat -c %a "$f")" "$at.new-0101" && /bin/busybox fsync "$at.new-0101" || { why="/$f could not be written"; break; }
+  [ "$(sum "$at.new-0101")" = "$(sum "$f")" ] || { why="/$f was not written whole"; break; }
+  [ ! -e "$at" ] || { changed=$((changed + 1)); was=$(before "$at"); [ -e "$was" ] || { ln "$at" "$was" && linked="$linked $was"; } || { why="/$f could not be kept"; break; }; }
+  [ -e "$at" ] || new=$((new + 1))
+done 2> /dev/null
+sync
+[ -n "$why" ] || { u=$(unfit); [ -z "$u" ] || why="the file system: $u"; }
+if [ -n "$why" ]; then
+  for f in $todo; do rm -f "$disk/$f.new-0101"; done
+  rm -f $linked
+  rmdir "$disk/usr/lib/lispm" 2> /dev/null
+  sync; echo "update: $why. Is the disk full? Nothing on the disk was changed; the machine starts as it did."; exit 1
+fi
+
+for f in $todo; do mv -f "$disk/$f.new-0101" "$disk/$f" || { sync; echo "update: stopped at /$f; the next start goes on with it."; exit 1; }; done
+sync
+echo "update: the file system is clean, and the disk has the machine's newer files now: $new new, $changed changed (the older one kept as NAME.before-DIGEST); /home was not touched."
+case "$todo " in *" usr/bin/arbace "*) echo "update: new: type arbace for Arbace's prompt." ;; esac

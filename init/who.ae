@@ -1,0 +1,52 @@
+;; Who does what in a machine with an ordinary user, whose first program is Arbace (plan/CLAUDE.md): process 1 is root, a program that is started at the prompt is that user, and the prompt's own
+;; work on files is that user's too. So what (mkdir) or (spit) makes at home is theirs, and a link that a program planted there doesn't lead root's hand elsewhere. That guards against slips and
+;; planted links; it is no wall against code evaluated at the prompt, which is process 1's and can do all: (as-root) is there for it to say so.
+;; Loaded by program.ae; it does nothing until `with-user!`.
+(ns go.who (:require [arbace.go :as go]))
+(go/file "who.go" :imports [[runtime "runtime"] [syscall "syscall"]])
+(go/func Lock "Lock has the caller keep its thread of the kernel's, which ends with it.\n" [] (runtime/LockOSThread))
+(go/func Now "Now is the user as whom this thread works on files.\n" ^int [] (let [(values r _ _) (syscall/Syscall syscall/SYS_SETFSUID 0xffffffff 0 0)] (return (conv int r)))) ; (no user has that number: setfsuid(2) only answers)
+(go/func Files "Files has this thread, which must be a locked one, work on files as the user u of the group g from now on: whether it does. Root's rights over files go with root's number.\n"
+  ^bool [^int u ^int g]
+  (syscall/Syscall syscall/SYS_SETFSGID (conv uintptr g) 0 0)
+  (syscall/Syscall syscall/SYS_SETFSUID (conv uintptr u) 0 0)
+  (let [(values r _ _) (syscall/Syscall syscall/SYS_SETFSGID 0xffffffff 0 0)] (return (and (== (Now) u) (== (conv int r) g)))))
+
+(in-ns 'init)
+(require 'go.syscall)
+(defn- account "The user NM of /etc/passwd." [nm]
+  (or (some (fn [l] (let [[n _ u g _ home shell] (str/split l #":")] (when (= n nm) {:name n :uid (parse-long u) :gid (parse-long g) :home home :shell shell}))) (str/split-lines (slurp "/etc/passwd")))
+      (throw (ex-info (str "there is no user " nm " in /etc/passwd") {}))))
+(def ordinary "The user that programs and the prompt's files belong to; nil where there is none but the one that this runs as." (atom nil))
+
+(defn- files-as! [{:keys [uid gid name]}] (when-not (go.who/Files uid gid) (throw (Error. (str "init: this thread can't work on files as " name)))))
+(defn- theirs! "This thread's work on files is the ordinary user's from now on." [] (when-let [u @ordinary] (go.who/Lock) (files-as! u)))
+(defn- rooted "(F), its work on files root's; the thread is the ordinary user's again behind it." [f]
+  (if (or (nil? @ordinary) (zero? (go.who/Now))) (f)
+    (do (files-as! {:uid 0 :gid 0 :name "root"}) (try (f) (finally (files-as! @ordinary))))))
+(defmacro as-root "Does the forms of BODY with root's rights over files: (as-root (spit \"/etc/motd\" \"hello\\n\")). The prompt's own files are the ordinary user's else. A (future) begun in it is that user's still." [& body]
+  `(#'init/rooted (fn [] ~@body)))
+
+(defn- service-as "The words RUN, a service's, as the user AS, or the ordinary one: busybox's su, which takes the place of itself." [as run]
+  (let [u (or as (:name @ordinary))] (if (or (nil? u) (= u "root")) run (into ["/bin/su" "-s" "/bin/sh" (:name (account u)) "-c" "exec \"$@\"" "sh"] run))))
+(defn- environment "What a program is started with as the user U: nothing of process 1's but the terminal's kind." [{:keys [name home shell uid]}]
+  (merge {"HOME" home "USER" name "LOGNAME" name "SHELL" shell "PATH" (if (zero? uid) "/usr/sbin:/usr/bin:/sbin:/bin" "/usr/bin:/bin") "LANG" "C.UTF-8"}
+         (into {} (for [[k re] {"TERM" #"term=(.+)" "COLORTERM" #"color=(.+)"} :let [v (some #(second (re-matches re %)) *command-line-args*)] :when v] [k v]))))
+
+(defn- with-user!
+  "From now on NM is the ordinary user: of the programs, of the prompts' files, and of what (future), (send) and (send-off) do, whose threads Arbace makes here. A thread made otherwise, (Thread. f), is root's."
+  [nm]
+  (reset! ordinary (account nm))
+  (let [pool #(java.util.concurrent.Executors/newCachedThreadPool
+                (reify java.util.concurrent.ThreadFactory
+                  (newThread [_ r] (doto (Thread. (fn [] (theirs!) (.run ^Runnable r))) (.setDaemon true)))))]
+    (set-agent-send-executor! (pool)) (set-agent-send-off-executor! (pool)))
+  (reset! words/thread-begins theirs!) (reset! words/rooted rooted) (reset! words/begun-as service-as)
+  (words/add! "the machine" #'as-root))
+
+(defn- begin-for "What the start of a machine with the ordinary user NM needs beyond the mounts (init/user.ae)." [nm]
+  (when-not (.exists (File. "/dev/fd")) (java.nio.file.Files/createSymbolicLink (.toPath (File. "/dev/fd")) (.toPath (File. "/proc/self/fd")) (make-array java.nio.file.attribute.FileAttribute 0)))
+  (when (.exists (File. "/etc/hostname")) (spit "/proc/sys/kernel/hostname" (slurp "/etc/hostname")))
+  (spit "/proc/sys/kernel/printk" "3 4 1 3\n")              ; the kernel's own lines, but for its errors, stay out of the screen: (messages)
+  (with-user! nm)
+  (go.syscall/Chdir (:home @ordinary)))

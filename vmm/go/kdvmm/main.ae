@@ -30,8 +30,10 @@
 ;;
 ;; It stops at the panic's end marker ("---[ end Kernel panic", once its line is complete: exit 0, "panic end marker"), at the
 ;; kernel's last word when it halts ("reboot: System halted", or the same after a power-off it has no means for: exit 0, "system
-;; halted"; the guest then waits in HLT with its interrupts off, inside KVM), at a HLT exit (3), at any other exit (4), or at the
-;; -timeout (124), the last two with where the guest stands (rip.ae). On stderr it reports one line: why it stopped, the nanoseconds from
+;; halted"; the guest then waits in HLT with its interrupts off, inside KVM) or asks for a restart ("reboot: Restarting system": exit 0 as at a power-off,
+;; and said so, for the machine starts once), at a HLT exit (3), at any other exit (4), or at the
+;; -timeout (124), the last two with where the guest stands (rip.ae). Where that would be 0 it is 5 when a disk that lasts may not be whole on
+;; this host, for a flush of it failed (disk.ae). On stderr it reports one line: why it stopped, the nanoseconds from
 ;; KVM_CREATE_VM to the stop ("elapsed_ns N", the judge's bound for the kvm-clock sched offset), and the exits by reason.
 ;;
 ;; With -type TEXT -after LINE the machine has a keyboard: once a line holding LINE has gone out whole, TEXT is received by the
@@ -266,9 +268,7 @@
       (set! about (fmt/Sprintf "; disk read %d written %d flushed %d" (aget (.-requests drive) 0) (aget (.-requests drive) 1) (aget (.-requests drive) 2)))
       (when (!= (.-keep drive) nil)
         (set! about + (fmt/Sprintf " kept_ms %v" (.-kept drive))))
-      (when (and (!= (.-s drive) nil) (not (.-broken drive))) ; the end is no pulled plug: what was written lasts, flushed or not
-        (when [err (.sync (.-s drive))] (!= err nil)
-          (.failed drive "flushed" err)))
+      (set! code (.end drive code))
       (when (!= driveOut "")
         (signal/Ignore syscall/SIGHUP syscall/SIGTERM) ; the terminal may go now: the disk is written to its end
         (when [err (os/WriteFile driveOut (.-data drive) 8r644)] (!= err nil)

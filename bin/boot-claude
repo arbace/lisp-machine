@@ -3,13 +3,16 @@
 # are the packages' that this host has installed (bin/lib/alpine-root.ae); they and the program go to the store alone, never into this repository.
 #   disk FILE [PROGRAM]      a new disk, an ext4 of DISK_MIB (8192, sparse). With PROGRAM, a file of Claude Code's of this host, a copy of it stands where its installer would put it
 #   session FILE NAME DIR    init/claude/NAME.session typed at the console, without a network: DIR/NAME.txt the transcript, DIR/NAME.err the monitor's line, then e2fsck of the disk
+#                            With NET=inside session has the card too, and behind it the outside that is invented in the monitor (bin/boot-user outside): nothing leaves this host
 #   tty FILE                 you at the console, without a network; exit ends the machine
 #   online FILE NAME DIR     the same as session, WITH THE INTERNET: the real outside for the five names of vmm/outside.names, port 443, nothing else (plan/SERVE.md). strace has each of the
 #                            monitor's calls that touch a network, bin/lib/net-calls.ae and bin/net-watch hold them to the list. By hand only, in no check
 #   person [FILE]            you at the console WITH THE INTERNET, the same five names; FILE is the store's kept/claude.img, which stays. bin/net-watch looks on; nothing that you type or see is
 #                            written down here. bin/boot-user claude is this
 #   reset [FILE]             that disk deleted, and with it a sign-in, the settings and all work on it
-# GUEST_SHELL=arbace, for session and tty: the console's shell is Arbace's prompt, (sh "claude") starts the program from it (init/program.ae). A disk made before that has bash alone.
+# GUEST_SHELL=arbace, for session, tty and person: the console's shell is Arbace's prompt, (sh "claude") starts the program from it (init/program.ae). Without it that is bash, and the word arbace there gives the prompt.
+# A disk made by an earlier version gets the newer files at its start, once, and says so (init/claude/update). Of a disk that this version doesn't know nothing is changed.
+# GUEST_INIT=arbace, for the same three: Arbace is the first program in the place of Alpine's init. The prompt is root, what it starts is the ordinary user's (init/who.ae, plan/CLAUDE.md).
 # USER_MEM: 4096 MiB. CPUS: 1 processor, up to 4. TERM and the window go in as they are on this terminal. Alpine's configuration of the kernel by gcc (bin/gcc-kernel alp config build disk-modules).
 set -euo pipefail
 export LC_ALL=C
@@ -21,6 +24,11 @@ step=$1 disk=$(realpath -m "$2"); shift 2
 img=$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage mem=${USER_MEM:-4096}
 packages=(alpine-baselayout alpine-baselayout-data busybox busybox-binsh musl musl-utils bash ca-certificates-bundle curl git ncurses-terminfo-base)
 
+ours() { # ours TREE: this repository's files on such a disk, all but the person's own ~/.profile. A new disk is made with them, an older one gets them at its next start (init/claude/update)
+  mkdir -p "$1"/{etc,usr/bin,usr/lib/lispm}
+  install -m 644 "$repo/init/claude/inittab" "$1/etc/inittab"; install -m 755 "$repo/init/claude/"{start,console} "$1/etc/"; install -m 755 "$repo/init/claude/arbace" "$1/usr/bin/arbace"
+  install -m 644 "$repo/init/"{words,editor,prompt,program,pty,who,serve,net}.ae "$1/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$1/usr/lib/lispm/init.ae"; install -m 755 "$repo/init/claude/reach" "$1/usr/lib/lispm/"
+}
 disk() { # disk PROGRAM: the tree, then the ext4 of it
   local t=$disk.root p
   lispm_disktools
@@ -33,26 +41,26 @@ disk() { # disk PROGRAM: the tree, then the ext4 of it
   printf 'root:x:0:\ntty:x:5:\nlisp:x:1000:\nnobody:x:65534:\n' > "$t/etc/group"
   echo lispm > "$t/etc/hostname"; printf '127.0.0.1\tlocalhost lispm\n' > "$t/etc/hosts"; echo 'nameserver 10.0.2.3' > "$t/etc/resolv.conf"; rm -f "$t/etc/motd"; echo ttyS0 > "$t/etc/securetty"
   printf '/dev/vda\t/\text4\trw\t0 0\n' > "$t/etc/fstab"; printf '/bin/sh\n/bin/bash\n' > "$t/etc/shells"
-  install -m 644 "$repo/init/claude/inittab" "$t/etc/inittab"; install -m 755 "$repo/init/claude/"{start,console} "$t/etc/"
+  ours "$t"
   mkdir -p "$t/exe" "$t/home/lisp/.local/bin" "$t/home/lisp/.local/share"; ln -s /exe/arbace "$t/arbace"; install -m 644 "$repo/init/claude/profile" "$t/home/lisp/.profile"
   if [ -n "${1:-}" ]; then
     mkdir -p "$t/home/lisp/.local/share/claude/versions"; cp --reflink=auto "$1" "$t/home/lisp/.local/share/claude/versions/"
     ln -s "/home/lisp/.local/share/claude/versions/${1##*/}" "$t/home/lisp/.local/bin/claude"
   fi
-  mkdir -p "$t/usr/lib/lispm"; install -m 644 "$repo/init/"{words,editor,prompt,program,pty,serve,net}.ae "$t/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$t/usr/lib/lispm/init.ae"
   chown -hR 1000:1000 "$t/home/lisp"; chmod 700 "$t/home/lisp"
   mke2fs -q -t ext4 -L claude -m 1 -d "$t" "$disk" "${DISK_MIB:-8192}M" && chmod 600 "$disk" && rm -r "$t"
   ls -ls "$disk"
 }
-initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/initrd
+initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/initrd, and what an older disk gets
   local t=$1.d m=$LISPM_WORK/alp/disk/modules a=$LISPM_WORK/alp/a/out n=10 f
-  rm -rf "$t"; mkdir -p "$t"/{bin,lib,m,new,proc,dev}
+  rm -rf "$t"; mkdir -p "$t"/{bin,lib,m,new,proc,sys,dev,update}
   for f in "$m/crc16.ko" "$a/fs/mbcache.ko" "$m/jbd2/jbd2.ko" "$m/ext4/ext4.ko" "$a/fs/ext2/ext2.ko" "$a/drivers/block/virtio_blk.ko" "${@:2}"; do
     [ -f "$f" ] || { echo "boot-claude: no $f (bin/gcc-kernel alp disk-modules, net-modules)" >&2; return 1; }
     strip -g -o "$t/m/$n-${f##*/}" "$f"; n=$((n + 1))
   done
   "$repo/bin/lib/tool" alpine-root "$t.packages" busybox musl > /dev/null
   cp "$t.packages/bin/busybox" "$t/bin/"; cp "$t.packages/lib/ld-musl-x86_64.so.1" "$t/lib/"; ln -s /bin/busybox "$t/bin/sh"; install -m 755 "$repo/init/claude/initrd" "$t/init"
+  ours "$t/update/new"; install -m 755 "$repo/init/claude/update" "$t/update/update"; install -m 644 "$repo/init/claude/older" "$t/update/older"
   "$repo/bin/lib/tool" archive tree "$t" "$1"; rm -r "$t" "$t.packages" "$t.packages.tsv"
 }
 exe_img=$LISPM_WORK/user/arbace-$(stat -Lc '%s-%Y' "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}").img
@@ -62,8 +70,15 @@ machine() { # machine WORDS OPTION...: the kernel's words of ours, the monitor's
   local words=$1; shift
   "${monitor[@]}" -mem "$mem" -cpus "${CPUS:-1}" -disk-file "$disk" "${second[@]}" -acpi full -initrd "$ram" -cmdline "console=ttyS0 quiet $words" "$@" "$img"
 }
+closed() { # whether the machine left its disk closed: a bit of the file system's header, set while its journal is still needed
+  ! (($(od -An -tu4 -j1120 -N4 "$disk") & 4)) || { echo "boot-claude: the machine ended without closing its disk: what was written in its last seconds may be missing. The next start puts the file system in order"; return 1; }
+}
+lost() { # after a machine, whose status is st: 5 is the monitor's word that this host failed to write the disk to its end
+  [ "$st" != 5 ] || { echo "boot-claude: this host could not write all of $disk (above): what the machine wrote last may not be on it" >&2; exit 5; }
+}
 
 shell=${GUEST_SHELL:-} prompt='lisp:~$ '; case $shell in '') ;; arbace) shell=lispm.shell=arbace prompt='user=> ' ;; *) echo "boot-claude: GUEST_SHELL=$shell: arbace or nothing" >&2; exit 2 ;; esac
+case ${GUEST_INIT:-} in '') ;; arbace) shell=lispm.init=arbace prompt='user=> ' ;; *) echo "boot-claude: GUEST_INIT=$GUEST_INIT: arbace or nothing" >&2; exit 2 ;; esac
 cards=("$LISPM_WORK"/alp/net/modules/{failover,net_failover,virtio_net}.ko)
 online() { # online LOG: the monitor that has a real outside, once all that watches it has told its planted faults
   local open log=$1 all=$1.source key
@@ -86,6 +101,10 @@ seen() { # seen LOG: where it went, by name, and what was refused; no address
 # the kept disk is a person's, with their sign-in on it: no scripted step takes it
 case $step in online | session | tty) [ "$disk" != "$(realpath -m "$LISPM_STORE/kept/claude.img")" ] || { echo "boot-claude: $disk is the user's own: person and reset alone take it" >&2; exit 1; } ;; esac
 
+# what a person's machine leaves beside its disk has names of its own: an earlier checkout that is started on the same disk meanwhile is refused by the monitor, but writes over DISK.log and the like first
+run=$disk.run
+free() { flock -n "$disk" true || { echo "boot-claude: a machine is running on $disk: end it first (exit in it). Nothing was started or changed" >&2; exit 1; }; } # (every monitor holds its disk so)
+
 case $step in
   online)
     name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; initrd "$ram" "${cards[@]}"; st=0; log=$dir/$name.log trace=$dir/$name.trace
@@ -103,33 +122,45 @@ case $step in
     [ -t 0 ] || { echo "boot-claude: person needs a terminal" >&2; exit 1; }
     [ -f "$disk" ] || { echo "boot-claude: no disk at $disk: bin/boot-claude disk $disk, then the installer on it (plan/CLAUDE.md)" >&2; exit 1; }
     old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
-    ram=$disk.cpio log=$disk.log; initrd "$ram" "${cards[@]}"; online "$log" || exit 1
+    free
+    ram=$run.cpio log=$run.log; initrd "$ram" "${cards[@]}"; online "$log" || exit 1
+    case $shell in
+      '') echo "A machine starts, and you are its user lisp. Type claude: it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here. exit ends the machine."
+        echo "Type arbace for Arbace's prompt: (sh \"claude\") there, Ctrl-X for a second prompt, (halt) for bash again." ;;
+      *) echo "A machine starts, with Arbace's prompt. Type (sh \"claude\"): it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here."
+        echo "Ctrl-X is a second prompt, and back; (sh) is a shell; (halt) ends the machine."
+        [ "$shell" != lispm.init=arbace ] || echo "Arbace is the machine's first program: what you type at its prompt has all rights, what you start from it is the user lisp and can't get more." ;;
+    esac
     cat <<END
-A machine starts, and you are its user lisp. Type claude: it shows an address; open it in the browser of your own computer, sign in there, and paste the code back here. exit ends the machine.
 It reaches Claude Code's five hosts and nothing else. What you type to Claude, and what it reads of this machine's files, goes to Anthropic. Telemetry and updates are off: ~/.profile, yours to undo.
 The sign-in lies on this disk alone, in ~/.claude/.credentials.json. /logout in claude deletes it; bin/boot-user claude-reset deletes the disk, $disk.
 END
-    trap 'stty "$old"' EXIT; stty raw -echo
-    monitor=("$repo/bin/net-watch" "$disk.watch" "$log" "$outside")
-    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols" "${net[@]}" -timeout 24h -tty 2> "$disk.err" || true
-    stty "$old"; echo; cat "$disk.err"; seen "$log"; tail -1 "$disk.watch" ;;
+    free; st=0; trap 'stty "$old"' EXIT; stty raw -echo
+    monitor=("$repo/bin/net-watch" "$run.watch" "$log" "$outside")
+    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" "${net[@]}" -timeout 24h -tty 2> "$run.err" || st=$?
+    stty "$old"; echo; cat "$run.err"; seen "$log"; tail -1 "$run.watch"; closed || true; lost ;;
   reset)
     [ -f "$disk" ] || { echo "boot-claude: there is no disk at $disk"; exit 0; }
-    flock -n "$disk" true || { echo "boot-claude: a machine is running on $disk: end it first" >&2; exit 1; }
-    rm -f "$disk" "$disk".{log,log.source,err,watch,cpio}; echo "boot-claude: $disk is deleted. Whether a sign-in ends with it on the other side is not known here: /logout in claude before is the surer way" ;;
+    free
+    rm -f "$disk"{,.run}.{log,log.source,err,watch,cpio} "$disk"; echo "boot-claude: $disk is deleted. Whether a sign-in ends with it on the other side is not known here: /logout in claude before is the surer way" ;;
   disk) disk "$@" ;;
   session)
-    name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; initrd "$ram"; st=0
-    machine "lispm.term=${GUEST_TERM:-dumb} $shell" -timeout "${TIMEOUT:-300s}" -session "$repo/init/claude/$name.session" -prompt "$prompt" > "$dir/$name.txt" 2> "$dir/$name.err" || st=$?
+    name=$1 dir=$2; mkdir -p "$dir"; ram=$dir/claude.cpio; st=0
+    case ${NET:-} in '') net=() cards=() ;; inside) net=(-net inside -net-log "$dir/$name.log") ;; *) echo "boot-claude: NET=$NET: inside or nothing" >&2; exit 2 ;; esac
+    initrd "$ram" "${cards[@]}"
+    machine "lispm.term=${GUEST_TERM:-dumb} $shell" "${net[@]}" -timeout "${TIMEOUT:-300s}" -session "$repo/init/claude/$name.session" -prompt "$prompt" > "$dir/$name.txt" 2> "$dir/$name.err" || st=$?
     cat "$dir/$name.err"
     grep -qE '^kdvmm: (system halted|powered off);' "$dir/$name.err" || { echo "FAIL: $name: the machine did not halt (kdvmm $st): $dir/$name.txt"; exit 1; }
     e2fsck -fn "$disk" > "$dir/$name.fsck" 2>&1 || { echo "FAIL: $name: the disk has faults: $dir/$name.fsck"; exit 1; }
-    echo "ok: $name: the machine halted, and e2fsck finds the disk clean" ;;
+    # a line `echo typed-N` of a session must stand behind bash's prompt in what the terminal was sent: whoever types there sees it
+    while read -r w; do grep -qaF "lisp:~\$ $w" "$dir/$name.txt" || { echo "FAIL: $name: typed and not seen: $w"; unseen=1; }; done < <(grep -x 'echo typed-[0-9]*' "$repo/init/claude/$name.session")
+    [ -z "${unseen:-}" ] || exit 1
+    closed && lost || { echo "FAIL: $name"; exit 1; }; echo "ok: $name: the machine halted, and e2fsck finds the disk clean" ;;
   tty)
     ram=${disk%/*}/claude.cpio; initrd "$ram"
     old=$(stty -g) && read -r rows cols < <(stty size) || { echo "boot-claude: the terminal's settings can't be read" >&2; exit 1; }
-    trap 'stty "$old"' EXIT; stty raw -echo
-    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" -timeout 24h -tty 2> "$disk.err" || true
-    stty "$old"; echo; cat "$disk.err" ;;
+    st=0; trap 'stty "$old"' EXIT; stty raw -echo
+    machine "lispm.term=${TERM:-dumb} lispm.color=${COLORTERM:-} lispm.rows=$rows lispm.cols=$cols $shell" -timeout 24h -tty 2> "$disk.err" || st=$?
+    stty "$old"; echo; cat "$disk.err"; closed || true; lost ;;
   *) echo "boot-claude: $step is no step" >&2; exit 2 ;;
 esac

@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "disk_test.go"
-  :imports [[binary "encoding/binary"] [os "os"] [strings "strings"] [testing "testing"]])
+  :imports [[binary "encoding/binary"] [errors "errors"] [os "os"] [filepath "path/filepath"] [strings "strings"] [testing "testing"]])
 
 (go/var ^uint64 rigBase) ; where the memory of a guest by hand begins: 0, a PC's; TestAtBase has the same tests at another (memory_test.ae)
 
@@ -146,3 +146,22 @@
           (.Fatal t err))
         (when (or (!= (flush) 1) (there) (!= (len (.-kept d)) 1))
           (.Error t "the command fails and the guest isn't told"))))))
+
+(go/func TestWhoSays "What this host can't do is said under the program's name, kdvmm unless it says otherwise.\n" [^{:tag (* testing/T)} t]
+  (let [(values was old) (values program os/Stderr)
+      name (filepath/Join (.TempDir t) "said")
+      (values f err) (os/Create name)]
+    (when (!= err nil)
+      (.Fatal t err))
+    (defer ((fn [] (set! (values program os/Stderr) (values was old)))))
+    (when (!= was "kdvmm")
+      (.Errorf t "it is %q" was))
+    (set! os/Stderr f)
+    (let [(values d _ _) (rig false)]
+      (.failed d "read" (errors/New "why"))
+      (set! program "another")
+      (.failed d "read" (errors/New "why")))
+    (.Close f)
+    (let [(values b _) (os/ReadFile name)]
+      (when (!= (conv string b) "kdvmm: the disk can't be read: why\nanother: the disk can't be read: why\n")
+        (.Errorf t "said: %q" b)))))

@@ -1,0 +1,60 @@
+# Arbace's prompt left in every way, and what bash's terminal is after it, no network (bin/boot-claude session): what is typed then must be seen (the lines `echo typed-N`), and the settings be the ones before
+PROMPT_COMMAND= ; same() { [ "$(stty -g)" = "$was" ] && echo "$1: the settings are as before" || echo "FAULT: $1: other settings"; }; was=$(stty -g)
+echo typed-0
+arbace
+#keys "user=> " "(halt)\r"
+echo typed-1
+same "halt, status $?"
+arbace
+#keys "user=> " "\x04"
+echo typed-2
+same Ctrl-D
+arbace
+#keys "user=> " "(System/exit 3)\r"
+echo "status $?"
+echo typed-3
+same System/exit
+arbace
+#keys "user=> " "(run \"/bin/sh\" \"-c\" \"kill -9 $PPID\")\r"
+echo "status $?"
+echo typed-4
+same "a kill"
+arbace
+#keys "user=> " "(run \"/bin/sh\" \"-c\" \"kill -TERM -$(awk '/^PPid/ { print $2 }' /proc/$PPID/status)\")\r"
+echo "status $?"
+echo typed-5
+same "SIGTERM for the script and the prompt"
+# a Ctrl-C for the script alone is outlived, and what runs under it ignores no signal
+arbace
+#keys "user=> " "(run \"/bin/sh\" \"-c\" \"kill -INT $(awk '/^PPid/ { print $2 }' /proc/$PPID/status); sleep 1; grep -h ^SigIgn /proc/self/status /proc/$PPID/status\")\r"
+#keys "user=> " "(+ 40 4)\r"
+#keys "user=> " "(halt)\r"
+grep SigIgn /proc/self/status
+echo typed-10
+same "a Ctrl-C for the script"
+# without the script: Arbace itself sets the terminal back
+/arbace /usr/lib/lispm/init.ae rows=24 cols=80
+#keys "user=> " "(halt)\r"
+echo typed-6
+same "halt without the script"
+/arbace /usr/lib/lispm/init.ae rows=24 cols=80
+#keys "user=> " "(System/exit 3)\r"
+echo typed-7
+same "System/exit without the script"
+/arbace /usr/lib/lispm/init.ae rows=24 cols=80
+#keys "user=> " "\x04"
+echo typed-8
+same "Ctrl-D without the script"
+# a prompt within a prompt: the outer one is as it was, and Ctrl-D ends it only when nothing runs under it
+arbace
+#keys "user=> " "(sh \"arbace\")\r"
+#keys "user=> " "(+ 40 1)\r"
+#keys "user=> " "(halt)\r"
+#keys "user=> " "(+ 40 2)\r"
+#keys "user=> " "(sh \"kill -STOP $$; sleep 1\")\r"
+#keys "user=> " "\x04"
+#keys "user=> " "(halt)\r"
+echo typed-9
+same "a prompt within a prompt"
+arbace -e '(+ 40 3)'
+exit

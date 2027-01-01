@@ -37,6 +37,7 @@ orphan standing there as a zombie, status 7, and nothing taken.
 
 `(halt)` asks for the power off; the machine of `vmm/` has no ACPI, so the kernel says "Power off not available: System halted instead", and the
 monitor ends there.
+Before that it ends all programs, closes and names what Arbace itself still has open for writing on the disk, and makes the disk read-only; if the kernel refuses, it holds the file system still, and if that fails too it says in capitals that the disk isn't left clean. A restart asked for in the machine, `reboot -nf`, ends the monitor too.
 
 The monitor has two new options (`vmm/go/kdvmm/session.ae`, its test beside it): `-session FILE` types a line at each prompt, or keys at a screen, `-tty` is a person's. With a disk it refused more than 3,328 MiB, for the
 disk's registers stand there; since 2026-12-31 what is more begins at 4 GiB ([LASTING.md](LASTING.md)).

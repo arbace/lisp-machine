@@ -71,7 +71,7 @@ nothing installed; what is sent is the request alone, `GET`, `Host` and `User-Ag
 - **Where to**: `vmm/outside.names`, five names, each by port 443: `downloads.claude.ai`, `api.anthropic.com`, `claude.ai`, `claude.com`, `platform.claude.com`. All else is refused, as above: another name, another port, a private address behind an allowed name.
 - **By name, not by address alone**: `hello.ae` holds back what the guest sends until its first message is whole. It must be TLS's ClientHello, and the server it names one of the five, and one that led to this very address. Plain text, another name, no name, two
   names, half a message or none within ten seconds: both sides get a reset, nothing has gone out but the connection itself, and the log says why. The invented outside has the same rule for its port 443.
-- **At most 64 connections and questions for names at once, then 20 a second**; the rest is left unanswered, and the guest asks again. After 100,000 connections there are no more, so the log stays small and none is without its line. An address counts for an hour after
+- **At most 64 connections and questions for names at once, then 20 a second**; the rest is left unanswered, and the guest asks again. After 100,000 connections there are no more, so the log stays small. An address counts for an hour after
   its name was asked for.
 - **One monitor can**: `-net outside` is refused by every executable but the one that `bin/kdvmm --outside` links; the linker puts the SHA-256 of that list into it, and it takes no other list. No source has it, and Arbace's interpreter of the forms can't have it.
   `test/net-outgoing-test` holds that one step of one script asks for it, and that the list is these five.

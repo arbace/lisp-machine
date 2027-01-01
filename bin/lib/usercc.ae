@@ -1,0 +1,25 @@
+;; The disk's /src for C at the prompt (init/cc.ae, plan/SELF.md): usercc.ae ARBACE MUSL INDEX TO. TO has already the compiler's sources, taken out of Arbace's commit; this lays the headers and the C library's
+;; sources beside them, and the table that says which of its units has a name. ARBACE: that commit's c/include, c/target and link script, taken out too; MUSL: musl's sources as Arbace's `bin/ci musl prepare`
+;; leaves them; INDEX: what each of its units defines (its forms' index.edn). Everything is copied; nothing in this repository.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns usercc (:require [arbace.string :as str] [arbace.c.musl :as musl] [arbace.datafile :as df]) (:import (java.io File)))
+(let [[arbace musl index to] (map host/real *command-line-args*)
+      under (fn [dir ok?] (for [^File f (file-seq (host/file dir)) :when (and (.isFile f) (ok? (.getName f)))] (subs (str f) (inc (count dir)))))
+      put (fn [from ok? at] (doseq [p (under from ok?)] (host/copy! (str from "/" p) (str at "/" p))))
+      header? #(str/ends-with? % ".h")]
+  (put (str arbace "/c/target") (constantly true) (str to "/target"))
+  (host/copy! (str arbace "/bin/lib/core/static-amd64.lds") (str to "/program.lds"))
+  ;; the headers a program sees: Arbace's own, then musl's as its `make install-headers` lays them, a machine's own bits over the generic
+  (let [root (str to "/sysroot"), bits (str root "/usr/include/bits")]
+    (put (str arbace "/c/include") (constantly true) (str root "/usr/lib/arbace/include"))
+    (put (str musl "/include") header? (str root "/usr/include"))
+    (doseq [d ["arch/generic/bits" "arch/x86_64/bits"]] (put (str musl "/" d) header? bits))
+    (doseq [f ["alltypes.h" "syscall.h"]] (host/copy! (str musl "/obj/include/bits/" f) (str bits "/" f)))
+    (host/write! (str root "/roots.txt") (str (str/join "\n" (remove str/blank? (str/split-lines (host/text (str arbace "/c/target/search.txt"))))) "\n")))
+  ;; the library's sources: C, headers, and the assembler's files for this processor
+  (doseq [d ["src" "include" "arch/generic" "arch/x86_64" "crt" "obj/include" "obj/src"]]
+    (doseq [p (under (str musl "/" d) #(re-find #"\.([chs]|in)$" %)) :when (not (re-find #"(^|/)(aarch64|arm|i386|loongarch64|m68k|microblaze|mips|mips64|mipsn32|or1k|powerpc|powerpc64|riscv32|riscv64|s390x|sh|x32)/" p))]
+      (host/copy! (str musl "/" d "/" p) (str to "/musl/" d "/" p))))
+  (let [names (with-redefs [musl/index (constantly (df/read-file index)) musl/musl-root (constantly musl)] ((requiring-resolve 'arbace.kernel.native.program/providers) arbace))]
+    (host/write! (str to "/names.edn") (str (pr-str (into (sorted-map) names)) "\n"))
+    (host/say "usercc:" (count names) "names of the C library")))

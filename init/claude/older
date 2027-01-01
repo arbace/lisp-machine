@@ -1,0 +1,33 @@
+# What each of this repository's files on the disk of Claude's machine may be before a start replaces it (init/claude/update): the SHA-256 of a version that a disk was once made with, or -, not there yet.
+# Whoever changes one of them (bin/boot-claude, ours) adds the digest of the version before; without that line such a disk is told as not known, and left as it is. Here is every version up to 1 January 2027, the one that is laid now among them.
+8b456d56ef2e0ffff821b6cff6e1c8ba873326b9606cd5252dfdcccbdab66a2f  etc/console
+9a593b9764334e22e0c7fdeaa9263ba0b23be1c548790605acb4ffb5859bb9f1  etc/console
+95e3320828deddb1bd106e9ccc752d3c93be9f7e8d026e2ac2962c5540497824  etc/console
+b770fc7a090aedf61c673a3be8cfe2eaa873d7f117fdc9914108830cb44844fb  etc/inittab
+260e0e5d5b7287a1781ab4846859efde1a10c437ae10ab74c7da07898d868a2d  etc/start
+-  usr/bin/arbace
+5805afaca940df1018675d42cd781117cba87fac0fd6fbbac7d6414adf75aeee  usr/bin/arbace
+-  usr/lib/lispm/init.ae
+7fa7905305a5855d5a6220d94b22d453e38ea34d428f86b4bfd7f6c03de4b1d4  usr/lib/lispm/init.ae
+17860bef75a30b98171dfbaee59a4cd56b1f6ba2e5649f6a7f8ffd2420600fcf  usr/lib/lispm/init.ae
+-  usr/lib/lispm/words.ae
+f1935b7da7600b3314cc8d1c1b10a3465eeb05ec7d2f9038a05aae45494ff344  usr/lib/lispm/words.ae
+-  usr/lib/lispm/editor.ae
+1796a37928d920756a3c05b463e0b98904269150da7a09c94033f43e5c99d6bd  usr/lib/lispm/editor.ae
+-  usr/lib/lispm/prompt.ae
+cc25c300df94a28450f4bf5c3f387f360d80e8887fb821de715d158ec452c9a8  usr/lib/lispm/prompt.ae
+dd5136732682b980a12dc24a489b80786e275bfc285105894f4441867e9884d0  usr/lib/lispm/prompt.ae
+5a7d4160b756e5282ba354c7099ece9e26467c6cdf60fbf14d6c38a4870383c7  usr/lib/lispm/prompt.ae
+f471e847bdcbdd9bb364a694adc3aeb21ef64376fb34e020ca90114691a698ce  usr/lib/lispm/prompt.ae
+-  usr/lib/lispm/program.ae
+79b3f9fe95836360e3ea00704155ffb1e7b2f1e2e440777140a2bd5bc4b2dd82  usr/lib/lispm/program.ae
+21f903e9df9aaaea61fc61256603888cdc8d99be10e2af31fc160dc6ad55e76d  usr/lib/lispm/program.ae
+-  usr/lib/lispm/pty.ae
+635440fa8f394859ce257a8ef81a116bb521f4c6fb6162d66e26a0030815bc89  usr/lib/lispm/pty.ae
+6e6b23ef6d025eb734af94d4b8c39cb288a52d931d09e499a5b43f01b5cf46eb  usr/lib/lispm/pty.ae
+-  usr/lib/lispm/who.ae
+-  usr/lib/lispm/serve.ae
+16e726851071c7b74ee126c91dfb94f7a0b2008fa0e7aec4b2e7c02cbf7ecd79  usr/lib/lispm/serve.ae
+-  usr/lib/lispm/net.ae
+28a8800cd3e1cc3bb696908a46af29be3c06b90e303e876125c1781cec995b1c  usr/lib/lispm/net.ae
+-  usr/lib/lispm/reach

@@ -57,4 +57,9 @@ A line at the start says where your disk lies. A fresh one, yours untouched: `KE
     (unit "fs/proc/version" (argument "version_proc_show" "seq_printf" 2) "\"Arbace\"") (kernel)
     (load-file "/src/kexec.ae") (kexec/kexec (str "/out/" goal)) ; the machine goes on in it, half a minute: (init/kernel) says "Arbace version"
 
+**7. A C program at the prompt: `bin/boot-user tty-cc`.** Takes 3.3 GiB and the C library's sources (`MUSL=DIR`, [SELF.md](SELF.md)). The first program waits some seven minutes: the compiler is loaded, and the units of the library are made, a line for each.
+
+    (spit "hello.c" "#include <stdio.h>\nint main(void) { printf(\"%d\\n\", 6 * 7); return 0; }\n")
+    (cc "hello.c") (run "./hello")                       ; change it and make it again: some seconds
+
 **If it doesn't start:** `no .../bzImage` means a kernel isn't built yet: `bin/gcc-kernel b4 config build`, for 3, 5 and 6 `bin/gcc-kernel alp config build`; the disks of 4 and 6 are made once ([USER.md](USER.md)). The machine needs `/dev/kvm`.

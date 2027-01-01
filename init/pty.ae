@@ -19,14 +19,21 @@
       (control its syscall/TIOCSWINSZ (conv unsafe/Pointer size))
       (return (lit (slice int) ours its)))))
 
-(go/func Start "Start starts the program of the words in args at the terminal its, in a session of its own; words and the environment's lines have a zero byte between them. Its number, or -1.\n"
-  ^int [^int its ^string args ^string environment]
+(go/func Given "Given makes the terminal its the user's, as login does: whether it could.\n"
+  ^bool [^int its ^int user ^int group] (return (and (== (syscall/Fchown its user group) nil) (== (syscall/Fchmod its 8r620) nil))))
+
+(go/func StartAs "StartAs does the same in the directory at, or here, as the user of the group, and of no other group; as this one's user where user is below 0.\n"
+  ^int [^int its ^string args ^string environment ^string at ^int user ^int group]
   (let [argv (strings/Split args "\u0000")
         fd (conv uintptr its)
-        (values pid e) (syscall/ForkExec (aget argv 0) argv
-                         (addr (lit syscall/ProcAttr :Env (strings/Split environment "\u0000") :Files (lit (slice uintptr) fd fd fd) :Sys (addr (lit syscall/SysProcAttr :Setsid true :Setctty true)))))]
+        sys (addr (lit syscall/SysProcAttr :Setsid true :Setctty true))]
+    (when (>= user 0) (set! (.-Credential sys) (addr (lit syscall/Credential :Uid (conv uint32 user) :Gid (conv uint32 group)))))
+    (let [(values pid e) (syscall/ForkExec (aget argv 0) argv (addr (lit syscall/ProcAttr :Dir at :Env (strings/Split environment "\u0000") :Files (lit (slice uintptr) fd fd fd) :Sys sys)))]
     (when (!= e nil) (return -1))
-    (return pid)))
+    (return pid))))
+
+(go/func Start "Start starts the program of the words in args at the terminal its, in a session of its own; words and the environment's lines have a zero byte between them. Its number, or -1.\n"
+  ^int [^int its ^string args ^string environment] (return (StartAs its args environment "" -1 -1)))
 
 (go/func Hear "Hear is what came since: its bytes, each a rune; nothing yet is \"\", and the end \"\\u0100\", which no byte is.\n"
   ^string [^int ours]

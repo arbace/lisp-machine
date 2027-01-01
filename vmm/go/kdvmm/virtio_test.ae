@@ -49,4 +49,7 @@ can't be read as one is refused.\n"
     (set! (values d _ _) (rig false))
     (when [err (.write d 0x50 1)] (or (== err nil) (not (strings/Contains (.Error err) "doesn't have")))
       (.Error t "a second queue of a disk notified" err))
+    (range [_ reg (lit (slice uint64) 0xb0 0xb4 0xb8 0xbc)] ; no region of shared memory, whichever is asked for
+      (when [v (.read d reg 4)] (!= v 0xffffffff)
+        (.Errorf t "register %#x of a region that isn't there: %#x" reg v)))
     (.read d 0x44 4)))
