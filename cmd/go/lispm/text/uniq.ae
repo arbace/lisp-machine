@@ -1,0 +1,60 @@
+(in-ns 'go.lispm.text)
+(go/file "uniq.go" :imports [[bytes "bytes"] [math "math"] [strconv "strconv"] [syscall "syscall"]])
+
+(go/type compared "Which part of a line is compared.\n" (struct ^int fields ^int chars ^int width))
+(go/method of ^{:tag (slice byte)} [^compared w ^{:tag (slice byte)} line]
+  (for [n (.-fields w)] (> n 0) (dec! n)
+    (while (and (> (len line) 0) (blank (aget line 0))) (set! line (subslice line 1)))
+    (while (and (> (len line) 0) (not (blank (aget line 0)))) (set! line (subslice line 1))))
+  (set! line (subslice line (min (.-chars w) (len line))))
+  (subslice line _ (min (.-width w) (len line))))
+
+(go/func alike "alike says whether A and B are the same but for capital letters, those of ASCII.\n" ^bool [^{:tag (slice byte)} a ^{:tag (slice byte)} b]
+  (when (!= (len a) (len b)) (return false))
+  (range [i x a]
+    (let [y (aget b i)]
+      (when (and (!= x y) (or (!= (bit-or x 32) (bit-or y 32)) (not (letterOrDigit x)) (not (letterOrDigit y)))) (return false))))
+  true)
+(go/func uniq ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        numbers (lit (array 3 int) 0 0 math/MaxInt)
+        in (.-In c)
+        out (.-Out c)
+        end (conv byte \newline)]
+    (range [i letter (lit (array 3 byte) \f \s \w)]
+      (when (.Has c letter)
+        (let [(values n ok) (.counted c (.Last c letter ""))]
+          (when (not ok) (return (.-Bad c)))
+          (set! (aget numbers i) n))))
+    (when (.Has c \z) (set! end 0))
+    (when (> (len names) 0)
+      (let [(values f err) (.open c (aget names 0))]
+        (when (!= err nil) (.closed c (aget names 0) err) (return (.-Bad c)))
+        (set! in f)))
+    (when (> (len names) 2) (return (.wrong c "")))
+    (when (and (== (len names) 2) (!= (aget names 1) "-"))
+      (let [(values fd err) (create (aget names 1))]
+        (when (!= err nil) (.closed c (aget names 1) err) (return (.-Bad c)))
+        (set! (.-fd out) fd)))
+    (let [w (lit compared (aget numbers 0) (aget numbers 1) (aget numbers 2))
+          same bytes/Equal
+          ^{:tag (slice byte)} held (zero (slice byte)) ; the first line of those that are alike
+          n 0
+          write (fn []
+                  (when (or (== n 0) (and (.Has c \d) (== n 1)) (and (.Has c \u) (> n 1))) (return))
+                  (when (.Has c \c) (.Say out (+ (padded (strconv/Itoa n) 7) " ")))
+                  (.Write out held)
+                  (.Byte out end))]
+      (when (.Has c \i) (set! same alike))
+      (while true
+        (let [(values line _ ok) (.Line in end)]
+          (when (not ok) (break))
+          (when (and (> n 0) (same (.of w line) (.of w held))) (inc! n) (continue))
+          (write)
+          (set! (values held n) (values (append (subslice held _ 0) (spread line)) 1))))
+      (write)
+      (.unread c in)
+      0)))
+
+(go/func create "create makes the file NAME anew, to be written.\n" [^string name] :results [int error]
+  (return (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)))

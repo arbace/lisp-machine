@@ -30,7 +30,7 @@
 (defn- service-as "The words RUN, a service's, as the user AS, or the ordinary one: busybox's su, which takes the place of itself." [as run]
   (let [u (or as (:name @ordinary))] (if (or (nil? u) (= u "root")) run (into ["/bin/su" "-s" "/bin/sh" (:name (account u)) "-c" "exec \"$@\"" "sh"] run))))
 (defn- environment "What a program is started with as the user U: nothing of process 1's but the terminal's kind." [{:keys [name home shell uid]}]
-  (merge {"HOME" home "USER" name "LOGNAME" name "SHELL" shell "PATH" (if (zero? uid) "/usr/sbin:/usr/bin:/sbin:/bin" "/usr/bin:/bin") "LANG" "C.UTF-8"}
+  (merge {"HOME" home "USER" name "LOGNAME" name "SHELL" shell "PATH" (if (zero? uid) "/usr/sbin:/usr/bin:/sbin:/bin" "/usr/lib/lispm/bin:/usr/bin:/bin") "LANG" "C.UTF-8"}
          (into {} (for [[k re] {"TERM" #"term=(.+)" "COLORTERM" #"color=(.+)"} :let [v (some #(second (re-matches re %)) *command-line-args*)] :when v] [k v]))))
 
 (defn- with-user!

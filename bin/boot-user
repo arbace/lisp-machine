@@ -131,9 +131,11 @@ cc_tree() {
   [ "${PIPESTATUS[0]}" = 0 ] && [ -s "$1/names.edn" ] && rm -r "$a"
 }
 
+forms_since() { [ -z "$(find "$repo/init/commands.ae" "$repo/cmd/go/lispm" -type f -newer "$1" -print -quit)" ]; } # DISK: no form of the commands is newer than it
 # the disk cc.img is there, of the machine's files as they are now and of that Arbace
 cc_present() {
   local f; [ -f "$dir/cc.img" ] && [ "$(cat "$dir/cc.of" 2>/dev/null)" = "$cc_rev" ] || return 1
+  forms_since "$dir/cc.img" || return 1
   for f in cc.ae user.ae "${own_files[@]:1}" first.c ../bin/lib/usercc.ae; do [ ! "$repo/init/$f" -nt "$dir/cc.img" ] || return 1; done
 }
 
@@ -165,8 +167,8 @@ exe_disk() {
   ls -l "$exe_img"
 }
 
-# the machine's own files in the disk's root beside our first program; init/machine.ae has the same list
-own_files=(init.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
+# the machine's own files in the disk's root beside our first program, and in /commands the forms of Alpine's commands, for the word (commands); init/machine.ae has the same list
+own_files=(init.ae look.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae)
 # image prompt|kernel|module|klink|kexec|next: DIR/NAME.img (the prompt's was user.img until 2026-12-28; that name is left to a checkout of before, for each puts the files of its own image on your disk).
 # What makes it failed: that is said and nothing goes on without the disk (exit, for a step in parentheses or behind || is not ended by set -e)
 declare -A size=([prompt]=16M [kernel]=128M [module]=96M [klink]=320M [kexec]=128M [next]=640M [lasting]=512M [dhcp]=16M [cc]=128M)
@@ -175,7 +177,7 @@ image() {
   rm -rf "$dir/tree"; t=$dir/tree; mkdir "$t"
   mkdir "$t"/{proc,sys,dev,tmp,exe}; : > "$t/arbace"
   [ -s "$first_exe" ] || first; install -m 755 "$first_exe" "$t/first"
-  cp "$repo/init/user.ae" "$t/init.ae"; for f in "${own_files[@]:1}"; do cp "$repo/init/$f" "$t/"; done
+  cp "$repo/init/user.ae" "$t/init.ae"; for f in "${own_files[@]:1}"; do cp "$repo/init/$f" "$t/"; done; "$repo/bin/commands" --forms "$t/commands"
   if [ "$1" = dhcp ]; then
     mkdir "$t"/{bin,lib,etc}; cp -L "${BUSYBOX:-/bin/busybox}" "$t/bin/busybox"; cp -L /lib/ld-musl-x86_64.so.1 "$t/lib/"
     printf '%s\n' '#!/bin/busybox sh' '[ "$1" = bound ] || exit 0' '/bin/busybox ifconfig eth0 "$ip" netmask "$subnet" && /bin/busybox route add default gw "$router" && echo "nameserver $dns" > /etc/resolv.conf' > "$t/lease"
@@ -216,7 +218,7 @@ image() {
 }
 
 # present: the prompt's disk is there and is of the files as they are now
-present() { local f; [ -f "$dir/prompt.img" ] || return 1; for f in user.ae "${own_files[@]:1}" first.c; do [ ! "$repo/init/$f" -nt "$dir/prompt.img" ] || return 1; done; }
+present() { local f; [ -f "$dir/prompt.img" ] && forms_since "$dir/prompt.img" || return 1; for f in user.ae "${own_files[@]:1}" first.c; do [ ! "$repo/init/$f" -nt "$dir/prompt.img" ] || return 1; done; }
 
 # the user's own disk (tty). All that says what it is stands in its superblock: the label, its form's number in it, changed when a disk of before can't be
 # used any more; and whether the machine halted, for ext2 is marked clean by a remount to read-only alone, or while it is held still (init/user.ae's Keep)
@@ -248,23 +250,35 @@ kept_lock() { # one machine at a time: two would each write its own. kdvmm inher
 # kept_renew [all]: the machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their date is the image's, 0); with
 # all, those too, the user's as NAME.yours
 kept_renew() {
-  local t=$dir/renew f new="" left="" date
-  rm -rf "$t"; mkdir "$t"; cp "$kept" "$t/disk"
-  for f in first "${own_files[@]}"; do
+  local t=$dir/renew f new="" left="" date at forms
+  rm -rf "$t"; mkdir "$t" "$t/image" "$t/yours"; cp "$kept" "$t/disk"
+  # the folder of the commands' forms, all at once, for most often nothing in it is new
+  debugfs -R "rdump /commands $t/image" "$dir/prompt.img" > /dev/null 2>&1; debugfs -R "rdump /commands $t/yours" "$t/disk" > /dev/null 2>&1
+  [ -d "$t/image/commands/text" ] || { echo "boot-user: the commands' forms can't be read from $dir/prompt.img; your disk stays as it was: $kept" >&2; return 1; }
+  forms=$(cd "$t/image" && find commands -type f | LC_ALL=C sort)
+  if [[ $(debugfs -R "stat /commands" "$t/disk" 2>/dev/null) == *" Type: "* ]] && [ ! -d "$t/yours/commands" ]; then
+    echo "boot-user: your disk has a file of its own by the name /commands: the machine's folder of that name, and the word (commands), are left out"; forms=
+  fi
+  for f in $([ -z "$forms" ] || (cd "$t/image" && find commands -type d | LC_ALL=C sort)); do
+    [ -d "$t/yours/$f" ] || printf 'mkdir /%s\nset_inode_field /%s mtime 0\n' "$f" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
+  done
+  for f in first "${own_files[@]}" $forms; do
+    ! cmp -s "$t/image/$f" "$t/yours/$f" || continue
+    at=/; [[ $f != */* ]] || at=/${f%/*} # debugfs writes into the directory that it is in
     debugfs -R "dump /$f $t/new" "$dir/prompt.img" 2>/dev/null; rm -f "$t/old"; debugfs -R "dump /$f $t/old" "$t/disk" 2>/dev/null
     if [ -f "$t/old" ]; then
       ! cmp -s "$t/old" "$t/new" || continue
       date=$(debugfs -R "stat /$f" "$t/disk" 2>/dev/null | sed -n 's/^ *mtime: 0x\([0-9a-f]*\).*/\1/p')
       if [ "$date" != 00000000 ]; then
         [ "${1:-}" = all ] || { left="$left $f"; continue; }
-        printf 'rm /%s.yours\nwrite %s %s.yours\n' "$f" "$t/old" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
+        printf 'cd %s\nrm /%s.yours\nwrite %s %s.yours\n' "$at" "$f" "$t/old" "${f##*/}" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
         rm -f "$t/was"; debugfs -R "dump /$f.yours $t/was" "$t/disk" 2>/dev/null; cmp "$t/was" "$t/old" || { echo "boot-user: your $f can't be put beside the machine's; your disk stays as it was: $kept" >&2; return 1; }
       fi
     fi
     chmod 644 "$t/new"; [ "$f" != first ] || chmod 755 "$t/new"
-    printf 'rm /%s\nwrite %s %s\nset_inode_field /%s mtime 0\n' "$f" "$t/new" "$f" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
+    printf 'cd %s\nrm /%s\nwrite %s %s\nset_inode_field /%s mtime 0\n' "$at" "$f" "$t/new" "${f##*/}" "$f" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
     rm -f "$t/was"; debugfs -R "dump /$f $t/was" "$t/disk" 2>/dev/null; cmp "$t/was" "$t/new" || { echo "boot-user: $f can't be put on your disk; it stays as it was: $kept" >&2; return 1; }
-    new="$new $f"
+    case $f in commands/*) [[ $new == *" /commands" ]] || new="$new /commands" ;; *) new="$new $f" ;; esac
   done
   if [ -n "$new" ]; then
     f=$(kept_why "$t/disk"); [ -z "$f" ] || { echo "boot-user: your disk with the machine's new files: $f; it stays as it was: $kept" >&2; return 1; }

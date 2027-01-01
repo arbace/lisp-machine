@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+# Run by test/commands-files-test --time inside its jail, as an ordinary user: it says + WHAT when something begins and - WHAT when it is done, five times each; who hears it has the clock, for the jail has none finer than a second.
+[ "$(/bin/busybox cat /this-is-the-jail)" = "$JAIL" ] && [ -n "$JAIL" ] && [ "$(/bin/busybox id -u)" = 65534 ] || { echo 'not in the jail' >&2; exit 3; }
+b=/bin/busybox; cd /t/0 || exit 3
+measure() { # WHAT BEFORE COMMAND: BEFORE makes ready each time and isn't measured
+  for i in 1 2 3 4 5; do eval "$2" >&2; echo "+$1"; eval "$3" > /o/said; echo "-$1"; done
+}
+$b mkdir s d; i=0; while [ $i -lt 1000 ]; do echo "file $i" > s/f$i; i=$((i+1)); done
+fresh='$b rm -rf n; $b cp -r s n'
+measure "one start: mkdir d (it is there)" : '$WHOSE mkdir -p d'
+measure "cp -r, 1,000 small files" '$b rm -rf n' '$WHOSE cp -r s n'
+measure "cp -a, 1,000 small files" '$b rm -rf n' '$WHOSE cp -a s n'
+measure "cp, one file of 64 MiB" '$b rm -f one' '$WHOSE cp big one'; $b rm -f one
+measure "mv, 1,000 files into a directory" "$fresh; \$b rm -rf m; \$b mkdir m" '$WHOSE mv n/* m'; $b rm -rf m
+measure "rm -r, 1,000 small files" "$fresh" '$WHOSE rm -r n'
+measure "chmod -R, 1,000 files" "$fresh" '$WHOSE chmod -R go-w n'
+measure "chown -R, 1,000 files" "$fresh" '$WHOSE chown -R :65533 n'
+measure "touch, 1,000 new files" '$b rm -rf n; $b mkdir n' '(cd n; $WHOSE touch $(cd ../s; echo *))'
+measure "ln -s, 1,000 links" '$b rm -rf n; $b mkdir n' '$WHOSE ln -s /t/0/s/* n'
+measure "mkdir, 1,000 directories" '$b rm -rf n; $b mkdir n' '(cd n; $WHOSE mkdir $(cd ../s; echo *))'
+measure "rmdir, 1,000 directories" '$b rm -rf n; $b mkdir n; (cd n; $b mkdir $(cd ../s; echo *))' '$WHOSE rmdir n/*'
+measure "realpath, 1,000 names" : '$WHOSE realpath s/*'
+measure "readlink -f" : '$WHOSE readlink -f s/f1'
+measure "mktemp" : '$WHOSE mktemp n/XXXXXX'

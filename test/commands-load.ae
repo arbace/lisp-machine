@@ -1,0 +1,62 @@
+;; For test/commands-load-test: arbace test/commands-load.ae CHECK COMMANDS FORMS: one question to the prompt's commands, COMMANDS an init/commands.ae, FORMS a copy of cmd/go/lispm that may be spoiled. Exit 0 when it is answered as it must be.
+(ns commands-load (:require [arbace.string :as str] [arbace.repl :as repl]) (:import (java.io File)))
+(def check (first *command-line-args*)) (def commands (second *command-line-args*)) (def forms (nth *command-line-args* 2))
+(def bad (atom 0))
+(defn must [what ok] (when-not ok (swap! bad inc) (println (str "  not so: " what))))
+(defn packages "The packages of Go forms that are loaded." [] (sort (filter #(str/starts-with? % "go.lispm.") (map #(str (ns-name %)) (all-ns)))))
+(load-file commands)
+(def started (packages))
+(defn own [s] (ns-resolve 'commands s))
+(defn counted! "How often a part is loaded, from now on." [] (let [n (atom [])] (alter-var-root (own 'load-part!) (fn [f] (fn [ps] (swap! n conj ps) (f ps)))) n))
+(defn failing "What a call says that can't be done; nil when it can." [f] (try (f) nil (catch Throwable e (str (ex-message e)))))
+(defn at-once "Each of FS in a thread that begins with the others: what they gave. Every second one is a future, the others are bare threads, as a second prompt's is: with nothing of this one's bindings."
+  [fs] (let [go (promise), ps (vec (for [_ fs] (promise)))]
+         (doseq [[i f p] (map vector (range) fs ps) :let [g #(do @go (deliver p (try (f) (catch Throwable e (str "fault: " (ex-message e))))))]] (if (even? i) (future (g)) (.start (Thread. ^Runnable g))))
+         (deliver go true) (mapv deref ps)))
+(try (case check
+  ;; before the first use: nothing of Go's is loaded, and the names and their docs are there
+  "start" (do (must (str "nothing is loaded at the start, but: " (str/join " " started)) (empty? started))
+              (must "the names are the table's" (= (sort ((resolve 'commands/names))) (sort (map second (re-seq #"\(lit _ :Name \"([^\"]+)\"" (slurp (str forms "/text/table.ae")))))))
+              (must "(doc commands/grep) tells its use" (re-find #"(?s)commands/grep.*-m N.*regular expression" (with-out-str (eval '(arbace.repl/doc commands/grep)))))
+              (must "each word has its doc" (every? #(str/starts-with? (str (:doc (meta (get (ns-map 'commands) (symbol %))))) (str %)) ((resolve 'commands/names))))
+              (let [lines (str/split-lines (with-out-str ((resolve 'commands/listed)))), told (mapcat #(remove str/blank? (str/split (subs % 17) #" ")) (take-while #(str/starts-with? % "  ") lines))]
+                (must (str "what (commands) prints has each name once, in lines of a terminal's width: " (str/join " " told)) (and (= (sort told) (sort ((resolve 'commands/names)))) (every? #(<= (count %) 80) lines))))
+              (must (str "and still nothing is loaded, but: " (str/join " " (packages))) (empty? (packages))))
+  ;; many at once: each part is loaded once, and everyone gets the answer
+  "once" (let [n (counted!) wc #(commands/said "wc" ["-l"] "a\nb\n") sort* #(@(get (ns-map 'commands) 'seq) "2") cp #(:err (commands/run "cp" ["nosuch" "x"] ""))
+               got (at-once (take 24 (cycle [wc wc sort* sort* cp cp])))]
+           (must (str "everyone has the answer: " (pr-str (frequencies got))) (= got (take 24 (cycle ["2\n" "2\n" "1\n2\n" "1\n2\n" "cp: can't stat 'nosuch': No such file or directory\n" "cp: can't stat 'nosuch': No such file or directory\n"]))))
+           (must (str "each part is loaded once: " @n) (= [["files"] ["text"]] (sort @n))))
+  ;; from the first call on the word is the real one, for a second prompt too
+  "real" (let [n (counted!) v (get (ns-map 'commands) 'head) before @v, one (v "-n" "1" "/etc/passwd"), after @v]
+           (must "the word is another function after the first call" (not (identical? before after)))
+           (alter-var-root (own 'need!) (constantly (fn [& _] (throw (ex-info "asked for a load" {})))))
+           (must "and it loads nothing any more, here or in another prompt" (= [one one] (at-once [#(v "-n" "1" "/etc/passwd") #(binding [*ns* (create-ns 'elsewhere)] (v "-n" "1" "/etc/passwd"))])))
+           (must "its doc stays" (str/starts-with? (str (:doc (meta v))) "head "))
+           (must (str "one load: " @n) (= [["text"]] @n)))
+  ;; a load that fails says which file, and the next call tries again
+  "fails" (let [spoil (fn [file how want] (let [f (str forms "/" file) s (slurp f)]
+                                            (if how (spit f (how s)) (.delete (File. f)))
+                                            (let [said (failing #(commands/said "stat" ["-c" "%F" "/etc"]))]
+                                              (must (str file " is named: " (pr-str said)) (and said (str/includes? said "stat can't be loaded: ") (str/includes? said (str "/" file ":")) (re-find want said))))
+                                            (must (str file ": it is told again, not forgotten") (failing #(commands/said "stat" ["-c" "%F" "/etc"])))
+                                            (spit f s)))]
+            (spoil "look.ae" #(str % "\n(go/func odd ^int [] nowhere)\n") #"undefined: nowhere")
+            (spoil "text/stat.ae" #(str % "\n(go/func odd ^int [") #"(?i)EOF")
+            (spoil "text/space.ae" #(str % "\n(go/func odd ^int [] nowhere)\n") #"undefined: nowhere")
+            (spoil "text/ps.ae" nil #"(?i)no such file")
+            (let [said (failing #(must "once the files are whole the same word does it" (= "directory\n" (commands/said "stat" ["-c" "%F" "/etc"]))))] (must (str "with whole files: " said) (nil? said))))
+  ;; one line on the console when a load takes longer than a second, none when it doesn't; whoever waits for it says nothing
+  "line" (let [lasting (fn [ms] (alter-var-root (own 'load-part!) (constantly (fn [_] (Thread/sleep ms) (fn [& _] ["" "" 0])))))
+               console (fn [f] (let [w (java.io.StringWriter.)] (binding [*err* w *out* w] (f)) (Thread/sleep 1200) (str w)))]
+           (lasting 10) (let [s (console #(commands/said "wc" []))] (must (str "a short load says nothing: " (pr-str s)) (= "" s)))
+           (lasting 1700) (let [s (console #(run! deref (doall (for [_ (range 3)] (future (commands/said "cp" []))))))] (must (str "a long one says one line: " (pr-str s)) (re-matches #";; cp: [^\n]+\n" s))))
+  ;; an ordinary user's program: nothing is written where the forms are
+  "person" (do (must "this is no ordinary user" (not= "0" (str/trim (commands/said "id" ["-u"])))) (must "an answer" (= "9\n10\n" (commands/said "sort" ["-n"] "10\n9\n"))))
+  ;; every name is in the part that has what it needs
+  "all" (let [e (java.io.StringWriter.)]
+          (doseq [n (commands/names)] (let [said (failing #(commands/run n ["--help"] ""))] (must (str n ": " said) (nil? said))))
+          (must "find starts a command of another part" (= "x\n" (commands/said "find" ["/etc" "-maxdepth" "0" "-exec" "echo" "x" ";"])))))
+  (catch Throwable e (must (str "it ends with: " (or (ex-message e) e)) false)))
+(shutdown-agents) (flush)
+(System/exit (if (zero? @bad) 0 1))

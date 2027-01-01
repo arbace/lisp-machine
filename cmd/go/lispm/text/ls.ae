@@ -1,0 +1,206 @@
+(in-ns 'go.lispm.text)
+(go/file "ls.go" :imports [[cmp "cmp"] [math "math"] [slices "slices"] [strconv "strconv"] [strings "strings"] [time "time"] [look "lispm/look"]])
+
+(go/type listed "One name in the list: where it is, what it is, in what colour, that of a mode; and of a link where it leads and what is there.\n"
+  (struct ^string name ^string at ^{:tag (slice int64)} row ^int64 mode ^string to ^{:tag (slice int64)} there))
+(go/type lister "How one ls shows things: form l, 1, C or x; order S, t, X, v or n, the name; which of a file's times.\n"
+  (struct (* Call) ^byte form ^byte order ^int time ^bool colours ^bool careful ^int width ^int64 now ^people users ^people groups ^bool begun))
+
+(go/func ls ^int [^{:tag (* Call)} c]
+  (let [l (addr (lit lister :Call c :form \1 :order \n :time look/Written :width 79 :now (.Unix (time/Now)) :users (lit people :file "/etc/passwd") :groups (lit people :file "/etc/group") :careful (.Has c \q)))
+        columns (.columns (.-Out c))
+        names (.-Args c)
+        ^{:tag (slice (* listed))} files (zero (slice (* listed)))
+        ^{:tag (slice (* listed))} directories (zero (slice (* listed)))]
+    (when (>= columns 0)
+      (set! (values (.-form l) (.-colours l) (.-careful l)) (values \C true true))
+      (when (> columns 0) (set! (.-width l) columns)))
+    (when (not (.asked l)) (return (.-Bad c)))
+    (when (== (len names) 0) (set! names (lit (slice string) ".")))
+    (let [followed (or (!= (.follows c) 0) (not (or (== (.-form l) \l) (.Has c \F) (.Has c \i) (.Has c \s))))]
+      (range [_ name names]
+        (let [f (.find l name name followed)]
+          (cond (== f nil) (continue)
+                (and (== (look/Kind (aget (.-row f) look/Mode)) \d) (not (.Has c \d))) (set! directories (append directories f))
+                :else (set! files (append files f))))))
+    (when (> (len files) 0) (.show l files) (set! (.-begun l) true))
+    (.sort l directories)
+    (range [_ d directories] (.directory l (.-at d) (or (> (len names) 1) (.Has c \R))))
+    0))
+
+(go/method asked "asked reads the options; false when one can't be, which is told.\n" ^bool [^{:tag (* lister)} l]
+  (range [_ o (.-given l)]
+    (switch (.-letter o)
+      (case [\l \C \x] (set! (.-form l) (.-letter o)))
+      (case [\n \g \E] (set! (.-form l) \l))
+      (case [\1] (when (!= (.-form l) \l) (set! (.-form l) \1)))
+      (case [\S \t] (set! (.-order l) (.-letter o)))
+      (case [\v] (when (and (!= (.-order l) \S) (!= (.-order l) \t)) (set! (.-order l) \v)))
+      (case [\X] (when (== (.-order l) \n) (set! (.-order l) \X)))
+      (case [\c] (set! (.-time l) look/Changed))
+      (case [\u] (set! (.-time l) look/Read))
+      (case [\K] (set! (.-colours l) (colourful (.-value o) (.-colours l))))
+      (case [\w \T]
+        (let [(values n err) (strconv/ParseUint (.-value o) 10 31)]
+          (when (or (!= err nil) (== (.-value o) "")) (.fail l (+ "invalid number '" (.-value o) "'")) (return false))
+          (when (== n 0) (set! n math/MaxInt32))
+          (when (== (.-letter o) \w) (set! (.-width l) (conv int n)))))))
+  (when (and (!= (.-time l) look/Written) (!= (.-form l) \l) (!= (.-order l) \S)) (set! (.-order l) \t))
+  true)
+(go/func colourful "colourful reads the value of --color; none is \"always\", and what is no word for it means none.\n" ^bool [^string word ^bool terminal]
+  (when (== word "") (return false))
+  (range [_ w (lit (slice string) "always" "yes" "force")] (when (strings/HasPrefix w word) (return true)))
+  (range [_ w (lit (slice string) "auto" "tty" "if-tty")] (when (strings/HasPrefix w word) (return terminal)))
+  false)
+
+(go/method find "find looks at one name; nil when it can't, which is told.\n" ^{:tag (* listed)} [^{:tag (* lister)} l ^string name ^string at ^bool followed]
+  (let [(values row err) (look/File at followed)]
+    (when (!= err nil) (.complain l (+ at ": " (reason err))) (return nil))
+    (let [f (addr (lit listed :name name :at at :row row :mode (aget row look/Mode)))]
+      (when (and followed (.-colours l))
+        (let [(values own err) (look/File at false)] (when (== err nil) (set! (.-mode f) (aget own look/Mode)))))
+      (when (and (== (look/Kind (aget row look/Mode)) \l) (== (.-form l) \l))
+        (set! (values (.-to f) _) (look/Target at))
+        (set! (values (.-there f) _) (look/File at true)))
+      f)))
+
+(go/method directory "directory shows what is in the one at a place, below its NAMED name; with -R those in it too.\n" [^{:tag (* lister)} l ^string at ^bool named]
+  (when named
+    (when (.-begun l) (.Byte (.-Out l) \newline))
+    (.Say (.-Out l) (+ (.name l at) ":\n")))
+  (set! (.-begun l) true)
+  (let [(values names err) (look/Names at)
+        ^{:tag (slice (* listed))} files (zero (slice (* listed)))]
+    (when (!= err nil) (.complain l (+ "can't open '" at "': " (reason err))))
+    (when (and (.Has l \a) (== err nil)) (set! names (append names "." "..")))
+    (range [_ name names]
+      (when (and (strings/HasPrefix name ".") (not (.Has l \a)) (not (.Has l \A))) (continue))
+      (let [f (.find l name (within at name) (== (.follows l) \L))]
+        (when (!= f nil) (set! files (append files f)))))
+    (when (or (== (.-form l) \l) (.Has l \s))
+      (let [blocks 0]
+        (range [_ f files] (set! blocks + (conv int (aget (.-row f) look/Blocks))))
+        (.Say (.-Out l) "total ")
+        (if (.Has l \h) (.Say (.-Out l) (behind (roughly (* (conv int64 blocks) 512)) 7)) (.Say (.-Out l) (strconv/Itoa (/ blocks 2))))
+        (.Byte (.-Out l) \newline)))
+    (.show l files)
+    (when (.Has l \R)
+      (range [_ f files]
+        (when (and (== (look/Kind (aget (.-row f) look/Mode)) \d) (!= (.-name f) ".") (!= (.-name f) "..")) (.directory l (.-at f) true))))))
+
+(go/func ending "ending is what NAME has from its last point on.\n" ^string [^string name]
+  (let [i (strings/LastIndexByte name \.)] (if (< i 0) (return "") (return (subslice name i)))))
+(go/method sort [^{:tag (* lister)} l ^{:tag (slice (* listed))} files]
+  (let [first (.Has l \G)
+        turned (.Has l \r)]
+    (slices/SortFunc files
+      (fn ^int [^{:tag (* listed)} a ^{:tag (* listed)} b]
+        (let [n 0]
+          (when first
+            (let [(values x y) (values (== (look/Kind (aget (.-row a) look/Mode)) \d) (== (look/Kind (aget (.-row b) look/Mode)) \d))]
+              (cond (and x (not y)) (set! n -1) (and y (not x)) (set! n 1))))
+          (when (== n 0)
+            (switch (.-order l)
+              (case [\S] (set! n (cmp/Compare (aget (.-row b) look/Size) (aget (.-row a) look/Size))))
+              (case [\t] (set! n (cmp/Compare (aget (.-row b) (.-time l)) (aget (.-row a) (.-time l)))))
+              (case [\X] (set! n (strings/Compare (ending (.-name a)) (ending (.-name b)))))
+              (case [\v] (set! n (versions (.-name a) (.-name b))))))
+          (when (== n 0) (set! n (strings/Compare (.-name a) (.-name b))))
+          (when turned (set! n (- n)))
+          n)))))
+
+(go/method name "name is a name as it is to be seen.\n" ^string [^{:tag (* lister)} l ^string s]
+  (when (.-careful l) (let [(values s _) (seen s)] (return s)))
+  s)
+(go/method mark "mark is the sign that -F, or -p, puts behind a file of that mode.\n" ^string [^{:tag (* lister)} l ^int64 mode]
+  (let [kind (look/Kind mode)]
+    (cond (and (== kind \d) (or (.Has l \F) (.Has l \p))) (return "/")
+          (not (.Has l \F)) (return "")
+          (== kind \l) (return "@")
+          (== kind \p) (return "|")
+          (== kind \s) (return "=")
+          (and (== kind \-) (!= (bit-and mode 0111) 0)) (return "*")))
+  "")
+(go/func coloured "coloured is TEXT in the colour of a file of that mode.\n" ^string [^string text ^int64 mode]
+  (let [colour "0;0"]
+    (switch (look/Kind mode)
+      (case [\d] (set! colour "1;34"))
+      (case [\l] (set! colour "1;36"))
+      (case [\p] (set! colour "0;35"))
+      (case [\s \b \c] (set! colour "1;35"))
+      (case [\-] (when (!= (bit-and mode 0111) 0) (set! colour "1;32"))))
+    (+ "\u001b[" colour "m" text "\u001b[m")))
+
+(go/method cell "cell is all that is told of one file, and how wide it is without its colour.\n" [^{:tag (* lister)} l ^{:tag (* listed)} f] :results [string int]
+  (let [row (.-row f)
+        mode (aget row look/Mode)
+        long (== (.-form l) \l)
+        text ""
+        name (.name l (.-name f))
+        behind (.mark l mode)
+        width (len (.-name f))]
+    (when (.-careful l) (set! (values _ width) (seen (.-name f))))
+    (when (.Has l \i) (set! text + (+ (padded (decimal (aget row look/Number)) 7) " ")))
+    (when (.Has l \s)
+      (if (.Has l \h) (set! text + (+ (padded (human (* (aget row look/Blocks) 512)) 7) " "))
+        (set! text + (+ (padded (decimal (/ (aget row look/Blocks) 2)) 6) " "))))
+    (when long (set! text + (.long l row)))
+    (set! width + (+ (len text) (len behind)))
+    (when (.-colours l) (set! name (coloured name (.-mode f))))
+    (when (and long (== (look/Kind mode) \l))
+      (let [to (.name l (.-to f))]
+        (set! behind "")
+        (when (!= (.-there f) nil) (set! behind (.mark l (aget (.-there f) look/Mode))))
+        (cond (not (.-colours l)) (do)
+              (== (.-there f) nil) (set! to (+ "\u001b[1;31m" to "\u001b[m"))
+              :else (set! to (coloured to (aget (.-there f) look/Mode))))
+        (set! name + (+ " -> " to))))
+    (return (+ text name behind) width)))
+(go/method long "long is what -l has before the name.\n" ^string [^{:tag (* lister)} l ^{:tag (slice int64)} row]
+  (let [mode (aget row look/Mode)
+        text (+ (rights mode) " " (padded (decimal (aget row look/Links)) 4) " ")
+        at (aget row (.-time l))
+        whose (fn ^string [^{:tag (* people)} p ^int64 id]
+                (when (.Has l \n) (return (+ (behind (decimal id) 8) " ")))
+                (+ (behind (.of p id (decimal id)) 8) " "))]
+    (when (not (.Has l \g)) (set! text + (whose (addr (.-users l)) (aget row look/User))))
+    (set! text + (whose (addr (.-groups l)) (aget row look/Group)))
+    (cond (or (== (look/Kind mode) \b) (== (look/Kind mode) \c)) (set! text + (+ (padded (decimal (major (aget row look/Device))) 4) ", " (padded (decimal (minor (aget row look/Device))) 3)))
+          (.Has l \h) (set! text + (padded (human (aget row look/Size)) 7))
+          :else (set! text + (padded (decimal (aget row look/Size)) 9)))
+    (let [layout "Jan _2 15:04"]
+      (cond (.Has l \E) (set! layout "2006-01-02 15:04:05 -0700")
+            (or (> (- (.-now l) at) 15768000) (< (- (.-now l) at) -900)) (set! layout "Jan _2  2006")) ; half a year back, a quarter of an hour ahead
+      (+ text " " (dated at 0 layout) " "))))
+
+(go/method show "show puts the files in their order and writes them.\n" [^{:tag (* lister)} l ^{:tag (slice (* listed))} files]
+  (.sort l files)
+  (let [cells (make (slice string) (len files))
+        widths (make (slice int) (len files))
+        column 0]
+    (range [i f files]
+      (set! (values (aget cells i) (aget widths i)) (.cell l f))
+      (when (or (== (.-form l) \l) (== (.-form l) \1)) (.Say (.-Out l) (+ (aget cells i) "\n")) (continue))
+      (let [wide (len (.-name f))]
+        (when (.-careful l) (set! (values _ wide) (seen (.-name f))))
+        (set! column (max column wide))))
+    (when (or (== (.-form l) \l) (== (.-form l) \1) (== (len files) 0)) (return))
+    (set! column + 2)
+    (when (.Has l \i) (set! column + 8))
+    (when (.Has l \s) (set! column + 5))
+    (let [across (max 1 (/ (.-width l) column))
+          down (/ (- (+ (len files) across) 1) across)]
+      (when (== (.-form l) \x) (set! down 1))
+      (for [i 0] (< i (len files)) _
+        (let [gap 0
+              row i]
+          (for [k 0] (and (< k across) (< row (len files))) (inc! k)
+            (when (> gap 0) (.Say (.-Out l) (strings/Repeat " " gap)))
+            (.Say (.-Out l) (aget cells row))
+            (set! gap (- column (aget widths row)))
+            (when (< gap 0) (set! gap (- gap)))
+            (set! row + down))
+          (.Byte (.-Out l) \newline)
+          (cond (== (.-form l) \x) (set! i row)
+                (== (+ i 1) down) (break)
+                :else (inc! i)))))))

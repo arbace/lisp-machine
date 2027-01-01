@@ -1,0 +1,61 @@
+(in-ns 'go.lispm.text)
+(go/file "wc.go" :imports [[bytes "bytes"] [strconv "strconv"] [strings "strings"]])
+
+(go/const [^{:tag byte} lineEnd (<< 1 iota)] [space] [prints] [inside]) ; what a byte is: the end of a line, between words, to be seen, no character's first
+(go/func kindsOf [] :results [^{:tag (array 256 byte)} k]
+  (range [i k]
+    (let [b (conv byte i)]
+      (when (blank b) (set! (aget k i) bit-or space))
+      (when (and (> b 32) (< b 127)) (set! (aget k i) bit-or prints))
+      (when (== (bit-and b 0xc0) 0x80) (set! (aget k i) bit-or inside))))
+  (set! (aget k \newline) bit-or lineEnd)
+  (return))
+
+(go/type counts "Lines, words, characters, bytes, the widest line: in the order they are written.\n" (array 5 int))
+
+(go/func tally "tally counts what IN holds. A word has something to be seen in it, and blanks around it.\n" [^{:tag (* In)} in ^{:tag (* counts)} n ^bool words ^bool wide]
+  (let [kinds (kindsOf)
+        word false
+        width 0]
+    (while true
+      (let [piece (.Piece in)]
+        (when (== (len piece) 0) (break))
+        (set! (aget n 3) + (len piece))
+        (if (not words) (set! (aget n 0) + (bytes/Count piece (lit (slice byte) \newline)))
+          (range [_ b piece]
+            (let [k (aget kinds b)]
+              (set! (aget n 0) + (conv int (bit-and k lineEnd)))
+              (set! (aget n 2) + (conv int (bit-and (>> k 3) 1)))
+              (cond (!= (bit-and k space) 0) (set! word false)
+                    (and (not word) (!= (bit-and k prints) 0)) (do (set! word true) (inc! (aget n 1)))))))
+        (when wide
+          (range [_ b piece]
+            (cond (== b \tab) (set! width (+ (bit-or width 7) 1))
+                  (or (== b \newline) (== b \return) (== b \formfeed)) (do (set! (aget n 4) (max (aget n 4) width)) (set! width 0))
+                  (and (>= b 32) (< b 127)) (inc! width))))))
+    (set! (aget n 4) (max (aget n 4) width))
+    (set! (aget n 2) (- (aget n 3) (aget n 2))))) ; the bytes that begin a character
+
+(go/func wc ^int [^{:tag (* Call)} c]
+  (let [asked "lwc"
+        ^counts sum (zero counts)
+        width 9]
+    (when (> (len (.-given c)) 0)
+      (set! asked "")
+      (range [i (len "lwmcL")] (when (.Has c (aget "lwmcL" i)) (set! asked + (subslice "lwmcL" i (+ i 1))))))
+    (when (and (== (len asked) 1) (< (len (.-Args c)) 2)) (set! width 0))
+    (let [write (fn [^counts n ^string name]
+                  (range [i (len asked)]
+                    (when (> i 0) (.Byte (.-Out c) \space))
+                    (.Say (.-Out c) (padded (strconv/Itoa (aget n (strings/IndexByte "lwmcL" (aget asked i)))) width)))
+                  (when (!= name "") (.Say (.-Out c) (+ " " name)))
+                  (.Byte (.-Out c) \newline))]
+      (.each c (fn [^{:tag (* In)} in ^int i]
+                 (let [^counts n (zero counts)
+                       name ""]
+                   (tally in (addr n) (strings/ContainsAny asked "wm") (strings/Contains asked "L"))
+                   (range [k v n] (if (== k 4) (set! (aget sum k) (max (aget sum k) v)) (set! (aget sum k) + v)))
+                   (when (> (len (.-Args c)) 0) (set! name (aget (.-Args c) i)))
+                   (write n name))))
+      (when (> (len (.-Args c)) 1) (write sum "total"))
+      0)))

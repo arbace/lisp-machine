@@ -1,0 +1,42 @@
+;; Where the commands differ from busybox on purpose, each with its reason. :when sees a case (its :cmd, :args, and what test/commands.ae asked busybox instead, :twin and :wanted) and what busybox and ours gave; a class that no case meets any more is told, unless it is :rare.
+(let [has (fn [c re] (some #(re-find re %) (:args c)))
+      but (fn [a b & ks] (= (apply dissoc a ks) (apply dissoc b ks)))
+      reads-dir (fn [c] (some #{"d"} (:args c)))
+      told? (fn [c a b] (and (or (reads-dir c) (some #{"none" "nofile"} (:args c))) (not (str/blank? (:err b))) (contains? #{"1" "2"} (:status b)) (contains? #{"0" (:status b)} (:status a))))
+      wanted? (fn [c a b] (let [w @(:wanted c)] (or (= w b) (and (but w b :err :status) (told? c a b)))))]
+  [{:name "a directory, or a file that isn't there: ours says which and why, in the same words each time, and its status tells"
+    :when (fn [c a b] (and (told? c a b) (but a b :err :status)))}
+   {:name "a zero byte is a byte of the line, not its end: as busybox does when the byte is another one"
+    :when (fn [c a b] (and (:zeros (:twin c)) (not (:joined (:twin c))) (wanted? c a b)))}
+   {:name "an option that isn't there: ours names it"
+    :when (fn [c a b] (and (but a b :err) (re-find #"unrecognized option: (-|1)\n" (:err a)) (str/starts-with? (:err b) (str (:cmd c) ": unrecognized option: "))))}
+   {:name "sort: h and V may stand in a key too, another letter there is an unknown key option, and two kinds in one key are refused"
+    :when (fn [c a b] (and (= "sort" (:cmd c)) (or (= "sort: unknown sort type\n" (:err a)) (= "sort: unknown sort type\n" (:err b))) (or (= "sort: unknown key option\n" (:err b)) (has c #"[hV]") (has c #"^(-k)?\d.*[ngM].*[ngM]"))))}
+   {:name "sort: a key that ends at a character, 2,3.1, or skips blanks there, 2,3b, ends as POSIX says and GNU's does"
+    :when (fn [c a b] (and (= "sort" (:cmd c)) (has c #",\d+(\.\d|[a-zA-Z]*b)") (= (:status a) (:status b)) (or (= (sort (str/split-lines (str (:out a) (:file a)))) (sort (str/split-lines (str (:out b) (:file b))))) (has c #"^-[a-zA-Z]*u"))))}
+   {:name "sort: -d and -i, which leave characters out, don't take the sign and the point from a number"
+    :when (fn [c a b] (and (= "sort" (:cmd c)) (has c #"^-[a-zA-Z]*[di]|^-?k?\d.*[di]") (has c #"[ngh]") (= (sort (str/split-lines (str (:out a) (:file a)))) (sort (str/split-lines (str (:out b) (:file b)))))))}
+   {:name "sort: -c with -s, all keys alike: in order, as GNU's says; busybox now and then finds a line out of order" :rare true
+    :when (fn [c a b] (and (= "sort" (:cmd c)) (has c #"^-[a-z]*c") (has c #"^-[a-z]*s") (re-matches #"Check line \d+\n" (:err a)) (= "" (:err b)) (= "0" (:status b))))}
+   {:name "printf: %F is there, as POSIX has it"
+    :when (fn [c a b] (and (= "printf" (:cmd c)) (has c #"%[-+ 0#]*\d*(\.\d+)?F") (str/ends-with? (:err a) "invalid format\n") (= "1" (:status a))))}
+   {:name "printf: a width with %b, and another reading of a wrong format's rest or of a width that is no number"
+    :when (fn [c a b] (and (= "printf" (:cmd c)) (or (has c #"%[0-9.]+b") (has c #"%[zl]") (has c #"%\*"))))}
+   {:name "uniq: with -z a zero byte alone ends a line"
+    :when (fn [c a b] (and (= "uniq" (:cmd c)) (has c #"^-[a-z]*z") (but a b :out)))}
+   {:name "od: types may be written together, x1x2 and x1z, as POSIX says, and they come in the order given; and no numbers of 16 bytes (fL)"
+    :when (fn [c a b] (and (= "od" (:cmd c)) (has c #"[0-9][a-z]|^-[xc]{2}|fL")))}
+   {:name "od: a last piece shorter than a line is written even when it is like the line before"
+    :when (fn [c a b] (and (= "od" (:cmd c)) (but a b :out) (= 1 (- (count (str/split-lines (:out b))) (count (str/split-lines (:out a)))))))}
+   {:name "od: -N 0 opens no file, so none is missed"
+    :when (fn [c a b] (and (= "od" (:cmd c)) (has c #"^(-N)?0$") (= "" (:err b)) (= (:out b) (str/replace (:out b) #"[^0-9a-f\n]" "")) (str/includes? (:err a) "No such file")))}
+   {:name "od: without addresses (-An) and with two types the second line isn't moved aside"
+    :when (fn [c a b] (and (= "od" (:cmd c)) (has c #"^-An") (= (str/replace (:out a) #" +" "") (str/replace (:out b) #" +" "")) (or (reads-dir c) (but a b :out))))}
+   {:name "cut: when parts of a list overlap, ours joins them: as busybox does when they are given to it joined"
+    :when (fn [c a b] (and (:joined (:twin c)) (wanted? c a b)))}
+   {:name "cut: with -D, and parts that overlap, each is given as often as it is named"
+    :when (fn [c a b] (and (:named c) (= @(:named c) (:out b)) (or (but a b :out) (told? c a b))))}
+   {:name "tr: the classes graph and print are there, as POSIX has them"
+    :when (fn [c a b] (and (= "tr" (:cmd c)) (has c #"\[:(graph|print):\]")))}
+   {:name "tr: a second set that is empty (z-a) is told"
+    :when (fn [c a b] (and (= "tr" (:cmd c)) (= "tr: STRING2 cannot be empty\n" (:err b))))}])

@@ -1,0 +1,3 @@
+(ns go.lispm.regexcheck (:require [arbace.go :as go]))
+(go/package main :path "lispm/regexcheck" :files ["main.go"])
+(load "regexcheck/main")

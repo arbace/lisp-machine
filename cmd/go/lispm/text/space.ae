@@ -1,0 +1,138 @@
+(in-ns 'go.lispm.text)
+(go/file "space.go" :imports [[math "math"] [strconv "strconv"] [strings "strings"] [look "lispm/look"]])
+
+(go/func part100 "part100 is how many of a hundred A is of A and B, rounded.\n" ^int64 [^int64 a ^int64 b]
+  (let [all (+ a b)]
+    (when (== all 0) (return 0))
+    (/ (+ (* a 100) (/ all 2)) all)))
+(go/func blockSize "blockSize reads a size, 512, 4k, 1M, 1KB: K, M and G are of 1024, with a B behind them of 1000.\n" [^string s] :results [int64 bool]
+  (let [n (digits s)
+        (values v err) (strconv/ParseInt (subslice s _ n) 10 64)
+        unit (subslice s n)
+        by (conv int64 1024)
+        times (conv int64 1)]
+    (when (!= err nil) (return 0 false))
+    (cond (strings/HasSuffix unit "iB") (set! unit (strings/TrimSuffix unit "iB"))
+          (strings/HasSuffix unit "B") (set! (values unit by) (values (strings/TrimSuffix unit "B") 1000)))
+    (switch unit
+      (case [""] (when (!= n (len s)) (return 0 false)))
+      (case ["k" "K"] (set! times by))
+      (case ["m" "M"] (set! times (* by by)))
+      (case ["g" "G"] (set! times (* by by by)))
+      (default (return 0 false)))
+    (return (* v times) (<= v (/ math/MaxInt64 times)))))
+
+(go/func df ^int [^{:tag (* Call)} c]
+  (let [(values block person inodes posix) (values (conv int64 1024) (.Has c \h) (.Has c \i) (.Has c \P))
+        kind (.Last c \t "")
+        typed (.Has c \T)
+        (values mounts err) (look/Mounts)
+        head "Filesystem           "
+        what "1K-blocks"
+        used "Use%"]
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\k] (set! block 1024))
+        (case [\m] (set! block (<< 1 20)))
+        (case [\B]
+          (let [(values v ok) (blockSize (.-value o))]
+            (when (not ok) (return (.fail c (+ "invalid number '" (.-value o) "'"))))
+            (when (== v 0) (return (.fail c "number 0 is not in 1..18446744073709551615 range")))
+            (set! block v)))))
+    (when (!= err nil) (return (.fail c (+ "/proc/mounts: " (reason err)))))
+    (cond inodes (set! what "   Inodes")
+          person (set! what "     Size")
+          posix (set! what (+ (decimal block) "-blocks"))
+          :else (set! what (+ (roughly block) "-blocks")))
+    (when posix (set! used "Capacity"))
+    (when typed (set! head + "Type       "))
+    (.Say (.-Out c) (+ head (behind what 15) "Used Available " used " Mounted on\n"))
+    (let [amount (fn ^string [^int64 blocks ^int64 size]
+                   (cond inodes (if person (return (padded (human blocks) 9)) (return (padded (decimal blocks) 9)))
+                         person (return (padded (human (* blocks size)) 9)))
+                   (padded (decimal (/ (+ (* blocks size) (/ block 2)) block)) 9))
+          name (fn ^string [^string s ^int width ^string before]
+                 (cond (<= (len s) width) (return (+ (behind s width) " "))
+                       posix (return (+ s (strings/Repeat " " (- (len s) width)) " ")))
+                 (+ s "\n" (strings/Repeat " " (+ (len before) width)) " "))
+          row (fn [^{:tag (slice string)} m ^bool all]
+                (when (and (!= kind "") (!= (aget m look/What) kind)) (return))
+                (let [(values s err) (look/Space (aget m look/Where))]
+                  (when (!= err nil) (.complain c (+ (aget m look/Where) ": " (reason err))) (return))
+                  (when (and (not all) (== (aget s look/All) 0)) (return))
+                  (let [(values total free usable size) (values (aget s look/All) (aget s look/Free) (aget s look/Usable) (aget s look/Block))
+                        line (name (aget m look/Source) 20 "")]
+                    (when inodes (set! (values total free usable) (values (aget s look/Files) (aget s look/FilesFree) (aget s look/FilesFree))))
+                    (when typed (set! line + (name (aget m look/What) 10 (strings/Repeat " " 21))))
+                    (.Say (.-Out c) (+ line (amount total size) " " (amount (- total free) size) " " (amount usable size) " " (padded (decimal (part100 (- total free) usable)) 3) "% " (aget m look/Where) "\n")))))]
+      (when (== (len (.-Args c)) 0)
+        (range [_ m mounts] (when (!= (aget m look/What) "rootfs") (row m (.Has c \a)))))
+      (range [_ place (.-Args c)]
+        (let [m (holds mounts place)]
+          (if (== m nil) (.complain c (+ place ": can't find mount point")) (row m true)))))
+    0))
+(go/func holds "holds is the mounted file system that a file is on, or that is on the device named; nil when there is none.\n" ^{:tag (slice string)} [^{:tag (slice (slice string))} mounts ^string place]
+  (let [(values f err) (look/File place true)]
+    (when (!= err nil) (return nil))
+    (let [device (aget f look/On)]
+      (when (or (== (look/Kind (aget f look/Mode)) \b) (== (look/Kind (aget f look/Mode)) \c)) (set! device (aget f look/Device)))
+      (range [_ m mounts]
+        (when (== (aget m look/What) "rootfs") (continue))
+        (let [(values at err) (look/File (aget m look/Where) true)]
+          (when (and (== err nil) (== (aget at look/On) device)) (return m))))))
+  nil)
+
+(go/type place (struct ^int64 device ^int64 number))
+(go/type measurer "How one du measures; what it has counted already is counted once.\n"
+  (struct (* Call) ^int deepest ^byte unit ^{:tag (map place bool)} counted ^int64 on))
+
+(go/func du ^int [^{:tag (* Call)} c]
+  (let [d (addr (lit measurer :Call c :deepest math/MaxInt :unit \k :counted (make (map place bool))))
+        names (.-Args c)
+        sum (conv int64 0)]
+    (when (.Has c \b) (set! (.-unit d) \b))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\s] (set! (.-deepest d) 0))
+        (case [\d]
+          (let [(values n err) (strconv/ParseUint (.-value o) 10 31)]
+            (when (!= err nil) (return (.fail c (+ "invalid number '" (.-value o) "'"))))
+            (set! (.-deepest d) (conv int n))))
+        (case [\h \m \k] (set! (.-unit d) (.-letter o)))))
+    (when (== (len names) 0) (set! names (lit (slice string) ".")))
+    (range [_ name names]
+      (set! sum + (.measure d name 0)))
+    (when (.Has c \c) (.line d sum "total"))
+    0))
+(go/method line [^{:tag (* measurer)} d ^int64 n ^string name]
+  (let [half (conv int64 0)
+        text ""]
+    (when (not (.Has d \b)) (set! n * 512))
+    (switch (.-unit d)
+      (case [\h] (set! text (human n)))
+      (case [\b] (set! text (decimal n)))
+      (default
+        (let [by (conv int64 1024)]
+          (when (== (.-unit d) \m) (set! by (<< 1 20)))
+          (set! half (- by 1))
+          (when (.Has d \b) (set! half (/ by 2)))
+          (set! text (decimal (/ (+ n half) by))))))
+    (.Say (.-Out d) (+ text "\t" name "\n"))))
+(go/method measure "measure is how much NAME takes, DEEP below the one asked for, in blocks or, with -b, bytes; it tells of what is in it as it goes.\n" ^int64 [^{:tag (* measurer)} d ^string name ^int deep]
+  (let [(values f err) (look/File name (or (== (.follows d) \L) (and (== (.follows d) \H) (== deep 0))))]
+    (when (!= err nil) (.complain d (+ name ": " (reason err))) (return 0))
+    (let [folder (== (look/Kind (aget f look/Mode)) \d)
+          here (lit place (aget f look/On) (aget f look/Number))
+          size (aget f look/Blocks)]
+      (when (.Has d \b) (set! size (aget f look/Size)))
+      (when (== deep 0) (set! (.-on d) (.-device here)))
+      (when (and (.Has d \x) (!= (.-device here) (.-on d))) (return 0))
+      (when (and (not (.Has d \l)) (or folder (> (aget f look/Links) 1)))
+        (when (aget (.-counted d) here) (return 0))
+        (set! (aget (.-counted d) here) true))
+      (when folder
+        (let [(values names err) (look/Names name)]
+          (when (!= err nil) (.complain d (+ "can't open '" name "': " (reason err))) (return size))
+          (range [_ n names] (set! size + (.measure d (within name n) (+ deep 1))))))
+      (when (and (<= deep (.-deepest d)) (or folder (== deep 0) (.Has d \a))) (.line d size name))
+      size)))

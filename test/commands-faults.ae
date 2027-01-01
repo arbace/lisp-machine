@@ -1,0 +1,95 @@
+;; The control of test/commands-test: arbace test/commands-faults.ae DIR SET puts one fault into each command of the SET, in a copy of cmd/go/lispm/text at DIR. The text a fault takes the place of must be there exactly once.
+(def faults
+ {"each"
+  {"cat" ["cat.ae" "(when (or (not filled) (> (len line) 0)) (count \"\\t\"))" "(count \"\\t\")"]
+   "tee" ["cat.ae" "(set! how bit-or syscall/O_APPEND)" "(set! how bit-or syscall/O_TRUNC)"]
+   "head" ["part.ae" "(set! piece (subslice piece _ (min left (len piece))))" "(set! piece (subslice piece _ (min (+ left 1) (len piece))))"]
+   "tail" ["part.ae" "(for [left (- (.-n p) 1)] (> left 0) _" "(for [left (.-n p)] (> left 0) _"]
+   "wc" ["wc.ae" "(set! width (+ (bit-or width 7) 1))" "(inc! width)"]
+   "sort" ["sort.ae" "(when (.-reverse o) (set! n (- n)))" ""]
+   "uniq" ["uniq.ae" "(and (.Has c \\d) (== n 1))" "(and (.Has c \\d) (== n 2))"]
+   "cut" ["cut.ae" "(set! joined (append joined s))" "(set! joined (append joined s s))"]
+   "tr" ["tr.ae" "(min i (- (len to) 1))" "(% i (len to))"]
+   "seq" ["seq.ae" "(set! places (max places (len behind)))" "(set! places (len behind))"]
+   "basename" ["name.ae" "(when (!= name ending) (set! name (strings/TrimSuffix name ending)))" "(set! name (strings/TrimSuffix name ending))"]
+   "dirname" ["name.ae" "(set! path (trimmed (subslice path _ (+ n 1))))" "(set! path (subslice path _ (+ n 1)))"]
+   "echo" ["printf.ae" "(when (and more (not bare))" "(when (or more (not bare))"]
+   "printf" ["printf.ae" "(when (>= (.-places s) 0)\n      (set! (.-zeros s) false)" "(when (>= (.-places s) 0)"]
+   "od" ["od.ae" "[1 5] [2 7] [4 12] [8 21]" "[1 5] [2 7] [4 11] [8 21]"]
+   "ls" ["ls.ae" "15768000" "15790000"]
+   "stat" ["stat.ae" "(conv octal (bit-and mode 07777))" "(conv octal (bit-and mode 0777))"]
+   "du" ["space.ae" "(or folder (> (aget f look/Links) 1))" "folder"]
+   "df" ["space.ae" "(when (!= (aget m look/What) \"rootfs\") (row m (.Has c \\a)))" "(row m (.Has c \\a))"]
+   "ps" ["ps.ae" "(range [i k b] (cond (== k 0)" "(range [i k b] (cond (== k 1)"]}
+  ;; those of test/commands-search
+  "search"
+  {"grep" ["grep.ae" "(!= (+ (.-last g) 1) number)" "(!= (.-last g) number)"]
+   "egrep" ["../regex/tre.ae" "(and (!= (bit-and conditions freeBehind) 0) b)" "(and (!= (bit-and conditions freeBehind) 0) a)"]
+   "fgrep" ["grep.ae" ":Literal (or (.Has c \\F) (== (.-Name c) \"fgrep\"))" ":Literal (.Has c \\F)"]
+   "find" ["find.ae" "(return (>= age (* (+ n 1) unit)))" "(return (> age (* n unit)))"]
+   "sed" ["sed.ae" "(set! (.-until o) (+ (.-line e) (.-n b)))" "(set! (.-until o) (+ (.-line e) (.-n b) 1))"]}
+  ;; for test/commands-start: it doesn't wait for the program it started
+  "start" {"find" ["start.ae" "(syscall/Wait4 pid (addr how) 0 nil)" "(syscall/Wait4 pid (addr how) 1 nil)"]}
+  ;; those of test/commands-small
+  "small"
+  {"true" ["table.ae" ":Name \"true\" :Options \"!\" :Bad 1 :Does (fn ^int [^{:tag (* Call)} _] (return 0))" ":Name \"true\" :Options \"!\" :Bad 1 :Does (fn ^int [^{:tag (* Call)} c] (return (len (.-Args c))))"]
+   "false" ["table.ae" ":Name \"false\" :Options \"!\" :Bad 1 :Does (fn ^int [^{:tag (* Call)} _] (return 1))" ":Name \"false\" :Options \"!\" :Bad 1 :Does (fn ^int [^{:tag (* Call)} _] (return 2))"]
+   "yes" ["small.ae" "(strings/Join (.-Args c) \" \")" "(strings/Join (.-Args c) \"\")"]
+   "sleep" ["small.ae" "(case [\"h\"] (set! times 3600))" "(case [\"h\" \"S\"] (set! times 3600))"]
+   "usleep" ["small.ae" "(strconv/ParseUint a 10 32)" "(strconv/ParseUint a 10 64)"]
+   "factor" ["small.ae" "(<= (* p p) n)" "(< (* p p) n)"]
+   "test" ["small.ae" "(case [\"<\"] (return (< a b)))" "(case [\"<\"] (return (<= (len a) (len b))))"]
+   "[" ["small.ae" "(.fail c (+ \"missing \" end))" "(.fail c (+ \"missing\" end))"]
+   "expr" ["small.ae" "(min n (+ (- size from) 1))" "(min n (- size from))"]
+   "id" ["tell.ae" "(full \" gid=\" groups (.-group own))" "(full \" gid=\" users (.-group own))"]
+   "groups" ["tell.ae" "(.belongs c (.-group p) all true)" "(.belongs c (.-group p) all false)"]
+   "whoami" ["tell.ae" "(.Say (.-Out c) (+ name \"\\n\"))\n    0))\n\n;; ---- the environment" "(.Say (.-Out c) name)\n    0))\n\n;; ---- the environment"]
+   "env" ["tell.ae" "(set! (aget all i) word) (return all)" "(set! (aget all i) one) (return all)"]
+   "printenv" ["tell.ae" "(set! (.-status c) 1)))\n    0))\n\n;; ---- the machine" "(set! (.-status c) 0)))\n    0))\n\n;; ---- the machine"]
+   "uname" ["tell.ae" "\"snrvmpio\"" "\"nsrvmpio\""]
+   "arch" ["tell.ae" "(+ (unameOf \\m) \"\\n\")" "(+ (unameOf \\s) \"\\n\")"]
+   "nproc" ["tell.ae" "(max n 1)" "(max n 0)"]
+   "uptime" ["tell.ae" "(stamp \"%T\" (.at zone (.Unix now)) 0) \" up \"" "(stamp \"%R\" (.at zone (.Unix now)) 0) \" up \""]
+   "free" ["tell.ae" "(- total rest kept)" "(- total rest)"]
+   "which" ["tell.ae" "(when (not (.Has c \\a)) (break))" "(break)"]
+   "pwd" ["tell.ae" "(.Say (.-Out c) (+ at \"\\n\"))" "(.Say (.-Out c) (+ at \"/\\n\"))"]
+   "tty" ["tell.ae" "not a tty\\n" "no tty\\n"]
+   "hostname" ["tell.ae" "(.Say (.-Out c) (+ first \"\\n\"))" "(.Say (.-Out c) first)"]
+   "date" ["date.ae" "(case [\\e] (set! by \\_)" "(case [\\e] (set! by \\0)"]
+   "cal" ["date.ae" "(> day 2) (< day 14)" "(> day 2) (< day 13)"]
+   "md5sum" ["sums.ae" "(case [\"md5sum\"]" "(case [\"md5\"]"]
+   "sha1sum" ["sums.ae" "(case [\"sha1sum\"]" "(case [\"sha1\"]"]
+   "sha256sum" ["sums.ae" "(return (sha256/New))" "(return (sha256/New224))"]
+   "sha384sum" ["sums.ae" "(return (sha512/New384))" "(return (sha512/New512_256))"]
+   "sha512sum" ["sums.ae" "(return (sha512/New))" "(return (sha512/New384))"]
+   "sha3sum" ["sums.ae" "(return (sha3/New384))" "(return (sha3/New256))"]
+   "cksum" ["sums.ae" "(aget (aget t 2) (aget b 5))" "(aget (aget t 1) (aget b 5))"]
+   "sum" ["sums.ae" "(/ (+ n 1023) 1024)" "(/ (+ n 1024) 1024)"]
+   "base64" ["sums.ae" "(when (> at 0) (.Byte o \\newline))" "(when (>= at 0) (.Byte o \\newline))"]
+   "uuencode" ["sums.ae" "`!\\\"#$%&'()*+,-./" " !\\\"#$%&'()*+,-./"]
+   "uudecode" ["sums.ae" "(set! rights 0777)" "(set! rights 0644)"]
+   "cmp" ["texts.ae" "(set! line + (bytes/Count (subslice x _ i)" "(set! line + (bytes/Count (subslice x _ (+ i 1))"]
+   "comm" ["texts.ae" "(when (.Has c \\2) (set! both (subslice both 1)))" "(when (.Has c \\2) (set! both \"\"))"]
+   "expand" ["texts.ae" "(set! column + (wideness (subslice line _ n)))" "(set! column + n)"]
+   "unexpand" ["texts.ae" "(when (and (not all) (> at 0)) (set! from at) (break))" "(when (and (not all) (> from 0)) (set! from at) (break))"]
+   "fold" ["texts.ae" "(set! next (max 0 (- column 1)))" "(set! next column)"]
+   "nl" ["texts.ae" "(+ (aget numbers 0) (len between))" "(+ (aget numbers 0) 1)"]
+   "paste" ["texts.ae" "(for [k 0] (< k i) (inc! k) (part k))" "(for [k 1] (< k i) (inc! k) (part k))"]
+   "rev" ["texts.ae" "(if (== k 1) (set! (aget turned at)" "(if (<= k 2) (set! (aget turned at)"]
+   "tac" ["texts.ae" "(.Write (.-Out c) (subslice all from end))" "(.keep (.-Out c) (subslice all from end) (!= (aget all (- end 1)) \\newline))"]
+   "shuf" ["texts.ae" "(when (not there) (set! v k))" "(when (not there) (set! v i))"]
+   "split" ["texts.ae" "(== (aget ending i) \\z)" "(== (aget ending i) \\y)"]
+   "strings" ["hex.ae" "(set! before + k)" "(set! before + n)"]
+   "xxd" ["hex.ae" "(.blanks out \\space (+ (- all used) 2))" "(.blanks out \\space (+ (- all used) 1))"]
+   "hexdump" ["hex.ae" "(if (== n size) (set! starred false) (set! past end))" "(if (== n size) (do) (set! past end))"]
+   "diff" ["diff.ae" "(when (<= y (.-two (aget steps held))) (continue))" "(when (< y (.-two (aget steps held))) (continue))"]}
+  ;; these show only in lines with a zero byte, and in lists with parts that overlap
+  "narrow"
+  {"uniq" ["uniq.ae" "(.Write out held)" "(.Write out (bytes/ReplaceAll held (lit (slice byte) 0) nil))"]
+   "cut" ["cut.ae" "(set! (.-to last) (max (.-to last) (.-to s)))" "(set! (.-to last) (.-to s))"]}})
+(let [[dir set] *command-line-args*]
+  (when (= dir "--names") (prn (vec (sort (keys (faults set))))) (System/exit 0))
+  (doseq [[command [file old new]] (faults set)]
+    (let [f (str dir "/" file), s (slurp f), n (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote old)) s))]
+      (when (not= n 1) (println (str "commands-faults: " command ": its text is there " n " times in " file)) (System/exit 1))
+      (spit f (arbace.string/replace s old new)))))

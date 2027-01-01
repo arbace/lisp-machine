@@ -1,0 +1,802 @@
+;; The backend of Hypervisor.framework where there is none: `sham` is the framework over Arbace's a64i, its functions with their numbers and their places for answers,
+;; its exits with their syndromes made from the instruction. What another macOS could do otherwise it does either way, by `ways`; and it checks what a processor would
+;; suffer from: a program counter left standing, a value extended wrongly. After Arbace's tools/mac-first/soft_test.go, ours, which did it for the first program.
+(in-ns 'go.vmm64)
+
+(go/file "hvf_test.go"
+  :build ["//go:build !darwin"]
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [maps "maps"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [runtime "runtime"] [slices "slices"] [strings "strings"] [atomic "sync/atomic"]
+            [syscall "syscall"] [testing "testing"] [time "time"] [unsafe "unsafe"] [a64i "arbace/a64i"]])
+
+(go/type ways "ways are what the backend bears either way. macOS 26.7.1 on an M2 Max has masks and not keeps.\n" (struct
+    ^bool keeps ; a pending interrupt outlives an exit
+    ^bool masks)) ; the timer's exit sets its mask by itself
+
+(go/type sham (struct
+    ^testing/TB t
+    ways
+    ^bool stuck ; hv_vcpus_exit does nothing
+    ^bool free ^uint64 jump ; whoever asks sets the program counter as it likes, and where to
+    ^bool hands ; every system register at EL1 goes to the monitor, but for those that a Mac kept (idregs.s and hello.s there) and those of `needed`
+    ^{:tag (array 256 (struct ^uint64 page ^{:tag (slice byte)} b))} pages ; of code, for hands
+    ^bool step ; instruction by instruction, with the system registers that leave the guest
+    ^{:tag (map uint32 uint64)} id
+    ^{:tag (* a64i/CPU)} cpu
+    ^{:tag (slice byte)} mem ^uint64 base
+    ^{:tag (map uint64 (slice byte))} more ; what is mapped elsewhere, by its address
+    ^exitInfo info ^uint64 shown ; the program counter during an exit
+    ^{:tag (chan (struct))} in ^{:tag (chan exitInfo)} out
+    ^bool line ^bool masked ^bool pending
+    ^atomic/Bool kicked
+    ^{:tag (map string int)} calls ^{:tag (map string bool)} lacks ^{:tag (map string uint32)} fails
+    ^{:tag (slice event)} script ; if there is one, it takes the processor's place
+    ^int looked))
+
+(go/type event "event is a made-up exit, what is done before it and what is looked at at the next.\n" (struct
+    ^exitInfo e
+    ^{:tag (func [])} before
+    ^{:tag (func [])} after))
+
+(go/const [shamOffset 0x123456789])
+
+(go/func at :type-params [^any T] ^{:tag (* T)} [^uintptr a] @(conv (* (* T)) (conv unsafe/Pointer (addr a))))
+
+(go/func newSham ^{:tag (* sham)} [^testing/TB t ^string which ^ways w ^bool step]
+  (addr (lit sham :t t :ways w :step step :id (maps/Clone (idsOf t which)) :in (make (chan (struct))) :out (make (chan exitInfo)) :masked true
+      :calls (lit (map string int)) :lacks (lit (map string bool)) :fails (lit (map string uint32)))))
+
+;; ---- framework
+
+(go/method open ^string [^{:tag (* sham)} s] "")
+(go/method has ^bool [^{:tag (* sham)} s ^string name] (not (aget (.-lacks s) name)))
+
+(go/method call ^uint64 [^{:tag (* sham)} s ^string name & ^{:tag (slice uintptr)} a]
+  (let [junk (conv uint64 0xabcdef0100000000)] ; the upper half says nothing
+    (when (== name "hv_vcpus_exit") ; from any goroutine
+      (when (or (!= @((inst at uint64) (aget a 0)) 7) (!= (aget a 1) 1))
+        (.Errorf (.-t s) "another processor is kicked"))
+      (.Store (.-kicked s) (not (.-stuck s)))
+      (return junk))
+    (inc! (aget (.-calls s) name))
+    (when [f (aget (.-fails s) name)] (!= f 0)
+      (return (bit-or junk (conv uint64 f))))
+    (when (and (strings/HasPrefix name "hv_vcpu_") (!= name "hv_vcpu_create") (!= (aget a 0) 7))
+      (.Errorf (.-t s) "%s of the processor %d" name (aget a 0)))
+    (switch name
+      (case ["mach_timebase_info"]
+        (let [hz (aget (.-id s) a64i/SysCNTFRQ)]
+          (set! @((inst at (array 2 uint32)) (aget a 0)) (lit (array 2 uint32) 1000000000 (conv uint32 hz)))))
+      (case ["mach_absolute_time"]
+        (return (+ (.Count (.-Sys (.-cpu s))) shamOffset)))
+      (case ["hv_vm_create" "hv_vm_destroy" "sys_dcache_flush" "sys_icache_invalidate"])
+      (case ["hv_vcpu_set_trap_debug_exceptions" "hv_vcpu_set_trap_debug_reg_accesses"])
+      (case ["hv_vm_map"]
+        (when (!= (aget a 3) 7)
+          (.Errorf (.-t s) "the memory's rights: %d" (aget a 3)))
+        (let [b (unsafe/Slice ((inst at byte) (aget a 0)) (conv int (aget a 2)))
+            to (conv uint64 (aget a 1))]
+          (cond (== to 0x40000000) (set! (values (.-mem s) (.-base s)) (values b to))
+            (== (.-more s) nil) (set! (.-more s) (lit (map uint64 (slice byte)) [to b]))
+            :else (aset (.-more s) to b))))
+      (case ["hv_vcpu_create"]
+        (.renew s)
+        (set! @((inst at uint64) (aget a 0)) 7)
+        (set! @((inst at (* exitInfo)) (aget a 1)) (addr (.-info s)))
+        (go (.guest s)))
+      (case ["hv_vcpu_destroy"]
+        (close (.-in s)))
+      (case ["hv_vcpu_get_reg"]
+        (set! @((inst at uint64) (aget a 2)) (.reg s (aget a 1))))
+      (case ["hv_vcpu_set_reg"]
+        (let [v (conv uint64 (aget a 2))]
+          (cond (< (aget a 1) 31)
+            (aset (.-X (.-cpu s)) (aget a 1) v)
+            (== (aget a 1) 31)
+            (set! (.-shown s) v)
+            (or (!= (aget a 1) 34) (!= v 0x3c5))
+            (.Errorf (.-t s) "the register %d is set to %#x" (aget a 1) v)
+            :else
+            (set! (.-DAIF (.-Sys (.-cpu s))) 0x3c0))))
+      (case ["hv_vcpu_get_sys_reg"]
+        (let [(values v ok) (.sysreg s (conv Reg (aget a 1)))]
+          (when (not ok)
+            (return (bit-or junk 0xfae94003)))
+          (set! @((inst at uint64) (aget a 2)) v)))
+      (case ["hv_vcpu_set_sys_reg"]
+        (switch (conv Reg (aget a 1))
+          (case [SCTLR]
+            (set! (.-SCTLR (.-Sys (.-cpu s))) (conv uint64 (aget a 2))))
+          (case [VBAR]
+            (set! (.-VBAR (.-Sys (.-cpu s))) (conv uint64 (aget a 2))))
+          (default
+            (aset (.-id s) (conv uint32 (aget a 1)) (conv uint64 (aget a 2))))))
+      (case ["hv_vcpu_get_vtimer_offset"]
+        (set! @((inst at uint64) (aget a 1)) shamOffset))
+      (case ["hv_vcpu_set_vtimer_offset"]
+        (when (!= (aget a 1) shamOffset)
+          (.Errorf (.-t s) "another offset: %d" (aget a 1))))
+      (case ["hv_vcpu_get_vtimer_mask"]
+        (set! @((inst at bool) (aget a 1)) (.-masked s)))
+      (case ["hv_vcpu_set_vtimer_mask"]
+        (set! (.-masked s) (!= (aget a 1) 0)))
+      (case ["hv_vcpu_set_pending_interrupt"]
+        (when (!= (aget a 1) 0)
+          (.Errorf (.-t s) "an interrupt of the kind %d" (aget a 1)))
+        (set! (.-pending s) (!= (aget a 2) 0)))
+      (case ["hv_vcpu_run"]
+        (.run s))
+      (default
+        (.Errorf (.-t s) "the backend calls %s" name)))
+    junk))
+
+(go/method reg ^uint64 [^{:tag (* sham)} s ^uintptr n]
+  (cond (< n 31)
+    (return (aget (.-X (.-cpu s)) n))
+    (== n 31)
+    (return (.-shown s)))
+  (let [(values _ _ p) (.State (.-Sys (.-cpu s)))]
+    (return p)))
+
+(go/method sysreg [^{:tag (* sham)} s ^Reg r] :results [^uint64 v ^bool ok]
+  (let [y (.-Sys (.-cpu s))]
+    (switch r
+      (case [SCTLR] (return (.-SCTLR y) true))
+      (case [TTBR0] (return (.-TTBR0 y) true))
+      (case [TTBR1] (return (.-TTBR1 y) true))
+      (case [TCR] (return (.-TCR y) true))
+      (case [ESR] (return (.-ESR y) true))
+      (case [ELR] (return (.-ELR y) true))
+      (case [FAR] (return (.-FAR y) true))
+      (case [CNTVCTL CNTVCVAL] ; a64i shows its timers from outside by their line and their time
+        (let [(values _ rings) (.Woken y)]
+          (when (== r CNTVCTL)
+            (cond (.-line s)
+              (return 5 true)
+              (== rings a64i/NoEvent)
+              (return 0 true))
+            (return 1 true))
+          (when (.-line s)
+            (return (.Count y) true))
+          (return (/ rings a64i/TickSteps) true))))
+    (set! (values v ok) (aget (.-id s) (conv uint32 r)))
+    (return v ok)))
+
+(go/method run "run is hv_vcpu_run: the guest goes on, on its own goroutine, to the next exit.\n" [^{:tag (* sham)} s]
+  (inc! (.-looked s))
+  (cond (> (len (.-script s)) 0)
+    (let [ev (aget (.-script s) 0)]
+      (set! (.-script s) (subslice (.-script s) 1))
+      (when (!= (.-before ev) nil)
+        ((.-before ev)))
+      (set! (.-info s) (.-e ev))
+      (when (!= (.-after ev) nil)
+        (set! (.-script s) (append (lit (slice event) (lit _ :e (lit exitInfo) :before (.-after ev))) (spread (.-script s))))))
+    (.Swap (.-kicked s) false)
+    (set! (.-info s) (lit exitInfo :syndrome 0xdead))
+    :else
+    (do
+      (>! (.-in s) (lit (struct)))
+      (set! (.-info s) (<! (.-out s)))
+      (when (== (% (.-looked s) 64) 0)
+        (.walks s))))
+  (when (not (.-keeps s))
+    (set! (.-pending s) false)))
+
+(go/method walks "walks compares our walk of the tables with a64i's, at the program counter and at what the registers hold.\n" [^{:tag (* sham)} s]
+  (let [y (.-Sys (.-cpu s))
+      entry (fn [^uint64 pa] :results [uint64 bool]
+          (let [b (.Page s (bit-and-not pa 4095))]
+            (when (== b nil)
+              (return 0 false))
+            (return (.Uint64 binary/LittleEndian (subslice b (bit-and pa 4088))) true)))]
+    (range [_ va (append (lit (slice uint64) (.-shown s)) (spread (subslice (.-X (.-cpu s)))))]
+      (let [(values want ok) (.Look y va)
+          (values got mine) (walk entry (.-SCTLR y) (.-TCR y) (.-TTBR0 y) (.-TTBR1 y) va)]
+        (when (and ok (or (not mine) (!= got want)))
+          (.Errorf (.-t s) "the address %#x leads to %#x, %v; a64i: %#x (tcr %#x)" va got mine want (.-TCR y)))
+        (when ok
+          (inc! (aget (.-calls s) "a walk compared")))
+        (when (and ok (!= (bit-and (.-SCTLR y) 1) 0))
+          (inc! (aget (.-calls s) "a walk by tables compared")))))))
+
+;; ---- the guest's own goroutine
+
+(go/method exits "exits is an exit with the program counter at PC; the guest goes on when the next run begins, its program counter being then WANT.\n"
+  [^{:tag (* sham)} s ^exitInfo e ^uint64 pc ^uint64 want]
+  (set! (.-shown s) pc)
+  (>! (.-out s) e)
+  (.waits s)
+  (when (and (.-free s) (!= (.-shown s) want))
+    (set! (.-jump s) (.-shown s))
+    (return))
+  (when (!= (.-shown s) want)
+    (.Errorf (.-t s) "the exit %+v at %#x: the guest goes on at %#x, not %#x" e pc (.-shown s) want)))
+
+(go/method waits [^{:tag (* sham)} s]
+  (when [(values _ ok) (<! (.-in s))] (not ok)
+    (runtime/Goexit))
+  (.Attend (.-Sys (.-cpu s))))
+
+(go/method guest [^{:tag (* sham)} s]
+  (let [(values c y) (values (.-cpu s) (.-Sys (.-cpu s)))]
+    (.waits s)
+    (set! (.-PC c) (.-shown s))
+    (while true
+      (when (!= (.-jump s) 0)
+        (set! (values (.-PC c) (.-jump s)) (values (.-jump s) 0)))
+      (cond (.Swap (.-kicked s) false) (do
+          (.exits s (lit exitInfo :syndrome 0xdead) (.-PC c) (.-PC c))
+          (continue))
+        (and (.-line s) (not (.-masked s))) (do
+          (when (.-masks s)
+            (set! (.-masked s) true))
+          (.exits s (lit exitInfo :reason 2 :syndrome (.-syndrome (.-info s))) (.-PC c) (.-PC c)) ; the syndrome of the exit before, as seen
+          (continue)))
+      (let [^uint64 n 4096]
+        (when (or (.-step s) (.-hands s))
+          (when (.leaves s)
+            (continue))
+          (set! n 1))
+        (switch (.RunSys c (+ (.-Steps c) n))
+          (case [a64i/StepStop]
+            (when (.-free s) ; an instruction that a64i has not: a new processor for the next question
+              (.renew s)
+              (set! (values c y) (values (.-cpu s) (.-Sys (.-cpu s))))
+              (.exits s (lit exitInfo :reason 99) (.-shown s) 0)
+              (continue))
+            (.Errorf (.-t s) "the processor stopped: %s" (.-Why y))
+            (while true
+              (.exits s (lit exitInfo :reason 99) (.-PC c) (.-PC c))))
+          (case [a64i/StepAway]
+            (let [asleep (.-Asleep y)]
+              (set! (values (.-Away y) (.-Asleep y)) (values 0 false))
+              (when asleep
+                (.exits s (lit exitInfo :reason 1 :syndrome 0x07e00000) (- (.-PC c) 4) (.-PC c))
+                (let [(values up rings) (.Woken y)] ; the time goes on by itself, here at once
+                  (when (and (not up) (!= rings a64i/NoEvent) (not (.Load (.-kicked s))))
+                    (.SetNow y rings))
+                  (.Attend y))))))))))
+
+(go/method renew [^{:tag (* sham)} s]
+  (set! (.-cpu s) (a64i/NewSys s (.-id s)))
+  (set! (.-Peers (.-Sys (.-cpu s))) (lit (slice (* a64i/Sys)) (.-Sys (.-cpu s)))))
+
+(go/method word "word is the instruction at a virtual address.\n" ^uint32 [^{:tag (* sham)} s ^uint64 pc]
+  (let [(values pa ok) (.Look (.-Sys (.-cpu s)) pc)]
+    (when (not ok)
+      (return 0))
+    (.Uint32 binary/LittleEndian (subslice (.Page s (bit-and-not pa 4095)) (bit-and pa 4095)))))
+
+;; kept are the registers that the first run on a Mac, macOS 26.7.1, showed to be the framework's or the processor's; needed those that every guest with tables sets:
+;; each that is met is told. Linux ran there and none of them came out.
+(go/var kept
+  (lit (slice Reg) 0xc000 MPIDR 0xc006 0xc020 0xc021 0xc024 0xc028 0xc029 0xc02c 0xc02d 0xc030 0xc031 0xc032 0xc038 0xc039 0xc03a 0xc801 0xd801 0xd807 0xdf00 0xdf02
+    0xdf18 CNTVCTL CNTVCVAL SCTLR SPSR ELR ESR FAR VBAR 0xc212))
+(go/var needed (lit (slice Reg) TTBR0 TTBR1 TCR 0xc082 SPEL0 0xc210 0xc213 0xc214 0xc288 0xc289 0xc3a0 0xc510 0xc518 0xc608 0xc681 0xc684 0xde82 0xde83 0xc708
+    0xda10 0xda11 0xda15 0xda16 0xda20 0xda21))
+
+(go/method code "code is `word` for each instruction of a long run: the pages are kept until an instruction of the system's comes by.\n" ^uint32 [^{:tag (* sham)} s ^uint64 pc]
+  (let [p (addr (aget (.-pages s) (bit-and (>> pc 12) 255)))]
+    (when (or (== (.-b p) nil) (!= (.-page p) (>> pc 12)))
+      (let [(values pa ok) (.Look (.-Sys (.-cpu s)) pc)]
+        (when (not ok)
+          (return 0))
+        (set! (values (.-page p) (.-b p)) (values (>> pc 12) (.Page s (bit-and-not pa 4095))))
+        (when (== (.-b p) nil)
+          (return 0))))
+    (let [w (.Uint32 binary/LittleEndian (subslice (.-b p) (bit-and pc 4095)))]
+      (when (and (== (bit-and w 0xffe00000) 0xd5000000) (!= (bit-and w 0xfffff000) 0xd5032000) (!= (bit-and w 0xfffff000) 0xd5033000)) ; but for hints and barriers
+        (clear (subslice (.-pages s))))
+      w)))
+
+(go/method leaves "leaves is whether the next instruction was mrs or msr of a register that the framework leaves to the monitor, and has left the guest.\n" ^bool [^{:tag (* sham)} s]
+  (let [c (.-cpu s)
+      pc (.-PC c)
+      ^uint64 w 0]
+    (cond (!= (.-EL (.-Sys c)) 1)
+      (return false)
+      (.-hands s)
+      (set! w (conv uint64 (.code s pc)))
+      :else
+      (set! w (conv uint64 (.word s pc))))
+    (when (!= (bit-and w 0xffd00000) 0xd5100000)
+      (return false))
+    (let [r (bit-or (bit-and (>> w 5) 0x7fff) 0x8000)]
+      (switch (conv Reg r)
+        (case [OSLAR OSLSR OSDLR CNTPCT])
+        (default
+          (when (or (not (.-hands s)) (slices/Contains kept (conv Reg r)))
+            (return false))
+          (when (slices/Contains needed (conv Reg r))
+            (inc! (aget (.-calls s) (+ "believed to be kept: " (regName (conv Reg r)))))
+            (return false))))
+      (.handed s w r pc))
+    true))
+
+(go/method handed [^{:tag (* sham)} s ^uint64 w ^uint64 r ^uint64 pc]
+  (let [c (.-cpu s)]
+    (.exits s
+      (lit exitInfo :reason 1 :syndrome (bit-or 0x62000000 (<< (bit-and (>> r 14) 3) 20) (<< (bit-and r 7) 17) (<< (bit-and (>> r 11) 7) 14) (<< (bit-and (>> r 7) 15) 10)
+          (<< (bit-and w 31) 5) (<< (bit-and (>> r 3) 15) 1) (bit-and (>> w 21) 1)))
+      pc (+ pc 4))
+    (inc! (.-Steps c))
+    (set! (.-PC c) (+ pc 4))))
+
+;; a64i's board
+
+(go/method Page ^{:tag (slice byte)} [^{:tag (* sham)} s ^uint64 pa]
+  (let [o (- pa (.-base s))]
+    (when (>= o (conv uint64 (len (.-mem s))))
+      (range [at b (.-more s)]
+        (when [o (- pa at)] (< o (conv uint64 (len b)))
+          (return (subslice b o (+ o 4096) (+ o 4096)))))
+      (return nil))
+    (subslice (.-mem s) o (+ o 4096) (+ o 4096))))
+(go/method Device ^bool [^{:tag (* sham)} s ^uint64 pa] (== (.Page s (bit-and-not pa 4095)) nil))
+(go/method IRQ ^bool [^{:tag (* sham)} s] (.-pending s))
+
+(go/method Line [^{:tag (* sham)} s ^int irq ^bool up]
+  (when (== irq 27)
+    (set! (.-line s) up)
+    (when up
+      (set! (.-Away (.-Sys (.-cpu s))) 1)))) ; back to `guest` behind this instruction
+
+(go/method Call [^{:tag (* sham)} s ^{:tag (* a64i/CPU)} c]
+  (let [pc (.-PC c)]
+    (when (== (bit-and (.word s pc) 0xffe0001f) 0xd4000002)
+      (set! pc + 4))
+    (.exits s (lit exitInfo :reason 1 :syndrome (bit-or 0x5a000000 (conv uint64 (bit-and (>> (.word s (- pc 4)) 5) 0xffff)))) pc pc)))
+
+(go/method abort "abort is the exit of a load or a store without memory; the register that it is about, and how it is to be extended.\n"
+  ^uint32 [^{:tag (* sham)} s ^uint64 pa ^bool write]
+  (let [pc (- (.-PC (.-cpu s)) 4)
+      w (.word s pc)
+      ^uint64 iss 0x92000006
+      (values size opc) (values (conv uint64 (>> w 30)) (bit-and (>> w 22) 3))]
+    (when (== (bit-and w 0x3ffffc00) 0x38bfc000) ; ldapr
+      (set! opc 1))
+    (when (described w)
+      (set! iss bit-or (bit-or (<< 1 24) (<< size 22) (<< (conv uint64 (bit-and w 31)) 16)))
+      (when (>= opc 2)
+        (set! iss bit-or (<< 1 21)))
+      (when (or (== opc 2) (== size 3))
+        (set! iss bit-or (<< 1 15))))
+    (when write
+      (set! iss bit-or (<< 1 6)))
+    (.exits s (lit exitInfo :reason 1 :syndrome iss :va 0xbad :pa pa) pc (+ pc 4))
+    w))
+
+(go/method Load ^uint64 [^{:tag (* sham)} s ^uint64 pa ^int size]
+  (let [w (.abort s pa false)
+      rt (bit-and w 31)]
+    (when (or (== rt 31) (not (described w)))
+      (return 0))
+    (let [all (aget (.-X (.-cpu s)) rt)
+        v (bit-and all (>> (bit-not (conv uint64 0)) (- 64 (* 8 size))))
+        (values want sh) (values v (- 64 (* 8 size)))
+        opc (bit-and (>> w 22) 3)]
+      (when (and (>= opc 2) (!= (bit-and w 0x3ffffc00) 0x38bfc000))
+        (set! want (conv uint64 (>> (conv int64 (<< v sh)) sh)))
+        (when (== opc 3)
+          (set! want (bit-and want 0xffffffff))))
+      (when (!= all want)
+        (.Errorf (.-t s) "the instruction %08x gets %#x, not %#x" w all want))
+      (return v))))
+
+(go/method Store [^{:tag (* sham)} s ^uint64 pa ^int size ^uint64 v] (.abort s pa true))
+
+;; ---- the tests
+
+(go/func hvfRig ^{:tag (* rig)} [^testing/TB t ^string name ^{:tag (* sham)} s ^bool real ^string typed ^string after]
+  (set! apple s)
+  (let [r (new rig)
+      ^{:tag (func [] [byte bool])} in (zero (func [] [byte bool]))
+      out (fn [^byte b] (set! (.-out r) (append (.-out r) b)))]
+    (when (!= typed "")
+      (set! in (keysAfter typed after (addr (.-out r)))))
+    (let [(values m err) (assemble openHVF nil 16 (guest t name) "" nil 1797984000 real false out in)]
+      (when (!= err nil)
+        (.Fatal t name err))
+      (set! (.-m r) m))
+    r))
+
+(go/func eachWay [^{:tag (func [^ways w])} f]
+  (for [i 0] (< i 4) (inc! i)
+    (f (lit ways :keeps (!= (bit-and i 1) 0) :masks (!= (bit-and i 2) 0)))))
+
+(go/func TestHVFGuests "The small guests print the same under the sham, whichever way the framework is, by single instructions and in stretches.\n" [^{:tag (* testing/T)} t]
+  (let [(values l _) (filepath/Glob (+ (os/Getenv "VMM64_SOURCES") "/*.s"))
+      n 0
+      kinds (lit (map string int))]
+    (range [_ f l]
+      (let [name (strings/TrimSuffix (filepath/Base f) ".s")
+          (values want typed after more) (head t name)]
+        ;; (`timers` sets the physical timer too, which the framework doesn't give: cntp_ctl_el0 would come to the monitor, and end the run by name)
+        (when (or more (== name "disk") (== name "timers") (== name "spin") (== name "sleep") (== name "pair") (== name "init") (== name "restart") (== name "panic"))
+          (continue))
+        (eachWay (fn [^ways w]
+            (when (and (!= (.-keeps w) (.-masks w)) (!= name "wait") (!= name "clock")) ; all or none do for one without a timer
+              (return))
+            (range [_ step (lit (slice bool) false true)]
+              (let [s (newSham t a53 w step)
+                  r (hvfRig t name s false typed after)
+                  began (time/Now)
+                  (values ended err) (.run r)]
+                (when [d (time/Since began)] (> d (* 500 time/Millisecond))
+                  (.Logf t "%s %+v, step %v: %v" name w step d))
+                (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+                  (.Fatalf t "%s %+v, step %v: %q %v\n%s\nnot\n%s" name w step ended err (.-out r) want))
+                (inc! n)
+                (range [k v (.-calls s)]
+                  (set! (aget kinds k) + v))
+                (range [k v (.-seen (assert (* hvf) (.-p (.-m r))))]
+                  (set! (aget kinds k) + (.-n v)))))))))
+    (range [_ k (lit (slice string) "the timer rang" "wfi" "a load from a device" "a store to a device" "a walk by tables compared"
+          "the system register s2_0_c1_c0_4 (oslar_el1), written" "the system register s2_0_c1_c1_4 (oslsr_el1), read")]
+      (when (== (aget kinds k) 0)
+        (.Errorf t "never: %s" k)))
+    (when (< n 50)
+      (.Errorf t "%d runs" n))
+    (.Logf t "%d runs: %v" n kinds)))
+
+(go/func TestHVFKick "Interrupts raised by another goroutine at any time, and a stop.\n" [^{:tag (* testing/T)} t]
+  (eachWay (fn [^ways w]
+      (range [_ name (lit (slice string) "spin" "sleep")]
+        (let [want (says t name)]
+          (for [i 0] (< i 25) (inc! i)
+            (let [r (hvfRig t name (newSham t a53 w false) true "" "")]
+              (go ((fn []
+                  (for [began (time/Now)] (< (time/Since began) (* (conv time/Duration i) 12 time/Microsecond)) _)
+                  (.raise (.-m r) 40 true))))
+              (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+                (.Fatalf t "%s %+v, %d: %q %v\n%s" name w i ended err (.-out r))))))
+        (let [r (hvfRig t name (newSham t a53 w false) true "" "")]
+          (time/AfterFunc (* 20 time/Millisecond) (.-stop (.-m r)))
+          (let [(values _ err) (.run (.-m r))
+              said (strings/Join (.state (.-m r)) "\n")]
+            (when (or (== err nil) (!= (.Error err) "timeout"))
+              (.Errorf t "%s %+v: stopped: %v" name w err))
+            (range [_ want (lit (slice string) "cntv_ctl_el0 0000000000000000" "the framework's mask 0 (<nil>)" "an interrupt waits: false" "GICD_CTLR 00000001" "GICD_ISENABLER1 00000100" "GICC_PMR 000000f0" "UARTIMSC 00000000")]
+              (when (not (strings/Contains said want))
+                (.Errorf t "%s: the report lacks %q:\n%s" name want said)))
+            (.close (.-m r))))))))
+
+(go/type late "late is the monitor with somebody who raises the interrupt 40 when the backend has looked at its flag and at the line, and isn't in the framework yet.\n" (struct
+    (* monitor)
+    ^{:tag (* rig)} r
+    ^bool done))
+
+(go/method IRQ ^bool [^{:tag (* late)} l]
+  (let [up (.IRQ (.-monitor l))]
+    (when (and (not up) (not (.-done l)) (strings/HasSuffix (conv string (.-out (.-r l))) "ready\n"))
+      (set! (.-done l) true)
+      (.raise (.-monitor l) 40 true))
+    up))
+
+(go/func TestHVFLate "A kick between the backend's look at its flag and the run isn't lost, for the framework remembers it: the guest does nothing else that comes out.\n" [^{:tag (* testing/T)} t]
+  (eachWay (fn [^ways w]
+      (let [r (hvfRig t "spin" (newSham t a53 w false) true "" "")
+          l (addr (lit late :monitor (.-m r) :r r))]
+        (set! (.-m (assert (* hvf) (.-p (.-m r)))) l)
+        (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (not (.-done l)) (!= (conv string (.-out r)) (says t "spin")))
+          (.Fatalf t "%+v: %q %v\n%s" w ended err (.-out r)))))))
+
+(go/func TestHVFPair "What the processor doesn't describe ends the run by name, with the instruction.\n" [^{:tag (* testing/T)} t]
+  (let [r (hvfRig t "pair" (newSham t a53 (lit ways) false) false "" "")]
+    (when [(values _ err) (.run r)] (or (== err nil) (!= (conv string (.-out r)) "before\n") (not (strings/Contains (.Error err) "by the instruction 29405b35 at 0x402")))
+      (.Errorf t "%v\n%s" err (.-out r)))))
+
+(go/func TestHVFExits "Made-up exits, one after the other, and what the backend does with each.\n" [^{:tag (* testing/T)} t]
+  (let [^{:tag (* sham)} s (zero (* sham))
+      ^{:tag (* hvf)} p (zero (* hvf))
+      pc (conv uint64 0x40300000)
+      x (fn ^{:tag (* uint64)} [^int i] (addr (aget (.-X (.-cpu s)) i)))
+      exc (fn ^exitInfo [^uint64 syndrome ^uint64 pa] (lit exitInfo :reason 1 :syndrome syndrome :pa pa))
+      begin (fn [& ^{:tag (slice event)} script]
+          (set! s (newSham t a53 (lit ways) false))
+          (let [r (hvfRig t "sleep" s false "" "")]
+            (set! p (assert (* hvf) (.-p (.-m r))))
+            (set! (.-shown s) pc)
+            (set! (.-script s) script)))
+      ends (fn [^string what ^string want]
+          (let [m (assert (* monitor) (.-m p))]
+            (time/AfterFunc (* 5 time/Second) (.-stop m))
+            (let [(values ended err) (.run m)
+                said ended]
+              (when (!= err nil)
+                (set! said (.Error err)))
+              (when (or (== want "") (not (strings/Contains said want)))
+                (.Errorf t "%s: %q, not %q" what said want))
+              (when (!= (len (.-script s)) 0)
+                (.Errorf t "%s: %d exits not taken" what (len (.-script s))))
+              (.close m))))
+      stands (fn [^string what ^uint64 want]
+          (when (!= (.-shown s) want)
+            (.Errorf t "%s: the program counter is %#x, not %#x" what (.-shown s) want)))
+      last (lit event :e (lit exitInfo :reason 77))
+      over "the reason 77"]
+    ;; smc: the program counter on it, as an M2 Max has it
+    (let [smc (exc 0x5e000000 0)
+        set (fn [^uint64 at] (set! (.-shown s) at) (set! @(x 0) 0x84000000))
+        seen (fn [^uint64 at] (stands "smc" (+ at 4)) (when (!= @(x 0) (bit-not (conv uint64 0))) (.Errorf t "smc answers %#x" @(x 0))))]
+      (begin (lit event :e smc :before (fn [] (set pc)) :after (fn [] (seen pc)))
+        (lit event :e smc :before (fn [] (set (+ pc 4))) :after (fn [] (seen (+ pc 4)))) last)
+      (ends "smc" over))
+    ;; the pending interrupt is said before each run, and a wfi with one goes on at once
+    (begin (lit event :e (exc 0x07e00000 0) :before (fn []
+          (let [m (assert (* monitor) (.-m p))]
+            (range [_ w (lit (slice (array 2 uint64)) (lit _ 0x08000000 1) (lit _ 0x08000100 (<< 1 27)) (lit _ 0x08010000 1) (lit _ 0x08010004 0xf0))]
+              (.Store m (aget w 0) 4 (aget w 1)))
+            (.Line m 27 true)))
+        :after (fn [] (stands "wfi" (+ pc 4)) (when (not (.-pending s)) (.Error t "the interrupt isn't said before the run"))))
+      (lit event :e (exc 0x07e00001 0) :after (fn [] (stands "wfe" (+ pc 8)))) last)
+    (ends "wfi" over)
+    ;; the ID registers' space reads as 0 without -loose, and what the framework has for the monitor alone goes through it
+    (begin (lit event :e (exc 0x6236000f 0) :before (fn [] (set! @(x 0) 1)) :after (fn [] (stands "id_aa64mmfr3" (+ pc 4)) (when (!= @(x 0) 0) (.Error t "id_aa64mmfr3: not 0"))))
+      (lit event :e (exc 0x62300001 0) :after (fn [] (stands "midr" (+ pc 8)) (when (!= @(x 0) 0x410fd034) (.Errorf t "midr: %#x" @(x 0))))) last)
+    (ends "the ID registers" over)
+    ;; the counter's value for the physical one, a register that nobody has
+    (begin (lit event :e (exc 0x6232f801 0) :before (fn [] (set! @(x 0) 1)) :after (fn [] (stands "cntpct" (+ pc 4)))) (lit event :e (exc 0x623cd0a1 0)))
+    (ends "a strange register" "neither the framework nor the monitor has it")
+    (begin (lit event :e (exc 0x623cd0a1 0) :before (fn [] (set! (.-loose (assert (* monitor) (.-m p))) true) (set! @(x 5) 9))
+        :after (fn [] (stands "loose" (+ pc 4)) (when (!= @(x 5) 0) (.Error t "loose: not 0")))) last)
+    (ends "loose" over)
+    ;; the zero register stored, cache maintenance, what is refused
+    (begin (lit event :e (exc 0x939f0046 0x09000000) :after (fn [] (stands "xzr" (+ pc 4)))) (lit event :e (exc 0x92000146 0x09000000) :after (fn [] (stands "dc" (+ pc 8)))) last)
+    (ends "a store of the zero register" over)
+    (begin (lit event :e (exc 0x82000006 0x1000)))
+    (ends "no code there" "the guest runs at 0x40300000, physical 0x1000")
+    (begin (lit event :e (exc 0x92000086 0x1000)))
+    (ends "a table outside the memory" "the processor's own walk of the guest's tables")
+    (begin (lit event :e (exc 0x07e00002 0)))
+    (ends "wfit" "its limit isn't kept here")
+    (begin (lit event :e (exc 0xf2000000 0)))
+    (ends "brk" "an exception of class 0x3c")
+    (begin)
+    (aset (.-fails s) "hv_vcpu_run" 0xfae94004)
+    (ends "a failure" "0xfae94004 HV_ILLEGAL_GUEST_STATE")))
+
+(go/func TestHVFStuck "A processor that never comes back: the program ends all the same, and what the guest said and its exits are there.\n" [^{:tag (* testing/T)} t]
+  (let [c (exec/Command (aget os/Args 0) "-on" "hvf" "-timeout" "1s" (+ (os/Getenv "VMM64_GUESTS") "/spin"))
+      ^strings/Builder said (zero strings/Builder)
+      ^strings/Builder told (zero strings/Builder)]
+    (set! (.-Env c) (append (os/Environ) "VMM64_SHAM=stuck"))
+    (set! (values (.-Stdout c) (.-Stderr c)) (values (addr said) (addr told)))
+    (.Run c)
+    (when (or (!= (.ExitCode (.-ProcessState c)) 3) (!= (.String said) "ready\n") (not (strings/Contains (.String told) "exit: a store to a device: ")))
+      (.Errorf t "status %d: %q\n%s" (.ExitCode (.-ProcessState c)) (.String said) (.String told)))))
+
+(go/type unsynced
+  "unsynced is the sham with a disk whose sync fails: when the machine is made, the disk's file is open, and a pipe takes its number's place. The kernel refuses fdatasync there.\n"
+  (struct (* sham)))
+
+(go/method call ^uint64 [^unsynced u ^string name & ^{:tag (slice uintptr)} a]
+  (when (== name "hv_vm_create")
+    (let [^{:tag (array 2 int)} p (zero (array 2 int))
+        done false]
+      (when [err (syscall/Pipe (subslice p))] (!= err nil)
+        (.Fatal (.-t u) err))
+      (for [fd 3] (< fd 100) (inc! fd)
+        (when [(values to _) (os/Readlink (fmt/Sprintf "/proc/self/fd/%d" fd))] (strings/HasSuffix to "/disk")
+          (set! done (== (syscall/Dup3 (aget p 1) fd 0) nil))))
+      (when (not done)
+        (.Fatal (.-t u) "the disk's file isn't open"))))
+  (.call (.-sham u) name (spread a)))
+
+(go/func TestHVFLost "The whole program on a disk that can't be synced at the end: the guest ends well, a line says that the disk may lack something, and the status is 5; on a disk that can, 0.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string way ^int want)) (lit _ "unsynced" 5) (lit _ "1" 0))]
+    (let [c1 (exec/Command (aget os/Args 0) "-on" "hvf" "-disk-file" (diskOf t) (+ (os/Getenv "VMM64_GUESTS") "/oslock"))
+        ^strings/Builder told (zero strings/Builder)]
+      (set! (.-Env c1) (append (os/Environ) (+ "VMM64_SHAM=" (.-way c))))
+      (set! (.-Stderr c1) (addr told))
+      (.Run c1)
+      (when (or (!= (.ExitCode (.-ProcessState c1)) (.-want c)) (not (strings/Contains (.String told) "vmm64: SYSTEM_OFF; ")) (not (strings/Contains (.String told) "the disk: read 0"))
+                (!= (strings/Contains (.String told) "the disk may lack what was written: invalid argument") (== (.-want c) 5)))
+        (.Errorf t "%s: status %d\n%s" (.-way c) (.ExitCode (.-ProcessState c1)) (.String told))))))
+
+(go/func TestHVFReset "The whole program: a restart that was asked for ends with 0 and is called so, a panic's with 1; and the date of -clock, which 0 is too, or this host's.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string guest ^string clock ^int want ^string how)) (lit _ "restart" "0" 0 "vmm64: SYSTEM_RESET, the restart that the guest asked for; ")
+              (lit _ "restart" "5" 0 "vmm64: SYSTEM_RESET, the restart that the guest asked for; ") (lit _ "restart" "" 0 "vmm64: SYSTEM_RESET, the restart that the guest asked for; ")
+              (lit _ "panic" "0" 1 "vmm64: SYSTEM_RESET; "))]
+    (let [args (lit (slice string) "-on" "hvf")
+        ^strings/Builder said (zero strings/Builder)
+        ^strings/Builder told (zero strings/Builder)
+        ^int64 date 0
+        before (.Unix (time/Now))]
+      (when (!= (.-clock c) "")
+        (set! args (append args "-clock" (.-clock c))))
+      (let [c1 (exec/Command (aget os/Args 0) (spread (append args (+ (os/Getenv "VMM64_GUESTS") "/" (.-guest c)))))]
+        (set! (.-Env c1) (append (os/Environ) "VMM64_SHAM=1"))
+        (set! (values (.-Stdout c1) (.-Stderr c1)) (values (addr said) (addr told)))
+        (.Run c1)
+        (when (or (!= (.ExitCode (.-ProcessState c1)) (.-want c)) (not (strings/Contains (.String told) (.-how c))))
+          (.Errorf t "%v: status %d\n%s%s" c (.ExitCode (.-ProcessState c1)) (.String said) (.String told))))
+      (fmt/Sscanf (.String said) "the date %x" (addr date))
+      (let [least before]
+        (when (!= (.-clock c) "")
+          (fmt/Sscan (.-clock c) (addr least)))
+        (when (or (not (strings/HasPrefix (.String said) "the date 0000")) (< date least) (> date (+ least 5)))
+          (.Errorf t "%v: the date is %d" c date))))))
+
+(go/func TestWanted "Which last words are a restart's.\n" [^{:tag (* testing/T)} t]
+  (range [s want (lit (map string bool) ["[ 9.1] reboot: Restarting system\r\n" true] ["a\nreboot: Restarting system with command 'now'\n" true] ["" false] ["\n" false] ["[ 9.1] reboot: Restarting system" false]
+              ["[ 9.1] reboot: Restarting system\n[ 9.2] x\n" false] ["it said reboot: Restarting system\n" false] ["[ 9.1] reboot: System halted\n" false] ["[ 9.1] ---[ end Kernel panic - not syncing: x ]---\n" false])]
+    (when (!= (wanted (conv (slice byte) s)) want)
+      (.Errorf t "%q: not %v" s want))))
+
+(go/func TestHVFOpen "What is refused before a guest runs, each by its name.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string want ^{:tag (func [^{:tag (* sham)} s ^{:tag (* Config)} c])} f))
+        (lit _ "hv_vm_create" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (aset (.-fails s) "hv_vm_create" 0xfae94007)))
+        (lit _ "hv_vcpu_create" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (aset (.-fails s) "hv_vcpu_create" 0xfae94005)))
+        (lit _ "hv_vcpu_set_vtimer_mask: this macOS has no function" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (aset (.-lacks s) "hv_vcpu_set_vtimer_mask" true)))
+        (lit _ "sys_dcache_flush: this macOS has no function" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (aset (.-lacks s) "sys_dcache_flush" true)))
+        (lit _ "is to be 0x5" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (set! (.-ID c) (lit (map uint32 uint64) [a64i/SysMIDR1 5]))))
+        (lit _ "EL2" (fn [^{:tag (* sham)} s ^{:tag (* Config)} c] (set! (.-EL2 c) true))))]
+    (let [s (newSham t a53 (lit ways) false)
+        (values mem room err) (newMemory (<< 1 20))
+        m (newMonitor mem 0 false (fn [^byte b]) nil)
+        cfg (lit Config)]
+      (when (!= err nil)
+        (.Fatal t err))
+      (set! (.-room m) room)
+      (set! apple s)
+      ((.-f c) s (addr cfg))
+      (let [(values v err) (openHVF cfg)]
+        (when (== err nil)
+          (set! err (.Map v (subslice mem 4096) 0x40000000))
+          (when (or (== err nil) (not (strings/Contains (.Error err) "by 16 KiB")))
+            (.Errorf t "%s: memory off its page: %v" (.-want c) err))
+          (set! err (.Map v mem 0x40000000))
+          (when (== err nil)
+            (set! (values _ err) (.Processor v 0 m))))
+        (when (or (== err nil) (not (strings/Contains (.Error err) (.-want c))))
+          (.Errorf t "not %q: %v" (.-want c) err)))
+      (.close m)))
+  (set! apple nil)
+  (let [(values _ err) (openHVF (lit Config))]
+    (when (or (== err nil) (not (strings/Contains (.Error err) "macOS")))
+      (.Error t err))))
+
+(go/func TestReads "Syndromes: those that an M2 Max gave (macOS 26.7.1), and made-up ones.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^uint64 s ^access a ^bool ok))
+        (lit _ 0x93000006 (lit access :size 1) true) (lit _ 0x93810046 (lit access :write true :size 4 :reg 1) true) (lit _ 0x92000006 (lit access :size 1) false)
+        (lit _ 0x93df8007 (lit access :wide true :size 8 :reg 31) true) (lit _ 0x93658007 (lit access :signed true :wide true :size 2 :reg 5) true)
+        ;; a store with write-back, dc civac; ldr wzr, ldrsb, ldar
+        (lit _ 0x92000046 (lit access :write true :size 1) false) (lit _ 0x92000146 (lit access :write true :size 1) false) (lit _ 0x939f0006 (lit access :size 4 :reg 31) true)
+        (lit _ 0x93208006 (lit access :signed true :wide true :size 1) true) (lit _ 0x93804006 (lit access :size 4) true))]
+    (when [(values a ok) (readAbort (.-s c))] (or (!= ok (.-ok c)) (!= a (.-a c)))
+      (.Errorf t "%#x: %+v %v" (.-s c) a ok)))
+  (range [_ c (lit (slice (struct ^uint64 s ^Reg r ^Reg rt ^bool read))
+        (lit _ 0x622807e0 OSLAR 31 false) (lit _ 0x62280403 OSLSR 0 true) (lit _ 0x622807e6 OSDLR 31 false))]
+    (when [(values r rt read) (readSystem (.-s c))] (or (!= r (.-r c)) (!= rt (.-rt c)) (!= read (.-read c)))
+      (.Errorf t "%#x: %#x %d %v" (.-s c) (conv uint32 r) rt read)))
+  (range [_ c (lit (slice (struct ^access a ^uint64 v ^uint64 want))
+        (lit _ (lit access :size 1) 0x180 0x80) (lit _ (lit access :size 1 :signed true) 0x80 0xffffff80) (lit _ (lit access :size 1 :signed true :wide true) 0x80 0xffffffffffffff80)
+        (lit _ (lit access :size 4 :signed true :wide true) 0x80000000 0xffffffff80000000) (lit _ (lit access :size 8 :wide true) 0x8000000000000001 0x8000000000000001)
+        (lit _ (lit access :size 2) 0xffff 0xffff))]
+    (when [got (.extend (.-a c) (.-v c))] (!= got (.-want c))
+      (.Errorf t "%+v of %#x: %#x" (.-a c) (.-v c) got))))
+
+(go/func TestWalk "The tables of 16 and 64 KiB, which no guest here has, and what leads nowhere.\n" [^{:tag (* testing/T)} t]
+  (let [mem (lit (map uint64 uint64))
+      entry (fn [^uint64 pa] :results [uint64 bool]
+          (let [(values v ok) (aget mem pa)]
+            (return v ok)))]
+    ;; 16 KiB, 47 bits: levels 1 (36), 2 (25), 3 (14)
+    (aset mem (+ 0x40000000 (* 8 1)) 0x40004003)
+    (aset mem (+ 0x40004000 (* 8 2)) 0x40008003)
+    (aset mem (+ 0x40004000 (* 8 3)) 0x42000401)
+    (aset mem (+ 0x40008000 (* 8 5)) 0x40014403)
+    ;; 64 KiB, 42 bits: levels 2 (29), 3 (16)
+    (aset mem (+ 0x50000000 (* 8 1)) 0x50010003)
+    (aset mem (+ 0x50010000 (* 8 7)) 0x50070403)
+    (range [_ c (lit (slice (struct ^uint64 tcr ^uint64 table ^uint64 va ^uint64 pa ^bool ok))
+          (lit _ 0x8011 0x40000000 0x1004014123 0x40014123 true)
+          (lit _ 0x8011 0x40000000 0x1006abcdef 0x42abcdef true)
+          (lit _ 0x8011 0x40000000 0x1004018000 0 false) ; no entry
+          (lit _ 0x8011 0x40000000 0x801004014123 0 false) ; above the tables'
+          (lit _ 0x8011 0x40000000 0xab00001004014123 0x40014123 true) ; a tag
+          (lit _ 0x4016 0x50000000 0x20071234 0x50071234 true)
+          (lit _ 0x40110000 0 0xffff801004014123 0x40014123 true) ; the upper half
+          (lit _ 0x40110000 0 0xffff001004014123 0 false)
+          (lit _ 0xc011 0x40000000 0x1004014123 0 false))] ; no such page
+      (when [(values pa ok) (walk entry 1 (.-tcr c) (.-table c) 0x40000000 (.-va c))] (or (!= ok (.-ok c)) (!= pa (.-pa c)))
+        (.Errorf t "%#x: %#x %v" (.-va c) pa ok)))))
+
+(go/func TestHVFLinux "The Linux of TestLinux under the sham, as macOS 26.7.1 is and the other way.\n" [^{:tag (* testing/T)} t]
+  (let [name (os/Getenv "VMM64_LINUX")]
+    (when (== name "")
+      (.Skip t "VMM64_LINUX names no Image"))
+    (let [(values image disk) (values (read t name) (archive (guest t "init")))]
+      (range [_ w (lit (slice ways) (lit _ :masks true) (lit _ :keeps true))]
+        (let [s (newSham t m2 w false)
+            ^{:tag (slice byte)} said (zero (slice byte))]
+          (set! apple s)
+          (set! (.-hands s) (not (.-keeps w)))
+          (let [(values m err) (assemble openHVF nil 512 image "console=ttyAMA0" disk 1797984000 false false (fn [^byte b] (set! said (append said b))) nil)]
+            (when (!= err nil)
+              (.Fatal t err))
+            (let [timer (time/AfterFunc (* 4 time/Minute) (.-stop m))
+                began (time/Now)
+                (values ended err) (.run m)
+                walked (aget (.-calls s) "a walk by tables compared")]
+              (.Stop timer)
+              (.Logf t "%+v: %q %v, %v, %d instructions, %d walks compared\n%s" w ended err (.Round (time/Since began) time/Millisecond) (.-Steps (.-cpu s)) walked
+                (strings/Join (.Kinds (assert (* hvf) (.-p m))) "\n"))
+              (range [_ n (slices/Sorted (maps/Keys (.-calls s)))]
+                (when (strings/HasPrefix n "believed")
+                  (.Logf t "%s: %d" n (aget (.-calls s) n))))
+              (when (or (!= err nil) (!= ended "SYSTEM_OFF") (< walked 100) (not (strings/Contains (conv string said) "init: here\r\n")) (not (strings/Contains (conv string said) "init: slept\r\n")))
+                (.Errorf t "it didn't come to its end:\n%s\n%s" (subslice said (max 0 (- (len said) 3000))) (strings/Join (.state m) "\n")))
+              (.close m))))))))
+
+(go/func TestAsk "Every question comes to an answer, and the sham's own ways are what the answers say.\n" [^{:tag (* testing/T)} t]
+  (eachWay (fn [^ways w]
+      (range [name _ questions]
+        (when (and (== name "cost") (!= w (lit ways))) ; 200,000 exits
+          (continue))
+        (let [s (newSham t m2 w true)
+            ^strings/Builder b (zero strings/Builder)]
+          (set! (.-free s) true)
+          (set! apple s)
+          (let [err (ask name (addr b))
+              said (.String b)
+              has (fn [^bool so ^string yes ^string no]
+                  (let [want no]
+                    (when so
+                      (set! want yes))
+                    (when (not (strings/Contains said want))
+                      (.Errorf t "%s, %+v: %s isn't said" name w want))))]
+            (when (or (!= err nil) (== said ""))
+              (.Errorf t "%s: %v" name err))
+            (switch name
+              (case ["wake"]
+                (range [_ l (lit (slice string) "about to run" "in a loop" "asleep")]
+                  (has true (+ l ": 100 of 100 words") "")))
+              (case ["kick"]
+                (has true "remembered" ""))
+              (case ["timer"]
+                (has (.-masks w) "the mask is now 1" "the mask is now 0"))
+              (case ["registers"]
+                (has true "midr_el1: the end, x0 0x610f0000" ""))
+              (case ["calls"]
+                (has true "hv_vcpu_destroy: <nil>\nhv_vm_destroy: <nil>" ""))
+              (case ["brk"]
+                (has true "brk: the guest took the exception of the vector 4: esr_el1 0xf2000000" ""))
+              (case ["touch"]
+                (range [_ l (lit (slice string) "never touched by the host, the guest's first" "never touched by the host, the guest's second" "written by the host before, the guest's first" "written by the host before, the guest's second")]
+                  (has true (+ l " touch: all written, 4096 of 4096 pages of 16 KiB in ") ""))
+                (when (!= (strings/Count said "exits but for the end: map[]\n") 4)
+                  (.Errorf t "touch, %+v: exits:\n%s" w said))
+                (range [at b (.-more s)]
+                  (for [o 0] (< o (len b)) (set! o (+ o 0x4000))
+                    (when (!= (aget b o) 1)
+                      (.Fatalf t "touch: nothing written at %#x+%#x" at o)))))
+              (case ["pair"]
+                (has true "ldp w0, w1, [x2]: reason 1, syndrome 0x92000006" "")
+                (has true "ldrb w0, [x2]: reason 1, syndrome 0x93000006" "")))
+            (when (== w (lit ways))
+              (.Logf t "== %s\n%s" name said))))))))
+
+(go/type alone "alone is the sham's testing.TB in a program that isn't a test.\n" (struct testing/TB))
+
+(go/func TestMain
+  "With VMM64_SHAM this is the program itself, on the sham in place of the framework: for a rehearsal of what is to run on a Mac (bin/vmm64 --sham).\n"
+  [^{:tag (* testing/M)} m]
+  (when (== (os/Getenv "VMM64_SHAM") "")
+    (.Run m)
+    (return))
+  (let [asks (slices/Contains os/Args "-ask")
+      s (newSham (lit alone) m2 (lit ways :masks true) asks)]
+    (set! (.-free s) asks)
+    (set! (.-stuck s) (== (os/Getenv "VMM64_SHAM") "stuck"))
+    (set! apple s)
+    (when (== (os/Getenv "VMM64_SHAM") "unsynced")
+      (set! apple (lit unsynced s)))
+    (main)
+    (os/Exit 0)))
+
+(go/method Errorf [^alone _ ^string f & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ "SHAM: " f "\n") (spread a))
+  (os/Exit 4))
+(go/method Fatal [^alone a & ^{:tag (slice any)} v] (.Errorf a "%v" v))

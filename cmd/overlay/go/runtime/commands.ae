@@ -1,0 +1,10 @@
+(in-ns 'go.runtime)
+(go/file "commands.go")
+
+(go/const ^{:doc "No thread that watches the others: nothing here has a processor taken from it, or waits for a network.\n"} haveSysmon false)
+(go/func lockOSThread "The program's first routine isn't bound to its thread while it begins: the collector's helpers begin on that thread too, not on a second one.\n" [])
+(go/func unlockOSThread "The other end of that.\n" [])
+(go/func defaultGOMAXPROCSInit "The limits of the process's group are not read, three files: they say how many processors to use.\n" [])
+(go/func defaultGOMAXPROCS "One processor, for there is one thread.\n" ^int32 [^int32 _] (return 1))
+(go/func ^:go/nosplit ^:go/nowritebarrierrec initsig "No signal is taken over: a command ends by it as the kernel has it, by SIGPIPE silently.\n" [^bool early]
+  (when (not early) (set! signalsOK true)))

@@ -1,0 +1,32 @@
+(in-ns 'go.lispm.text)
+(go/file "escape.go" :imports [[strings "strings"]])
+
+(go/func escape
+  "escape reads what a backslash at the beginning of S means, \\n \\t \\\\ \\x41 \\101, and how many bytes that took; a backslash before anything else is itself. With ZERO, as echo has it, a 0 may stand before the three octal digits.\n"
+  [^string s ^bool zero] :results [byte int]
+  (when (< (len s) 2) (return \\ 1))
+  (let [at (strings/IndexByte "abefnrtv\\" (aget s 1))]
+    (when (>= at 0) (return (aget "\u0007\u0008\u001b\u000c\n\r\t\u000b\\" at) 2)))
+  (let [base 8 from 1 most 3]
+    (cond (== (aget s 1) \x) (set! (values base from most) (values 16 2 2))
+          (and zero (== (aget s 1) \0)) (set! most 4))
+    (let [v 0 n from]
+      (while (and (< n (len s)) (< (- n from) most))
+        (let [c (aget s n)
+              d 99]
+          (cond (and (>= c \0) (<= c \9)) (set! d (conv int (- c \0)))
+                (hexDigit c) (set! d (+ 10 (conv int (- (bit-or c 0x20) \a)))))
+          (when (or (>= d base) (> (+ (* v base) d) 255)) (break))
+          (set! v (+ (* v base) d))
+          (inc! n)))
+      (when (== n from) (return \\ 1))
+      (return (conv byte v) n))))
+
+(go/func Unescape "Unescape is S with its escapes read; false when a \\c in it says that nothing follows.\n" [^string s] :results [^{:tag (slice byte)} out ^bool more]
+  (while (!= s "")
+    (cond (!= (aget s 0) \\) (do (set! out (append out (aget s 0))) (set! s (subslice s 1)))
+          (strings/HasPrefix s "\\c") (return out false)
+          :else (let [(values c n) (escape s true)]
+                  (set! out (append out c))
+                  (set! s (subslice s n)))))
+  (return out true))

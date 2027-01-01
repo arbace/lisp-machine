@@ -16,6 +16,7 @@ What the editor saves on a kept disk is there again at the next start, whatever 
 **1. The prompt: `bin/boot-user tty`.** There in 10 to 30 seconds; the machine has 1.5 GiB of memory, the monitor takes 1.1 GiB more (`MONITOR=go` before the command: less memory, some seconds sooner). Tab completes names, the arrows bring back earlier lines.
 
     (help)                                  ; every word there is; (help "ls") tells all of one
+    (commands)                              ; Alpine's commands as functions: their names by kind; (commands/wc "-l" "/words.ae") gives its text, the first of a kind after some seconds
     (ls "/")                                ; the files, as a table; (map :name (ls "/")): the same list is data
     (defn twice [n] (* 2 n)) (twice 21)     ; a function of yours: 42
     (edit "/my.ae")                         ; the editor: brackets come in pairs, Ctrl-T evaluates the whole form at the cursor, Ctrl-S saves, Ctrl-O shows all keys

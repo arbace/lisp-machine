@@ -1,0 +1,120 @@
+;; Alpine's commands for the prompt (plan/COMMANDS.md): the forms of cmd/go/lispm/text, those bin/commands makes a program of, in this Arbace. No process begins; what is read and written is text.
+;; Each name of the table is a word here from the start, with its doc, and nothing else is loaded. The first call of one loads its part: a Go package of its own with the files the part needs, checked as any
+;; package is; from then on the part's words are the real ones. (commands/grep "-n" "root" "/etc/passwd")
+(ns commands (:require [arbace.string :as str]) (:import (java.io File)))
+(def ^:private at "Where the forms are: beside this file, as on a machine's disk (bin/commands --forms), or in the repository's cmd/."
+  (or (System/getenv "LISPM_COMMANDS") (let [here (or (.getParent (.getAbsoluteFile (File. ^String *file*))) ".")] (if (.exists (File. (str here "/text/table.ae"))) here (str here "/../cmd/go/lispm")))))
+(def ^:private shared "The files of cmd/go/lispm/text that every part has." ["table" "call" "stream" "reason" "number" "name" "part" "cat"])
+(def ^:private parts "The parts, each with its further files and its names. A file that is missing here is told at the part's first load, a name at once."
+  {"text"   [["wc" "sort" "uniq" "cut" "tr" "escape" "printf" "seq"] ["basename" "cat" "cut" "dirname" "echo" "false" "head" "printf" "seq" "sort" "tail" "tee" "tr" "true" "uniq" "wc"]]
+   "grep"   [["show" "grep"] ["egrep" "fgrep" "grep"]]
+   "sed"    [["show" "grep" "script" "sed"] ["sed"]]
+   "find"   [["show" "grep" "start" "find"] ["find"]]
+   "look"   [["show" "sort" "uniq" "od" "ls" "stat" "space" "ps"] ["df" "du" "ls" "ps" "stat"]]
+   "files"  [["show" "alter" "place"] ["chmod" "chown" "cp" "ln" "mkdir" "mktemp" "mv" "readlink" "realpath" "rm" "rmdir" "touch"]]
+   "lines"  [["show" "escape" "sort" "uniq" "stat" "texts" "diff"] ["cmp" "comm" "diff" "expand" "fold" "nl" "paste" "rev" "shuf" "split" "tac" "unexpand"]]
+   "bytes"  [["show" "escape" "sort" "uniq" "texts" "printf" "od" "hex"] ["hd" "hexdump" "od" "strings" "xxd"]]
+   "small"  [["show" "sort" "uniq" "small"] ["[" "[[" "expr" "factor" "sleep" "test" "usleep" "yes"]]
+   "system" [["show" "escape" "sort" "uniq" "texts" "date" "tell"] ["arch" "cal" "date" "env" "free" "groups" "hostname" "id" "nproc" "printenv" "pwd" "tty" "uname" "uptime" "which" "whoami"]]
+   "sums"   [["show" "escape" "sort" "uniq" "texts" "date" "printf" "od" "hex" "sums"] ["base64" "cksum" "md5sum" "sha1sum" "sha256sum" "sha384sum" "sha3sum" "sha512sum" "sum" "uudecode" "uuencode"]]})
+(def ^:private part-of (into {} (for [[p [_ ns]] parts n ns] [n p])))
+
+;; ---- loading
+(defn- text-file [f] (str at "/text/" f ".ae"))
+(defn- forms-of "The forms of file F, read in the namespace IN, with their lines." [f in]
+  (binding [*ns* (create-ns in)]
+    (with-open [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (slurp f)))]
+      (vec (take-while #(not= ::end %) (repeatedly #(read r false ::end)))))))
+(defn- told "Does F; what goes wrong in it is thrown again as what it is, with the file's name." [file f]
+  (try (f) (catch Throwable e (throw (ex-info (str (if (fn? file) (file e) file) ": " (or (ex-message e) e) (when-let [c (ex-cause e)] (str " (" (or (ex-message c) c) ")"))) {} e)))))
+(defn- where "The file that the check's complaint E is about, of those in the directory DIR." [dir]
+  (fn [e] (str at "/" dir (when-let [[_ f] (re-find #"(?m)^(\w+)\.go:\d+" (str (ex-message e)))] (str f ".ae")))))
+(defn- after "Package PATH is all there, and is checked; or not OK, and is forgotten." [path ok] (arbace.lang.RT/afterLoad (str "/go/" path) ok))
+(defn- lib! "Loads the package lispm/P, look or regex, unless it is there: the prompt's own words have loaded look." [p]
+  (when (empty? (some-> (find-ns (symbol (str "go.lispm." p))) ns-publics))
+    (let [ok (volatile! false), path (str "lispm/" p), file (str at "/" p ".ae")]
+      (try (binding [*ns* *ns*]
+             (doseq [form (told file #(forms-of file 'user))] ; the package's file names its parts by (load "regex/part"), from a root of names that this program doesn't have
+               (if (= 'load (first form)) (let [f (str at "/" (second form) ".ae")] (told f #(load-file f))) (told file #(eval form)))))
+           (vreset! ok true)
+           (finally (when-not @ok (after path false))))
+      (told (where (str p "/")) #(after path true)))))
+
+(def ^:private said-form "What calls a command in memory: what it wrote, what it complained of, its status; one in each part, beside the commands."
+  '(go/func Said [^string in & ^{:tag (slice string)} words] :results [string string int]
+     (let [(values out err) (values (To -1) (To -1))
+           status (Run words (Given in) out err)]
+       (return (.Text out) (.Text err) status))))
+(defn- load-part! "Loads the package of the parts PS together; the function that does a command of theirs: IN and the words."
+  [ps]
+  (let [files (distinct (concat shared (mapcat #(first (parts %)) ps))), names (set (mapcat #(second (parts %)) ps))
+        nm (str/join "-" ps), path (str "lispm/commands/" nm), in (symbol (str "go.lispm.commands." nm)), ok (volatile! false)]
+    (require 'arbace.go) ; what its forms mean; not at the start, for it takes time
+    (when (some #{"show" "stat" "find"} files) (lib! "look"))
+    (when (some #{"grep" "small"} files) (lib! "regex"))
+    (try
+      (binding [*ns* (create-ns in) *file* "NO_SOURCE_PATH"]
+        (eval (list 'arbace.go/package (symbol (last ps)) :path path :files (conj (mapv #(str % ".go") files) "said.go")))
+        (refer 'arbace.core) (alias 'go 'arbace.go)
+        (doseq [f files]
+          (told (text-file f)
+                #(doseq [form (rest (forms-of (text-file f) in))] ; but for its in-ns
+                   (eval (if (and (= f "table") (= 'go/var (first form))) ; only the rows of these names
+                           (let [[v n [l t & rows]] form] (list v n (list* l t (filter (fn [row] (names (nth row 3))) rows))))
+                           form)))))
+        (eval '(go/file "said.go" :imports [])) (eval said-form))
+      (vreset! ok true)
+      (finally (when-not @ok (after path false))))
+    (told (where "text/") #(after path true))
+    (deref (ns-resolve in 'Said))))
+
+(def ^:private there "The packages loaded, by their parts." (atom {}))
+(def ^:private one "One load at a time." (Object.))
+(declare real!)
+(defn- need! "The function of the parts PS, loaded if this is their first call, which NAME made. Whoever comes meanwhile waits and finds it there. After a load that failed nothing of it stays, and the next call tries again." [name ps]
+  (or (@there ps)
+      (locking one
+        (or (@there ps)
+            (let [done (promise) to *err*]
+              (doto (Thread. #(when (= ::late (deref done 1000 ::late))
+                                (binding [*out* to] (println (str ";; " name ": its forms are being loaded, this once")) (flush))))
+                (.setDaemon true) (.start))
+              (try (let [f (try (load-part! ps) (catch Throwable e (throw (ex-info (str name " can't be loaded: " (ex-message e)) {:command name} e))))]
+                     (swap! there assoc ps f)
+                     (when (= 1 (count ps)) (real! (first ps) f))
+                     f)
+                   (finally (deliver done true))))))))
+
+;; ---- calling
+(defn- base [n] (let [n (str n)] (subs n (inc (.lastIndexOf n "/")))))
+(defn- started "The names of ours that WORDS, find's, start: each is done in this process, so its part is in one package with find's." [words]
+  (for [[a b] (partition 2 1 words) :when (and (#{"-exec" "-ok"} a) (part-of (base b)))] (base b)))
+(defn run "The command NAME with the words WORDS, IN on its standard input: {:out :err :status}." [name words in]
+  (let [n (base name) words (map str words)]
+    (if-let [p (part-of n)]
+      (let [[out err status] (apply (need! n (into [p] (sort (disj (set (when (= n "find") (map part-of (started words)))) p)))) in (str name) words)] {:out out :err err :status status})
+      {:out "" :err (str name ": applet not found\n") :status 127})))
+(defn- text "What a command wrote; what it complained of is thrown." [[out err status]]
+  (if (= "" err) out (throw (ex-info (str/trimr err) {:out out :status status}))))
+(defn said "What the command NAME writes, as text: (said \"sort\" [\"-n\"] \"10\\n9\\n\"). What it complains of is thrown."
+  ([name words] (said name words ""))
+  ([name words in] (text ((juxt :out :err :status) (run name words in)))))
+
+;; ---- the words
+(def ^:private rows "The table's rows, read and not loaded: a name, and the line of its usage and its help." 
+  (into (sorted-map) (for [[_ _ & kvs] (-> (some #(when (= 'go/var (first %)) %) (forms-of (text-file "table") 'commands)) (nth 2) (nthnext 2)) :let [{n :Name line :Line help :Help} (apply hash-map kvs)]]
+                       [n (str n (when line (str " " (str/trim line))) "\n" (or help (str "As Alpine's " n ".")))])))
+(when-let [odd (seq (concat (remove part-of (keys rows)) (remove rows (keys part-of))))] (throw (ex-info (str "init/commands.ae: without a part, or without a row in the table: " (str/join " " odd)) {})))
+(defn names "The commands of Alpine that are here in Arbace's forms, by their names: (commands/grep \"-n\" \"root\" \"/etc/passwd\") gives the text, (doc commands/grep) what it takes." [] (vec (keys rows)))
+(def ^:private kinds "The parts as a person is told of them." [["text" "text"] ["searching" "grep" "sed" "find"] ["lines" "lines"] ["bytes" "bytes"] ["sums" "sums"] ["what is there" "look"] ["files" "files"] ["the system" "system"] ["small" "small"]])
+(defn listed "Prints the names by kind: what the word (commands) of a machine's prompt does (init/user.ae)." []
+  (doseq [[kind & ps] kinds, [i line] (map-indexed vector (re-seq #"\S.{0,62}(?= |$)" (str/join " " (sort (mapcat #(second (parts %)) ps)))))] (println (format "  %-14s %s" (if (zero? i) kind "") line)))
+  (println "(commands/head \"-n\" \"2\" \"/proc/meminfo\") gives the text; the first of a kind\ntakes some seconds. (help 'commands/head) tells the use."))
+(def ^:private words "The words, each a var of this namespace, by their names." (atom {}))
+(defn- real! "From now on the words of part P are F's own." [p f]
+  (doseq [n (second (parts p)) :when (not= n "find")] ; find's depends on what it starts
+    (alter-var-root (@words n) (constantly (fn [& ws] (text (apply f "" n (map str ws))))))))
+(doseq [[n doc] rows :let [s (symbol n) v (get (ns-map 'commands) s)]]
+  (when (and (var? v) (= 'commands (ns-name (:ns (meta v)))) (not (::word (meta v)))) (throw (ex-info (str "init/commands.ae: its own name " n " is a command's") {})))
+  (when v (ns-unmap 'commands s)) ; the language's own, sort for one
+  (swap! words assoc n (intern 'commands (with-meta s {:doc doc ::word true :arglists '([& words])}) (fn [& ws] (said n ws)))))

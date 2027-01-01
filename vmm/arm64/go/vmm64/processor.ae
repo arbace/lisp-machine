@@ -1,0 +1,74 @@
+;; The processor under the arm64 monitor (plan: the seam of 2026-12-31). It asks its machine by calls, in the middle of the
+;; instruction, as a64i does. Backends: soft (over arbace/a64i), hvf (macOS's Hypervisor.framework), perhaps kvm (Linux on arm64).
+;; The devices (Arbace's a64m/board) know nothing of this file; only the monitor has both.
+;;
+;; The OWNER of a processor is the one goroutine that got it from the VM; it alone calls it, but for Kick.
+(in-ns 'go.vmm64)
+
+(go/file "processor.go" :imports [])
+
+(go/type Reg
+  "Reg names a register: 0 to 30 are X0 to X30, then PC and PSTATE; from 0x8000 on a system register by its encoding, op0<<14|op1<<11|CRn<<7|CRm<<3|op2, which is
+the framework's number, KVM's and a64i's alike.\n" uint32)
+(go/const [^{:tag Reg} PC 31] [^{:tag Reg} PSTATE 32])
+
+(go/type Machine
+  "Machine is the monitor's side. The processor calls it within Run, on the owner's goroutine, holding no lock; each call takes the monitor's lock itself. None of
+them calls the processor, but for End.\n"
+  (interface
+    ;; Load, Store: a device's register, or nobody's address; size 1, 2, 4 or 8. Width, sign, register 31 and the PC are the backend's.
+    (Load ^uint64 [^uint64 pa ^int size])
+    (Store [^uint64 pa ^int size ^uint64 v])
+    ;; Call: the firmware's, by hvc or smc: x0 to x3, its answers in their place. CPU_SUSPEND answers 0 at once, a wake without a cause, which PSCI allows.
+    (Call [^bool smc ^{:tag (* (array 4 uint64))} x])
+    ;; ReadReg, WriteReg: a system register that the backend doesn't keep. False: the run ends by that register's name.
+    (ReadReg [^Reg r] :results [^uint64 v ^bool ok])
+    (WriteReg ^bool [^Reg r ^uint64 v])
+    ;; Line: the level of one of the processor's own interrupts (27, the virtual timer), up and down, told before the next IRQ or Wait.
+    (Line [^int irq ^bool up])
+    ;; IRQ: whether the interrupt controller signals the processor. Asked at each entry, and after each call above, for any may have changed it.
+    (IRQ ^bool [])
+    ;; Wait: wfi with nothing pending. Comes back when an interrupt waits (masked or not), at the count AT when armed, or for no reason: always allowed. The
+    ;; answer is the count it is now; soft moves its counter there, one with a real clock doesn't look at it.
+    (Wait ^uint64 [^uint64 at ^bool armed])))
+
+(go/type Config (struct
+    ^{:tag (map uint32 uint64)} ID ; the ID registers the guest is to read, by encoding; a backend that can't give one refuses by its name
+    ^bool EL2                      ; start at EL2: prepared, refused by name
+    ^bool Lenient))                ; soft: also carries out a device's load or store that the framework couldn't describe. False: the run ends by its name
+
+(go/type VM
+  "VM is the machine that the processors share. A backend's open(Config) gives one.\n"
+  (interface
+    ;; Map: before the first Run. B is the guest's memory from ADDR on; B's place, ADDR and the length are multiples of 16 KiB. Devices write it while the
+    ;; guest runs. After loading code call it last: it makes the caches right.
+    (Map ^error [^{:tag (slice byte)} b ^uint64 addr])
+    ;; Processor: the processor K, from 0 on, which asks M, at EL1h, interrupts masked, MMU off; MPIDR_EL1 is K's. The calling goroutine is its owner, and hvf ties
+    ;; it to its thread.
+    (Processor [^int k ^Machine m] :results [Processor error])
+    ;; Close: when each processor is closed.
+    (Close ^error [])))
+
+(go/type Processor
+  "Processor is one processor of a VM.\n"
+  (interface
+    ;; Get, Set: between two runs, never from a Machine's call. A system register only as far as the backend can.
+    (Get [^Reg r] :results [uint64 error])
+    (Set ^error [^Reg r ^uint64 v])
+    ;; Run: goes on until kicked ("" and nil: run again, or don't), ended (End's words), or unable to (the error: a register, an instruction, by name). The last
+    ;; instruction is complete but with an error, when the PC is on it.
+    (Run [] :results [^string ended ^error err])
+    ;; End: from within a Machine's call alone (SYSTEM_OFF, a device that refuses its driver). Run comes back behind this instruction, before the next.
+    (End [^string why])
+    ;; Kick: any goroutine, any time. The Run under way comes back; when none is, the next one does, before an instruction. Several may be told as one.
+    (Kick [])
+    ;; Count: the guest's counter (CNTVCT) and its ticks a second; also from within a call: the board's clock is made of it, or of the host's.
+    (Count [] :results [^uint64 now ^uint64 hz])
+    (Close ^error [])))
+
+(go/var ^{:doc "softly opens the processor in software, where the build has it, and readID reads a table of ID registers for it.\n"}
+  ^{:tag (func [Config] [VM error])} softly)
+(go/var ^{:tag (func [^string text] [(map uint32 uint64) error])} readID)
+
+;; The monitor's loop: until ended, an error, or a stop that somebody asked for: Run again.
+;; Whoever else changes a line (the wire, the typist): under the lock the change and a token into `wake` (one place, never waiting); then Kick.

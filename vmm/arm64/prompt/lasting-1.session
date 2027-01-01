@@ -1,0 +1,10 @@
+# the first start on a disk that lasts (bin/boot-user64 lasting)
+(spit "/note" "before")
+(def ^java.security.MessageDigest sha (java.security.MessageDigest/getInstance "SHA-256"))
+(defn body [i] (apply str (repeat (* 3000 (inc (rem i 5))) (str i " "))))
+(dotimes [i 40] (spit "/big" (body i) :append true))
+(apply str (map #(format "%02x" %) (.digest sha (.getBytes ^String (slurp "/big")))))
+# a file that is still open for writing at the end: told, and what was written to it is there
+(def held (java.io.FileOutputStream. "/held"))
+(.write held 65)
+(halt)

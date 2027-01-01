@@ -1,0 +1,576 @@
+;; The monitor over small guests (bin/vmm64 --test): Arbace's own for its machine a64m, whose heads say what they print, and ours in vmm/arm64/guests. Each of
+;; Arbace's runs on a64m too, in the same test, and both must have printed the same after as many instructions.
+(in-ns 'go.vmm64)
+
+(go/file "monitor_test.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"] [atomic "sync/atomic"] [testing "testing"] [time "time"] [a64i "arbace/a64i"] [a64m "arbace/a64m"]])
+
+(go/func read ^{:tag (slice byte)} [^testing/TB t ^string name]
+  (let [(values b err) (os/ReadFile name)]
+    (when (!= err nil)
+      (.Fatal t err))
+    b))
+
+(go/const [a53 "/idregs-cortex-a53.txt"] [m2 "/idregs-apple-m2max.txt"])
+
+(go/func idsOf ^{:tag (map uint32 uint64)} [^testing/TB t ^string file]
+  (let [(values id err) (a64m/ReadID (conv string (read t (+ (os/Getenv "VMM64_SOURCES") file))))]
+    (when (!= err nil)
+      (.Fatal t err))
+    id))
+
+(go/func ids ^{:tag (map uint32 uint64)} [^testing/TB t] (idsOf t a53))
+
+(go/func guest ^{:tag (slice byte)} [^testing/TB t ^string name] (read t (+ (os/Getenv "VMM64_GUESTS") "/" name)))
+
+(go/func head
+  "head is what the guest's source says it prints, what is typed and behind which word of the guest's, and whether it asks for more: several processors, other options of a64m's.\n"
+  [^testing/TB t ^string name] :results [^string out ^string typed ^string after ^bool more]
+  (range [_ l (strings/Split (conv string (read t (+ (os/Getenv "VMM64_SOURCES") "/" name ".s"))) "\n")]
+    (when (not (strings/HasPrefix l "#"))
+      (break))
+    (when [(values s ok) (strings/CutPrefix l "# stdout: ")] ok
+      (let [(values u err) (strconv/Unquote s)]
+        (when (!= err nil)
+          (.Fatal t name l err))
+        (set! out + u)))
+    (when [(values s ok) (strings/CutPrefix l "# run: --type ")] ok
+      (let [(values s later late) (strings/Cut s " --late ")
+          (values a b _) (strings/Cut s " --after ")
+          (values u err) (strconv/Unquote (+ "\"" a "\""))]
+        (when (!= err nil)
+          (.Fatal t name l err))
+        (when late ; behind a 0: what is typed when the guest has fallen silent
+          (set! (values later err) (strconv/Unquote (+ "\"" later "\"")))
+          (when (!= err nil)
+            (.Fatal t name l err))
+          (set! u + (+ "\u0000" later)))
+        (set! (values typed after) (values u b))
+        (continue)))
+    (when (or (strings/HasPrefix l "# smp:") (strings/HasPrefix l "# run:"))
+      (set! more true)))
+  (return out typed after more))
+
+(go/func says "says is what the guest's source says it prints.\n" ^string [^testing/TB t ^string name]
+  (let [(values out _ _ _) (head t name)]
+    out))
+
+(go/func keysAfter
+  "keysAfter gives TYPED byte by byte once AFTER stands in OUT, and what is behind a 0 in it once `counting` does (typed.s): the same for our monitor and for a64m.\n"
+  ^{:tag (func [] [byte bool])} [^string typed ^string after ^{:tag (* (slice byte))} out]
+  (let [seen false]
+    (fn [] :results [byte bool]
+      (set! seen (or seen (strings/Contains (conv string @out) after)))
+      (when (or (not seen) (== typed ""))
+        (return 0 false))
+      (let [c (aget typed 0)]
+        (when (== c 0)
+          (when (not (strings/Contains (conv string @out) "counting\n"))
+            (return 0 false))
+          (set! c (aget typed 1))
+          (set! typed (subslice typed 1)))
+        (set! typed (subslice typed 1))
+        (return c true)))))
+
+(go/func inTwo "inTwo gives SEND the keys as a person does: what is behind a 0 in them when the guest counts.\n" [^{:tag (* monitor)} m ^string typed ^{:tag (func [^string keys])} send]
+  (let [(values first later more) (strings/Cut typed "\u0000")]
+    (send first)
+    (while more
+      (.Lock (.-mu m))
+      (when (or (strings/Contains (conv string (.-sent m)) "counting\n") (!= (.-stopped m) ""))
+        (set! more false))
+      (.Unlock (.-mu m))
+      (if more
+        (time/Sleep (* 20 time/Microsecond))
+        (send later)))))
+
+(go/type rig (struct
+    ^{:tag (* monitor)} m
+    ^{:tag (slice byte)} out))
+
+(go/func newRig ^{:tag (* rig)} [^testing/TB t ^string name ^bool real ^bool lenient] (rigOf t name (ids t) real lenient "" ""))
+
+(go/func rigOf ^{:tag (* rig)} [^testing/TB t ^string name ^{:tag (map uint32 uint64)} id ^bool real ^bool lenient ^string typed ^string after]
+  (let [r (new rig)
+      ^{:tag (func [] [byte bool])} in (zero (func [] [byte bool]))
+      out (fn [^byte b] (set! (.-out r) (append (.-out r) b)))]
+    (when (!= typed "")
+      (set! in (keysAfter typed after (addr (.-out r)))))
+    (let [(values m err) (assemble openSoft id 16 (guest t name) "" nil 1797984000 real lenient out in)]
+    (when (!= err nil)
+        (.Fatal t name err))
+      (set! (.-m r) m))
+    r))
+
+(go/func softOf ^{:tag (* soft)} [^{:tag (* monitor)} m] (assert (* soft) (.-p m)))
+
+(go/method run
+  "run runs the guest, ten seconds at most.\n"
+  [^{:tag (* rig)} r] :results [string error]
+  (let [t (time/AfterFunc (* 10 time/Second) (.-stop (.-m r)))]
+    (defer (.Stop t))
+    (defer (.close (.-m r)))
+    (.run (.-m r))))
+
+(go/func TestGuests [^{:tag (* testing/T)} t]
+  (let [(values l err) (filepath/Glob (+ (os/Getenv "VMM64_SOURCES") "/*.s"))
+      judged (lit (map string int))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (range [_ f l]
+      (let [name (strings/TrimSuffix (filepath/Base f) ".s")
+          (values _ typed _ more) (head t name)]
+        (when (or more (== name "disk") (== name "spin") (== name "sleep") (== name "pair") (== name "init") (== name "restart") (== name "panic"))
+          (continue))
+        (range [_ which (lit (slice string) a53 m2)]
+          (when (and (== which m2) (== typed "") (!= name "timers") (!= name "wait") (!= name "clock") (!= name "oslock")) ; the others print what an A53 is
+            (continue))
+          (inc! (aget judged which))
+          (judge t name which))))
+    (when (or (< (aget judged a53) 18) (!= (aget judged m2) 6))
+      (.Errorf t "judged: %v" judged))))
+
+(go/func judge [^{:tag (* testing/T)} t ^string name ^string which]
+  (let [(values want typed after _) (head t name)
+      id (idsOf t which)
+      r (rigOf t name id false false typed after)
+      (values ended err) (.run r)
+      ^{:tag (slice byte)} theirs (zero (slice byte))
+      a (a64m/New (lit a64m/Config :MemMiB 16 :ID id :Clock 1797984000 :In (keysAfter typed after (addr theirs)) :Out (fn [^byte b] (set! theirs (append theirs b)))))
+      (values k lerr) (.LoadKernel a (guest t name))
+      c (.-cpu (softOf (.-m r)))]
+    (when (!= lerr nil)
+      (.Fatal t lerr))
+    (when [lerr (.Boot a k "" nil)] (!= lerr nil)
+      (.Fatal t lerr))
+    (while (and (== (.Run a 100000) a64i/StepOK) (< (.Steps a) 10000000)))
+    (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+      (.Errorf t "%s%s: %q %v\n%s\nnot\n%s" name which ended err (.-out r) want))
+    (when (!= (conv string theirs) (conv string (.-out r)))
+      (.Errorf t "%s%s: a64m prints\n%s" name which theirs))
+    (when (or (!= (.-Steps c) (.Steps a)) (!= (.Now (.-Sys c)) (.Now (.-Sys (.-CPU a)))) (!= (.-Interrupts (.-Sys c)) (.-Interrupts (.-Sys (.-CPU a)))))
+      (.Errorf t "%s%s: %d instructions, the time %d, %d interrupts; a64m: %d, %d, %d" name which (.-Steps c) (.Now (.-Sys c)) (.-Interrupts (.-Sys c))
+        (.Steps a) (.Now (.-Sys (.-CPU a))) (.-Interrupts (.-Sys (.-CPU a)))))
+    (.Logf t "%s%s: %d bytes, %v" name which (len (.-out r)) (.-asked (.-m r)))))
+
+(go/func TestLocks
+  "The monitor's answers for the registers that the framework leaves to it are a64i's: what guests/oslock.s prints, asked of the monitor itself.\n"
+  [^{:tag (* testing/T)} t]
+  (let [want (says t "oslock")
+      m (.-m (newRig t "oslock" false false))
+      got ""]
+    (range [_ v (lit (slice uint64) 1 0 1)]
+      (let [(values a ok1) (.ReadReg m OSLSR)
+          (values b ok2) (.ReadReg m OSDLR)]
+        (set! got + (fmt/Sprintf " %016x %016x\n" a b))
+        (when (or (not ok1) (not ok2) (not (.WriteReg m OSLAR v)) (not (.WriteReg m OSDLR v)))
+          (.Fatal t "refused"))))
+    (when (!= (+ got "end\n") want)
+      (.Errorf t "the monitor: %s" got))
+    (when [(values _ ok) (.ReadReg m 0xc005)] (or ok (.WriteReg m 0xc005 0) (.WriteReg m OSLSR 0))
+      (.Error t "a register that it hasn't"))))
+
+(go/func TestM2
+  "The M2's table: a guest reads what it says, and each value is the one shown on the Mac or that less some fields, each of them named by its bit.\n"
+  [^{:tag (* testing/T)} t]
+  (let [r (rigOf t "idregs" (idsOf t m2) false false "" "")
+      (values ended err) (.run r)
+      reads (lit (map string string))
+      n 0]
+    (when (or (!= err nil) (!= ended "SYSTEM_OFF"))
+      (.Fatal t ended err))
+    (range [_ l (strings/Split (conv string (.-out r)) "\n")]
+      (when [(values k v ok) (strings/Cut l " ")] ok
+        (aset reads k v)))
+    (range [_ l (strings/Split (conv string (read t (+ (os/Getenv "VMM64_SOURCES") m2))) "\n")]
+      (let [(values f said ok) (strings/Cut l "\t# ")]
+        (when (or (not ok) (strings/HasPrefix l "#"))
+          (continue))
+        (inc! n)
+        (let [(values ours e1) (strconv/ParseUint (aget (strings/Fields f) 1) 16 64)
+            (values name rest _) (strings/Cut said ":")
+            (values theirs e2) (values ours e1)]
+          (when [(values s ok) (strings/CutPrefix rest " shown ")] ok
+            (let [(values h what _) (strings/Cut s ";")]
+              (set! (values theirs e2) (strconv/ParseUint h 16 64))
+              (for [i 0] (< i 64) (set! i + 4)
+                (let [(values a b) (values (bit-and (>> ours i) 15) (bit-and (>> theirs i) 15))]
+                  (when (or (> a b) (!= (!= a b) (strings/Contains (+ what ",") (fmt/Sprintf " %d " i))))
+                    (.Errorf t "%s: the field at bit %d is %d, shown %d" name i a b))))))
+          (when (or (!= e1 nil) (!= e2 nil) (!= (aget reads name) (fmt/Sprintf "%016x" ours)))
+            (.Errorf t "%s: a guest reads %s: %v %v" l (aget reads name) e1 e2)))))
+    (when (!= n 20)
+      (.Errorf t "%d registers" n))))
+
+(go/func TestReal
+  "A guest that sleeps by the clock, once with the time jumping and once really: five hundredths of a second.\n"
+  [^{:tag (* testing/T)} t]
+  (let [want (says t "wait")]
+    (range [_ real (lit (slice bool) false true)]
+      (let [r (newRig t "wait" real false)
+          began (time/Now)
+          (values ended err) (.run r)
+          took (time/Since began)]
+        (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+          (.Errorf t "real %v: %q %v\n%s" real ended err (.-out r)))
+        (when (and real (or (< (.-slept (.-m r)) (* 45 time/Millisecond)) (< took (* 45 time/Millisecond))))
+          (.Errorf t "slept %v of %v" (.-slept (.-m r)) took))
+        (when (and (not real) (!= (.-slept (.-m r)) 0))
+          (.Errorf t "slept %v where the time jumps" (.-slept (.-m r))))
+        (.Logf t "real %v: %v, asleep %v, %v" real took (.-slept (.-m r)) (.-asked (.-m r)))))))
+
+(go/type worst
+  "worst is the monitor with somebody who raises the interrupt 40 at the worst moment there is: when the processor has just been told that nothing waits, and before it
+goes on by that. For a guest at work that is IRQ's answer, for one that goes to sleep the processor's own look before it asks to wait.\n"
+  (struct
+    (* monitor)
+    ^{:tag (* rig)} r
+    ^bool before ; within Wait, before it looks; else within IRQ, behind the look
+    ^bool dumb ; the control: the line is raised and nobody is told
+    ^bool done))
+
+(go/method strike [^{:tag (* worst)} w]
+  (when (and (not (.-done w)) (strings/HasSuffix (conv string (.-out (.-r w))) "ready\n"))
+    (set! (.-done w) true)
+    (if (.-dumb w)
+      (.Line (.-monitor w) 40 true)
+      (.raise (.-monitor w) 40 true))))
+
+(go/method IRQ ^bool [^{:tag (* worst)} w]
+  (let [up (.IRQ (.-monitor w))]
+    (when (and (not up) (not (.-before w)) (== (bit-and (.-DAIF (.-Sys (.-cpu (softOf (.-monitor w))))) 128) 0))
+      (.strike w))
+    up))
+
+(go/method Wait ^uint64 [^{:tag (* worst)} w ^uint64 at ^bool armed]
+  (when (.-before w)
+    (.strike w))
+  (.Wait (.-monitor w) at armed))
+
+(go/func worstRig ^{:tag (* worst)} [^testing/TB t ^string name]
+  (let [r (newRig t name true false)
+      w (addr (lit worst :monitor (.-m r) :r r))]
+    (set! (.-m (softOf (.-m r))) w)
+    w))
+
+(go/func TestKick [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string guest ^bool before)) (lit _ "spin" false) (lit _ "sleep" false) (lit _ "sleep" true))]
+    (let [want (says t (.-guest c))]
+      (for [i 0] (< i 200) (inc! i)
+        (let [w (worstRig t (.-guest c))]
+          (set! (.-before w) (.-before c))
+          (let [(values ended err) (.run (.-r w))]
+            (when (or (!= err nil) (!= ended "SYSTEM_OFF") (not (.-done w)) (!= (conv string (.-out (.-r w))) want))
+              (.Fatalf t "%v, time %d: %q %v\n%s" c i ended err (.-out (.-r w)))))))))
+  ;; and by another goroutine, later each time, so that some of them come between the monitor's look and its sleep
+  (let [want (says t "sleep")]
+    (for [i 0] (< i 500) (inc! i)
+      (let [r (newRig t "sleep" true false)]
+        (go ((fn []
+            (for [began (time/Now)] (< (time/Since began) (* (conv time/Duration i) time/Microsecond)) _)
+            (.raise (.-m r) 40 true))))
+        (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+          (.Fatalf t "raised after %d us: %q %v\n%s" i ended err (.-out r))))))
+  ;; the control: raised without a word. The one at work never asks again; were that not so, the test above would say nothing of the kick
+  (let [w (worstRig t "spin")]
+    (set! (.-dumb w) true)
+    (time/AfterFunc (* 500 time/Millisecond) (.-stop (.-monitor w)))
+    (when [(values ended err) (.run (.-r w))] (or (== err nil) (!= (.Error err) "timeout") (not (.-done w)))
+      (.Errorf t "raised without a kick, and it came all the same: %q %v" ended err))))
+
+(go/func TestTyped
+  "Typed from another goroutine, later each time: before the guest listens, while it works, while it sleeps by the clock. Every byte comes back, once.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values want typed _ _) (head t "typed")
+      asleep 0]
+    (for [i 0] (< i 300) (inc! i)
+      (let [r (newRig t "typed" true false)]
+        (go ((fn []
+            (for [began (time/Now)] (< (time/Since began) (* (conv time/Duration i) time/Microsecond)) _)
+            (inTwo (.-m r) typed (fn [^string keys] (.typed (.-m r) (conv (slice byte) keys)))))))
+        (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+          (.Fatalf t "typed after %d us: %q %v\n%s" i ended err (.-out r)))
+        (when (> (.-slept (.-m r)) 0)
+          (inc! asleep))))
+    (when (< asleep 30)
+      (.Errorf t "of 300 only %d were asleep" asleep))
+    (.Logf t "%d of 300 were asleep" asleep)))
+
+(go/func TestScript
+  "A script at the prompt and a person's keys, by the shared session.ae: the guest `typed` gets its line from each, and Ctrl-] ends a machine that sleeps.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values want typed _ _) (head t "typed")
+      (values line later _) (strings/Cut typed "\r\u0000")
+      f (filepath/Join (.TempDir t) "script")]
+    (when [err (os/WriteFile f (conv (slice byte) (+ "# not typed\n\n" line "\n#keys \"counting\\n\" " (strconv/Quote later) "\nnever\n")) 8r644)] (!= err nil)
+      (.Fatal t err))
+    (let [(values s err) (newSession f "ready:\n")
+        r (newRig t "typed" false false)]
+      (when (!= err nil)
+        (.Fatal t err))
+      (set! (.-typing (.-m r)) s)
+      (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want) (!= (conv string (.said (.-m r))) want) (!= (len (.-at s)) 2) (!= (len (.-lines s)) 1))
+        (.Errorf t "a script: %q %v, %d typed\n%s" ended err (len (.-at s)) (.-out r))))
+    (let [(values r ended err) (sits t "typed" typed)]
+      (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+        (.Errorf t "keys: %q %v\n%s" ended err (.-out r))))
+    (let [(values _ _ err) (sits t "sleep" "x\u001dy")]
+      (when (or (== err nil) (!= (.Error err) gone))
+        (.Error t err)))))
+
+(go/func sits "sits is the run of a guest with a person at it, whose keys come on standard input a moment after the start.\n" [^{:tag (* testing/T)} t ^string name ^string keys] :results [(* rig) string error]
+  (let [r (newRig t name true false)
+      was os/Stdin
+      (values in w err) (os/Pipe)
+      over (make (chan (struct)))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (time/AfterFunc (* 50 time/Millisecond) (fn []
+        (inTwo (.-m r) keys (fn [^string part] (.WriteString w part)))
+        (.Close w)))
+    (set! os/Stdin in)
+    (go ((fn []
+        (typist (.-m r))
+        (close over))))
+    (let [(values ended err) (.run r)]
+      (<! over)
+      (set! os/Stdin was)
+      (return r ended err))))
+
+(go/func diskOf "diskOf is a file of four sectors that begin with 1111, 2222 and so on.\n" ^string [^{:tag (* testing/T)} t]
+  (let [f (filepath/Join (.TempDir t) "disk")
+      b (make (slice byte) 2048)]
+    (for [i 0] (< i 4) (inc! i)
+      (.PutUint32 binary/LittleEndian (subslice b (* 512 i)) (conv uint32 (* 0x1111 (+ i 1)))))
+    (when [err (os/WriteFile f b 8r600)] (!= err nil)
+      (.Fatal t err))
+    f))
+
+(go/func TestDisk
+  "The disk on its slot, by the registers alone: read whole, and as a file that lasts, which then has what the guest wrote. On the processor in software and on the framework's stand-in.\n"
+  [^{:tag (* testing/T)} t]
+  (let [want (says t "disk")]
+    (range [_ hard (lit (slice bool) false true)]
+      (range [_ lasts (lit (slice bool) false true)]
+        (let [f (diskOf t)
+            ^drives has (zero drives)
+            ^{:tag (slice byte)} out (zero (slice byte))
+            (values open id) (values openSoft (ids t))
+            l (.plugs (addr has) f false "" "" (diskOf t) "inside")]
+          (when lasts
+            (set! has (lit drives))
+            (set! l (.plugs (addr has) "" false f "" (diskOf t) "inside")))
+          (when hard
+            (set! apple (newSham t a53 (lit ways) false))
+            (set! (values open id) (values openHVF nil)))
+          (let [(values m err) (assemble open id 16 (guest t "disk") "" nil 0 false false (fn [^byte b] (set! out (append out b))) nil (spread l))]
+            (when (!= err nil)
+              (.Fatal t err))
+            (when [(values ended err) (.run (addr (lit rig :m m)))] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string out) want))
+              (.Errorf t "hard %v, lasts %v: %q %v\n%s\nnot\n%s" hard lasts ended err out want))
+            (when [err (.close (addr has))] (!= err nil)
+              (.Error t err))
+            (let [b (read t f)
+                w (.Uint32 binary/LittleEndian (subslice b 1024))]
+              (when (or (and lasts (!= w 0xabcd)) (and (not lasts) (!= w 0x3333)))
+                (.Errorf t "hard %v, lasts %v: the file has %#x" hard lasts w)))
+            (when (!= (.-requests (.-first has)) (lit (array 3 int) 3 1 1))
+              (.Errorf t "requests: %v" (.-requests (.-first has))))
+            (when (or (!= (.-requests (.-second has)) (lit (array 3 int) 1 1 0)) (!= (.-refused (.-second has)) 1))
+              (.Errorf t "requests of the second: %v, refused %d" (.-requests (.-second has)) (.-refused (.-second has))))
+            (when lasts
+              (.Close (assert hostFile (.-f (assert (* inFile) (.-s (.-first has)))))))))))))
+
+(go/type counted
+  "counted is a disk's bytes that count how often they were to last, and fail at it when told.\n"
+  (struct
+    inMemory
+    ^int syncs
+    ^error err))
+
+(go/method sync ^error [^{:tag (* counted)} c]
+  (inc! (.-syncs c))
+  (.-err c))
+
+(go/func TestEnd
+  "The end of a disk that lasts: synced once, and a guest that ended well is a 5 when that failed or a flush before it had; another code stays.\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^error err ^bool broken ^int code ^int want ^int syncs))
+        (lit _ nil false 0 0 1) (lit _ (fmt/Errorf "why") false 0 5 1) (lit _ nil true 0 5 0) (lit _ (fmt/Errorf "why") false 124 124 1) (lit _ nil true 1 1 0))]
+    (let [s (addr (lit counted :err (.-err c)))
+        d (lit drives :first (addr (lit disk :s s :broken (.-broken c))))
+        ^strings/Builder said (zero strings/Builder)
+        code (.end (addr d) (addr said) (.-code c))
+        lacks (strings/Contains (.String (addr said)) "may lack what was written")]
+      (when (or (!= code (.-want c)) (!= (.-syncs s) (.-syncs c)) (!= lacks (or (.-broken c) (!= (.-err c) nil))))
+        (.Errorf t "%+v: %d, synced %d times, said %q" c code (.-syncs s) (.String (addr said))))))
+  (let [^drives none (zero drives)]
+    (when [code (.end (addr none) (addr (lit strings/Builder)) 0)] (!= code 0)
+      (.Errorf t "no disk: %d" code))))
+
+(go/func TestCard
+  "The card by its slot: a store of another width is refused, the network's own error ends the run by name, and nobody has the memory once it is given back.\n"
+  [^{:tag (* testing/T)} t]
+  (let [^drives has (zero drives)
+      l (.plugs (addr has) "" false "" "" "" "inside")
+      (values m err) (assemble openSoft (ids t) 16 (guest t "spin") "" nil 0 false false (fn [^byte b]) nil (spread l))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (let [s (.slot m (lit memory) (aget l 0))]
+      (when [err (.Store s 0x70 1 1)] (or (== err nil) (not (strings/Contains (.Error err) "a store of 1 bytes")))
+        (.Error t "a byte stored to a register:" err))
+      (when [err (.Store s 0x70 4 1)] (!= err nil)
+        (.Error t err)))
+    ((.-end (.-wire (.-card has))) (fmt/Errorf "why"))
+    (when [(values ended err) (.run m)] (or (== err nil) (!= (.Error err) "network: why"))
+      (.Errorf t "%q %v" ended err))
+    (when [err (.close m)] (!= err nil)
+      (.Error t err))
+    (let [late (make (chan (struct)))]
+      (go ((fn []
+          (.Lock (.-mu m))
+          (close late))))
+      (select
+        (case (<! late)
+          (.Error t "the lock was to be had after the end"))
+        (case (<! (time/After (* 100 time/Millisecond))))))))
+
+(go/func TestLines
+  "A line that rises from another goroutine wakes the machine, as a frame that arrives has to: the guest `sleep` waits for 40, and hears of it from a slot's line.\n"
+  [^{:tag (* testing/T)} t]
+  (let [want (says t "sleep")]
+    (for [i 0] (< i 100) (inc! i)
+      (let [r (newRig t "sleep" true false)
+          m (.-m r)]
+        (go ((fn []
+            (for [began (time/Now)] (< (time/Since began) (* (conv time/Duration i) 5 time/Microsecond)) _)
+            (.Lock (.-mu m))
+            ((.line m 40) true)
+            (.Unlock (.-mu m)))))
+        (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+          (.Fatalf t "%d: %q %v\n%s" i ended err (.-out r)))))))
+
+(go/func TestKicks
+  "Kicks from another goroutine at any time, as many as it can: the guest's words, its instructions and its time are the same.\n"
+  [^{:tag (* testing/T)} t]
+  (let [plain (newRig t "timers" false false)
+      ^atomic/Int64 kicks (zero atomic/Int64)
+      a (.-cpu (softOf (.-m plain)))]
+    (.run plain)
+    (for [i 0] (< i 300) (inc! i)
+      (let [r (newRig t "timers" false false)
+          b (softOf (.-m r))
+          (values on over) (values (make (chan (struct))) (make (chan (struct))))]
+        (go ((fn []
+            (.Kick b)
+            (close on)
+            (while true
+              (select
+                (case (<! over)
+                  (return))
+                (default
+                  (.Kick b)
+                  (.Add kicks 1)))))))
+        (<! on)
+        (let [(values ended err) (.run r)]
+          (close over)
+          (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) (conv string (.-out plain))) (!= (.-Steps a) (.-Steps (.-cpu b))) (!= (.Now (.-Sys a)) (.Now (.-Sys (.-cpu b)))))
+            (.Fatalf t "%q %v: %d and %d instructions\n%s" ended err (.-Steps a) (.-Steps (.-cpu b)) (.-out r))))))
+    (when (< (.Load kicks) 300)
+      (.Errorf t "%d kicks in 300 runs" (.Load kicks)))
+    (.Logf t "%d kicks" (.Load kicks))))
+
+(go/func TestSecond "A second processor is refused by name.\n" [^{:tag (* testing/T)} t]
+  (let [m (.-m (newRig t "sleep" false false))]
+    (range [_ k (lit (slice int) 0 1)]
+      (when [(values _ err) (.Processor (.-vm m) k m)] (or (== err nil) (not (strings/Contains (.Error err) (fmt/Sprintf "the processor %d:" k))))
+        (.Error t k err)))))
+
+(go/func TestStop "A guest that only sleeps is stopped from outside.\n" [^{:tag (* testing/T)} t]
+  (let [r (newRig t "sleep" false false)]
+    (time/AfterFunc (* 50 time/Millisecond) (.-stop (.-m r)))
+    (when [(values _ err) (.run r)] (or (== err nil) (!= (.Error err) "timeout"))
+      (.Error t err))))
+
+(go/func TestPair [^{:tag (* testing/T)} t]
+  (let [want (says t "pair")
+      r (newRig t "pair" false true)]
+    (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
+      (.Errorf t "lenient: %q %v\n%s" ended err (.-out r)))
+    (set! r (newRig t "pair" false false))
+    (let [(values ended err) (.run r)]
+      (when (or (== err nil) (!= (conv string (.-out r)) "before\n") (not (strings/Contains (.Error err) "by the instruction 29405b35 at 0x402")))
+        (.Fatalf t "%q %v\n%s" ended err (.-out r)))
+      (let [(values pc _) (.Get (.-p (.-m r)) PC)]
+        (when (not (strings/Contains (.Error err) (fmt/Sprintf "at %#x, which" pc)))
+          (.Errorf t "the program counter is %#x: %v" pc err)))
+      (when (!= (aget (.-asked (.-m r)) "loads") 0)
+        (.Error t "the machine was asked for it")))))
+
+(go/func TestDescribed [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^uint32 w ^bool ok ^string what))
+        (lit _ 0xb9400020 true "ldr w0, [x1]") (lit _ 0x39000020 true "strb w0, [x1]") (lit _ 0xf8408020 true "ldur x0, [x1, #8]") (lit _ 0xb8626820 true "ldr w0, [x1, x2]")
+        (lit _ 0xb8400820 true "ldtr w0, [x1]") (lit _ 0x88dffc20 true "ldar w0, [x1]") (lit _ 0x889ffc20 true "stlr w0, [x1]") (lit _ 0xb8bfc020 true "ldapr w0, [x1]")
+        (lit _ 0x99400020 true "ldapur w0, [x1]")
+        (lit _ 0xb8404420 false "ldr w0, [x1], #4") (lit _ 0xb8404c20 false "ldr w0, [x1, #4]!") (lit _ 0x29400420 false "ldp w0, w1, [x1]") (lit _ 0xa9000420 false "stp x0, x1, [x1]")
+        (lit _ 0xbd400020 false "ldr s0, [x1]") (lit _ 0x3dc00020 false "ldr q0, [x1]") (lit _ 0x885f7c20 false "ldxr w0, [x1]") (lit _ 0x885ffc20 false "ldaxr w0, [x1]")
+        (lit _ 0x88027c20 false "stxr w2, w0, [x1]") (lit _ 0xb8200020 false "ldadd w0, w0, [x1]") (lit _ 0x88a07c20 false "cas w0, w0, [x1]") (lit _ 0xd50b7421 false "dc zva, x1"))]
+    (when (!= (described (.-w c)) (.-ok c))
+      (.Errorf t "%s: %v" (.-what c) (not (.-ok c))))))
+
+(go/func archive
+  "archive is an initramfs of one file, /init (newc, the kernel's Documentation/driver-api/early-userspace/buffer-format).\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} init]
+  (let [^{:tag (slice byte)} b (zero (slice byte))
+      pad (fn [] (while (!= (% (len b) 4) 0) (set! b (append b 0))))]
+    (range [_ f (lit (slice (struct ^string name ^int mode ^{:tag (slice byte)} data)) (lit _ "init" 8r100755 init) (lit _ "TRAILER!!!" 0 nil))]
+      (set! b (fmt/Appendf b "070701"))
+      (range [_ v (lit (slice int) 1 (.-mode f) 0 0 1 0 (len (.-data f)) 0 0 0 0 (+ (len (.-name f)) 1) 0)]
+        (set! b (fmt/Appendf b "%08X" v)))
+      (set! b (fmt/Appendf b "%s\u0000" (.-name f)))
+      (pad)
+      (set! b (append b (spread (.-data f))))
+      (pad))
+    b))
+
+(go/func TestLinux
+  "An arm64 Linux, the Image named by VMM64_LINUX, with init.s for its only program: to its power-off, with both processors' tables, as a64m has it to the byte, the
+instruction and the tick. VMM64_SAID is a directory for what was said and the archive.\n"
+  [^{:tag (* testing/T)} t]
+  (let [name (os/Getenv "VMM64_LINUX")]
+    (when (== name "")
+      (.Skip t "VMM64_LINUX names no Image"))
+    (let [(values image disk) (values (read t name) (archive (guest t "init")))
+        line "console=ttyAMA0"]
+      (range [_ which (lit (slice string) m2 a53)]
+        (let [^{:tag (slice byte)} ours (zero (slice byte))
+            ^{:tag (slice byte)} theirs (zero (slice byte))
+            id (idsOf t which)
+            (values m err) (assemble openSoft id 512 image line disk 1797984000 false false (fn [^byte b] (set! ours (append ours b))) nil)]
+          (when (!= err nil)
+            (.Fatal t err))
+          (let [timer (time/AfterFunc (* 4 time/Minute) (.-stop m))
+              began (time/Now)
+              (values ended err) (.run m)
+              took (time/Since began)
+              c (.-cpu (softOf m))]
+            (.Stop timer)
+            (.Logf t "%s: %q %v, %v, %d instructions, %v" which ended err (.Round took time/Millisecond) (.-Steps c) (.-asked m))
+            (when [d (os/Getenv "VMM64_SAID")] (!= d "")
+              (when [err (os/WriteFile (+ d which ".soft") ours 0644)] (!= err nil)
+                (.Fatal t err))
+              (when [err (os/WriteFile (+ d "/init.cpio") disk 0644)] (!= err nil) ; for a run by hand
+                (.Fatal t err)))
+            (when (or (!= err nil) (!= ended "SYSTEM_OFF") (not (strings/Contains (conv string ours) "init: here\r\n")) (not (strings/Contains (conv string ours) "init: slept\r\n")))
+              (.Errorf t "%s: it didn't come to its end" which)
+              (continue))
+            (set! (.-mem (.-vm (softOf m))) nil)
+            (let [a (a64m/New (lit a64m/Config :MemMiB 512 :ID id :Clock 1797984000 :Out (fn [^byte b] (set! theirs (append theirs b)))))
+                (values k err) (.LoadKernel a image)]
+              (when (!= err nil)
+                (.Fatal t err))
+              (when [err (.Boot a k line disk)] (!= err nil)
+                (.Fatal t err))
+              (while (== (.Run a (<< 1 20)) a64i/StepOK))
+              (when (or (!= (conv string ours) (conv string theirs)) (!= (.-Steps c) (.Steps a)) (!= (.Now (.-Sys c)) (.Now (.-Sys (.-CPU a)))))
+                (.Errorf t "%s: a64m says %d bytes to our %d, after %d instructions" which (len theirs) (len ours) (.Steps a))))))))))

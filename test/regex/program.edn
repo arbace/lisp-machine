@@ -1,0 +1,2 @@
+;; The regular expressions of cmd/go/lispm/regex over a file of cases, for test/regex-test.
+{:module "lispm"}

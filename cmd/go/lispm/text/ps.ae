@@ -1,0 +1,134 @@
+(in-ns 'go.lispm.text)
+(go/file "ps.go" :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [look "lispm/look"]])
+
+(go/type running "One process, and what is asked of it only when a column shows it.\n" (struct ^string at ^int64 number ^string name ^string state ^{:tag (slice int64)} row))
+(go/type watcher (struct (* Call) ^int64 since ^people users ^people groups))
+(go/type column "A column of ps: its name and heading, how wide, whether it is a number, which stands at the right and isn't cut.\n"
+  (struct ^string name ^string head ^int width ^bool number ^{:tag (func [(* watcher) (* running)] [string])} show))
+
+(go/func columnOf "columnOf is the column of a name; NAMES are all there are.\n" [^string name] :results [^column found ^string names]
+  (let [owner (fn ^{:tag (func [(* watcher) (* running)] [string])} [^int which]
+                (fn ^string [^{:tag (* watcher)} w ^{:tag (* running)} p]
+                  (let [(values f err) (look/File (.-at p) true)]
+                    (when (!= err nil) (return "?"))
+                    (.named w which (aget f which)))))
+        begun (fn ^{:tag (func [(* watcher) (* running)] [string])} [^string line ^int which]
+                (fn ^string [^{:tag (* watcher)} w ^{:tag (* running)} p]
+                  (let [(values text _) (look/Text (+ (.-at p) "/status"))
+                        (values _ rest found) (strings/Cut text (+ "\n" line ":"))]
+                    (when (not found) (return "?"))
+                    (let [(values id _) (strconv/ParseInt (aget (strings/Fields rest) 0) 10 64)] (return (.named w which id))))))
+        in (fn ^{:tag (func [(* watcher) (* running)] [string])} [^int which]
+             (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (decimal (aget (.-row p) which))))]
+    (range [_ k (lit (slice column)
+                  (lit _ "user" "USER" 8 false (owner look/User))
+                  (lit _ "group" "GROUP" 8 false (owner look/Group))
+                  (lit _ "comm" "COMMAND" 16 false (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (when (== (.-name p) "") (return "-")) (.-name p)))
+                  (lit _ "args" "COMMAND" 1 true (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (.words p)))
+                  (lit _ "pid" "PID" 5 true (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (decimal (.-number p))))
+                  (lit _ "ppid" "PPID" 5 true (in look/Parent))
+                  (lit _ "pgid" "PGID" 5 true (in look/Family))
+                  (lit _ "etime" "ELAPSED" 7 false (fn ^string [^{:tag (* watcher)} w ^{:tag (* running)} p] (lasted (max 0 (- (.-since w) (/ (aget (.-row p) look/Begun) 100))))))
+                  (lit _ "nice" "NI" 5 true (in look/Nice))
+                  (lit _ "rgroup" "RGROUP" 8 false (begun "Gid" look/Group))
+                  (lit _ "ruser" "RUSER" 8 false (begun "Uid" look/User))
+                  (lit _ "time" "TIME" 5 false (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (lasted (/ (+ (aget (.-row p) look/Ticks) (aget (.-row p) look/KernelTicks)) 100))))
+                  (lit _ "tty" "TT" 6 false terminalOf)
+                  (lit _ "vsz" "VSZ" 4 false (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (inFour (>> (aget (.-row p) look/Memory) 10))))
+                  (lit _ "sid" "SID" 5 true (in look/Session))
+                  (lit _ "stat" "STAT" 4 false stateOf)
+                  (lit _ "rss" "RSS" 4 false (fn ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p] (inFour (* (aget (.-row p) look/Pages) (conv int64 (/ (syscall/Getpagesize) 1024)))))))]
+      (when (!= names "") (set! names + ","))
+      (set! names + (.-name k))
+      (when (== (.-name k) name) (set! found k)))
+    (return found names)))
+
+(go/method named ^string [^{:tag (* watcher)} w ^int which ^int64 id]
+  (if (== which look/User) (return (.of (addr (.-users w)) id (decimal id))) (return (.of (addr (.-groups w)) id (decimal id)))))
+(go/func terminalOf ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p]
+  (let [t (conv int64 (conv uint32 (aget (.-row p) look/Terminal)))]
+    (when (== (major t) 0) (return "?"))
+    (+ (decimal (major t)) "," (decimal (minor t)))))
+(go/func stateOf "stateOf is a letter for what the process does, W when it has no memory, < or N when it goes before others or lets them go.\n" ^string [^{:tag (* watcher)} _ ^{:tag (* running)} p]
+  (let [(values memory nice) (values " " " ")]
+    (when (and (== (aget (.-row p) look/Memory) 0) (!= (.-state p) "Z")) (set! memory "W"))
+    (cond (< (aget (.-row p) look/Nice) 0) (set! nice "<")
+          (> (aget (.-row p) look/Nice) 0) (set! nice "N"))
+    (+ (.-state p) memory nice)))
+(go/func lasted "lasted is a time in five characters: 0:39, 1h43, 5d23, 100d.\n" ^string [^int64 seconds]
+  (let [two (fn ^string [^int64 v] (zeros (decimal v) 2))
+        minutes (/ seconds 60)
+        hours (/ minutes 60)
+        days (/ hours 24)]
+    (cond (>= days 100) (return (+ (padded (decimal days) 4) "d"))
+          (> days 0) (return (padded (+ (decimal days) "d" (two (% hours 24))) 5))
+          (> hours 0) (return (padded (+ (decimal hours) "h" (two (% minutes 60))) 5)))
+    (padded (+ (decimal minutes) ":" (two (% seconds 60))) 5)))
+(go/func inFour "inFour is a number of KiB in four characters: 9999, 9.8m, 100m, 1.0g; what is over is cut, not rounded.\n" ^string [^int64 v]
+  (when (< v 10000) (return (padded (decimal v) 4)))
+  (range [_ unit "mgtp"]
+    (when (< (/ v 1024) 1000)
+      (when (< (/ v 1024) 10) (return (+ (decimal (/ v 1024)) "." (decimal (/ (* (% v 1024) 10) 1024)) (conv string unit))))
+      (return (+ (padded (decimal (/ v 1024)) 3) (conv string unit))))
+    (set! v / 1024))
+  "****")
+(go/method words "words are the words a process was begun with; before them its name when that is another; the name alone, [so], when there are none, - when it is gone.\n" ^string [^{:tag (* running)} p]
+  (let [(values text err) (look/Text (+ "/proc/" (decimal (.-number p)) "/cmdline"))]
+    (when (!= err nil) (return "-"))
+    (when (== text "") (return (+ "[" (.-name p) "]")))
+    (let [(values first _ _) (strings/Cut text "\u0000")
+          (values path _ _) (strings/Cut first " ")
+          same (strings/HasPrefix (strings/TrimPrefix (subslice first (+ (strings/LastIndexByte path \/) 1)) "-") (.-name p))
+          b (conv (slice byte) (strings/TrimRight text "\u0000"))]
+      (range [i k b] (cond (== k 0) (set! (aget b i) \space) (< k 32) (set! (aget b i) \?)))
+      (when same (return (conv string b)))
+      (+ "{" (.-name p) "} " (conv string b)))))
+
+(go/func ps ^int [^{:tag (* Call)} c]
+  (let [asked "pid,user,time,args"
+        w (addr (lit watcher :Call c :users (lit people :file "/etc/passwd") :groups (lit people :file "/etc/group")))
+        ^syscall/Sysinfo_t machine (zero syscall/Sysinfo_t)
+        ^{:tag (slice column)} columns (zero (slice column))
+        screen (.columns (.-Out c))
+        whole false]
+    (when (.Has c \o)
+      (set! asked "")
+      (range [_ o (.-given c)] (when (== (.-letter o) \o) (set! asked + (+ "," (.-value o)))))
+      (set! asked (subslice asked 1)))
+    (range [_ one (strings/Split asked ",")]
+      (let [(values name head own) (strings/Cut one "=")
+            (values k names) (columnOf name)]
+        (when (== (.-name k) "") (return (.fail c (+ "bad -o argument '" name "', supported arguments: " names))))
+        (when own
+          (set! (.-head k) head)
+          (when (!= head "") (set! (.-width k) (len head))))
+        (when (not whole) (set! columns (append columns k)))
+        (when (== (.-name k) "args") (set! whole true)))) ; these are as long as they are: nothing is shown behind them
+    (syscall/Sysinfo (addr machine))
+    (set! (.-since w) (conv int64 (.-Uptime machine)))
+    (let [line (fn [^{:tag (func [^column k] [^string s])} part]
+                 (let [^strings/Builder out (zero strings/Builder)]
+                   (range [i k columns]
+                     (let [s (part k)]
+                       (.WriteString out s)
+                       (when (< i (- (len columns) 1))
+                         (let [gap (+ (- (.-width k) (len s)) 1)] ; one too wide takes as much room again: so busybox has it, and columns behind it stand where they stood there
+                           (when (< gap 0) (set! gap (- gap)))
+                           (.WriteString out (strings/Repeat " " (max 1 gap)))))))
+                   (let [text (.String out)]
+                     (when (and (> screen 0) (> (len text) screen)) (set! text (subslice text _ screen)))
+                     (.Say (.-Out c) (+ text "\n")))))
+          tell (fn [^string at ^int64 number]
+                 (let [(values name state row) (look/Process at)
+                       p (addr (lit running at number name state row))]
+                   (when (!= row nil)
+                     (line (fn ^string [^column k]
+                             (let [s ((.-show k) w p)]
+                               (if (.-number k) (return (padded s (.-width k))) (return (subslice s _ (min (len s) (.-width k)))))))))))]
+      (range [_ k columns]
+        (when (!= (.-head k) "") (line (fn ^string [^column k] (.-head k))) (break)))
+      (range [_ n (look/Processes "/proc")]
+        (let [at (+ "/proc/" (decimal n))]
+          (if (not (.Has c \T)) (tell at n)
+            (range [_ t (look/Processes (+ at "/task"))] (tell (+ at "/task/" (decimal t)) t))))))
+    0))

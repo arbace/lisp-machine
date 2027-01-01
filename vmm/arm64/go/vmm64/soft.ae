@@ -1,0 +1,194 @@
+;; soft is the processor in software: Arbace's interpreter of AArch64 (its go/arbace/a64i), whose supervisor's side already asks a board by calls. What a64i
+;; hasn't is made here: a kick from another goroutine, a flag that is looked at every `slice` instructions; wfi as a question, for a64i itself knows only to
+;; jump on, or to give its turn away, which it does when it is told of peers; and the refusal of what a processor in hardware can't describe.
+(in-ns 'go.vmm64)
+
+(go/file "soft.go"
+  :build ["//go:build !darwin"] ; a64i stands on Arbace's crt, which is Linux's
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [maps "maps"] [atomic "sync/atomic"] [a64i "arbace/a64i"] [a64m "arbace/a64m"]])
+
+(go/const ^{:doc "slice is how many instructions a kick may have to wait: about a thousandth of a second.\n"} slice (<< 1 15))
+
+(go/type softVM (struct
+    ^Config cfg
+    ^{:tag (slice byte)} mem ^uint64 base
+    ^bool given)) ; its one processor
+
+(go/type soft (struct
+    ^{:tag (* softVM)} vm
+    ^Machine m
+    ^{:tag (* a64i/CPU)} cpu
+    ^uint64 hz
+    ^atomic/Bool kicked
+    ^error err ^uint64 at)) ; why it can't go on, and the instruction it was at
+
+(go/func init [] (set! (values softly readID) (values openSoft a64m/ReadID)))
+
+(go/func openSoft [^Config cfg] :results [VM error]
+  (when (.-EL2 cfg)
+    (return nil (fmt/Errorf "a start at EL2: the processor in software has none")))
+  (when (or (== (aget (.-ID cfg) a64i/SysCNTFRQ) 0) (== (aget (.-ID cfg) a64i/SysMIDR1) 0))
+    (return nil (fmt/Errorf "the ID registers lack MIDR_EL1 or CNTFRQ_EL0")))
+  (return (addr (lit softVM :cfg cfg)) nil))
+
+;; ---- VM
+
+(go/method Processor
+  "Processor gives the one it has. a64i isn't made for several at once: its exclusives go in two steps, and `tlbi ...is` reaches into the peers' tables.\n"
+  [^{:tag (* softVM)} v ^int k ^Machine m] :results [Processor error]
+  (when (or (!= k 0) (.-given v))
+    (return nil (fmt/Errorf "the processor %d: the one in software has no second beside it" k)))
+  (set! (.-given v) true)
+  (let [s (addr (lit soft :vm v :m m :hz (aget (.-ID (.-cfg v)) a64i/SysCNTFRQ)))]
+    (set! (.-cpu s) (a64i/NewSys s (maps/Clone (.-ID (.-cfg v)))))
+    (set! (.-Peers (.-Sys (.-cpu s))) (lit (slice (* a64i/Sys)) (.-Sys (.-cpu s)))) ; itself alone: so wfi comes back to run
+    (return s nil)))
+
+(go/method Close ^error [^{:tag (* softVM)} v] nil)
+
+(go/method Map ^error [^{:tag (* softVM)} s ^{:tag (slice byte)} b ^uint64 addr]
+  (when (or (!= (.-mem s) nil) (== (len b) 0) (!= (bit-and (bit-or addr (conv uint64 (len b))) 0x3fff) 0))
+    (return (fmt/Errorf "memory of %#x bytes at %#x: one piece, by 16 KiB" (len b) addr)))
+  (set! (values (.-mem s) (.-base s)) (values b addr))
+  nil)
+
+;; ---- Processor
+
+(go/method Get [^{:tag (* soft)} s ^Reg r] :results [uint64 error]
+  (cond (< r PC)
+    (return (aget (.-X (.-cpu s)) r) nil)
+    (== r PC)
+    (return (.-PC (.-cpu s)) nil)
+    :else
+    (let [y (.-Sys (.-cpu s))]
+      (switch r
+        (case [PSTATE]
+          (let [(values _ _ p) (.State y)]
+            (return p nil)))
+        (case [SCTLR] (return (.-SCTLR y) nil))
+        (case [TTBR0] (return (.-TTBR0 y) nil))
+        (case [TTBR1] (return (.-TTBR1 y) nil))
+        (case [TCR] (return (.-TCR y) nil))
+        (case [SPSR] (return (.-SPSR y) nil))
+        (case [ELR] (return (.-ELR y) nil))
+        (case [ESR] (return (.-ESR y) nil))
+        (case [FAR] (return (.-FAR y) nil))
+        (case [VBAR] (return (.-VBAR y) nil)))))
+  (return 0 (fmt/Errorf "the register %s: a64i gives none by its encoding" (a64i/RegName (conv uint32 r)))))
+
+(go/method Set ^error [^{:tag (* soft)} s ^Reg r ^uint64 v]
+  (cond (< r PC)
+    (aset (.-X (.-cpu s)) r v)
+    (== r PC)
+    (set! (.-PC (.-cpu s)) v)
+    :else
+    (return (fmt/Errorf "the register %#x: a64i takes none by its encoding" (conv uint32 r))))
+  nil)
+
+(go/method Run [^{:tag (* soft)} s] :results [^string ended ^error err]
+  (let [(values c y) (values (.-cpu s) (.-Sys (.-cpu s)))]
+    (.Attend y)
+    (while true
+      (when (.Swap (.-kicked s) false)
+        (return "" nil))
+      (switch (.RunSys c (+ (.-Steps c) slice))
+        (case [a64i/StepStop]
+          (cond (!= (.-err s) nil) (do
+              (set! (.-PC c) (.-at s))
+              (return "" (.-err s)))
+            (.-Halted y)
+            (return (.-Why y) nil))
+          (return "" (fmt/Errorf "%s" (.-Why y))))
+        (case [a64i/StepAway]
+          (let [asleep (.-Asleep y)]
+            (set! (values (.-Away y) (.-Asleep y)) (values 0 false))
+            (when asleep
+              (.wait s))))))))
+
+(go/method wait
+  "wait is wfi: a64i has seen that nothing waits, and the machine is asked when it goes on. The time never goes back.\n"
+  [^{:tag (* soft)} s]
+  (let [y (.-Sys (.-cpu s))
+      (values up rings) (.Woken y)]
+    (when (not up)
+      (let [armed (!= rings a64i/NoEvent)
+          at (/ rings a64i/TickSteps)
+          now (.Wait (.-m s) at armed)]
+        (when (> (* now a64i/TickSteps) (.Now y))
+          (.SetNow y (* now a64i/TickSteps)))))
+    (.Attend y)))
+
+(go/method End [^{:tag (* soft)} s ^string why] (.Halt (.-Sys (.-cpu s)) why))
+(go/method Kick [^{:tag (* soft)} s] (.Store (.-kicked s) true))
+(go/method Count [^{:tag (* soft)} s] :results [^uint64 now ^uint64 hz] (return (.Count (.-Sys (.-cpu s))) (.-hz s)))
+(go/method Close ^error [^{:tag (* soft)} s] nil)
+
+;; ---- a64i's side of it: a64i.Board
+
+(go/method Page ^{:tag (slice byte)} [^{:tag (* soft)} s ^uint64 pa]
+  (let [o (- pa (.-base (.-vm s)))
+      mem (.-mem (.-vm s))]
+    (when (>= o (conv uint64 (len mem)))
+      (return nil))
+    (subslice mem o (+ o 4096) (+ o 4096))))
+
+(go/method Device ^bool [^{:tag (* soft)} s ^uint64 pa] (== (.Page s (bit-and-not pa 4095)) nil)) ; whatever isn't memory is the machine's to answer for
+
+(go/method Load ^uint64 [^{:tag (* soft)} s ^uint64 pa ^int size]
+  (when (.refuses s "a load" pa)
+    (return 0))
+  (let [v (.Load (.-m s) pa size)]
+    (.Attend (.-Sys (.-cpu s)))
+    v))
+
+(go/method Store [^{:tag (* soft)} s ^uint64 pa ^int size ^uint64 v]
+  (when (.refuses s "a store" pa)
+    (return))
+  (.Store (.-m s) pa size v)
+  (.Attend (.-Sys (.-cpu s))))
+
+(go/method Line [^{:tag (* soft)} s ^int irq ^bool level] (.Line (.-m s) irq level))
+(go/method IRQ ^bool [^{:tag (* soft)} s] (.IRQ (.-m s)))
+
+(go/method Call [^{:tag (* soft)} s ^{:tag (* a64i/CPU)} c]
+  (let [^{:tag (array 4 uint64)} x (zero (array 4 uint64))]
+    (copy (subslice x) (subslice (.-X c) _ 4))
+    (.Call (.-m s) false (addr x))
+    (copy (subslice (.-X c) _ 4) (subslice x))
+    (.Attend (.-Sys c))))
+
+;; ---- what a processor in hardware can't describe
+
+(go/method refuses
+  "refuses ends the run at an instruction whose access to a device a processor in hardware doesn't describe to its monitor: so no guest passes here and stops there.\n"
+  ^bool [^{:tag (* soft)} s ^string what ^uint64 pa]
+  (when (!= (.-err s) nil) ; the second half of a pair
+    (return true))
+  (when (.-Lenient (.-cfg (.-vm s)))
+    (return false))
+  (let [pc (- (.-PC (.-cpu s)) 4) ; (exec has moved it already)
+      (values code ok) (.Look (.-Sys (.-cpu s)) pc)
+      b (.Page s (bit-and-not code 4095))
+      ^uint32 w (zero uint32)]
+    (when (and ok (!= b nil))
+      (set! w (.Uint32 binary/LittleEndian (subslice b (bit-and code 4095)))))
+    (when (described w)
+      (return false))
+    (set! (values (.-at s) (.-err s)) (values pc (fmt/Errorf "%s at %#x, physical %#x, by the instruction %08x at %#x, which a processor in hardware doesn't describe" what pa pa w pc)))
+    (.Stop (.-Sys (.-cpu s)) (.Error (.-err s)))
+    true))
+
+(go/func described
+  "described is whether an abort at the load or store W has a valid syndrome (ESR_EL2's ISV; Arm DDI 0487, the ISS of a data abort): one general register, no
+write-back, no exclusive and no atomic; acquire and release are.\n"
+  ^bool [^uint32 w]
+  (switch
+    (case [(== (bit-and w 0x3f000000) 0x39000000) ; an offset of twelve bits
+           (== (bit-and w 0x3f200c00) 0x38000000) ; one of nine (ldur, stur)
+           (== (bit-and w 0x3f200c00) 0x38000800) ; as a program's (ldtr, sttr)
+           (== (bit-and w 0x3f200c00) 0x38200800) ; a register
+           (== (bit-and w 0x3f200c00) 0x19000000) ; ldapur, stlur
+           (== (bit-and w 0x3ffffc00) 0x38bfc000) ; ldapr
+           (== (bit-and w 0x3fa00000) 0x08800000)] ; ldar, stlr
+      (return true)))
+  false)

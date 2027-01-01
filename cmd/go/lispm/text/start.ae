@@ -1,0 +1,55 @@
+(in-ns 'go.lispm.text)
+(go/file "start.go" :imports [[look "lispm/look"] [os "os"] [strings "strings"] [syscall "syscall"]])
+
+;; The one place where a command starts another program and waits for it. The small commands run on one thread, without Go's own watch over signals: test/commands-start shows that starting and waiting are right there too.
+
+(go/func placed "placed is the file that the shell would start for NAME, and why there is none: the first in PATH that may be started, as the C library looks for it.\n" [^string name] :results [string error]
+  (when (strings/Contains name "/") (return name nil))
+  (let [(values path there) (syscall/Getenv "PATH")
+        ^error why syscall/ENOENT]
+    (when (not there) (set! path "/usr/local/bin:/bin:/usr/bin"))
+    (when (== name "") (return "" why))
+    (range [_ at (strings/Split path ":")]
+      (let [full name]
+        (when (!= at "") (set! full (+ at "/" name)))
+        (let [(values row err) (look/File full true)]
+          (when (!= err nil) (when (== err syscall/EACCES) (set! why err)) (continue))
+          (when (or (== (look/Kind (aget row look/Mode)) \d) (!= (syscall/Access full 1) nil)) (set! why syscall/EACCES) (continue))
+          (return full nil))))
+    (return "" why)))
+
+(go/method launch "launch runs a program with those words to its end, on the same streams: its status, 128 and the signal's number when one ended it; or why it can't be started. Where a command's streams are texts in memory, at the prompt, a command of this package is done right here, and what another program writes is read back from a file without a name.\n"
+  [^{:tag (* Call)} c ^{:tag (slice string)} words] :results [int error]
+  (.Flush (.-Out c))
+  (.Flush (.-Err c))
+  (let [files (lit (slice uintptr) 0 1 2)
+        memory (< (.-fd (.-Out c)) 0)
+        kept (lit (slice int) -1 -1)]
+    (when memory (when [(values status done) (.here c words (Given "") (.-Out c) (.-Err c))] done (return status nil)))
+    (let [(values at err) (placed (aget words 0))]
+      (when (!= err nil) (return 0 err))
+      (when memory
+        (let [(values none err) (syscall/Open "/dev/null" (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+          (when (!= err nil) (return 0 err))
+          (defer (syscall/Close none))
+          (set! (aget files 0) (conv uintptr none)))
+        (range [i kept]
+          (let [(values fd err) (syscall/Open (os/TempDir) (bit-or syscall/O_RDWR syscall/O_DIRECTORY 020000000 syscall/O_CLOEXEC) 0600)] ; O_TMPFILE
+            (when (!= err nil) (return 0 err))
+            (defer (syscall/Close fd))
+            (set! (values (aget kept i) (aget files (+ i 1))) (values fd (conv uintptr fd))))))
+      (let [(values pid err) (syscall/ForkExec at words (addr (lit syscall/ProcAttr :Env (syscall/Environ) :Files files)))
+            ^syscall/WaitStatus how (zero syscall/WaitStatus)]
+        (when (!= err nil) (return 0 err))
+        (while true
+          (let [(values _ err) (syscall/Wait4 pid (addr how) 0 nil)]
+            (cond (== err syscall/EINTR) (continue)
+                  (!= err nil) (return 0 err))
+            (break)))
+        (when memory
+          (range [i to (lit (slice (* Out)) (.-Out c) (.-Err c))]
+            (let [in (lit In :fd (aget kept i))]
+              (syscall/Seek (aget kept i) 0 0)
+              (.Write to (.Rest (addr in))))))
+        (when (.Signaled how) (return (+ 128 (conv int (.Signal how))) nil))
+        (return (.ExitStatus how) nil)))))

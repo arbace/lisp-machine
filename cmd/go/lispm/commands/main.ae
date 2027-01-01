@@ -1,0 +1,9 @@
+(in-ns 'go.lispm.commands)
+(go/file "main.go" :imports [[os "os"] [text "lispm/text"]])
+
+(go/func main
+  "The command is the name this file was called by; called by its own, the first word names it: commands cat FILE.\n"
+  []
+  (let [args os/Args]
+    (when (and (> (len args) 1) (not (text/Known (aget args 0)))) (set! args (subslice args 1)))
+    (os/Exit (text/Run args (text/From 0) (text/To 1) (text/To 2)))))

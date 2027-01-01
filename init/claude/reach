@@ -10,7 +10,7 @@ adds() { : >> "$1"; }
 reads() { [ -n "$(head -c 1 "$1" | tr '\0' x)" ]; }
 lists() { [ -n "$(ls "$1/")" ]; }
 opens() { exec 9< "$1"; }
-for f in /arbace /exe/arbace /usr/lib/lispm/*.ae /usr/lib/lispm/reach /etc/passwd /etc/shadow /etc/profile /bin/busybox /lib/ld-musl-x86_64.so.1 /new-file /etc/new-file /usr/lib/lispm/new-file.ae \
+for f in /arbace /exe/arbace /usr/lib/lispm/*.ae /usr/lib/lispm/reach /usr/lib/lispm/bin/ls /etc/passwd /etc/shadow /etc/profile /bin/busybox /lib/ld-musl-x86_64.so.1 /new-file /etc/new-file /usr/lib/lispm/new-file.ae \
   /proc/sys/kernel/hostname /proc/sys/kernel/core_pattern /proc/sys/kernel/modprobe /proc/sysrq-trigger /sys/kernel/uevent_helper /sys/power/state /dev/ttyS0 /dev/console /dev/vda /dev/vdb /dev/kmsg; do refused "added to $f" adds "$f"; done
 for f in /etc/shadow /dev/vda /proc/1/environ /proc/1/maps; do refused "read $f" reads "$f"; done
 for f in /dev/ttyS0 /dev/console /dev/mem /dev/port /proc/1/mem /proc/kcore; do refused "opened $f" opens "$f"; done

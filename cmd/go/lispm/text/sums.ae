@@ -1,0 +1,326 @@
+(in-ns 'go.lispm.text)
+(go/file "sums.go" :doc "Sums of what files hold, and their bytes written as letters: md5sum, sha1sum, sha256sum, sha384sum, sha512sum, sha3sum, cksum, sum, base64, uuencode, uudecode. The sums that have a standard are those of Go's library.\n"
+  :imports [[bytes "bytes"] [md5 "crypto/md5"] [sha1 "crypto/sha1"] [sha256 "crypto/sha256"] [sha3 "crypto/sha3"] [sha512 "crypto/sha512"] [hash "hash"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+(go/func summer "summer makes the sum that the command is named after, sha3's with so many bits; nil when it has none such.\n" ^hash/Hash [^string name ^int bits]
+  (switch name
+    (case ["md5sum"] (return (md5/New)))
+    (case ["sha1sum"] (return (sha1/New)))
+    (case ["sha256sum"] (return (sha256/New)))
+    (case ["sha384sum"] (return (sha512/New384)))
+    (case ["sha512sum"] (return (sha512/New)))
+    (case ["sha3sum"]
+      (switch bits
+        (case [224] (return (sha3/New224)))
+        (case [256] (return (sha3/New256)))
+        (case [384] (return (sha3/New384)))
+        (case [512] (return (sha3/New512))))))
+  nil)
+(go/method summed "summed is the sum of a file in letters; empty when the file can't be read, which it has told.\n" ^string [^{:tag (* Call)} c ^hash/Hash h ^string name]
+  (.Reset h)
+  (let [(values in err) (.open c name)]
+    (when (!= err nil) (.complain c (+ "can't open '" name "': " (reason err))) (return ""))
+    (when (== name "-") (.again in))
+    (while true (let [piece (.Piece in)] (when (== (len piece) 0) (break)) (.Write h piece)))
+    (when (!= name "-") (.Close in))
+    (when (!= (.-Err in) nil) (.complain c (+ "can't read '" name "': " (reason (.-Err in)))) (return "")))
+  (let [^{:tag (slice byte)} said (zero (slice byte))]
+    (range [_ b (.Sum h nil)] (set! said (append said (aget hexes (>> b 4)) (aget hexes (bit-and b 15)))))
+    (conv string said)))
+(go/method again "again lets a stream that came to its end be read on, as a terminal can.\n" [^{:tag (* In)} in] (when (>= (.-fd in) 0) (set! (.-over in) false)))
+
+(go/func sums ^int [^{:tag (* Call)} c]
+  (let [bits 224 names (.-Args c)]
+    (when (.Has c \a)
+      (let [(values n ok) (.whole c (.Last c \a "") 0 0xffffffff)]
+        (when (not ok) (return 1))
+        (set! bits n)))
+    (let [h (summer (.-Name c) bits)
+          mark "  "]
+      (when (== h nil) (return (.fail c (+ "bad -a" (strconv/Itoa bits)))))
+      (when (and (not (.Has c \c)) (or (.Has c \s) (.Has c \w))) (return (.wrong c "")))
+      (when (== (len names) 0) (set! names (lit (slice string) "-")))
+      (range [_ o (.-given c)] (cond (== (.-letter o) \b) (set! mark " *") (== (.-letter o) \t) (set! mark "  ")))
+      (range [_ name names]
+        (if (.Has c \c) (when (not (.compared c h name)) (return 1))
+          (let [sum (.summed c h name)] (when (!= sum "") (.Say (.-Out c) (+ sum mark name "\n"))))))
+      0)))
+(go/method compared "compared reads a list of sums and says of each file whether it still has its own; false when there is no such list.\n" ^bool [^{:tag (* Call)} c ^hash/Hash h ^string list]
+  (let [(values in err) (.open c list)
+        (values all failed) (values 0 0)
+        silent (.Has c \s)]
+    (when (!= err nil) (.complain c (+ list ": " (reason err))) (return false))
+    (while true
+      (let [(values line _ ok) (.Line in \newline)]
+        (when (not ok) (when (== (.-at in) 0) (break)) (when (.-over in) (break)))
+        (inc! all)
+        (let [(values want name there) (strings/Cut (conv string line) " ")]
+          (when (not there)
+            (inc! failed)
+            (set! (.-status c) 1)
+            (when (.Has c \w) (.complain c "invalid format"))
+            (continue))
+          (when (and (!= name "") (or (== (aget name 0) \space) (== (aget name 0) \*))) (set! name (subslice name 1)))
+          (let [sum (.summed c h name)
+                said ": OK\n"]
+            (when (or (== sum "") (not (strings/EqualFold sum want))) (inc! failed) (set! (.-status c) 1) (set! said ": FAILED\n"))
+            (when (not silent) (.Say (.-Out c) (+ name said)))))))
+    (.Close in)
+    (cond (== all 0) (.complain c (+ list ": no checksum lines found"))
+          (and (> failed 0) (not silent)) (.complain c (+ "WARNING: " (strconv/Itoa failed) " of " (strconv/Itoa all) " computed checksums did NOT match")))
+    true))
+
+;; ---- cksum: the CRC of POSIX, whose polynomial is 0x04C11DB7, the highest bit first; eight bytes at a time by eight tables
+(go/type crcs (array 8 (array 256 uint32)))
+(go/func crcTables ^{:tag (* crcs)} []
+  (let [t (addr (lit crcs))]
+    (for [i 0] (< i 256) (inc! i)
+      (let [v (<< (conv uint32 i) 24)]
+        (for [k 0] (< k 8) (inc! k) (if (>= v 0x80000000) (set! v (bit-xor (<< v 1) 0x04C11DB7)) (set! v << 1)))
+        (set! (aget (aget t 0) i) v)))
+    (for [k 1] (< k 8) (inc! k)
+      (for [i 0] (< i 256) (inc! i)
+        (let [v (aget (aget t (- k 1)) i)] (set! (aget (aget t k) i) (bit-xor (<< v 8) (aget (aget t 0) (>> v 24)))))))
+    t))
+(go/method add "add is the CRC after the bytes of B.\n" ^uint32 [^{:tag (* crcs)} t ^uint32 v ^{:tag (slice byte)} b]
+  (while (>= (len b) 8)
+    (let [x (bit-xor v (bit-or (<< (conv uint32 (aget b 0)) 24) (<< (conv uint32 (aget b 1)) 16) (<< (conv uint32 (aget b 2)) 8) (conv uint32 (aget b 3))))]
+      (set! v (bit-xor (aget (aget t 7) (>> x 24)) (aget (aget t 6) (conv byte (>> x 16))) (aget (aget t 5) (conv byte (>> x 8))) (aget (aget t 4) (conv byte x))
+                       (aget (aget t 3) (aget b 4)) (aget (aget t 2) (aget b 5)) (aget (aget t 1) (aget b 6)) (aget (aget t 0) (aget b 7))))
+      (set! b (subslice b 8))))
+  (range [_ x b] (set! v (bit-xor (<< v 8) (aget (aget t 0) (bit-xor (conv byte (>> v 24)) x)))))
+  v)
+(go/func cksum ^int [^{:tag (* Call)} c]
+  (let [t (crcTables)]
+    (.each c (fn [^{:tag (* In)} in ^int i]
+               (let [(values v n name) (values (conv uint32 0) 0 "")]
+                 (while true
+                   (let [piece (.Piece in)]
+                     (when (== (len piece) 0) (break))
+                     (set! n + (len piece))
+                     (set! v (.add t v piece))))
+                 (when (!= (.-Err in) nil) (.complain c (+ (aget (.-Args c) i) ": " (reason (.-Err in)))) (set! (.-Err in) nil) (return))
+                 (for [left n] (> left 0) (set! left >> 8) (set! v (.add t v (lit (slice byte) (conv byte left)))))
+                 (when (> (len (.-Args c)) 0) (set! name (+ " " (aget (.-Args c) i))))
+                 (.Say (.-Out c) (+ (strconv/FormatUint (conv uint64 (bit-not v)) 10) " " (strconv/Itoa n) name "\n")))))
+    0))
+(go/func sum ^int [^{:tag (* Call)} c]
+  (let [system (and (.Has c \s) (not (.Has c \r)))]
+    (.each c (fn [^{:tag (* In)} in ^int i]
+               (let [(values v n name) (values (conv uint32 0) 0 "-")]
+                 (while true
+                   (let [piece (.Piece in)]
+                     (when (== (len piece) 0) (break))
+                     (set! n + (len piece))
+                     (if system (range [_ b piece] (set! v + (conv uint32 b)))
+                       (range [_ b piece] (set! v (bit-and (+ (bit-or (>> v 1) (<< v 15)) (conv uint32 b)) 0xffff))))))
+                 (when (!= (.-Err in) nil) (.complain c (+ (aget (.-Args c) i) ": " (reason (.-Err in)))) (set! (.-Err in) nil) (return))
+                 (when (> (len (.-Args c)) 0) (set! name (aget (.-Args c) i)))
+                 (if system
+                   (do (set! v (+ (bit-and v 0xffff) (>> v 16)))
+                       (set! v (+ (bit-and v 0xffff) (>> v 16)))
+                       (.Say (.-Out c) (+ (strconv/Itoa (conv int v)) " " (strconv/Itoa (/ (+ n 511) 512)) " " name "\n")))
+                   (do (when (< (len (.-Args c)) 2) (set! name ""))
+                       (.Say (.-Out c) (+ (zeroed (conv int64 v) 5) " " (padded (strconv/Itoa (/ (+ n 1023) 1024)) 5) " " name "\n")))))))
+    0))
+
+;; ---- base64, uuencode, uudecode
+(go/method block "block is what there is, cut to a multiple of N bytes, fewer only at the end.\n" ^{:tag (slice byte)} [^{:tag (* In)} in ^int n]
+  (while (and (< (- (.-end in) (.-at in)) n) (.more in)))
+  (let [many (- (.-end in) (.-at in))
+        from (.-at in)]
+    (when (> many n) (set! many - (% many n)))
+    (set! (.-at in) + many)
+    (subslice (.-buf in) from (.-at in))))
+(go/const sixtyFour "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+(go/func sixtyFours "sixtyFours writes the bytes as base64, into ROOM when it is large enough.\n" ^{:tag (slice byte)} [^{:tag (slice byte)} b ^{:tag (slice byte)} room]
+  (let [whole (/ (len b) 3) need (* 4 (/ (+ (len b) 2) 3))]
+    (when (< (cap room) need) (set! room (make (slice byte) need)))
+    (set! room (subslice room _ need))
+    (range [i whole]
+      (let [three (subslice b (* 3 i) (+ (* 3 i) 3)) four (subslice room (* 4 i) (+ (* 4 i) 4))
+            v (bit-or (<< (conv uint32 (aget three 0)) 16) (<< (conv uint32 (aget three 1)) 8) (conv uint32 (aget three 2)))]
+        (set! (aget four 0) (aget sixtyFour (bit-and (>> v 18) 63)))
+        (set! (aget four 1) (aget sixtyFour (bit-and (>> v 12) 63)))
+        (set! (aget four 2) (aget sixtyFour (bit-and (>> v 6) 63)))
+        (set! (aget four 3) (aget sixtyFour (bit-and v 63)))))
+    (let [rest (subslice b (* 3 whole)) last (subslice room (* 4 whole))]
+      (when (> (len rest) 0)
+        (let [v (<< (conv uint32 (aget rest 0)) 16)]
+          (when (> (len rest) 1) (set! v (bit-or v (<< (conv uint32 (aget rest 1)) 8))))
+          (set! (aget last 0) (aget sixtyFour (bit-and (>> v 18) 63)))
+          (set! (aget last 1) (aget sixtyFour (bit-and (>> v 12) 63)))
+          (set! (aget last 2) \=)
+          (set! (aget last 3) \=)
+          (when (> (len rest) 1) (set! (aget last 2) (aget sixtyFour (bit-and (>> v 6) 63)))))))
+    room))
+(go/func encoded "encoded writes what is to come as base64, WIDTH letters a line, 0 for one line without an end.\n" [^{:tag (* In)} in ^{:tag (* Out)} o ^int width]
+  (let [at 0
+        room (make (slice byte) 0)]
+    (while true
+      (let [b (.block in 3)]
+        (when (== (len b) 0) (break))
+        (let [left (sixtyFours b room)]
+          (set! room left)
+          (when (== width 0) (.Write o left) (continue))
+          (while (> (len left) 0)
+            (let [n (min (- width at) (len left))]
+              (.Write o (subslice left _ n))
+              (set! left (subslice left n))
+              (set! at + n)
+              (when (== at width) (.Byte o \newline) (set! at 0)))))))
+    (when (> at 0) (.Byte o \newline))))
+
+(go/type letters "Base64 while it is read: how many letters of four there are and what they say; whether a = came after the second.\n" (struct ^{:tag (array 256 byte)} says ^int have ^uint32 bits ^bool sign ^{:tag (slice byte)} out))
+(go/func lettersNew ^{:tag (* letters)} []
+  (let [l (addr (lit letters))]
+    (range [i (.-says l)] (set! (aget (.-says l) i) 255))
+    (range [i x (conv (slice byte) sixtyFour)] (set! (aget (.-says l) x) (conv byte i)))
+    (set! (aget (.-says l) \=) 64)
+    l))
+(go/method take "take reads B and writes what it says; what is no letter of base64 is passed over.\n" [^{:tag (* letters)} l ^{:tag (slice byte)} b ^{:tag (* Out)} o]
+  (let [says (addr (.-says l))
+        out (subslice (.-out l) _ 0)]
+    (for [i 0] (< i (len b)) _
+      (when (== (.-have l) 0)
+        (while (<= (+ i 4) (len b))
+          (let [(values p q r s) (values (aget says (aget b i)) (aget says (aget b (+ i 1))) (aget says (aget b (+ i 2))) (aget says (aget b (+ i 3))))]
+            (when (> (bit-or p q r s) 63) (break))
+            (set! out (append out (bit-or (<< p 2) (>> q 4)) (bit-or (<< q 4) (>> r 2)) (bit-or (<< r 6) s)))
+            (set! i + 4)))
+        (when (== i (len b)) (break)))
+      (let [v (aget says (aget b i))]
+        (inc! i)
+        (cond (< v 64)
+              (do (set! (.-bits l) (bit-or (<< (.-bits l) 6) (conv uint32 v)))
+                  (set! (.-sign l) false)
+                  (inc! (.-have l))
+                  (when (== (.-have l) 4) (set! out (.rest l out))))
+              (and (== v 64) (== (.-have l) 2) (not (.-sign l))) (set! (.-sign l) true)
+              (and (== v 64) (>= (.-have l) 2)) (set! out (.rest l out)))))
+    (.Write o out)
+    (set! (.-out l) out)))
+(go/method rest "rest adds the whole bytes of the letters there are.\n" ^{:tag (slice byte)} [^{:tag (* letters)} l ^{:tag (slice byte)} out]
+  (let [v (<< (.-bits l) (conv uint (* 6 (- 4 (.-have l)))))]
+    (for [k 1] (< k (.-have l)) (inc! k) (set! out (append out (conv byte (>> v (conv uint (- 24 (* 8 k))))))))
+    (set! (values (.-have l) (.-bits l) (.-sign l)) (values 0 0 false))
+    out))
+(go/func base64Of ^int [^{:tag (* Call)} c]
+  (let [width 76 name "-"]
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (== (len (.-Args c)) 1) (set! name (aget (.-Args c) 0)))
+    (when (.Has c \w)
+      (let [(values n ok) (.whole c (.Last c \w "") 0 0x7fffffff)]
+        (when (not ok) (return 1))
+        (set! width n)))
+    (let [(values in err) (.open c name)]
+      (when (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+      (if (not (.Has c \d)) (encoded in (.-Out c) width)
+        (let [l (lettersNew)]
+          (while true (let [piece (.Piece in)] (when (== (len piece) 0) (break)) (.take l piece (.-Out c))))
+          (when (and (== (.-Err in) nil) (> (.-have l) 0)) (return (.fail c "truncated input")))))
+      (when (!= (.-Err in) nil) (return (.fail c (+ "read error: " (reason (.-Err in))))))
+      0)))
+
+(go/func uuencode ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)
+        in (.-In c)
+        out (.-Out c)
+        ^int64 mode 0]
+    (when (or (== (len args) 0) (> (len args) 2)) (return (.wrong c "")))
+    (if (== (len args) 1)
+      (let [mask (syscall/Umask 0)] (syscall/Umask mask) (set! mode (conv int64 (bit-and-not 0666 mask))))
+      (let [name (aget args 0)
+            (values fd err) (syscall/Open name (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (set! in (addr (lit In :Name name :fd fd)))
+        (let [^syscall/Stat_t s (zero syscall/Stat_t)] (syscall/Fstat fd (addr s)) (set! mode (conv int64 (bit-and (.-Mode s) 0777))))))
+    (let [(values begin end) (values "begin " "`\nend\n")]
+      (when (.Has c \m) (set! begin "begin-base64 ") (set! end "====\n"))
+      (.Say out (+ begin (strconv/FormatInt mode 8) " " (aget args (- (len args) 1))))
+      (.more in)
+      (when (== (.-Err in) nil) (.Byte out \newline))
+      (if (.Has c \m) (encoded in out 60)
+        (let [^{:tag (array 62 byte)} line (zero (array 62 byte))
+              says "`!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_"]
+          (while true
+            (let [b (.block in 45)]
+              (when (== (len b) 0) (break))
+              (while (> (len b) 0)
+                (let [part b
+                      at 1]
+                  (when (> (len part) 45) (set! part (subslice part _ 45)))
+                  (set! b (subslice b (len part)))
+                  (set! (aget line 0) (aget says (len part)))
+                  (for [i 0] (< i (len part)) (set! i + 3)
+                    (let [v (<< (conv uint32 (aget part i)) 16)]
+                      (when (< (+ i 1) (len part)) (set! v (bit-or v (<< (conv uint32 (aget part (+ i 1))) 8))))
+                      (when (< (+ i 2) (len part)) (set! v (bit-or v (conv uint32 (aget part (+ i 2))))))
+                      (set! (aget line at) (aget says (>> v 18)))
+                      (set! (aget line (+ at 1)) (aget says (bit-and (>> v 12) 63)))
+                      (set! (aget line (+ at 2)) (aget says (bit-and (>> v 6) 63)))
+                      (set! (aget line (+ at 3)) (aget says (bit-and v 63)))
+                      (set! at + 4)))
+                  (set! (aget line at) \newline)
+                  (.Write out (subslice line _ (+ at 1)))))))))
+      (when (!= (.-Err in) nil) (return (.fail c (+ "read error: " (reason (.-Err in))))))
+      (.Say out end)
+      0)))
+
+(go/func uudecode ^int [^{:tag (* Call)} c]
+  (let [name "-"]
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (== (len (.-Args c)) 1) (set! name (aget (.-Args c) 0)))
+    (let [(values in err) (.open c name)]
+      (when (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+      (while true
+        (let [(values line _ ok) (.Line in \newline)
+              (values head said found) (strings/Cut (conv string line) " ")]
+          (when (not ok) (break))
+          (when (or (not found) (and (!= head "begin") (!= head "begin-base64"))) (continue))
+          (let [(values mode to _) (strings/Cut said " ")
+                (values rights e) (strconv/ParseUint mode 8 32)]
+            (set! to (strings/Trim to " \t\r"))
+            (when (== to "") (break))
+            (when (!= e nil) (set! rights 0777))
+            (return (.unpacked c in (.Last c \o to) (conv uint32 (bit-and rights 0777)) (== head "begin-base64"))))))
+      (.fail c "no 'begin' line"))))
+(go/method unpacked "unpacked writes the file that stands in the text behind its first line.\n" ^int [^{:tag (* Call)} c ^{:tag (* In)} in ^string to ^uint32 rights ^bool sixty]
+  (let [o (.-Out c)]
+    (when (and (!= to "-") (!= to "/dev/stdout"))
+      (let [(values fd err) (syscall/Open to (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" to "': " (reason err)))))
+        (syscall/Fchmod fd rights)
+        (set! o (To fd))))
+    (let [l (lettersNew)
+          (values whole wide) (values false false)]
+      (while (not whole)
+        (let [(values line _ ok) (.Line in \newline)]
+          (when (not ok) (break))
+          (if sixty
+            (do (when (== (conv string (bytes/TrimSpace line)) "====")
+                  (.Write o (.rest l nil))
+                  (set! whole true)
+                  (break))
+                (.take l line o))
+            (do (set! line (bytes/TrimSuffix line (lit (slice byte) \return)))
+                (when (== (conv string line) "end") (set! whole true) (break))
+                (when (== (len line) 0) (break))
+                (let [n (conv int (bit-and (- (aget line 0) 32) 63))
+                      body (subslice line 1)
+                      at (fn ^uint32 [^int i] (when (>= i (len body)) (return 0)) (return (conv uint32 (bit-and (- (aget body i) 32) 63))))]
+                  (when (< (len body) (/ (* 4 n) 3)) (break))
+                  (when (> n 45) (set! wide true) (break))
+                  (for [i 0] (> n 0) (set! i + 4)
+                    (let [v (bit-or (<< (at i) 18) (<< (at (+ i 1)) 12) (<< (at (+ i 2)) 6) (at (+ i 3)))]
+                      (for [k 16] (and (> n 0) (>= k 0)) (set! k - 8)
+                        (.Byte o (conv byte (>> v (conv uint k))))
+                        (dec! n)))))))))
+      (.Flush o)
+      (when (!= o (.-Out c))
+        (when (!= (.-Err o) nil) (return (.fail c (+ "write error: " (reason (.-Err o))))))
+        (syscall/Close (.-fd o)))
+      (cond wide (return (.fail c "line too long"))
+            (and (not whole) (not sixty)) (return (.fail c "short file"))
+            (> (.-have l) 0) (return (.fail c "truncated input")))
+      0)))

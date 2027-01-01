@@ -1,0 +1,215 @@
+#!/bin/bash
+# bin/vmm64-mac3 DIR: the third package for a Mac, DIR/mac-third.tar (vmm/arm64/mac3: README.txt, third.sh, init.ae): the monitor for macOS, signed ad hoc and read back as bin/vmm64-mac does it; Linux;
+#   and the machine's disk with Arbace on it, an ext4 with our own journal, packed. VMM64_LINUX, VMM64_KERNEL, VMM64_MODULES (of the same build), VMM64_ARBACE and VMM64_LICENSE as bin/vmm64-mac and
+#   bin/vmm64 say. The disk, a GB, lies in DIR only while it is packed.
+# bin/vmm64-mac3 --rehearse DIR [record]: the package unpacked in DIR/rehearsal and third.sh run by the README's own command, with stand-ins for macOS's commands and, for the program, the monitor over the
+#   framework's imitation (bin/vmm64 --sham). It must end with PASS, the disk then be sound (e2fsck), nothing left running. `record`: what it answers becomes vmm/arm64/mac3/expected; pack again then.
+#   DIR/third.txt is what it says, DIR/played its words, which --faults plays again.
+# bin/vmm64-mac3 --faults DIR: third.sh with DIR/played in place of the program, whole, and then once with each thing that can go wrong; each must be told as it should. Minutes; no guest.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+at=$repo/vmm/arm64 name=mac-third
+die() { echo "vmm64-mac3: $*" >&2; exit 1; }
+sums() { (cd "$1" && find . -type f ! -name SHA256SUMS | sed 's,^\./,,' | sort | xargs sha256sum > "$TMPDIR/sums.$$" && mv "$TMPDIR/sums.$$" SHA256SUMS); }
+
+stubs() { # DIR/bin: macOS's commands
+  mkdir -p "$1"
+  stub() { printf '#!/bin/bash\n%s\n' "$3" > "$1/$2"; chmod +x "$1/$2"; }
+  stub "$1" sw_vers 'case $1 in -productVersion) echo 26.7;; -buildVersion) echo 25X1;; esac'
+  stub "$1" sysctl 'if [ "$1" = -n ]; then case $2 in kern.hv_support) echo 1;; *) echo "Apple M2 Max";; esac; else for k; do echo "$k: 1"; done; fi'
+  stub "$1" uname 'echo arm64'; stub "$1" xattr :
+  stub "$1" vm_stat 'printf "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   189298.\nPages active: 2813789.\nPages inactive: 100000.\n"'
+  # shellcheck disable=SC2016
+  stub "$1" caffeinate '[ "$1 $2" = "-i -w" ] || exit 1; while kill -0 "$3"; do sleep 0.5; done 2> "$0.end"'
+  # shellcheck disable=SC2016
+  stub "$1" shasum 'shift 2; exec sha256sum "$@"'; stub "$1" codesign 'echo "codesign $*"'
+}
+case ${1:-} in
+  --rehearse)
+    d=$(cd "$2" && pwd); r=$d/rehearsal; rm -rf "${r:?}"; mkdir "$r"; stubs "$r/bin"; [ -x "$d/sham" ] || "$repo/bin/vmm64" --sham "$d/sham"
+    # the README's one command, but that the program and the sums are the stand-ins'
+    ln -s "$d/$name.tar" "$r/$name.tar"; (cd "$r" && tar -xf "$name.tar"); (cd "$r/$name" && sha256sum --quiet -c SHA256SUMS) || die "the package's sums"
+    printf '#!/bin/bash\nexec env VMM64_SHAM=1 VMM64_SOURCES=%s %s "$@"\n' "$at" "$d/sham" > "$r/$name/third"; sums "$r/$name"
+    st=0; (cd "$r" && PATH=$r/bin:$PATH THIRD_SLOW=${THIRD_SLOW:-8} bash "$name/third.sh") > "$d/screen.txt" 2>&1 || st=$?
+    s=$r/$name/third.txt; cp "$s" "$d/third.txt"; rm -rf "${d:?}/played"; cp -r "$r/$name/logs" "$d/played"
+    ! pgrep -f "$d/sham|$r/bin/caffeinate" > "$d/left" || die "a program was left behind: $(cat "$d/left")"
+    rm "$d/left"
+    if [ -f "$r/$name/disk.img" ]; then e2fsck -fn "$r/$name/disk.img" > "$d/fsck.txt" 2>&1 || die "the disk has faults: $d/fsck.txt"; fi
+    if [ "${3:-}" = record ]; then
+      for f in write find net read after; do [ -s "$d/played/$f.said" ] || die "no $f"; cp "$d/played/$f.said" "$at/mac3/expected/$f.txt"; done; rm -rf "${r:?}"; echo "vmm64-mac3: recorded"; exit
+    fi
+    [ "$st" = 0 ] && [ "$(grep -a -c '^PASS: ' "$s")" = 13 ] && ! grep -a -q '^FAIL\|SHAM' "$s" || die "not every PASS: $d/third.txt"
+    ! grep -a -q -F -e "$d" -e "$(hostname)" -e /root "$s" || die "third.txt names this machine or its directory"
+    rm -rf "${r:?}"; echo "vmm64-mac3: the rehearsal: PASS, $(wc -c < "$d/third.txt") bytes of third.txt"; exit ;;
+  --faults)
+    d=$(cd "$2" && pwd); r=$d/faults
+    # play WHAT WANT [FAILS]: the package without its disk's bytes, WHAT put in, third.sh; WANT, an ERE, must stand in third.txt, and the end be FAIL
+    fresh() {
+      rm -rf "${r:?}"; mkdir "$r"; stubs "$r/bin"; tar -xf "$d/$name.tar" -C "$r" --exclude=disk.img.gz --exclude=Image; p=$r/$name; : > "$p/Image"
+      # other tools than GNU's, where busybox is there: they are as strict as BSD's in some things
+      if command -v busybox > "$r/left"; then for c in sed grep awk cut tr tail head diff df; do stub "$r/bin" "$c" "exec busybox $c \"\$@\""; done; fi
+      echo "a small disk" > "$r/disk.img"; gzip -c "$r/disk.img" > "$p/disk.img.gz"; printf 'bytes 13\nsha256 %s\n' "$(sha256sum "$r/disk.img" | cut -d' ' -f1)" > "$p/image.txt"
+      cat > "$p/third" <<'S'
+#!/bin/bash
+for a; do case $a in session/* | logs/*.asked) n=${a#*/}; n=${n%.*} ;; wake) n=wake ;; esac; done
+[ "$n" != "${HANG:-}" ] || exec sleep 1000
+[ "$n" != after ] || sha256sum --quiet -c SHA256SUMS > logs/changed 2>&1 || exit 7 # a stop at this moment must leave a package that can start again
+[ "$n" != "${LID:-}" ] || { kill -STOP $PPID; sleep 13; kill -CONT $PPID; sleep 1; } # third.sh stands still, as when the Mac sleeps
+cat "$PLAYED/$n.out"; cat "$PLAYED/$n.err" >&2
+case $n in cut) [ -n "${EARLY:-}" ] || exec sleep 1000; exit 1 ;; esac
+[ "$n" != "${ENDED:-}" ] || exit 1
+[ "$n" != "${KILLED:-}" ] || kill -9 $$
+S
+      sums "$p"
+    }
+    play() {
+      local st=0
+      (cd "$r" && env PATH="$r/bin:$PATH" PLAYED="$d/played" "${put[@]}" bash "$name/third.sh") > "$r/screen" 2>&1 || st=$?
+      s=$p/third.txt; ! pgrep -f "$r/$name|sleep 1000" > "$r/left" || die "$1: a program was left behind: $(cat "$r/left")"
+      if [ -z "$2" ]; then [ "$st" = 0 ] && grep -q '^PASS: the whole test$' "$s" && [ ! -e "$p/disk.img" ] || die "$1: $s"
+      else [ "$st" != 0 ] && grep -qE "$2" "$s" && ! grep -q '^PASS: the whole test' "$s" || die "$1 isn't told: $s"; fi
+      echo "told: $1"
+    }
+    sleep 777 & by=$!; trap 'kill "$by"; rm -rf "${r:?}"' EXIT # somebody else's program, which nobody may end
+    put=(X=1); fresh; play "nothing wrong: PASS" ""
+    fresh; echo x >> "$p/first.cpio"; play "a wrong sum" '^FAIL: a file is missing or damaged'; ! grep -q '^== signing' "$s" || die "goes on after a wrong sum"
+    fresh; rm "$p/session/net.txt"; play "a missing file" '^FAIL: a file is missing or damaged'
+    fresh; printf 'bytes 13\nsha256 0\n' > "$p/image.txt"; sums "$p"; play "a disk that isn't the packed one" '^FAIL: the machine.s disk could not be unpacked'
+    fresh; printf '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "/dev/disk3s5 971350180 900000000 90000 99%% /System/Volumes/Data"\n' > "$r/bin/df"; chmod +x "$r/bin/df"
+    play "no room" '^FAIL: not enough room: this test needs 100 MB more .* the disk has 87 MB'; ! grep -q '^== the files' "$s" || die "goes on without room"
+    fresh; stub "$r/bin" xattr 'echo "./third: com.apple.quarantine"'; play "marked as downloaded" '^FAIL: macOS has marked'
+    fresh; sed -i 's/^3\(.*\)$/4\1/; s/^"before"$/"after"/' "$p/expected/find.txt"; sums "$p"; play "a wrong answer" '^FAIL: find: not as expected'; grep -q '^PASS: net' "$s" || die "it doesn't go on"
+    fresh; sed -i 's/ 120 / 3 /; s/ 240 / 3 /; s/(max - 10)/(max - 1)/' "$p/third.sh"; sums "$p"; put=(HANG=net); play "a step over its time" '^FAIL: net: its 3 seconds are over'
+    grep -q '^PASS: after' "$s" || die "it doesn't go on"
+    put=(KILLED=find); fresh; play "ended by force, not by us" 'was ended by force \(signal 9\), and not by third.sh'
+    put=(EARLY=1); fresh; play "an end before the cut" '^FAIL: cut: it named only'
+    put=(X=1); fresh; mkdir "$r/played"; cp "$d"/played/* "$r/played/"; sed -i 's/^true/false/' "$r/played/after.out"; put=(PLAYED="$r/played"); play "a file that isn't whole after the cut" '^FAIL: after: not as expected'
+    : > "$r/played/write.out"; put=(PLAYED="$r/played"); play "no prompt" 'its other starts are left out'
+    again() { fresh; rm -rf "${r:?}/played"; mkdir "$r/played"; cp "$d"/played/* "$r/played/"; put=(PLAYED="$r/played"); }
+    again; { echo "vmm64: the reason stands first"; for ((i = 0; i < 150; i++)); do echo "vmm64: x$i 0"; done; } > "$r/played/find.err"; put+=(ENDED=find)
+    play "a reason before many registers" '^vmm64: the reason stands first'; grep -q '^vmm64: x149 0' "$s" && ! grep -q '^vmm64: x80 0' "$s" || die "not the first and the last lines"
+    again; sed -i 's/^"before"/"other"/' "$r/played/find.out"; put+=(ENDED=find); play "a wrong answer and an end that isn't good" '^(> |[+])"other"'; ! grep -q 'cannot open' "$s" || die "no diff"
+    again; sed -i 's/^true/false/' "$r/played/after.out"; put+=(ENDED=after); play "the same after the cut" '^(> |[+])false'; ! grep -q 'cannot open' "$s" || die "no diff"
+    for w in 'BUG: scheduling while atomic: init/1' 'Internal error: Oops: 96000004 [#1] SMP' 'rcu: INFO: rcu_preempt self-detected stall on CPU' 'INFO: task init:1 blocked for more than 120 seconds.'; do
+      again; sed -i "/^\"before\"/i [   20.000000] $w\r" "$r/played/find.out"; play "the kernel says: ${w%%:*}..." '^FAIL: find: the kernel complains'
+      ! grep -q '^FAIL: find: not as expected' "$s" || die "told by another thing"
+    done
+    fresh; sed -i 's/ 240 / 6 /; s/(max - 10)/(max - 1)/' "$p/third.sh"; sums "$p"; put=(LID=net); play "a Mac that slept: PASS" ""; grep -q '^INFO: the Mac slept for about 1[0-9] seconds' "$s" || die "the sleep isn't told"
+    # Ctrl-C and a closed window, to the whole group as a terminal sends it; then a new start in the same directory
+    for w in INT HUP; do
+      fresh; (cd "$r" && exec env PATH="$r/bin:$PATH" PLAYED="$d/played" HANG=after python3 -I -c 'import os, signal, sys
+os.setsid(); signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("bash", ["bash", sys.argv[1]])' "$name/third.sh") > "$r/screen" 2>&1 & g=$!
+      for ((i = 0; i < 300; i++)); do ! grep -q '^== after' "$p/third.txt" 2> "$r/left" || break; sleep 0.1; done; sleep 1
+      kill "-$w" -- "-$g"; wait "$g" || true; for ((i = 0; i < 30; i++)); do pgrep -f "$r/$name|sleep 1000" > "$r/left" || break; sleep 0.1; done
+      [ ! -s "$r/left" ] && grep -q '^FAIL: third.sh was stopped' "$p/third.txt" || die "stopped by $w: $p/third.txt $(cat "$r/left")"
+      put=(X=1); play "stopped by $w, and started again: PASS" ""; [ -e "$p/third-1.txt" ] || die "the first start's words are gone"
+    done
+    kill -0 "$by" || die "somebody else's program was ended"
+    echo "vmm64-mac3: ok: each thing gone wrong is told, and nothing of anybody else's ended"; exit ;;
+  '' | -*) die "DIR, --rehearse DIR or --faults DIR" ;;
+esac
+
+[ -f "${VMM64_LINUX:-}" ] && [ -d "${VMM64_MODULES:-}" ] && [ -s "${VMM64_KERNEL:-}/COPYING" ] && cmp -s "$VMM64_KERNEL/config" "$VMM64_MODULES/.config" || die "VMM64_LINUX, VMM64_MODULES or VMM64_KERNEL is missing, or the modules are of another configuration"
+[ -x "${VMM64_ARBACE:-}" ] && [ -s "${VMM64_LICENSE:-}" ] || die "VMM64_ARBACE names no Arbace for arm64, or VMM64_LICENSE no file"
+first=$(edn_str "$repo/pin/arbace-board.edn" mac-first)
+theirs() { git -C "$ARBACE" show "$first:tools/mac-first/$1"; }
+case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
+arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace}
+mkdir -p "$1"; d=$(cd "$1" && pwd); t=$(mktemp -d "$TMPDIR/vmm64-mac3.XXXXXX"); trap 'rm -rf "${t:?}"; rm -f "${d:?}/disk.img"' EXIT
+p=$t/$name; mkdir -p "$p" "$t/sign" "$t/faults"; rm -f "${d:?}/sham"
+"$repo/bin/vmm64" --mac "$t/plain"
+theirs sign/main.go > "$t/sign/main.go"; theirs macho.py > "$t/macho.py"; theirs macho-faults.py > "$t/macho-faults.py"
+# Go's TLS, which the invented outside speaks, has macOS's certificates looked at by two of its frameworks: the reader allows these and no other. And no call of a socket is bound: what the
+# program doesn't import it can't do but by dlsym, whose names are in hvf.ae
+python3 -I - "$t/macho.py" <<'P'
+import sys
+f = sys.argv[1]; s = open(f).read()
+for a, b in [
+    ('all(l.startswith("/usr/lib/") for l in libs), "libSystem, and none outside /usr/lib")',
+     'set(libs) <= mine, "libSystem, libresolv, CoreFoundation, Security, and no other")'),
+    ('set(bound.values()) == {"/usr/lib/libSystem.B.dylib"}, "each import is bound, from libSystem")',
+     'set(bound.values()) <= mine, "each import is bound, from these")\nmust(not {n for n in bound if re.search("socket|connect|^_bind|listen|accept|addrinfo|^_send|^_recv|^_res_", n)}, "no call of a socket")'),
+    ('imports, all from libSystem:"', 'imports, no call of a socket among them:"'),
+    ('bad = []\n', 'bad = []\nmine = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libresolv.9.dylib"} | {"/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n) for n in ("CoreFoundation", "Security")}\n'),
+]:
+    assert s.count(a) == 1, a
+    s = s.replace(a, b)
+open(f, "w").write(s)
+P
+(cd "$t/sign" && CGO_ENABLED=0 GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
+"$t/signer" "$t/plain" "$p/third" third com.apple.security.hypervisor
+python3 -I "$t/macho.py" "$p/third" "$at/mac3/entitlements.plist" > "$t/macho.txt" || { cat "$t/macho.txt"; die "the Mach-O"; }
+python3 -I "$t/macho-faults.py" "$t/macho.py" "$p/third" "$at/mac3/entitlements.plist" "$t/faults"
+"$repo/bin/vmm64" --first "$p/first.cpio"
+cp "$VMM64_LINUX" "$p/Image"; mkdir "$p/kernel"; cp "$VMM64_KERNEL"/* "$p/kernel/"
+sed -E 's/ \(`[^`()]*`, [^ ()@]+@[^ ()]+\)//' "$VMM64_LICENSE" > "$p/arbace-LICENSE.md"
+cp -r "$at"/mac3/{third.sh,entitlements.plist,README.txt,session,expected} "$p/"
+printf 'Arbace: %s, sha256 %s\n' "$(GOMEMLIMIT=900MiB "$VMM64_ARBACE" -e '(print (arbace-version))')" "$(sha256sum "$VMM64_ARBACE" | cut -d' ' -f1)" > "$p/arbace.txt"
+
+cat > "$t/image.ae" <<A
+(load-file "$repo/init/disk.ae") (load-file "$repo/init/diskfs.ae") (load-file "$repo/init/journal.ae") (load-file "$repo/init/machine.ae")
+(disk/make "$d/disk.img" (disk/dir (into {"init" (disk/host-file "$VMM64_ARBACE" :mode 0755) "init.ae" (disk/host-file "$at/mac3/init.ae") "plain.ae" (disk/host-file "$at/prompt/init.ae")}
+                                         (concat (for [[_ f] machine/root-files] [f (disk/host-file (str "$repo/init/" f))]) (for [e ["proc" "sys" "dev" "tmp" "exe"]] [e (disk/dir {})]))))
+           {:size $(( ($(stat -Lc %s "$VMM64_ARBACE") / 1048576 + 16 + 64) * 1048576 )) :block-size 4096 :inodes 4096 :label "arbace" :time 0})
+(println (journal/lay! "$d/disk.img"))
+A
+rm -f "${d:?}/disk.img"; GOMEMLIMIT=900MiB "$arb" "$t/image.ae" > "$t/image.log" 2>&1 && e2fsck -fn "$d/disk.img" > "$t/fsck" 2>&1 || { cat "$t/image.log" "$t/fsck"; die "the disk"; }
+printf 'bytes %s\nsha256 %s\n' "$(stat -c %s "$d/disk.img")" "$(sha256sum "$d/disk.img" | cut -d' ' -f1)" > "$p/image.txt"
+gzip -9 -n -c "$d/disk.img" > "$p/disk.img.gz"; rm -f "${d:?}/disk.img"
+
+# nothing of this host's, nothing of the kernel build's key
+key=$VMM64_MODULES/certs/signing_key.pem; [ -s "$key" ] || die "no signing key to look for at $key"
+grep -v -e '-----' "$key" | awk 'length($0) > 40' > "$t/key-lines"
+[ -s "$t/key-lines" ] || die "no line of the signing key"
+printf '%s\n' "${repo%/*}" "$ARBACE" "$(dirname "$(cd "$(git -C "$ARBACE" rev-parse --git-common-dir)" && pwd)")" "$(git -C "$ARBACE" config user.email || echo no-mail-address)" "PRIVATE KEY-----" >> "$t/key-lines"
+openssl rsa -in "$key" -outform DER -out "$t/key.der" 2> "$t/key.log" || openssl pkey -in "$key" -outform DER -out "$t/key.der" 2> "$t/key.log" || die "the signing key can't be read"
+cat > "$t/leak.py" <<'P'
+import os, sys, gzip
+lines = [l.rstrip(b"\n") for l in open(sys.argv[2], "rb") if l.strip()]; der = open(sys.argv[3], "rb").read()
+mid = der[len(der) // 2:]; bad = 0; lines += [mid[i:i + 24] for i in range(0, len(mid) - 24, 24)] # the key's second half: its private numbers
+def look(name, f):
+    global bad
+    old = b""
+    while True:
+        b = f.read(1 << 22)
+        if not b: return
+        w = old + b
+        for l in lines:
+            if l in w: bad = 1; print(name, "has", l[:12])
+        old = w[-200:]
+for r, _, fs in os.walk(sys.argv[1]):
+    for n in fs:
+        q = os.path.join(r, n)
+        look(q, open(q, "rb"))
+        if n.endswith(".gz"): look(q + " unpacked", gzip.open(q))
+sys.exit(bad)
+P
+python3 -I "$t/leak.py" "$p" "$t/key-lines" "$t/key.der" || die "the package has what it must not have"
+cp "$key" "$p/leak"; ! python3 -I "$t/leak.py" "$p" "$t/key-lines" "$t/key.der" > "$t/leak.log" || die "the control: a key isn't found"; rm "$p/leak"
+
+pack() {
+  sums "$p"
+  python3 -I - "$p" "$d/$name.tar" "$name" <<'P'
+import os, sys, tarfile
+src, out, top = sys.argv[1:]
+names = sorted(os.path.relpath(os.path.join(d, n), src) for d, ds, fs in os.walk(src) for n in ds + fs)
+with tarfile.open(out, mode="w", format=tarfile.USTAR_FORMAT) as t:
+    for n in [""] + names:
+        i = t.gettarinfo(os.path.join(src, n), os.path.join(top, n).rstrip("/"))
+        i.uid = i.gid = 0
+        i.uname = i.gname = ""
+        i.mtime = 1798675200
+        i.mode = 0o755 if i.isdir() or n in ("third", "third.sh") else 0o644
+        if i.isdir():
+            t.addfile(i)
+        else:
+            with open(os.path.join(src, n), "rb") as b:
+                t.addfile(i, b)
+P
+}
+pack; w=$(stat -c %s "$d/$name.tar"); g=$(( (2 * w + $(sed -n 's/^bytes //p' "$p/image.txt") + 150000000) / 100000000 ))
+sed -i -e "s/SIZE MB/$(((w + 500000) / 1000000)) MB/" -e "s/ROOM GB/$((g / 10)).$((g % 10)) GB/" "$p/README.txt"; pack
+cp "$p/README.txt" "$d/README.txt"
+echo "$d/$name.tar: $(stat -c %s "$d/$name.tar") bytes, sha256 $(sha256sum "$d/$name.tar" | cut -d' ' -f1); $(cat "$p/arbace.txt"); $(tail -n 1 "$t/macho.txt")"

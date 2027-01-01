@@ -1,0 +1,74 @@
+#!/bin/bash
+# test/commands-files-test [--random N [SEED]] [--controls] [--outside] [--time] [--show] [--terminal]: the commands of cmd/ that change files (cp mv rm mkdir rmdir ln chmod chown touch readlink realpath mktemp) beside the busybox
+# installed here (plan/COMMANDS.md, test/commands-files.ae). No command runs here with a right it could do harm with: each runs as the user 65534 in a jail (chroot) that holds two programs and the cases' own small trees, and the script
+# inside goes on only where it finds the jail's own mark. A case that names a place outside its folder is refused before a file is made; --outside shows that with planted ones, and every run does it first.
+# --controls: with a fault planted in every command, each of which must be told. --time: how long both take. --show: what Alpine's gave, case by case. --terminal: only the questions that are asked at a terminal; without a word they are judged too. COMMAND=NAME: only that command's cases. Needs root, to enter the jail.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=100 seed=1 want=default
+case ${1:-} in
+  --random) n=${2:?--random N} seed=${3:-1} want=some ;;
+  --controls) want=faults ;;
+  --time) want=time ;;
+  --show) want=show n=0 ;;
+  --terminal) want=terminal ;;
+  --outside) exec "$exe" "$repo/test/commands-files.ae" outside ;;
+  '') ;;
+  *) echo "commands-files-test: $1: no such word" >&2; exit 2 ;;
+esac
+[ -z "${COMMAND:-}" ] || [ "$want" != default ] || want=some
+[ "$(id -u)" = 0 ] || { echo "commands-files-test: it takes root to enter the jail, where the commands run as nobody" >&2; exit 1; }
+[ -x /bin/busybox ] || { echo "commands-files-test: no /bin/busybox here to compare with" >&2; exit 1; }
+said=$("$exe" "$repo/test/commands-files.ae" outside) || { echo "$said"; exit 1; }
+echo "${said##*$'\n'}"
+[ -d "$TMPDIR" ] && [ "${TMPDIR:0:1}" = / ] || { echo "commands-files-test: TMPDIR is no whole name of a directory" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-files.XXXXXX")
+clean() { case $w in "$TMPDIR"/commands-files.??????) [ -d "$w" ] && [ ! -L "$w" ] && rm -rf "$w" ;; esac; } # only the folder made above, by its full name
+trap clean EXIT
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-files-faults.ae" "$w/faulty/cmd/go/lispm/text"
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=$("$repo/bin/commands" --build); fi
+for side in theirs ours; do
+  j=$w/$side; mkdir -p "$j"/{bin,lib,etc,t,i,o}; cp /bin/busybox "$ours" "$j/bin/"; cp /lib/ld-musl-*.so.1 "$j/lib/"; echo "$w" > "$j/this-is-the-jail"
+  printf 'root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\nann:x:1000:1001:Ann:/:/bin/sh\n' > "$j/etc/passwd"; printf 'root:x:0:\nnobody:x:65534:\nstaff:x:65533:\nann:x:1001:\n' > "$j/etc/group"
+  chown 65534:65534 "$j/o"; chmod 755 "$j" "$j"/{bin,lib,etc,t,i}
+done
+whose=/bin/commands; [ "$want" != show ] || whose="/bin/busybox true"
+jailed() { local side=$1; shift; env -i PATH=/none LC_ALL=C.UTF-8 TMPDIR=/none JAIL="$w" WHOSE="$([ "$side" = ours ] && echo "$whose" || echo /bin/busybox)" /usr/sbin/chroot --userspec=65534:65534 --groups=65533 "$w/$side" /bin/busybox sh "$@"; }
+if [ "$want" = time ]; then
+  cp "$repo/test/commands-files-time" "$w/ours/time"; cp "$repo/test/commands-files-time" "$w/theirs/time"
+  for side in theirs ours; do mkdir "$w/$side/t/0"; head -c 67108864 /dev/urandom > "$w/$side/t/0/big"; chown 65534:65534 "$w/$side/t/0"
+    jailed $side /time | while IFS= read -r line; do echo "$EPOCHREALTIME"$'\t'"$side"$'\t'"$line"; done
+  done | awk -F'\t' '
+    { what = substr($3, 2); if ($3 ~ /^\+/) begun = $1; else { if (!(what in n)) order[++k] = what; n[what] = 1; all[$2, what, ++m[$2, what]] = ($1 - begun) * 1000 } }
+    function middle(side, what,   i, j, t, v) { for (i = 1; i <= 5; i++) v[i] = all[side, what, i]; for (i = 1; i <= 5; i++) for (j = i + 1; j <= 5; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }; return v[3] }
+    END { for (i = 1; i <= k; i++) { a = middle("theirs", order[i]); b = middle("ours", order[i]); printf "%-40s busybox %8.2f ms   ours %8.2f ms   %5.2f times\n", order[i], a, b, b / a } }'
+  exit 0
+fi
+if [ "$want" = terminal ] || [ "$want" = default ]; then # a file that may not be written is asked about only there: both answer the same lines typed at a terminal of their own
+  cat > "$w/term" <<'END'
+[ "$(/bin/busybox cat /this-is-the-jail)" = "$JAIL" ] && [ -n "$JAIL" ] && [ "$(/bin/busybox id -u)" = 65534 ] || { echo 'not in the jail' >&2; exit 3; }
+b=/bin/busybox; cd /t/terminal || exit 3
+for words in "rm ro" "rm ro" "rm -f ro" "rm -i a" "rm a ro" "rm -r d" "rm -r d" "rm -rf d" "rm -r shut" "rm l" "rm dang" "mv a ro" "mv a ro" "mv -f a ro" "mv -n a ro" "mv ro a" "mv a l" "mv a b ro e" "mv d ro" "cp a ro" "cp -i a ro" "cp -i a b" "ln a ro" "ln -f a ro"; do
+  $b rm -rf work; $b mkdir work; cd work; echo one > a; echo two > b; echo ro > ro; $b mkdir d e shut; echo x > d/x; echo y > d/ro; echo z > shut/z; $b ln -s ro l; $b ln -s none dang; $b chmod 444 ro d/ro; $b chmod 555 shut
+  echo "--- $words"; $WHOSE $words; echo "status $?"; $b find . | $b sort; $b head a b ro 2>&1; $b chmod 755 shut; cd ..
+done
+END
+  for side in theirs ours; do
+    mkdir "$w/$side/t/terminal"; chown 65534:65534 "$w/$side/t/terminal"; cp "$w/term" "$w/$side/term"; [ $side = ours ] && which=$whose || which=/bin/busybox
+    { for i in 1 2 3 4 5 6 7 8 9 10; do printf 'y\nn\ny\nyes\n\nNo\n'; done; sleep 4; } | script -q -E never -c "exec env -i PATH=/none LC_ALL=C.UTF-8 JAIL='$w' WHOSE='$which' /usr/sbin/chroot --userspec=65534:65534 --groups=65533 '$w/$side' /bin/busybox sh /term" "$w/typed" > "$w/$side.said"
+    rm -rf "$w/$side/t/terminal" "$w/$side/term"
+  done
+  asked=$(grep -c '? ' "$w/theirs.said") || asked=0
+  if [ "$asked" -gt 8 ] && grep -q '^--- ln -f a ro' "$w/ours.said" && cmp -s "$w/theirs.said" "$w/ours.said"; then echo "ok: at a terminal, $(grep -c '^---' "$w/theirs.said") commands ask as Alpine's do and do the same after the answer; $asked questions"
+  else echo "FAIL: at a terminal ours don't ask or do as Alpine's; $asked questions"; diff "$w/theirs.said" "$w/ours.said" | head -40 || true; failed=1; fi
+  [ "$want" = default ] || exit ${failed:-0}
+fi
+"$exe" "$repo/test/commands-files.ae" make "$w" "$seed" "$n"
+jailed theirs /script; jailed ours /script
+"$exe" "$repo/test/commands-files.ae" judge "$w" "$want"
+[ -z "${failed:-}" ]

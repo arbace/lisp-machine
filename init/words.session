@@ -53,6 +53,11 @@
 (stop 99999)
 (map :name (ls "/"))
 (map :name (ls))
+# Alpine's commands as functions: nothing of them is there before the word; the first of a kind loads its forms
+(find-ns 'commands)
+(commands)
+(help 'commands/wc)
+(commands/said "sort" ["-n"] "10\n9\n")
 # the control: without the refusal the same words do remove what they are given
 (with-redefs [words/may-change! (fn [f _] f)] (rm "/tmp/a" :all))
 (map :name (ls "/tmp"))

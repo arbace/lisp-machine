@@ -1,0 +1,62 @@
+#!/bin/busybox sh
+# test/commands-files-guest PROGRAM: the cases of the commands that change files which take root, other users, a second file system or a whole disk that may go. FOR A MACHINE OF ITS OWN ALONE, never a host: it goes on only as root
+# where the kernel was started with the word commands-files-guest on its command line and /init.ae is there. test/commands-files-machine makes two such machines, gives one /bin/busybox and the other /bin/commands as
+# PROGRAM, and compares what the two write; what must differ stands at the end of this file. The machine needs busybox, /etc/passwd and /etc/group with nobody (65534), and a kernel with tmpfs.
+b=/bin/busybox p=$1
+[ "$($b id -u)" = 0 ] && [ -f /init.ae ] && $b grep -qw commands-files-guest /proc/cmdline && [ -x "$p" ] ||
+  { echo 'commands-files-guest: this is no machine of its own that was started for it: nothing is done' >&2; exit 3; }
+set -f; umask 022
+$b mkdir -p /work /two /small; $b mount -t tmpfs two /two || exit 1; $b mount -t tmpfs -o size=64k small /small || exit 1
+begun=$($b date +%s); n=0
+tell() { # what is left: kind and mode, owner, links, size, time (new when it is), name, where a link leads
+  for d in /work/t /two/t /small/t; do
+    $b find $d | $b sort | while IFS= read -r f; do
+      m=$($b stat -c %Y "$f"); [ "$m" -lt "$begun" ] || m=new
+      echo "  $($b stat -c '%A %a %u:%g %h %s %t:%T' "$f") $m $($b stat -c %N "$f")"
+    done
+  done; }
+fresh() {
+  for d in /work /two /small; do $b rm -rf $d/t; $b mkdir $d/t; done; cd /work/t || exit 1
+  echo one > a; echo two > b; $b chmod 4755 b; $b ln a h; $b ln -s a l; $b ln -s none dang; $b mkdir d d/s e; echo in > d/a; echo deep > d/s/c; $b ln d/a d/h; $b ln -s ../a d/s/up; $b mkfifo d/p; $b mknod null c 1 3; $b mknod d/zero c 1 5
+  echo his > his; $b chown 65534:65534 his; echo hers > hers; $b chown 1000:1001 hers; $b mkdir sticky setgid; $b chmod 1777 sticky; echo x > sticky/x; $b chown 1000:1001 sticky/x; $b chmod 2775 setgid; $b chown 0:1001 setgid
+  $b truncate -s 1048576 holes; echo there > /two/t/a; $b mkdir /two/t/d /two/t/e; echo old > /two/t/e/x; $b head -c 100000 /dev/zero > large
+  for f in a b l d/a d/s/c d/s d e his hers holes; do $b touch -h -d @1500000000 "$f"; done; }
+# try WHO WORDS...: as root (0) or as nobody
+try() {
+  who=$1; shift; fresh; n=$((n + 1)); echo "=== $n $who: $*"
+  if [ "$who" = 0 ]; then PATH=/none $b timeout -s KILL 20 $b env "$p" "$@"; else PATH=/none $b timeout -s KILL 20 $b su -s $b nobody env "$p" "$@"; fi < /work/answers > /work/out 2> /work/err
+  echo "status $?"; $b sed '/^BusyBox v/,$d; /^Usage: /,$d' /work/out; $b sed '/^BusyBox v/,$d; /^Usage: /,$d; s/^/! /' /work/err; tell; }
+echo y > /work/answers
+
+# owners, and the bits a change of owner takes away
+try 0 chown 65534 a;  try 0 chown 65534: a;  try 0 chown nobody:nobody a l;  try 0 chown -h 65534:65534 l dang;  try 0 chown 1000 b;  try 0 chown -v 0:0 his hers a;  try 0 chown -c 0:0 his a
+try 0 chown -R 65534:65534 d;  try 0 chown -Rv 1000:1001 d;  try 0 chown -RL 65534 d;  try 0 chown -RH 65534 l d;  try 65534 chown 0 his;  try 65534 chown nobody hers;  try 65534 chown -R 65534 d sticky;  try 65534 chown -Rf 65534 d
+# modes: the bits above rwx, new files in a folder with setgid, others' files
+try 0 chmod 4755 a;  try 0 chmod 2755 d;  try 0 chmod 755 setgid;  try 0 chmod 0755 setgid;  try 0 chmod 00755 setgid;  try 0 chmod = b;  try 0 chmod 7777 a;  try 0 chmod u+s,g+s a;  try 0 chmod +s a;  try 0 chmod a-s b;  try 0 chmod u=s a
+try 0 chmod -v g-s setgid;  try 0 chmod -R a+rwXst d;  try 65534 chmod 644 hers;  try 65534 chmod -R 700 d;  try 65534 chmod -Rf 700 d;  try 65534 chmod 6755 his
+try 0 mkdir setgid/n;  try 0 mkdir -p setgid/n/m;  try 0 mkdir -m 755 setgid/n;  try 0 mkdir -m g-s setgid/n;  try 0 mkdir -m 2755 n;  try 0 mkdir -m '' n;  try 0 chmod '' a;  try 0 touch -d '' a
+# others' files in a folder where only their owner may remove them; root may all
+try 65534 rm -f sticky/x;  try 65534 rm sticky/x;  try 65534 rm -rf sticky;  try 65534 mv sticky/x /two/t/e;  try 0 rm -rv sticky;  try 65534 rm -rf d;  try 0 rm -r d null;  try 0 rm -f a b /none/x
+try 65534 touch hers;  try 65534 touch -d @5 hers;  try 65534 touch -d @5 his;  try 0 touch -d @5 hers;  try 65534 ln hers sticky/n;  try 65534 ln his sticky/n;  try 65534 mktemp -p sticky;  try 65534 mktemp -dp sticky
+# copies by root keep owners; by others they can't, and then no bit of the owner's stays
+try 0 cp -a d /two/t/e;  try 0 cp -p hers b his /two/t;  try 0 cp hers b his /two/t;  try 0 cp -a . /two/t/n;  try 65534 cp -p b hers sticky/;  try 65534 cp -a d sticky/;  try 0 cp -a null n;  try 0 cp -r d n;  try 0 cp null n;  try 0 cp a null;  try 0 cp b setgid
+# to another file system: a copy, then the original goes
+try 0 mv a /two/t;  try 0 mv a /two/t/n;  try 0 mv -v a b /two/t;  try 0 mv l dang /two/t;  try 0 mv d /two/t/n;  try 0 mv d /two/t;  try 0 mv d /two/t/a;  try 0 mv -T a /two/t/e;  try 0 mv e /two/t;  try 0 mv -T d /two/t/e;  try 0 mv a h /two/t
+try 0 mv -i a /two/t;  try 0 mv -n a /two/t;  try 0 mv null d/p /two/t;  try 0 mv holes /two/t;  try 0 mv none /two/t;  try 0 mv his hers /two/t;  try 65534 mv hers /two/t;  try 65534 mv his /two/t/e;  try 65534 mv d sticky/;  try 0 mv /two/t/a a;  try 0 mv /two/t/e .
+try 0 ln a /two/t/n;  try 0 ln -f a /two/t/a;  try 0 cp -l a /two/t/n;  try 0 cp -rl d /two/t/n;  try 0 cp --reflink a /two/t/n;  try 0 cp --reflink=auto a /two/t/n;  try 0 mv /two /work/t/n;  try 0 rm -r /two;  try 0 rmdir /two
+# a full disk: 64 KiB, what is written stays, and the original does
+try 0 cp large /small/t;  try 0 cp -a large /small/t;  try 0 cp large a /small/t;  try 0 cp -r . /small/t/n;  try 0 mv large /small/t;  try 0 mv large /small/t/n;  try 0 mv a large /small/t;  try 0 cp -v large /small/t
+# operands with nothing in them
+try 0 rm '';  try 0 rm -rf '';  try 0 rm -r '' e;  try 0 mkdir '';  try 0 mkdir -p '';  try 0 rmdir '';  try 0 touch '';  try 0 cp '' n;  try 0 cp a '';  try 0 mv '' n;  try 0 mv a '';  try 0 ln a '';  try 0 ln -s '' n;  try 0 readlink '';  try 0 readlink -f '';  try 0 realpath '';  try 0 mktemp ''
+try 0 cp -t '' a;  try 0 mv -t '' a;  try 0 ln -s a '';  try 0 rm -r d/..;  try 0 rm -r .
+# one place mounted twice: what would make way is the file itself
+$b mkdir /same; $b mount --bind /work /same; try 0 mv a /same/t/a;  try 0 mv a /same/t/h;  try 0 mv d /same/t;  try 0 cp a /same/t;  $b umount /same
+# last, for ours alone: the whole disk is refused, by each of its names, and nothing is gone
+if [ "${p##*/}" = commands ]; then
+  before=$($b find / -xdev | $b wc -l)
+  for w in / // /. /work/.. /work/t/../../ ; do try 0 rm -rf "$w"; try 0 rm -r "$w"; done; $b ln -s / /work/root; try 0 rm -rf /work/root/
+  [ "$($b find / -xdev | $b wc -l)" -ge "$before" ] && echo "ok: the whole disk was refused by each of its names" || echo "FAIL: something of the disk is gone"
+fi
+echo "=== $n cases"
+# What must differ, beside what test/commands-files-known.ae names: mv of a file onto itself through a second mount, which busybox loses; after mv to /two and after cp -a and -p the time of reading, which this doesn't show; chown -R and chmod -R tell of a directory once; mv -v is silent about what wasn't
+# moved. Busybox has no last part: rm -rf / there is what it says.

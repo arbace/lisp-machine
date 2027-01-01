@@ -1,0 +1,21 @@
+;; Arbace as process 1 of an arm64 Linux, with nothing beside it: /init is Arbace's executable, and the kernel's command line ends in `-- /init.ae`, this file.
+;; It mounts /proc and gives the prompt; (halt) switches the machine off, and so does the end of the input.
+(ns user
+  (:require [go.syscall :as sc] [arbace.main :as main]))
+
+(sc/Mount "proc" "/proc" "proc" 0 "")
+(spit "/proc/sys/kernel/printk" "4")                   ; errors and worse alone: no other line of the kernel's between a prompt and what is typed at it
+
+(defn halt "Switches the machine off." []
+  (println "init: the end") (flush)
+  (sc/Sync)
+  ;; again, for reading only, and so a disk is left whole. A file that is still open for writing prevents it; that is told, and the file isn't closed over its owner's head: what
+  ;; was written to it is on the disk, which is merely in use still. A journal settles that at the next start, an ext2 without one wants a check.
+  (when-let [e (sc/Mount "" "/" "" 0x21 "")]
+    (println "init: the disk stays writable:" (str e) "(0x10: a file is still open for writing)") (flush)
+    (sc/Sync))
+  (sc/Reboot 0x4321fedc))                                ; LINUX_REBOOT_CMD_POWER_OFF
+
+(println "Arbace" (arbace-version) "is process" (sc/Getpid))
+(main/repl :init (fn [] (in-ns 'user)))
+(halt)

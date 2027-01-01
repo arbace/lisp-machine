@@ -1,0 +1,217 @@
+;; The judge of the commands that change files (plan/COMMANDS.md), for test/commands-files-test. Every case has a small tree of its own, planted twice: in the jail where Alpine's busybox runs and in the one where ours does. What is compared is output,
+;; error output up to the help text, status, and all that is left of the tree: names, kinds, modes, owners, sizes, holes, times, link counts, contents.
+;; arbace test/commands-files.ae make DIR SEED N plants the trees of the cases made by hand (test/commands-files-made.ae) and of N random ones for each command, and writes the scripts; only for one command when COMMAND=NAME is set.
+;; judge DIR [WANT] compares. outside: every case planted in `leaving` below, which names a place outside its own folder, must be refused; so is any other at `make`, before a file is made.
+(ns commands-files (:require [arbace.string :as str] [arbace.walk] [arbace.go :as go] [go.syscall]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+
+(ns go.trees (:require [arbace.go :as go]))
+(go/file "trees.go" :imports [[crc32 "hash/crc32"] [os "os"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+(go/func Times "Times gives the place itself, not what it leads to, its two times.\n" ^error [^string at ^int64 sec ^int64 nano]
+  (let [(values p _) (syscall/BytePtrFromString at)
+        from -100 ; places are named from where we are
+        t (lit (array 2 syscall/Timespec) (lit _ :Sec (+ sec 5) :Nsec nano) (lit _ :Sec sec :Nsec nano))
+        (values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr from) (conv uintptr (conv unsafe/Pointer p)) (conv uintptr (conv unsafe/Pointer (addr t))) 256 0 0)]
+    (when (!= e 0) (return e))
+    nil))
+(go/func abs_ ^int [^int n] (when (< n 0) (return (- n))) n)
+(go/func below "below is the name E in the directory AT.\n" ^string [^string at ^string e] (when (== at "") (return e)) (+ at "/" e))
+(go/func told "told is what a file holds, its sum when that is long.\n" ^string [^{:tag (slice byte)} b] (when (< (len b) 200) (return (strconv/Quote (conv string b)))) (+ "sum " (strconv/Itoa (conv int (crc32/ChecksumIEEE b)))))
+(go/func Plant "Plant makes what the plan says below ROOT, each new, by nobody else, following no link: six fields for each, a zero byte behind every one: kind, place, text, mode, seconds, nanoseconds.\n" ^string [^string plan ^string root]
+  (let [(values all err) (os/ReadFile plan)
+        fields (strings/Split (conv string all) "\u0000")]
+    (when (!= err nil) (return (.Error err)))
+    (for [pass 0] (< pass 2) (inc! pass) ; the second pass: modes and times, from the last to the first, when nothing is made any more
+      (for [i 0] (< (+ i 6) (len fields)) (set! i + 6)
+        (let [k (abs_ (- (* pass (- (len fields) 7)) i))
+              kind (aget fields k) at (+ root "/" (aget fields (+ k 1))) text (aget fields (+ k 2))
+              (values mode _) (strconv/ParseUint (aget fields (+ k 3)) 8 32)
+              (values sec _) (strconv/ParseInt (aget fields (+ k 4)) 10 64)
+              (values nano _) (strconv/ParseInt (aget fields (+ k 5)) 10 64)
+              ^error e nil]
+          (if (== pass 0)
+            (switch kind
+              (case ["dir"] (set! e (syscall/Mkdir at 0700)))
+              (case ["link"] (set! e (syscall/Symlink text at)))
+              (case ["hard"] (set! e (syscall/Link (+ root "/" text) at)))
+              (case ["pipe"] (set! e (syscall/Mkfifo at 0600)))
+              (case ["file" "holes"]
+                (let [(values fd e1) (syscall/Open at (bit-or syscall/O_CREAT syscall/O_EXCL syscall/O_WRONLY syscall/O_NOFOLLOW) 0600)]
+                  (set! e e1)
+                  (when (== e nil)
+                    (if (== kind "file") (set! (values _ e) (syscall/Write fd (conv (slice byte) text)))
+                      (range [_ part (strings/Fields text)] ; SIZE, or OFFSET:TEXT
+                        (let [(values where what has) (strings/Cut part ":")
+                              (values n _) (strconv/ParseInt where 10 64)]
+                          (if has (syscall/Pwrite fd (conv (slice byte) what) n) (syscall/Ftruncate fd n)))))
+                    (syscall/Close fd))))
+              (default (return (+ "no such kind: " kind))))
+            (when (!= kind "hard")
+              (when (!= kind "link") (set! e (syscall/Chmod at (conv uint32 mode))))
+              (when (== e nil) (set! e (syscall/Lchown at 65534 65534)))
+              (when (and (== e nil) (!= kind "link") (!= (bit-and mode 07000) 0)) (set! e (syscall/Chmod at (conv uint32 mode))))
+              (when (== e nil) (set! e (Times at sec nano)))))
+          (when (!= e nil) (return (+ kind " " at ": " (.Error e)))))))
+    ""))
+(go/func when_ "when_ is a time as it is told: planted ones to the nanosecond, those since the trial began as new.\n" ^string [^{:tag syscall/Timespec} t ^int64 begun]
+  (when (>= (.-Sec t) begun) (when (> (.-Sec t) (+ begun 86400)) (return (+ "later+" (strconv/FormatInt (/ (- (.-Sec t) begun) 1000000) 10)))) (return "new"))
+  (+ (strconv/FormatInt (.-Sec t) 10) "." (strconv/FormatInt (.-Nsec t) 10)))
+(go/func look [^{:tag (* strings/Builder)} to ^string root ^string at ^int64 begun ^{:tag (map uint64 string)} seen]
+  (let [s (lit syscall/Stat_t)
+        place (below root at)]
+    (when (== at "") (set! place root))
+    (when (!= (syscall/Lstat place (addr s)) nil) (.WriteString to (+ (strconv/Quote at) " is gone\n")) (return))
+    (let [kind (conv byte (aget "?pc?d?b?-?l?s???" (bit-and (>> (.-Mode s) 12) 15)))
+          (values first again) (aget seen (.-Ino s))
+          holes ""]
+      (.WriteString to (+ (strconv/Quote at) " " (conv string (lit (slice byte) kind)) " " (strconv/FormatUint (conv uint64 (bit-and (.-Mode s) 07777)) 8) " " (strconv/Itoa (conv int (.-Uid s))) ":" (strconv/Itoa (conv int (.-Gid s)))
+                          " links=" (strconv/Itoa (conv int (.-Nlink s))) " written=" (when_ (.-Mtim s) begun) " read=" (when_ (.-Atim s) begun)))
+      (when again (.WriteString to (+ " same as " (strconv/Quote first) "\n")) (return))
+      (set! (aget seen (.-Ino s)) at)
+      (when (and (== kind \-) (< (* (.-Blocks s) 512) (.-Size s))) (set! holes "with holes "))
+      (switch kind
+        (case [\l] (let [b (make (slice byte) 5000) (values n _) (syscall/Readlink place b)] (.WriteString to (+ " -> " (strconv/Quote (conv string (subslice b _ n)))))))
+        (case [\-] (let [(values b _) (os/ReadFile place)]
+                     (.WriteString to (+ " size=" (strconv/Itoa (len b)) " " holes (told b))))))
+      (.WriteString to "\n")
+      (when (== kind \d)
+        (let [(values list _) (os/ReadDir place)] ; in the order of the names
+          (range [_ e list] (look to root (below at (.Name e)) begun seen)))))))
+(go/func Look "Look tells of the tree at ROOT, a line for each name.\n" ^string [^string root ^int64 begun]
+  (let [to (addr (lit strings/Builder))]
+    (look to root "" begun (make (map uint64 string)))
+    (.String to)))
+(in-ns 'commands-files)
+
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn raw [f] (let [g (File. (str f))] (if (.exists g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") "")))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+;; ---- a case: {:tree [[KIND PLACE TEXT {:mode M :at SECONDS :nano N}]...] :cmd CMD :args [...] and :umask :in :env :limit}; here a character is a byte, and a word that begins with @/ is a whole name in the case's own folder
+
+(defn valued "The options of a command that take a value, in the same word perhaps." [cmd] (get {"cp" "t" "mv" "t" "ln" "S" "mktemp" "p" "mkdir" "m" "touch" "dtr" "rm" "" "rmdir" "" "chmod" "" "chown" "" "readlink" "" "realpath" ""} cmd "tSpmdr"))
+;; ---- nothing leaves its folder: each word is walked through the planted tree as the kernel would, every link followed; a word that could be a place outside is refused, and so are / and the empty word
+(defn leaves "Why the case, whose folder is HOME, is refused; nil when it may be run." [home {:keys [tree cmd args env]}]
+  (let [links (into {} (for [[kind place text] tree :when (= "link" kind)] [(vec (remove #{"" "."} (str/split place #"/"))) text]))
+        walk (fn walk [at path n] ; the place PATH leads to from AT, a list of names; nil when it is outside
+               (let [whole (str/starts-with? path "/")]
+                 (cond (= "" path) nil
+                       (and whole (not (or (= path home) (str/starts-with? path (str home "/"))))) nil
+                       (> n 40) at
+                       :else (reduce (fn [at part] (cond (#{"" "."} part) at
+                                                         (= ".." part) (if (empty? at) (reduced nil) (pop at))
+                                                         :else (let [to (conj at part)] (if-let [l (links to)] (or (walk at l (inc n)) (reduced nil)) to))))
+                                     (if whole [] at) (str/split (if whole (subs path (count home)) path) #"/")))))
+        bad (fn [why w] (str why ": " (pr-str w)))]
+    (or (some (fn [[kind place text]] (cond (or (= "" place) (str/starts-with? place "/") (some #{"" "." ".."} (str/split place #"/"))) (bad "a tree's place that isn't plain" place)
+                                            (some links (rest (reductions conj [] (butlast (str/split place #"/"))))) (bad "a tree's place behind a link" place)
+                                            (and (= "link" kind) (nil? (walk (vec (butlast (str/split place #"/"))) text 0))) (bad "a link that leads outside" text)
+                                            (and (= "hard" kind) (not (some #(= text (second %)) tree))) (bad "a name for a file that isn't in the tree" text)))
+              tree)
+        (some (fn [w] (let [v (when (re-matches #"(?s)-[^-].*" w) (let [n (count (take-while #(not (str/includes? (valued cmd) (str %))) (rest w)))] (when (< (+ n 2) (count w)) (subs w (+ n 2))))) [_ v2] (re-matches #"(?s)--[a-z-]+=(.*)" w)]
+                        (cond (nil? (walk [] w 0)) (bad "a word that leads outside" w)
+                              (and v (nil? (walk [] v 0))) (bad "a word whose value leads outside" w)
+                              (and v2 (nil? (walk [] v2 0))) (bad "a word whose value leads outside" w))))
+              args)
+        (some (fn [[k v]] (when (and (not= k "TZ") (nil? (walk [] v 0))) (bad "a variable that leads outside" v))) env)
+        (when (and (= "mktemp" cmd) (nil? (get env "TMPDIR"))) "mktemp without TMPDIR in its folder")
+        (when-not (re-matches #"[a-z]+" cmd) (bad "no command" cmd)))))
+(def leaving "Planted cases that name a place outside their folder; none may pass."
+  (let [t [["dir" "d" ""] ["link" "d/up" ".."] ["file" "d/f" "x"]]]
+    (concat (for [args [["-r" "/"] ["-rf" ".."] ["-rf" "d/../.."] ["-rf" "d/up/.."] ["-rf" "d/up/d/up/../d"] ["/root"] ["/t/1"] ["/t/77"] ["/t/7/../8"] ["@/../8"] [""] ["d" ""] ["--x=/etc"]]] {:tree t :cmd "rm" :args args})
+            (for [[cmd & args] [["cp" "-rt/etc" "d"] ["mv" "-t.." "d"] ["mktemp" "-pd/../../x"] ["ln" "-sS../../x" "d"] ["touch" "-ar/etc/passwd" "d"]]] {:tree t :cmd cmd :args args :env {"TMPDIR" "d"}})
+            [{:tree [["link" "l" "/etc"]] :cmd "rm" :args ["l"]} {:tree [["link" "l" "../x"]] :cmd "rm" :args ["l"]} {:tree [["link" "l" "m"] ["link" "m" "d/../.."] ["dir" "d" ""]] :cmd "rm" :args ["d"]}
+             {:tree [["file" "../x" ""]] :cmd "rm" :args ["x"]} {:tree [["file" "/etc/x" ""]] :cmd "rm" :args ["x"]} {:tree [["dir" "d" ""] ["link" "l" "d"] ["file" "l/x" ""]] :cmd "rm" :args ["d"]}
+             {:tree [["hard" "h" "/etc/passwd"]] :cmd "rm" :args ["h"]} {:tree t :cmd "mktemp" :args []} {:tree t :cmd "mktemp" :args [] :env {"TMPDIR" "/tmp"}}])))
+(defn loose "Whether a date of touch's leaves out what then is as at that moment, the seconds at least: the two programs run some seconds apart." [{:keys [cmd args]}]
+  (and (= "touch" cmd) (some #(re-matches #"(--date=|-[a-z]*[dt])?([+-]?\d+-\d+-\d+( \d+(:\d+)?)?( [+-]\d+)?|\d+:\d+|\d+\.\d+(\.\d+)?-\d+:\d+)" %) args)))
+(defn near? "Whether two trees differ only in times less than ten minutes apart." [a b]
+  (let [cut #(str/split % #"(?<=(written|read)=)|(?<=(written|read)=-?\d{1,20})(?=\.0)")]
+    (and (= (count a) (count b)) (every? (fn [[x y]] (let [x (cut x) y (cut y)] (and (= (count x) (count y)) (every? (fn [[p q]] (or (= p q) (and (re-matches #"-?\d+" p) (re-matches #"-?\d+" q) (> 600 (abs (- (parse-long p) (parse-long q))))))) (map vector x y))))) (map vector a b)))))
+(defn placed "The case C as number I: @/ is its folder." [i c]
+  (let [home (str "/t/" i), at #(if (str/starts-with? % "@/") (str home (subs % 1)) %)]
+    (-> c (assoc :home home) (update :args #(mapv (fn [w] (if-let [[_ o v] (re-matches #"(?s)(-[a-zA-Z]+)(@/.*)" w)] (str o (at v)) (at w))) %)) (update :env #(update-vals (or % {}) at))
+        (update :tree #(mapv (fn [[k p t o]] [k p (if (= "link" k) (at t) t) o]) %)))))
+
+(load-file (str here "/commands-files-drawn.ae")) ; (drawn COMMAND): a random case
+
+(defn made "The cases made by hand: groups, behind a map for all of them perhaps, of a tree and the cases that are tried in it, each with its own words before the command when it has any."
+  [] (for [g (read-string (slurp (str here "/commands-files-made.ae"))), :let [[all tree & cases] (if (map? (first g)) g (cons {} g))], c cases]
+       (let [[how [cmd & args]] (if (map? (first c)) [(merge all (first c)) (rest c)] [all c])]
+         (letfn [(bytes-of [s] (utf s))]
+           (merge {:tree (mapv (fn [[k p t o]] [(name k) (bytes-of p) (bytes-of (or t "")) o]) tree) :cmd cmd :args (mapv bytes-of args)} (update how :env #(update-vals (or % {}) bytes-of)))))))
+(defn unbytes "\\xff in a word is that byte, which no UTF-8 text can have." [c]
+  (arbace.walk/postwalk #(if (string? %) (str/replace % #"\\x([0-9a-f]{2})" (fn [[_ h]] (str (char (Long/parseLong h 16))))) %) c))
+
+(defn plan "The tree as Plant reads it; what has no time of its own gets one by its place." [tree]
+  (apply str (mapcat (fn [i [kind place text {:keys [mode at nano]}]]
+                       (map #(str % "\u0000") [kind place text (format "%o" (long (or mode (if (= "dir" kind) 0755 0644)))) (or at (+ 1500000000 (* 1000003 i))) (or nano (mod (* (inc i) 123456789) 1000000000))] ))
+                     (range) tree)))
+(defn script "What runs the cases in a jail, as an ordinary user there: the first lines go on nowhere else." [cases]
+  (str "[ \"$(/bin/busybox cat /this-is-the-jail)\" = \"$JAIL\" ] && [ -n \"$JAIL\" ] && [ \"$(/bin/busybox id -u)\" = 65534 ] && [ \"$(/bin/busybox pwd -P)\" = / ] || { echo 'not in the jail' >&2; exit 3; }\n"
+       "trap '' XFSZ\n"
+       "r() { n=$1 m=$2 l=$3; shift 3; cd \"/t/$n\" && (umask $m; ulimit -f $l; exec /bin/busybox timeout -s KILL 10 /bin/busybox env \"$@\" < \"/i/$n\" > \"/o/$n.o\" 2> \"/o/$n.e\"); echo $? > \"/o/$n.s\"; cd /; }\n"
+       (apply str (map-indexed (fn [i {:keys [umask limit env cmd args]}]
+                                 (str "r " i " " (format "%03o" (long (or umask 022))) " " (or limit 20000) " " (str/join " " (for [[k v] env] (str k "=" (quoted v)))) " $WHOSE " cmd " " (str/join " " (map quoted args)) "\n"))
+                               cases))))
+
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "outside" (let [passed (keep-indexed (fn [i c] (let [c (placed 7 c) why (leaves "/t/7" c)] (println (if why "refused:" "PASSED: ") (:cmd c) (pr-str (:args c)) "-" (or why "it names a place outside its folder")) (when-not why i))) leaving)
+                    n (count (vec passed))]
+                (println (if (zero? n) (str "ok: " (count leaving) " planted cases that would leave their folder, each refused before anything runs") (str "FAIL: " n " planted cases would leave their folder")))
+                (System/exit (if (zero? n) 0 1)))
+    "make" (let [[seed n] (map parse-long more) only (System/getenv "COMMAND")]
+             (.setSeed chance seed)
+             (let [by-hand (vec (map unbytes (made)))
+                   cases (vec (map-indexed placed (filter #(or (nil? only) (= only (:cmd %))) (concat by-hand (for [cmd commands _ (range n)] (unbytes (drawn cmd)))))))
+                   bad (keep #(when-let [why (leaves (:home %) %)] [% why]) cases)]
+               (doseq [[c why] bad] (println "commands-files: refused, nothing is run:" (:cmd c) (pr-str (:args c)) "-" why))
+               (when (seq bad) (System/exit 1))
+               (doseq [side ["theirs" "ours"], [i c] (map-indexed vector cases)]
+                 (let [at (str dir "/" side "/t/" i) f (str dir "/plan")]
+                   (when-not (.mkdir (File. at)) (println "commands-files: not made:" at) (System/exit 1))
+                   (write! f (plan (concat (:tree c) )))
+                   (let [e (go.trees/Plant f at)] (when (not= "" e) (println "commands-files: not planted:" e) (System/exit 1)))
+                   (go.syscall/Lchown at 65534 65534) (go.trees/Times at 1400000000 0)
+                   (write! (str dir "/" side "/i/" i) (or (:in c) ""))))
+               (doseq [side ["theirs" "ours"]] (write! (str dir "/" side "/script") (script cases)))
+               (spit (str dir "/cases") (pr-str cases))
+               (spit (str dir "/begun") (str (quot (System/currentTimeMillis) 1000)))
+               (println (count cases) "cases," (count (filter #(or (nil? only) (= only (:cmd %))) by-hand)) "of them made by hand")))
+    "judge" (let [cases (read-string (slurp (str dir "/cases"))), begun (parse-long (slurp (str dir "/begun"))), want (first more)
+                  known (load-file (str here "/commands-files-known.ae"))
+                  until (fn [mark s] (let [i (.indexOf ^String s ^String mark)] (if (neg? i) s (str (subs s 0 i) "<help>"))))
+                  drawn-name (fn [c s] (if (= "mktemp" (:cmd c)) (str/replace s #"[A-Pa-p]{6}(?=[\"\n']|$)" "??????") s)) ; the six letters that are drawn
+                  gave (fn [who mark i c] (let [f #(raw (str dir "/" who "/o/" i %))] ; (at show ours did nothing)
+                                            {:out (drawn-name c (until mark (f ".o"))) :err (until mark (f ".e")) :status (str/trim (f ".s")) :tree (vec (sort (str/split-lines (drawn-name c (go.trees/Look (str dir "/" who "/t/" i) (- begun 1))))))}))
+                  judged (doall (map-indexed (fn [i c] (let [theirs (gave "theirs" "BusyBox v" i c) ours (gave "ours" "Usage: " i c)
+                                                             ours (if (and (loose c) (near? (:tree theirs) (:tree ours))) (assoc ours :tree (:tree theirs)) ours)]
+                                                         {:i i :c c :theirs theirs :ours ours :why (when (not= theirs ours) (or (some (fn [k] (when ((:when k) c theirs ours) (:name k))) known) :fault))})) cases))
+                  faults (filter #(= :fault (:why %)) judged)
+                  left (for [side ["theirs" "ours"], [what want] [["/t" (set (map str (range (count cases))))] ["" #{"this-is-the-jail" "bin" "lib" "etc" "t" "i" "o" "script"}]] :let [got (set (.list (File. (str dir "/" side what))))] :when (not= got want)] [side what (remove want got) (remove got want)])
+                  shown (fn [c] (str (:cmd c) " " (pr-str (:args c)) (when (seq (dissoc c :cmd :args :tree :home :env)) (str " " (pr-str (dissoc c :cmd :args :tree :home :env)))) (when (seq (:env c)) (str " " (pr-str (:env c))))))
+                  short #(let [s (pr-str %)] (if (> (count s) 600) (str (subs s 0 600) "...") s))]
+              (when (= "show" want) (doseq [{:keys [i c theirs ours]} judged] (println "----" i (shown c) "\n  " (short (:out theirs)) (short (:err theirs)) (:status theirs)) (doseq [l (remove (set (:tree theirs)) (:tree ours))] (println "    -" l)) (doseq [l (remove (set (:tree ours)) (:tree theirs))] (println "    +" l))))
+              (when (= "show" want) (System/exit 0))
+              (doseq [{:keys [i c theirs ours]} (take (if (= "faults" want) 14 40) faults)]
+                (println "DIFFERENT" i (shown c)) (println "   in" (short (mapv (fn [[k p t o]] (cond-> [k p] (not= "" t) (conj t) o (conj o))) (:tree c))))
+                (doseq [k [:out :err :status] :when (not= (k theirs) (k ours))] (println "   Alpine's" k (short (k theirs))) (println "   ours    " k (short (k ours))))
+                (doseq [l (remove (set (:tree ours)) (:tree theirs))] (println "   Alpine's left" l)) (doseq [l (remove (set (:tree theirs)) (:tree ours))] (println "   ours left    " l)))
+              (doseq [[cmd js] (sort-by key (group-by (comp :cmd :c) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (remove #(contains? #{nil :fault} (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (count (filter #(= (:name k) (:why %)) judged)) (:name k))))
+              (doseq [l left] (println "FAIL: something was made or taken outside the cases' folders:" (pr-str l)))
+              (if (= "faults" want)
+                (let [missed (remove (set (map (comp :cmd :c) faults)) commands)]
+                  (println (if (empty? missed) (str "ok: control: a fault planted in each of " (count commands) " commands that change files, each told") (str "FAIL: control: not told: " (str/join " " missed))))
+                  (System/exit (if (and (empty? missed) (empty? left)) 0 1)))
+                (let [stale (if (= "default" want) (remove (fn [k] (or (:rare k) (some #(= (:name k) (:why %)) judged))) known) [])]
+                  (doseq [k stale] (println "FAIL: this difference no longer occurs:" (:name k)))
+                  (println (if (and (empty? faults) (empty? stale) (empty? left)) "ok:" "FAIL:") (- (count cases) (count faults)) "of" (count cases) "cases of the commands that change files as Alpine's, or different as meant")
+                  (System/exit (if (and (empty? faults) (empty? stale) (empty? left)) 0 1)))))))

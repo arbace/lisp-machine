@@ -4,8 +4,10 @@
 # Each is compared by its digest. Are all the ones that they should be: nothing is said or written. Is one neither that nor an older one of ours: nothing is written either, and it is said. Otherwise the new
 # ones are written beside their places first, all of them, and read back; only then each takes its place by a rename. The one that stood there stays, as NAME.before-DIGEST, the first eight of its own digest. A start that is broken off
 # leaves at each place the old file or the new one, whole, and the next start does the rest. Nothing else of the disk is looked at: nothing under /home, no account, no password.
-PATH=/bin disk=$1 todo= other= new=0 changed=0 why=
-for c in sha256sum cut sort find grep mkdir rmdir cp ln mv rm chmod chown sync; do eval "$c() { /bin/busybox $c \"\$@\"; }"; done
+# The commands in Arbace's forms (bin/commands --install, plan/COMMANDS.md) have no digest in that list: their program has the key of its forms in its name, so another version is another file, and each command
+# is a link to it. A link of ours that is missing or leads to another version is made anew, last of all; anything else at its place, a link to Alpine's busybox for one, is somebody's and stays.
+PATH=/bin disk=$1 todo= other= links= new=0 changed=0 why=
+for c in sha256sum cut sort find grep mkdir rmdir cp ln mv rm chmod chown sync readlink; do eval "$c() { /bin/busybox $c \"\$@\"; }"; done
 sum() { sha256sum "$1" 2> /dev/null | cut -c1-64; }
 before() { echo "$1.before-$(sum "$1" | cut -c1-8)"; }
 # unfit: why this file system is not to be written to; nothing when it is mounted for writing, its superblock's state (s_state) says whole and without an error, and the kernel has counted none
@@ -19,10 +21,17 @@ for f in $(find . -type f | sort -r); do
   f=${f#./} at=$disk/$f
   if [ -L "$at" ]; then have=link; elif [ -e "$at" ]; then have=$(sum "$at"); else have=-; fi
   [ "$have" != "$(sum "$f")" ] || continue
+  case $f in usr/lib/lispm/bin/commands-*) [ "$have" != - ] || todo="$todo $f"; continue ;; esac
   if grep -qxF -e "$have  $f" /update/older; then todo="$todo $f"; else other="$other /$f"; fi
 done
+for f in $(find . -type l | sort); do
+  f=${f#./} at=$disk/$f
+  if [ -L "$at" ]; then have=$(readlink "$at"); elif [ -e "$at" ]; then have=/; else have=; fi
+  [ "$have" != "$(readlink "$f")" ] || continue
+  case $have in '' | commands-*) links="$links $f" ;; esac
+done
 [ -z "$other" ] || { echo "update: changed by somebody, or of a version not known here:$other. So none of the newer files was put on the disk, and nothing on it was changed; the machine starts as it did."; exit 1; }
-[ -n "$todo" ] || exit 0
+[ -n "$todo$links" ] || exit 0
 u=$(unfit); [ -z "$u" ] || { echo "update: this disk's file system: $u. Nothing on the disk was changed; the machine starts as it did."; exit 1; }
 
 # all beside their places (.new-0101: the first version's name for them, so that what a broken-off start of it left is written over), and what stands there by its second name
@@ -39,11 +48,16 @@ sync
 if [ -n "$why" ]; then
   for f in $todo; do rm -f "$disk/$f.new-0101"; done
   rm -f $linked
-  rmdir "$disk/usr/lib/lispm" 2> /dev/null
+  rmdir "$disk/usr/lib/lispm/bin" "$disk/usr/lib/lispm" 2> /dev/null
   sync; echo "update: $why. Is the disk full? Nothing on the disk was changed; the machine starts as it did."; exit 1
 fi
 
 for f in $todo; do mv -f "$disk/$f.new-0101" "$disk/$f" || { sync; echo "update: stopped at /$f; the next start goes on with it."; exit 1; }; done
+for f in $links; do
+  at=$disk/$f; rm -f "$at.new-0101"
+  mkdir -p "${at%/*}" && ln -s "$(readlink "$f")" "$at.new-0101" && mv -f "$at.new-0101" "$at" || { sync; echo "update: stopped at /$f; the next start goes on with it."; exit 1; }
+done
 sync
 echo "update: the file system is clean, and the disk has the machine's newer files now: $new new, $changed changed (the older one kept as NAME.before-DIGEST); /home was not touched."
+[ -z "$links" ] || echo "update: Alpine's commands in Arbace's forms, first in your PATH (/usr/lib/lispm/bin):$(for f in $links; do echo " ${f##*/}"; done | /bin/busybox tr -d '\n'). Alpine's own: busybox ls, and so on."
 case "$todo " in *" usr/bin/arbace "*) echo "update: new: type arbace for Arbace's prompt." ;; esac

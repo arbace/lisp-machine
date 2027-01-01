@@ -1,0 +1,20 @@
+Arbace VERSION is process 1
+user=> (slurp "/proc/uptime")
+"UPTIME"
+user=> (spit "/note" "before")
+nil
+user=> (def ^java.security.MessageDigest sha (java.security.MessageDigest/getInstance "SHA-256"))
+#'user/sha
+user=> (defn body [i] (apply str (repeat (* 3000 (inc (rem i 5))) (str i " "))))
+#'user/body
+user=> (dotimes [i 40] (spit "/big" (body i) :append true))
+nil
+user=> (apply str (map #(format "%02x" %) (.digest sha (.getBytes ^String (slurp "/big")))))
+"85fb5626ee40292d1360935114254fabd2960e388653c8331361baa30fbf70ad"
+user=> (def held (java.io.FileOutputStream. "/held"))
+#'user/held
+user=> (.write held 65)
+nil
+user=> (halt)
+init: the end
+init: the disk stays writable: 0x10 (0x10: a file is still open for writing)

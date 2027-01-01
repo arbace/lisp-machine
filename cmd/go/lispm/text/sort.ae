@@ -1,0 +1,228 @@
+(in-ns 'go.lispm.text)
+(go/file "sort.go" :imports [[bytes "bytes"] [math "math"] [slices "slices"] [strconv "strconv"] [strings "strings"] [unsafe "unsafe"]])
+
+(go/type manner "How two texts are compared.\n"
+  (struct ^byte kind ; 0 as text, or n g h M V
+          ^bool fold ^bool dictionary ^bool printing ^bool reverse ^bool blanks ^bool clash)) ; clash: of two kinds; blanks: those before a key don't count
+(go/type key "A part of the line, from a character of a field to one of another (0: to the field's end).\n"
+  (struct manner ^int from ^int fromChar ^int to ^int toChar ^bool toBlanks))
+(go/type sorter (struct ^{:tag (slice key)} keys ^int apart ^bool last ^bool reverse)) ; apart: what stands between fields, -1: blanks before them; last: lines that are alike are compared as a whole
+(go/type row (struct ^string text ^number first)) ; first: the first key's number, read once
+(go/type number (struct ^int rank ^float64 value))
+
+(go/method set "set takes a letter of the options; false when it isn't one that says how to compare.\n" ^bool [^{:tag (* manner)} m ^byte letter]
+  (switch letter
+    (case [\n \g \h \M \V]
+      (when (and (!= (.-kind m) 0) (!= (.-kind m) letter)) (set! (.-clash m) true))
+      (set! (.-kind m) letter))
+    (case [\f] (set! (.-fold m) true))
+    (case [\d] (set! (.-dictionary m) true))
+    (case [\i] (set! (.-printing m) true))
+    (case [\r] (set! (.-reverse m) true))
+    (case [\b] (set! (.-blanks m) true))
+    (default (return false)))
+  true)
+
+(go/func keyOf "keyOf reads a key, 2, 2.3nr, 2,4; how it compares is as the options say, unless it says something itself.\n" [^string s ^manner common] :results [^key k ^string wrong]
+  (let [own false
+        bad "bad field specification"
+        place (fn [] :results [^int field ^int char ^bool ok]
+                (let [n (digits s)]
+                  (set! (values field _) (strconv/Atoi (subslice s _ n)))
+                  (set! s (subslice s n))
+                  (when (or (== n 0) (== field 0)) (return))
+                  (when (strings/HasPrefix s ".")
+                    (set! n (digits (subslice s 1)))
+                    (when (== n 0) (return))
+                    (set! (values char _) (strconv/Atoi (subslice s 1 (+ n 1))))
+                    (set! s (subslice s (+ n 1))))
+                  (return field char true)))
+        letters (fn [^{:tag (* bool)} blanks]
+                  (while (and (!= s "") (!= (aget s 0) \,))
+                    (cond (== (aget s 0) \b) (set! @blanks true)
+                          (not (.set (addr (.-manner k)) (aget s 0))) (do (set! wrong "unknown key option") (return)))
+                    (set! own true)
+                    (set! s (subslice s 1))))
+        ok false]
+    (set! (values (.-from k) (.-fromChar k) ok) (place))
+    (when (not ok) (return k bad))
+    (letters (addr (.-blanks k)))
+    (when (and (== wrong "") (strings/HasPrefix s ","))
+      (set! s (subslice s 1))
+      (set! (values (.-to k) (.-toChar k) ok) (place))
+      (when (or (not ok) (< (.-to k) (.-from k))) (return k bad))
+      (letters (addr (.-toBlanks k)))
+      (when (!= s "") (return k "unknown key option")))
+    (when (not own) (set! (.-manner k) common) (set! (.-toBlanks k) (.-blanks common)))
+    (when (.-clash k) (return k "unknown sort type"))
+    (return k wrong)))
+
+(go/method field "field is where the Nth field of the line begins, and where it ends.\n" [^{:tag (* sorter)} o ^string s ^int n] :results [int int]
+  (let [at 0]
+    (while true
+      (let [end at]
+        (if (>= (.-apart o) 0)
+          (let [k (strings/IndexByte (subslice s at) (conv byte (.-apart o)))]
+            (if (< k 0) (set! end (len s)) (set! end + k)))
+          (do (while (and (< end (len s)) (blank (aget s end))) (inc! end))
+              (while (and (< end (len s)) (not (blank (aget s end)))) (inc! end))))
+        (dec! n)
+        (when (== n 0) (return at end))
+        (when (== end (len s)) (return end end))
+        (set! at end)
+        (when (>= (.-apart o) 0) (inc! at))))))
+
+(go/method part ^string [^{:tag (* sorter)} o ^{:tag (* key)} k ^string s]
+  (when (== (.-from k) 0) ; the whole line
+    (when (.-blanks k) (set! s (trimmedEnd (unblanked s))))
+    (return s))
+  (let [(values at _) (.field o s (.-from k))
+        end (len s)]
+    (when (.-blanks k) (while (and (< at (len s)) (blank (aget s at))) (inc! at)))
+    (when (> (.-fromChar k) 1) (set! at (min (len s) (+ at (- (.-fromChar k) 1)))))
+    (when (> (.-to k) 0)
+      (let [(values from to) (.field o s (.-to k))]
+        (set! end to)
+        (when (> (.-toChar k) 0)
+          (when (.-toBlanks k) (while (and (< from (len s)) (blank (aget s from))) (inc! from)))
+          (set! end (min (len s) (+ from (.-toChar k)))))))
+    (set! s (subslice s (min at end) end))
+    (when (.-blanks k) (set! s (trimmedEnd s)))
+    s))
+(go/func trimmedEnd ^string [^string s] (while (and (!= s "") (blank (aget s (- (len s) 1)))) (set! s (subslice s _ (- (len s) 1)))) s)
+(go/func unblanked ^string [^string s] (while (and (!= s "") (blank (aget s 0))) (set! s (subslice s 1))) s)
+
+(go/func measured "measured is the number a text of that KIND stands for; the rank goes before the value.\n" ^number [^byte kind ^string s]
+  (when (== kind \M)
+    (set! s (unblanked s))
+    (when (< (len s) 3) (return (lit number)))
+    (return (lit number :rank (/ (+ (strings/Index "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC" (strings/ToUpper (subslice s _ 3))) 3) 3))))
+  (let [(values v n) (leading s)]
+    (cond (== kind \n) (return (lit number :value v))
+          (== n 0) (return (lit number :rank -2))
+          (math/IsNaN v) (return (lit number :rank -1)))
+    (when (or (== kind \g) (== n (len s))) (return (lit number :value v)))
+    (return (lit number :rank (+ (strings/IndexByte "KMGTPEZY" (aget (strings/ToUpper (subslice s n (+ n 1))) 0)) 1) :value v))))
+
+(go/func among ^int [^number a ^number b]
+  (cond (!= (.-rank a) (.-rank b)) (return (- (.-rank a) (.-rank b)))
+        (< (.-value a) (.-value b)) (return -1)
+        (> (.-value a) (.-value b)) (return 1))
+  0)
+
+(go/func versions "versions compares names with numbers in them, a2 before a10. A number that begins with 0 is one behind the point: 000 00 01 010 09 0 1 9 10.\n" ^int [^string a ^string b]
+  (let [i 0
+        from 0      ; where the digits begin that i stands in
+        zero true]  ; whether they are all 0 so far
+    (while (and (< i (len a)) (< i (len b)) (== (aget a i) (aget b i)))
+      (cond (or (< (aget a i) \0) (> (aget a i) \9)) (set! (values from zero) (values (+ i 1) true))
+            (!= (aget a i) \0) (set! zero false))
+      (inc! i))
+    (let [restA (digits (subslice a i))
+          restB (digits (subslice b i))
+          fraction (and (< from i) (== (aget a from) \0))]
+      (cond (and (not fraction) (not (strings/HasPrefix (subslice a from) "0")) (not (strings/HasPrefix (subslice b from) "0")) (!= restA restB) (or (< from i) (and (> restA 0) (> restB 0)))) (return (- restA restB))
+            (and (< from i) zero (or (> restA 0) (> restB 0)) (!= (> restA 0) (> restB 0))) (return (- restB restA))) ; the longer row of zeros is the smaller
+      (strings/Compare (subslice a i) (subslice b i)))))
+
+(go/method out "out says whether the byte is left out.\n" ^bool [^{:tag (* manner)} m ^byte c]
+  (or (and (.-dictionary m) (not (or (blank c) (letterOrDigit c)))) (and (.-printing m) (or (< c 32) (> c 126)))))
+(go/method texts "texts compares A and B without what the manner has them leave out.\n" ^int [^{:tag (* manner)} m ^string a ^string b]
+  (when (not (or (.-fold m) (.-dictionary m) (.-printing m))) (return (strings/Compare a b)))
+  (let [i 0 j 0]
+    (while true
+      (while (and (< i (len a)) (.out m (aget a i))) (inc! i))
+      (while (and (< j (len b)) (.out m (aget b j))) (inc! j))
+      (when (or (== i (len a)) (== j (len b))) (return (- (- (len a) i) (- (len b) j))))
+      (let [(values x y) (values (aget a i) (aget b j))]
+        (when (.-fold m)
+          (when (and (>= x \a) (<= x \z)) (set! x - 32))
+          (when (and (>= y \a) (<= y \z)) (set! y - 32)))
+        (when (!= x y) (return (- (conv int x) (conv int y)))))
+      (inc! i)
+      (inc! j))))
+(go/method kept "kept is S without what the manner leaves out, for where it is needed as a text.\n" ^string [^{:tag (* manner)} m ^string s]
+  (when (not (or (.-fold m) (.-dictionary m) (.-printing m))) (return s))
+  (let [b (make (slice byte) 0 (len s))]
+    (range [_ x (conv (slice byte) s)]
+      (when (.out m x) (continue))
+      (when (and (.-fold m) (>= x \a) (<= x \z)) (set! x - 32))
+      (set! b (append b x)))
+    (conv string b)))
+(go/func letterOrDigit ^bool [^byte c] (or (and (>= c \0) (<= c \9)) (and (>= (bit-or c 32) \a) (<= (bit-or c 32) \z))))
+
+(go/method byKeys ^int [^{:tag (* sorter)} o ^{:tag (* row)} a ^{:tag (* row)} b]
+  (range [i (.-keys o)]
+    (let [k (addr (aget (.-keys o) i))
+          n 0]
+      (cond (and (== i 0) (numeric (.-kind k))) (set! n (among (.-first a) (.-first b)))
+            :else (let [(values x y) (values (.part o k (.-text a)) (.part o k (.-text b)))]
+                    (cond (== (.-kind k) \V) (set! n (versions (.kept k x) (.kept k y)))
+                          (numeric (.-kind k)) (set! n (among (measured (.-kind k) x) (measured (.-kind k) y)))
+                          :else (set! n (.texts (addr (.-manner k)) x y)))))
+      (when (.-reverse k) (set! n (- n)))
+      (when (!= n 0) (return n))))
+  0)
+(go/func numeric ^bool [^byte kind] (and (!= kind 0) (!= kind \V)))
+(go/method compare ^int [^{:tag (* sorter)} o ^{:tag (* row)} a ^{:tag (* row)} b]
+  (let [n (.byKeys o a b)]
+    (when (and (== n 0) (.-last o))
+      (set! n (strings/Compare (.-text a) (.-text b)))
+      (when (.-reverse o) (set! n (- n))))
+    n))
+
+(go/func sort ^int [^{:tag (* Call)} c]
+  (let [^manner common (zero manner)
+        o (addr (lit sorter :apart -1 :last (not (.Has c \s))))
+        end (conv byte \newline)
+        ^{:tag (slice byte)} data (zero (slice byte))]
+    (range [_ g (.-given c)] (.set (addr common) (.-letter g)))
+    (set! (.-reverse o) (.-reverse common))
+    (when (.Has c \z) (set! end 0))
+    (range [_ g (.-given c)]
+      (switch (.-letter g)
+        (case [\t]
+          (when (!= (len (.-value g)) 1) (return (.fail c "bad -t parameter")))
+          (set! (.-apart o) (conv int (aget (.-value g) 0))))
+        (case [\k]
+          (let [(values k wrong) (keyOf (.-value g) common)]
+            (when (!= wrong "") (return (.fail c wrong)))
+            (set! (.-keys o) (append (.-keys o) k))))))
+    (when (== (len (.-keys o)) 0)
+      (when (.-clash common) (return (.fail c "unknown sort type")))
+      (set! (.-keys o) (lit (slice key) (lit _ :manner common))))
+    (.each c (fn [^{:tag (* In)} in ^int _]
+               (let [all (.Rest in)]
+                 (if (== (len data) 0) (set! data all) (set! data (append data (spread all))))
+                 (when (and (> (len data) 0) (!= (aget data (- (len data) 1)) end)) (set! data (append data end))))))
+    (when (!= (.-status c) 0) (return (.-Bad c)))
+    (let [rows (make (slice row) 0 (bytes/Count data (lit (slice byte) end)))
+          s (unsafe/String (unsafe/SliceData data) (len data))
+          k (addr (aget (.-keys o) 0))
+          read (numeric (.-kind k))]
+      (while (!= s "")
+        (let [n (strings/IndexByte s end)
+              r (lit row :text (subslice s _ n))]
+          (when read (set! (.-first r) (measured (.-kind k) (.part o k (.-text r)))))
+          (set! rows (append rows r))
+          (set! s (subslice s (+ n 1)))))
+      (when (.Has c \c)
+        (for [i 1] (< i (len rows)) (inc! i)
+          (let [n (.compare o (addr (aget rows (- i 1))) (addr (aget rows i)))]
+            (when (or (> n 0) (and (== n 0) (.Has c \u)))
+              (.Say (.-Err c) (+ "Check line " (strconv/Itoa i) "\n"))
+              (return 1))))
+        (return 0))
+      (let [order (fn ^int [^row a ^row b] (.compare o (addr a) (addr b)))
+            to (.-Out c)
+            name (.Last c \o "")]
+        (if (.-last o) (slices/SortFunc rows order) (slices/SortStableFunc rows order))
+        (when (!= name "")
+          (let [(values fd err) (create name)]
+            (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+            (set! (.-fd to) fd)))
+        (range [i rows]
+          (when (and (> i 0) (.Has c \u) (== (.byKeys o (addr (aget rows (- i 1))) (addr (aget rows i))) 0)) (continue))
+          (.Say to (.-text (aget rows i)))
+          (.Byte to end))
+        0))))

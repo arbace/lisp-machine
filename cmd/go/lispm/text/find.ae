@@ -1,0 +1,333 @@
+(in-ns 'go.lispm.text)
+(go/file "find.go" :imports [[look "lispm/look"] [regex "lispm/regex"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"]])
+
+(go/type file "A file that was come to: its path, its row, how deep below the one that was named.\n" (struct ^string path ^{:tag (slice int64)} row ^int deep))
+(go/type ask "What is asked of a file, or done with it; the answer.\n" (func [^{:tag (* file)} f] [bool]))
+(go/type batch "The names that one start of a program shall have: -exec with +.\n" (struct ^{:tag (slice string)} words ^int at ^{:tag (slice string)} names ^int size)) ; at: the word that holds {}
+(go/type hunter "One run of find.\n"
+  (struct (* Call) ^{:tag (slice string)} words ^string wrong ^bool unknown ; the words not read yet; what is wrong with one, and whether none like it is known
+          ^bool acts ^bool deepFirst ^bool one ^bool all ^bool named ^int most ^int least ; an action was asked for; -depth, -xdev, -L, -H, -maxdepth, -mindepth
+          ^int64 now ^bool prune ^bool over ^{:tag (slice (* batch))} batches)) ; prune: what is in this directory isn't asked for
+
+(go/func seek ^int [^{:tag (* Call)} c]
+  (let [h (addr (lit hunter :Call c :words (.-Args c) :most (<< 1 40) :now (.Unix (time/Now))))
+        ^{:tag (slice string)} places (zero (slice string))]
+    (while (and (> (len (.-words h)) 0) (> (len (.word h)) 1) (== (strings/Trim (subslice (.word h) 1) "HLP") "") (== (aget (.word h) 0) \-))
+      (range [_ l (subslice (.word h) 1)] (set! (values (.-all h) (.-named h)) (values (== l \L) (== l \H))))
+      (.pass h))
+    (when (== (.word h) "--") (.pass h))
+    (while (and (> (len (.-words h)) 0) (not (strings/HasPrefix (.word h) "-")) (!= (.word h) "!") (!= (.word h) "("))
+      (set! places (append places (.pass h))))
+    (let [asked (conv ask (fn ^bool [^{:tag (* file)} f] true))]
+      (when (> (len (.-words h)) 0)
+        (set! asked (.either h))
+        (when (and (== (.-wrong h) "") (> (len (.-words h)) 0)) (.strange h (.word h))))
+      (cond (.-unknown h) (return (.wrong c (.-wrong h)))
+            (!= (.-wrong h) "") (return (.fail c (.-wrong h))))
+      (when (not (.-acts h))
+        (let [first asked] (set! asked (fn ^bool [^{:tag (* file)} f] (when (and (first f) (not (.-over h))) (.Say (.-Out h) (.-path f)) (.Byte (.-Out h) \newline)) true))))
+      (when (== (len places) 0) (set! places (lit (slice string) ".")))
+      (range [_ at places] (when (not (.-over h)) (.visit h at 0 nil asked)))
+      (range [_ b (.-batches h)] (.hand h b))
+      0)))
+
+(go/method told "told says what is wrong with the file at a path.\n" [^{:tag (* hunter)} h ^string at ^error err] (.complain (.-Call h) (+ at ": " (reason err))))
+(go/method visit "visit asks of the file at a path and of all below it; ABOVE: the rows of the directories it is in.\n" [^{:tag (* hunter)} h ^string at ^int deep ^{:tag (slice (slice int64))} above ^ask asked]
+  (let [follow (or (.-all h) (and (.-named h) (== deep 0)))
+        (values row err) (look/File at follow)]
+    (when (and follow (== err syscall/ENOENT)) (set! (values row err) (look/File at false))) ; a link that leads nowhere is itself
+    (when (!= err nil) (.told h at err) (return))
+    (let [f (addr (lit file :path at :row row :deep deep))
+          within (and (== (look/Kind (aget row look/Mode)) \d) (< deep (.-most h)))]
+      (when (and (.-all h) within)
+        (range [_ up above]
+          (when (and (== (aget up look/Number) (aget row look/Number)) (== (aget up look/On) (aget row look/On))) (.told h at syscall/ELOOP) (return)))) ; a link leads up again: Alpine's goes round forty times
+      (when (and (.-one h) (> deep 0) (!= (aget row look/On) (aget (aget above 0) look/On))) (set! within false))
+      (set! (.-prune h) false)
+      (when (and (not (.-deepFirst h)) (>= deep (.-least h)))
+        (asked f)
+        (when (.-over h) (return)))
+      (when (and within (not (.-prune h)))
+        (let [(values names err) (look/Names at)
+              before at]
+          (when (!= err nil) (.told h at err))
+          (when (not (strings/HasSuffix before "/")) (set! before + "/"))
+          (set! above (append (subslice above _ (len above) (len above)) row))
+          (range [_ name names]
+            (.visit h (+ before name) (+ deep 1) above asked)
+            (when (.-over h) (return)))))
+      (when (and (.-deepFirst h) (>= deep (.-least h))) (asked f)))))
+
+;; ---- what is asked: tests and actions, joined by -a and -o
+(go/method word "word is the word that is next, \"\" at the end.\n" ^string [^{:tag (* hunter)} h] (when (== (len (.-words h)) 0) (return "")) (aget (.-words h) 0))
+(go/method pass "pass is that word, and goes behind it.\n" ^string [^{:tag (* hunter)} h] (let [w (.word h)] (set! (.-words h) (subslice (.-words h) 1)) (return w)))
+(go/method bad "bad keeps what is wrong, the first of it.\n" ^ask [^{:tag (* hunter)} h ^string what] (when (== (.-wrong h) "") (set! (.-wrong h) what)) nil)
+(go/method strange ^ask [^{:tag (* hunter)} h ^string w] (when (== (.-wrong h) "") (set! (.-unknown h) true)) (.bad h (+ "unrecognized: " w)))
+
+(go/method either "either reads what -o joins.\n" ^ask [^{:tag (* hunter)} h]
+  (let [a (.both h)]
+    (while (and (== (.-wrong h) "") (or (== (.word h) "-o") (== (.word h) "-or")))
+      (.pass h)
+      (let [(values first then) (values a (.both h))] (set! a (fn ^bool [^{:tag (* file)} f] (or (first f) (.-over h) (then f))))))
+    a))
+(go/method both "both reads what -a joins, or nothing.\n" ^ask [^{:tag (* hunter)} h]
+  (let [a (.single h)]
+    (while (and (== (.-wrong h) "") (> (len (.-words h)) 0) (!= (.word h) "-o") (!= (.word h) "-or") (!= (.word h) ")"))
+      (when (or (== (.word h) "-a") (== (.word h) "-and")) (.pass h))
+      (let [(values first then) (values a (.single h))] (set! a (fn ^bool [^{:tag (* file)} f] (and (first f) (not (.-over h)) (then f))))))
+    a))
+(go/method single "single reads one, or what stands in parentheses.\n" ^ask [^{:tag (* hunter)} h]
+  (when (== (len (.-words h)) 0) (return (.bad h "something is missing at the end")))
+  (let [w (.pass h)]
+    (switch w
+      (case ["!" "-not"]
+        (let [a (.single h)] (return (fn ^bool [^{:tag (* file)} f] (not (a f))))))
+      (case ["("]
+        (let [a (.either h)]
+          (when (and (== (.-wrong h) "") (!= (.word h) ")")) (return (.bad h "unpaired '('")))
+          (when (== (.-wrong h) "") (.pass h))
+          (return a)))
+      (case ["-o" "-or" "-a" "-and" ")"] (return (.bad h (+ "something is missing before '" w "'"))))
+      (case ["-print"] (set! (.-acts h) true) (return (fn ^bool [^{:tag (* file)} f] (.Say (.-Out h) (.-path f)) (.Byte (.-Out h) \newline) true)))
+      (case ["-print0"] (set! (.-acts h) true) (return (fn ^bool [^{:tag (* file)} f] (.Say (.-Out h) (.-path f)) (.Byte (.-Out h) 0) true)))
+      (case ["-quit"] (return (fn ^bool [^{:tag (* file)} f] (set! (.-over h) true) true)))
+      (case ["-delete"] (set! (values (.-acts h) (.-deepFirst h)) (values true true)) (return (.remove h)))
+      (case ["-prune"] (return (fn ^bool [^{:tag (* file)} f] (set! (.-prune h) true) true)))
+      (case ["-depth"] (set! (.-deepFirst h) true) (return yes))
+      (case ["-xdev"] (set! (.-one h) true) (return yes))
+      (case ["-follow"] (set! (.-all h) true) (return yes))
+      (case ["-empty"] (return hollow))
+      (case ["-executable"] (return (fn ^bool [^{:tag (* file)} f] (== (syscall/Access (.-path f) 1) nil))))
+      (case ["-exec" "-ok"] (set! (.-acts h) true) (return (.program h w)))
+      (case ["-name" "-iname" "-path" "-wholename" "-ipath" "-regex" "-type" "-perm" "-mtime" "-atime" "-ctime" "-mmin" "-newer" "-inum" "-user" "-group" "-size" "-links" "-maxdepth" "-mindepth"]
+        (when (== (len (.-words h)) 0) (return (.bad h (+ w " requires an argument"))))
+        (return (.valued h w (.pass h)))))
+    (.strange h w)))
+(go/func yes ^bool [^{:tag (* file)} f] true)
+
+(go/method valued "valued is the test W for the value V.\n" ^ask [^{:tag (* hunter)} h ^string w ^string v]
+  (switch w
+    (case ["-name" "-iname"]
+      (let [fits (glob v (== w "-iname"))] (return (fn ^bool [^{:tag (* file)} f] (fits (base (.-path f)))))))
+    (case ["-path" "-wholename" "-ipath"]
+      (let [fits (glob v (== w "-ipath"))] (return (fn ^bool [^{:tag (* file)} f] (fits (.-path f))))))
+    (case ["-regex"]
+      (let [(values p wrong) (regex/Compile v (lit regex/How :Line true :Bytes (byBytes)))]
+        (when (!= wrong "") (return (.bad h (+ "bad regex '" v "': " wrong))))
+        (return (fn ^bool [^{:tag (* file)} f] (.Has p (.-path f) false)))))
+    (case ["-type"]
+      (when (or (!= (len v) 1) (not (strings/Contains "fdlbcsp" v))) (return (.bad h (+ "invalid argument '" v "' to '-type'"))))
+      (let [kind (aget v 0)]
+        (when (== kind \f) (set! kind \-))
+        (return (fn ^bool [^{:tag (* file)} f] (== (look/Kind (aget (.-row f) look/Mode)) kind)))))
+    (case ["-perm"]
+      (let [sign (conv byte 0)
+            text v]
+        (when (and (!= v "") (strings/Contains "-+/" (subslice v _ 1))) (set! (values sign text) (values (aget v 0) (subslice v 1))))
+        (let [(values want ok) (modeOf text)]
+          (when (not ok) (return (.bad h (+ "invalid mode '" text "'"))))
+          (return (fn ^bool [^{:tag (* file)} f]
+                    (let [has (bit-and (aget (.-row f) look/Mode) 07777)]
+                      (switch sign
+                        (case [0] (return (== has want)))
+                        (case [\-] (return (== (bit-and has want) want))))
+                      (!= (bit-and has want) 0)))))))
+    (case ["-newer"]
+      (let [(values than err) (look/File v true)]
+        (when (!= err nil) (return (.bad h (+ "can't stat '" v "': " (reason err)))))
+        (return (fn ^bool [^{:tag (* file)} f]
+                  (let [(values a b) (values (aget (.-row f) look/Written) (aget than look/Written))]
+                    (or (> a b) (and (== a b) (> (aget (.-row f) look/WrittenNano) (aget than look/WrittenNano)))))))))
+    (case ["-user" "-group"]
+      (let [(values id ok) (amount v)
+            (values at list what) (values look/User "/etc/passwd" "user")]
+        (when (== w "-group") (set! (values at list what) (values look/Group "/etc/group" "group")))
+        (when (not ok) (set! (values id ok) (numberOf v list)))
+        (when (not ok) (return (.bad h (+ "unknown " what " " v))))
+        (return (fn ^bool [^{:tag (* file)} f] (== (aget (.-row f) at) id)))))
+    (case ["-maxdepth" "-mindepth"]
+      (let [(values n ok) (amount v)]
+        (when (not ok) (return (.bad h (+ "invalid number '" v "'"))))
+        (if (== w "-maxdepth") (set! (.-most h) (conv int n)) (set! (.-least h) (conv int n)))
+        (return yes))))
+  ;; the others compare with a number: +N more, -N less
+  (let [sign (conv byte 0)
+        text v
+        (values unit at) (values (conv int64 1) look/Number)]
+    (when (and (!= v "") (!= w "-inum") (or (== (aget v 0) \+) (== (aget v 0) \-))) (set! (values sign text) (values (aget v 0) (subslice v 1))))
+    (let [whole text]
+      (switch w
+        (case ["-links"] (set! at look/Links))
+        (case ["-mtime"] (set! (values unit at) (values 86400 look/Written)))
+        (case ["-atime"] (set! (values unit at) (values 86400 look/Read)))
+        (case ["-ctime"] (set! (values unit at) (values 86400 look/Changed)))
+        (case ["-mmin"] (set! (values unit at) (values 60 look/Written)))
+        (case ["-size"]
+          (set! (values unit at) (values 512 look/Size))
+          (when (!= text "")
+            (let [k (strings/IndexByte "cwbk" (aget text (- (len text) 1)))]
+              (when (>= k 0) (set! (values unit text) (values (aget (lit (slice int64) 1 2 512 1024) k) (subslice text _ (- (len text) 1)))))))))
+      (let [(values n ok) (amount text)]
+        (when (not ok) (return (.bad h (+ "invalid number '" whole "'"))))
+        (when (or (== at look/Written) (== at look/Read) (== at look/Changed)) ; whole days, or minutes, since then
+          (return (fn ^bool [^{:tag (* file)} f]
+                    (let [age (- (.-now h) (aget (.-row f) at))]
+                      (switch sign
+                        (case [\+] (return (>= age (* (+ n 1) unit))))
+                        (case [\-] (return (< age (* n unit)))))
+                      (and (>= age (* n unit)) (< age (* (+ n 1) unit)))))))
+        (set! n * unit)
+        (fn ^bool [^{:tag (* file)} f]
+          (let [v (aget (.-row f) at)]
+            (switch sign
+              (case [\+] (return (> v n)))
+              (case [\-] (return (< v n))))
+            (== v n)))))))
+
+(go/func amount "amount reads a number of digits alone.\n" [^string s] :results [int64 bool]
+  (when (!= (digits s) (len s)) (return 0 false))
+  (let [(values n err) (strconv/ParseInt s 10 64)] (return n (== err nil))))
+(go/func numberOf "numberOf is the number that FILE, /etc/passwd or /etc/group, has for a name.\n" [^string name ^string file] :results [int64 bool]
+  (let [(values text _) (look/Text file)]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Split line ":")]
+        (when (and (> (len f) 2) (== (aget f 0) name)) (return (amount (strings/TrimSpace (aget f 2)))))))
+    (return 0 false)))
+(go/func hollow "hollow says whether a file, or a directory, is empty.\n" ^bool [^{:tag (* file)} f]
+  (switch (look/Kind (aget (.-row f) look/Mode))
+    (case [\-] (return (== (aget (.-row f) look/Size) 0)))
+    (case [\d] (let [(values names err) (look/Names (.-path f))] (return (and (== err nil) (== (len names) 0))))))
+  false)
+
+(go/func modeOf "modeOf reads a mode: 755, or u=rwx,g+x as of a file that has no rights; without any of ugoa before the sign, the umask's are left out.\n" [^string s] :results [int64 bool]
+  (when (and (!= s "") (<= (aget s 0) \9) (>= (aget s 0) \0))
+    (let [(values v err) (strconv/ParseInt s 8 64)] (return v (and (== err nil) (<= v 07777)))))
+  (let [mode (conv int64 0)]
+    (range [_ clause (strings/Split s ",")]
+      (when (== clause "") (continue))
+      (let [i 0
+            who (conv int64 0)
+            left (conv int64 0)]
+        (while (and (< i (len clause)) (>= (strings/IndexByte "ugoa" (aget clause i)) 0))
+          (set! who bit-or (aget (lit (slice int64) 04700 02070 00007 07777) (strings/IndexByte "ugoa" (aget clause i))))
+          (inc! i))
+        (when (== who 0)
+          (let [mask (syscall/Umask 0)] (syscall/Umask mask) (set! (values who left) (values 07777 (conv int64 mask)))))
+        (when (== i (len clause)) (return 0 false))
+        (while (< i (len clause))
+          (let [sign (aget clause i)
+                rights (conv int64 0)]
+            (when (< (strings/IndexByte "+-=" sign) 0) (return 0 false))
+            (for [(inc! i)] (and (< i (len clause)) (< (strings/IndexByte "+-=" (aget clause i)) 0)) (inc! i)
+              (switch (aget clause i)
+                (case [\r] (set! rights bit-or 0444))
+                (case [\w] (set! rights bit-or 0222))
+                (case [\x] (set! rights bit-or 0111))
+                (case [\X] (when (!= (bit-and mode 0111) 0) (set! rights bit-or 0111)))
+                (case [\s] (set! rights bit-or 06000))
+                (case [\t] (set! rights bit-or 01000))
+                (case [\u] (set! rights bit-or (* (bit-and (>> mode 6) 7) 0111)))
+                (case [\g] (set! rights bit-or (* (bit-and (>> mode 3) 7) 0111)))
+                (case [\o] (set! rights bit-or (* (bit-and mode 7) 0111)))
+                (default (return 0 false))))
+            (set! rights (bit-and-not (bit-and rights who) left))
+            (switch sign
+              (case [\+] (set! mode (bit-or mode rights)))
+              (case [\-] (set! mode (bit-and-not mode rights)))
+              (default (set! mode (bit-or (bit-and-not mode who) rights))))))))
+    (return mode true)))
+
+(go/func glob "glob is the test whether a name fits a shell's pattern: * ? [a-z] [!a-z] and \\ before a character that is meant itself. It is made an expression: a pattern that can be none, as [[:none:]], fits nothing.\n"
+  ^{:tag (func [string] [bool])} [^string s ^bool fold]
+  (let [^strings/Builder b (zero strings/Builder)
+        i 0]
+    (while (< i (len s))
+      (let [c (aget s i)]
+        (inc! i)
+        (when (and (== c \\) (< i (len s)))
+          (set! c (aget s i))
+          (inc! i)
+          (when (strings/Contains ".[*^$\\" (conv string (lit (slice byte) c))) (.WriteByte (addr b) \\))
+          (.WriteByte (addr b) c)
+          (continue))
+        (switch c
+          (case [\*] (.WriteString (addr b) ".*"))
+          (case [\?] (.WriteByte (addr b) \.))
+          (case [\[]
+            (let [end (bracket s i)]
+              (when (< end 0) (.WriteString (addr b) "\\[") (continue))
+              (.WriteByte (addr b) \[)
+              (when (or (== (aget s i) \!) (== (aget s i) \^)) (.WriteByte (addr b) \^) (inc! i))
+              (.WriteString (addr b) (subslice s i end))
+              (set! i end)))
+          (case [\. \^ \$ \\] (.WriteByte (addr b) \\) (.WriteByte (addr b) c))
+          (default (.WriteByte (addr b) c)))))
+    (let [(values p wrong) (regex/Compile (.String (addr b)) (lit regex/How :Line true :Fold fold :Bytes (byBytes)))]
+      (when (!= wrong "") (return (fn ^bool [^string name] false)))
+      (return (fn ^bool [^string name] (.Has p name false))))))
+(go/func bracket "bracket is where the [ before I ends, behind its ]; -1 when it doesn't, and is a [ like any other. The rule is that of musl's fnmatch (src/regex/fnmatch.c, the MIT license: LICENSE.md), in words of our own.\n" ^int [^string s ^int i]
+  (when (and (< i (len s)) (or (== (aget s i) \!) (== (aget s i) \^))) (inc! i))
+  (when (and (< i (len s)) (== (aget s i) \])) (inc! i))
+  (while (< i (len s))
+    (when (== (aget s i) \]) (return (+ i 1)))
+    (when (and (== (aget s i) \[) (< (+ i 1) (len s)) (>= (strings/IndexByte ":.=" (aget s (+ i 1))) 0))
+      (let [n (strings/Index (subslice s (+ i 2)) (+ (subslice s (+ i 1) (+ i 2)) "]"))]
+        (when (< n 0) (return -1))
+        (set! i + (+ n 3))))
+    (inc! i))
+  -1)
+
+;; ---- what is done
+(go/method remove "remove is -delete; the directory it began with, when that is called . , stays.\n" ^ask [^{:tag (* hunter)} h]
+  (fn ^bool [^{:tag (* file)} f]
+    (when (== (.-path f) ".") (return true))
+    (let [does syscall/Unlink]
+      (when (== (look/Kind (aget (.-row f) look/Mode)) \d) (set! does syscall/Rmdir)) ; with -L a link to a directory is told, and stays, as with Alpine's
+      (let [err (does (.-path f))]
+        (when (!= err nil) (.aside h (.-path f) err))
+        true)))) ; as with Alpine's, also when it couldn't
+(go/method aside "aside tells what is wrong as told does, but the status doesn't tell: so Alpine's has it for what an action can't do.\n" [^{:tag (* hunter)} h ^string at ^error err]
+  (let [status (.-status h)] (.told h at err) (set! (.-status h) status)))
+
+(go/method program "program reads the words of -exec and -ok up to their ; or, behind a word with {}, +.\n" ^ask [^{:tag (* hunter)} h ^string w]
+  (let [^{:tag (slice string)} words (zero (slice string))
+        (values holes at) (values 0 0)]
+    (while true
+      (when (== (len (.-words h)) 0) (return (.bad h (+ w " requires an argument"))))
+      (let [one (.pass h)]
+        (when (or (== one ";") (and (== one "+") (> holes 0) (== w "-exec")))
+          (when (== words nil) (return (.bad h (+ w " requires an argument"))))
+          (when (== one ";") (break))
+          (when (!= holes 1) (return (.bad h "only one '{}' allowed for -exec +")))
+          (let [b (addr (lit batch :words words :at at))]
+            (set! (.-batches h) (append (.-batches h) b))
+            (return (fn ^bool [^{:tag (* file)} f]
+                      (when (> (+ (.-size b) (len (.-path f)) 9) 120000) (.hand h b))
+                      (set! (.-names b) (append (.-names b) (.-path f)))
+                      (set! (.-size b) + (+ (len (.-path f)) 9))
+                      true))))
+        (when [n (strings/Count one "{}")] (> n 0) (set! holes + n) (set! at (len words)))
+        (set! words (append words one))))
+    (fn ^bool [^{:tag (* file)} f]
+      (let [run (make (slice string) (len words))]
+        (range [i one words] (set! (aget run i) (strings/ReplaceAll one "{}" (.-path f))))
+        (when (== w "-ok")
+          (.Flush (.-Out h))
+          (range [_ one run] (.Say (.-Err h) (+ one " ")))
+          (.Say (.-Err h) "?")
+          (.Flush (.-Err h))
+          (let [(values line _ _) (.Line (.-In h) \newline)
+                said (strings/TrimLeft (conv string line) " \t")]
+            (when (or (== said "") (!= (bit-or (aget said 0) 0x20) \y)) (return false))))
+        (let [(values status ok) (.do h run)] (return (and ok (== status 0))))))))
+(go/method do "do starts a program and says why it can't be.\n" [^{:tag (* hunter)} h ^{:tag (slice string)} words] :results [int bool]
+  (let [(values status err) (.launch (.-Call h) words)]
+    (when (!= err nil) (.aside h (aget words 0) err) (return 0 false))
+    (return status true)))
+(go/method hand "hand starts the program of a batch with the names it has.\n" [^{:tag (* hunter)} h ^{:tag (* batch)} b]
+  (when (== (len (.-names b)) 0) (return))
+  (let [run (append (lit (slice string)) (spread (subslice (.-words b) _ (.-at b))))]
+    (range [_ name (.-names b)] (set! run (append run (strings/Replace (aget (.-words b) (.-at b)) "{}" name 1))))
+    (set! run (append run (spread (subslice (.-words b) (+ (.-at b) 1)))))
+    (set! (values (.-names b) (.-size b)) (values nil 0))
+    (let [(values status ok) (.do h run)] (when (or (not ok) (!= status 0)) (set! (.-status h) (.-Bad h))))))

@@ -1,0 +1,25 @@
+;; arbace cmd/overlay.ae GOROOT DIRECTORY: makes in DIRECTORY the overlay that bin/commands gives go build: copies of the files of Go's runtime below without the declarations named, and beside them ours, printed from
+;; cmd/overlay/go/runtime (which says what they do). A declaration is the text from its line to its end, with the comment above it. Each must be there exactly once and be, by its digest, the one that was read when ours
+;; was written: another Go stops the build here, and is looked at again.
+(require '[arbace.string :as str] '[arbace.repr.go.print :as print])
+(def replaced
+  {"proc.go" [["const haveSysmon = " "643cf23bac3ac5bd"] ["func lockOSThread(" "7962d42184f5eeef"] ["func unlockOSThread(" "95ee7cce2b97bf03"]]
+   "cgroup_linux.go" [["func defaultGOMAXPROCSInit(" "3edcced9fb201dad"] ["func defaultGOMAXPROCS(" "8bec1a09dc979ab3"]]
+   "signal_unix.go" [["func initsig(" "e2083773b19a7787"]]})
+(defn refuse [& s] (binding [*out* *err*] (println (apply str "cmd/overlay.ae: " s))) (System/exit 1))
+(defn digest [s] (subs (apply str (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String s "UTF-8")))) 0 16))
+(defn without "The LINES of FILE without the declaration that begins so." [file lines [begin known]]
+  (let [[at & more] (keep-indexed (fn [i l] (when (str/starts-with? l begin) i)) lines)]
+    (when (or (nil? at) more) (refuse file " has " (if at (inc (count more)) 0) " lines, not one, that begin with: " begin))
+    (let [from (loop [i at] (if (and (pos? i) (str/starts-with? (lines (dec i)) "//")) (recur (dec i)) i))
+          to (if (str/starts-with? begin "func") (first (filter #(= "}" (lines %)) (iterate inc at))) at)
+          text (str/join "\n" (subvec lines from (inc to)))]
+      (when (not= known (digest text)) (refuse file ": the declaration " begin " is another one (" (digest text) "): read it, and cmd/overlay/go/runtime/commands.ae"))
+      (into (subvec lines 0 from) (subvec lines (inc to))))))
+(let [[goroot dir] *command-line-args*
+      at (str goroot "/src/runtime/")
+      ours (:files (print/print-package (str (.getParent (java.io.File. ^String *file*)) "/overlay/go/runtime.ae") dir {:layout :gofmt}))]
+  (doseq [f ours :when (.exists (java.io.File. (str at f)))] (refuse "Go's runtime has a file " f " of its own"))
+  (doseq [[file ds] replaced] (spit (str dir "/" file) (str/join "\n" (reduce (partial without file) (vec (str/split (slurp (str at file)) #"\n" -1)) ds))))
+  (spit (str dir "/overlay.json") (str "{\"Replace\":{" (str/join "," (for [f (concat ours (keys replaced))] (str (pr-str (str at f)) ":" (pr-str (str dir "/" f))))) "}}\n"))
+  (println "cmd/overlay.ae:" (reduce + (map count (vals replaced))) "declarations of Go's runtime replaced in" (count replaced) "files"))

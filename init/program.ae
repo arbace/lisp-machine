@@ -34,7 +34,7 @@
 (def ^:private told? "Whether the keys were told of." (atom false))
 (def ^:private watched
   "What the shell does with a program: it gives it the terminal as a job of its own, for a program that Ctrl-Z is to stop needs somebody above it; when it is stopped it stops itself, which is seen here."
-  "c=$1; [ -z \"$2\" ] || [ ! -r ~/.profile ] || . ~/.profile; set -m; (eval \"$c\"); s=$?; while [ $s = 148 ] || [ $s = 147 ]; do kill -STOP $$; fg > /dev/null; s=$?; done; exit $s")
+  "c=$1; [ -z \"$2\" ] || for f in ~/.profile /usr/lib/lispm/path; do [ ! -r $f ] || . $f; done; set -m; (eval \"$c\"); s=$?; while [ $s = 148 ] || [ $s = 147 ]; do kill -STOP $$; fg > /dev/null; s=$?; done; exit $s")
 (defn- daemon! [nm f] (doto (Thread. nil f nm) (.setDaemon true) (.start)))
 
 (defn- written "What the program P wrote: to the line, or kept while the other prompt is in front." [{:keys [n state ^StringBuilder kept]} s]
@@ -93,7 +93,7 @@
    (when-not (or (nil? in) (.isDirectory (#'words/file in))) (throw (ex-info (str in " is no directory") {})))
    (when-not (.canExecute (File. "/bin/sh")) (throw (ex-info "there is no shell here: /bin/sh" {})))
    (let [[r c] (asked), [ours its] (or (go.terminal/Open r c) (throw (ex-info "there is no terminal to give: /dev/ptmx, /dev/pts" {})))
-         user (when @ordinary (if as (account as) @ordinary)), environment (if user (environment user) (System/getenv))
+         user (when @ordinary (if as (account as) @ordinary)), environment (if user (cond-> (environment user) (nil? command) (assoc "PROMPT_COMMAND" "unset PROMPT_COMMAND; [ ! -r /usr/lib/lispm/path ] || . /usr/lib/lispm/path")) (System/getenv))
          own (get environment "SHELL"), own (if (and own (re-find #"/(ba|a)?sh$" own)) own "/bin/sh")
          words (cond command ["/bin/sh" "-c" watched "sh" command (if user "as" "")] user [own "-l" "-i"] :else [own "-i"])
          pid (rooted #(do (when user (go.terminal/Given its (:uid user) (:gid user)))

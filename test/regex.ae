@@ -1,0 +1,70 @@
+;; Cases for test/regex-test: arbace test/regex.ae make FILE SEED N writes the cases made by hand and N drawn ones; arbace test/regex.ae judge CASES THEIRS OURS [faults] compares the answers, a line for each.
+(ns regex-cases (:require [arbace.string :as str]) (:import (java.util Random) (java.io File)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn times [n f] (apply str (repeatedly n f)))
+
+;; ---- by hand: flags, pattern, texts
+(def made
+  [["E" "(a*)*b" "aaab" "b" "aaaa" ""] ["E" "(a*)+" "" "aa" "b"] ["E" "(a|ab)(c|bcd)(d*)" "abcd"] ["E" "(a|b)*c|(a|ab)*c" "abc"] ["E" "x*" "aaa" "xx"] ["E" "(^|b)a" "ba" "ab"] ["E" "(a|^b)c$" "bc" "abc"]
+   ["" "*a" "*a" "a"] ["" "\\(*a\\)" "*a"] ["" "^*a" "*a"] ["" "\\(^*a\\)" "*a"] ["" "a\\|*b" "*b"] ["" "a\\{2\\}" "aaa"] ["" "a\\{2,\\}" "aaaa"] ["" "a\\{,2\\}" "aaa"] ["" "a\\{1,2\\}\\{2\\}" "aaaaa"] ["" "a\\+b\\?" "aab"] ["" "\\+" "+"] ["" "a\\{2" "a"]
+   ["" "a**" "aa"] ["E" "a**" "aa"] ["E" "a+?" "aa"] ["E" "a|*b" "b"] ["E" "(*b)" "b"] ["E" "()" "a"] ["E" "(|a)" "a"] ["E" "a||b" "b"] ["E" "a{0}b" "ab"] ["E" "(a){0}b" "ab"] ["E" "(a)|b(c){0}" "b" "a"] ["E" "a{255}" "a"] ["E" "a{256}" "a"] ["E" "a{2,1}" "a"] ["E" "a{,}" "a"] ["E" "{1}" "a"] ["E" "a{1" "a"] ["E" "a{x" "a"]
+   ["E" "(" ""] ["E" ")" ")"] ["E" "a)" "a)"] ["" "\\(" ""] ["" "\\)" ""] ["" "a\\" "a"] ["E" "[" "["] ["E" "[a" "a"] ["E" "[]a]" "]"] ["E" "[^]a]" "]b"] ["E" "[a-]" "-"] ["E" "[z-a]" "a"] ["E" "[a-c-e]" "d"] ["E" "[--/]" "."] ["E" "[%--]" "*"] ["E" "[[:alpha:]]" "1a"] ["E" "[[:foo:]]" ""] ["E" "[[:alpha:]" "a"] ["E" "[[:alpha" ""] ["E" "[[=a=]]" "a"] ["E" "[[.a.]]" "a"] ["E" "[^[:alpha:]b]" "ab1"]
+   ["E" "[[:digit:]-z]" "-" "z"] ["E" "[a[:digit:]]" "7"] ["i" "[[:upper:]]" "a"] ["i" "[^[:upper:]]" "a1"] ["Ei" "[a-c]+É" "ABCé"] ["i" "é" "É"] ["" "é*" "éé"] ["" "[à-ü]" "é"] ["" "." "é"] ["C" "." "é"] ["" "\\w\\W" "é " "a_-"] ["" "[[:alpha:]]*" "日本é1"]
+   ["" "\\(a\\)\\1" "aa" "ab"] ["" "\\(a*\\)b\\1" "aabaa" "abaa" "xb"] ["" "\\(é\\)\\1" "éé"] ["" "\\(ab*\\)*\\1" "ababab"] ["" "\\(a\\)\\2" "a"] ["" "\\1\\(a\\)" "a"] ["" "\\(\\(a\\)\\2\\)*" "aaaa"] ["i" "\\(a\\)\\1" "aA" "AA"] ["" "x\\(a*\\)y\\1$" "xaayaa" "xaaya"] ["E" "(a)\\1" "a1"] ["" "\\(a\\|b\\)*\\1" "abb"] ["" "\\(^a\\)\\1" "aaa"]
+   ["" "\\<a" "a ba" "ba a"] ["" "a\\>" "ab a"] ["" "\\bb" "ab b"] ["" "\\Bb" "b ab"] ["" "\\b" "ab"] ["" "\\B" "" "ab"] ["" "\\<" "" " a"] ["" "\\>" "a b"] ["E" "\\<(a|b)+\\>" "abc ab"] ["E" "^|a" "a"] ["B" "^a" "aa"] ["B" "a$" "aa"] ["BN" "^a" "b\na"] ["N" "^a" "b\na"] ["N" "a$" "a\nb"] ["N" "a." "a\nab"] ["N" "a[^x]" "a\nab"] ["" "a." "a\nb"] ["" "a[^x]" "a\nb"] ["" "a^b" "a^b"] ["" "a$b" "a$b"] ["E" "a^b" "a^b"] ["E" "a$b" "a$b"] ["" "\\(a$\\)" "ba"] ["" "a\\(^b\\)" "ab" "a^b"] ["" "$" "ab"] ["" "^$" "" "a"] ["" "^" "a"]
+   ["" "\\x41" "A"] ["" "\\x{e9}" "é"] ["" "\\x{e9" "é"] ["" "\\xg" "g"] ["" "\\n" "a\nb"] ["" "\\t" "a\tb"] ["E" "\\d+" "a12"] ["E" "\\D+" "12ab"] ["E" "\\s\\S" "a b"] ["" "\\." "a."] ["" "\\a" "a"] ["" "\\e" "\u001b"] ["" "\\q" "q"] ["E" "\\{" "{"] ["E" "\\|" "|"] ["" "a\\|b" "b"] ["" "a|b" "a|b"]
+   ["E" "((a)(b)?)*" "aba" "abab"] ["E" "((a)|(b))*" "ab" "ba"] ["E" "(a|ab|c|bcd)*" "abcd"] ["E" "(a|ab|c|bcd){2,}(d*)" "abcdd"] ["E" "(a*)(ab)*(b*)" "abb"] ["E" "(a?)((ab)?)(b?)" "ab"] ["E" "(a*){2,3}b" "aaab"] ["E" "((a{1,2})b){2}" "aabab"] ["E" "(((a)))" "a"] ["E" "(.|..)(.|..)" "abc"] ["E" "(a.|b)*(.c)" "abbc"] ["E" "((ab*|a*b)ab*)b?" "bbabbab" "bbabbabba"]])
+(def long-ones ; that no matcher runs away, and that a long way without a match is looked at only once
+  [["E" "(a*)*b" 3000] ["E" "(a|a)*b" 3000] ["E" "(a*)*(a*)*(a*)*c" 3000] ["E" "a*b" 20000] ["E" "(a?){20}a{20}b" 200] ["E" "(a+)+$|b" 3000] ["" "[a-z]*b" 20000]])
+
+;; ---- drawn: from a grammar, over few letters, so that there is more than one way; and rows of signs, for what is refused and how
+(def pool (atom nil))
+(declare part)
+(defn a-set [] (str "[" (one ["" "" "^"]) (times (inc (n< 2)) #(one ["a" "b" "ab" "a-c" "[:alpha:]" "[:digit:]" "[:space:]" "b-" "é" "1"])) "]"))
+(defn atom-of [ext deep]
+  (let [r (n< 100)]
+    (cond (< r 48) (one @pool)
+          (< r 55) "."
+          (< r 62) (a-set)
+          (< r 66) (one ["^" "$" "\\<" "\\>" "\\b" "\\B" "\\w" "\\W"])
+          (and (< r 69) (not ext)) (str "\\" (inc (n< 2)))
+          (pos? deep) (let [p (part ext (dec deep))] (if ext (str "(" p ")") (str "\\(" p "\\)")))
+          :else (one @pool))))
+(defn piece [ext deep]
+  (let [a (atom-of ext deep), b (fn [s] (if ext s (str/replace s #"[{}+?]" #(str "\\" %))))]
+    (str a (if (pos? (n< 5)) (one ["" "" "" "*" (b "+") (b "?")]) (b (one ["{2}" "{1,2}" "{0,2}" "{2,}" "{0}" "{1}" "{3}" "{,2}" "{0,1}" "{1,3}"]))))))
+(defn part [ext deep] (str/join (if ext "|" "\\|") (repeatedly (one [1 1 1 2 2 3]) #(times (one [0 1 1 2 2 3]) (fn [] (piece ext deep))))))
+(defn drawn []
+  (reset! pool (one [["a" "b"] ["a" "b" "c"] ["a" "b" "ab"] ["a" "é" "b"] ["a" "B" " "] ["a" "b" "_" "-"]]))
+  (let [soup (zero? (n< 5)), ext (zero? (n< 2))
+        pattern (if soup (times (inc (n< 7)) #(one (map str "()[]{}|*+?\\^$.-:,12ab<wbx]\\\\")))
+                         (part ext 2))
+        letters (into @pool (one [["a"] [" " "a"] ["é" "a" "É"] ["A" "b" "\n"] ["1" "b"] ["ab" "aa"]]))
+        backs (and (not ext) (re-find #"\\[1-9]" pattern))]
+    ;; with a group's text again both may take for ever, so little is asked of such a one
+    {:flags (str (when ext "E") (one ["" "" "" "i"]) (one ["" "" "" "" "N"]) (one ["" "" "" "" "B"]) (one ["" "" "" "" "" "" "C"])) :pattern pattern :texts (repeatedly 4 (fn [] (times (n< (cond (not backs) 14 (< 3 (count (filter #{\* \{ \+ \?} pattern))) 4 :else 7)) #(one letters))))}))
+
+(defn write! [f s] (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "UTF-8"))))
+(let [[what file & more] *command-line-args*]
+  (case what
+    "make" (let [[seed n] (map parse-long more)]
+             (.setSeed chance seed)
+             (write! file (apply str (for [[flags pattern & texts] (concat made (for [[f p n] long-ones] [f p (apply str (repeat n "a")) (str (apply str (repeat n "a")) "b") (apply str (repeat (quot n 2) "ab"))])
+                                                                           (for [{:keys [flags pattern texts]} (repeatedly n drawn)] (into [flags pattern] texts)))
+                                          t texts] (str flags "\u001f" pattern "\u001f" t "\u001e")))))
+    "judge" (let [[theirs ours want] more
+                  cases (str/split (slurp file) #"\u001e")
+                  [a b] (map #(str/split-lines (slurp %)) [theirs ours])
+                  lost (count (filter #(re-find #"Out of memory" %) a))
+                  ;; what isn't the C library's on purpose: where it gives no answer that could be imitated, all three with a group's text again or very many cases: ours goes on with the next way
+                  meant (fn [[c x y]] (or (re-find #"Out of memory" x) (some (fn [[_ from to]] (< (parse-long to) (parse-long from))) (re-seq #" [1-9]:(\d+)-(\d+)" x)) (let [[flags pattern text] (str/split c #"\u001f" -1)] (and (re-find #" no$" x) (re-find #"^\d+ 0:" y) (not (str/includes? flags "E")) (re-find #"\\[1-9]" pattern) (some #(< 127 (int %)) text)))))
+                  differ (filter (fn [[_ x y]] (not= x y)) (map vector cases a b))
+                  wrong (remove meant differ)
+                  kinds (frequencies (map #(cond (re-find #"^\d+ no" %) :none (re-find #"^\d" %) :match :else :refused) a))]
+              (doseq [[c x y] (take 25 (sort-by (comp count first) wrong))] (println "DIFFERENT" (pr-str (str/split c #"\u001f" -1)) "\n   musl" x "\n   ours" y))
+              (println (count cases) "cases:" (kinds :match) "with a match," (kinds :none) "without," (kinds :refused) "refused;" (count (filter #(re-find #" [1-9]:" %) a)) "with groups;" lost "for which the C library had not enough memory," (count (filter #(re-find #"too long$" %) a)) "for which it took too long;" (- (count differ) (count wrong)) "answered otherwise on purpose")
+              (let [same (and (= (count cases) (count a) (count b)) (empty? wrong))]
+                (println (cond (= want "faults") (if same "FAIL: the planted fault is not told" (str "ok: control: the planted fault is told by " (count wrong) " cases")) same "ok: every answer is the C library's" :else (str "FAIL: " (count wrong) " differ (" (count a) " and " (count b) " answers)")))
+                (System/exit (if (= same (not= want "faults")) 0 1))))))

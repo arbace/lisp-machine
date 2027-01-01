@@ -1,0 +1,113 @@
+(in-ns 'go.lispm.text)
+(go/file "cut.go" :imports [[bytes "bytes"] [math "math"] [regexp "regexp"] [slices "slices"] [strings "strings"]])
+
+(go/type span "From which to which, both counted from 1 and both in it.\n" (struct ^int from ^int to))
+
+(go/func spans "spans reads a list, 1,3-5,7-; they are put in order and those no more than NEAR apart made one, but not with ASWRITTEN. False when it is wrong, which is told.\n"
+  [^{:tag (* Call)} c ^string list ^bool asWritten ^int near] :results [^{:tag (slice span)} all ^bool ok]
+  (range [_ one (strings/Split list ",")]
+    (let [(values a b reaches) (strings/Cut one "-")
+          s (lit span 1 math/MaxInt)]
+      (when (or (== one "") (== one "-")) (.wrong c "") (return nil false))
+      (when (!= a "") (set! (values (.-from s) ok) (.counted c a)) (when (not ok) (return nil false)))
+      (cond (not reaches) (set! (values (.-to s) b) (values (.-from s) a))
+            (!= b "") (do (set! (values (.-to s) ok) (.counted c b)) (when (not ok) (return nil false))))
+      (when (or (== (.-from s) 0) (< (.-to s) (.-from s)))
+        (.fail c (+ "invalid range " a "-" b))
+        (return nil false))
+      (set! all (append all s))))
+  (when asWritten (return all true))
+  (slices/SortStableFunc all (fn ^int [^span a ^span b] (- (.-from a) (.-from b))))
+  (let [joined (subslice all _ 1)]
+    (range [_ s (subslice all 1)]
+      (let [last (addr (aget joined (- (len joined) 1)))]
+        (if (<= (- (.-from s) near) (.-to last)) (set! (.-to last) (max (.-to last) (.-to s)))
+          (set! joined (append joined s)))))
+    (return joined true)))
+
+(go/type cutter "How each line is cut.\n"
+  (struct ^{:tag (* Out)} out ^{:tag (slice span)} parts ^byte kind ^byte delimiter ^{:tag (* regexp/Regexp)} pattern ^string between ^bool only ^bool one
+          ^int most ; the last field that is asked for
+          ^{:tag (slice span)} fields))
+
+(go/method split "split finds the fields of the line, as places in it, no more than are asked for.\n" [^{:tag (* cutter)} k ^{:tag (slice byte)} line]
+  (set! (.-fields k) (subslice (.-fields k) _ 0))
+  (let [at 0]
+    (when (!= (.-pattern k) nil)
+      (range [_ m (.FindAllIndex (.-pattern k) line -1)]
+        (set! (.-fields k) (append (.-fields k) (lit span at (aget m 0))))
+        (set! at (aget m 1))))
+    (while (== (.-pattern k) nil)
+      (let [n (bytes/IndexByte (subslice line at) (.-delimiter k))]
+        (when (< n 0) (break))
+        (set! (.-fields k) (append (.-fields k) (lit span at (+ at n))))
+        (set! at + (+ n 1))
+        (when (== (len (.-fields k)) (.-most k)) (return))))
+    (set! (.-fields k) (append (.-fields k) (lit span at (len line))))))
+
+(go/method write [^{:tag (* cutter)} k ^{:tag (slice byte)} line]
+  (let [out (.-out k)
+        some false]
+    (if (or (== (.-kind k) \b) (== (.-kind k) \c))
+      (range [_ s (.-parts k)]
+        (when (> (.-from s) (len line)) (continue))
+        (when some (.Say out (.-between k)))
+        (set! some true)
+        (.Write out (subslice line (- (.-from s) 1) (min (.-to s) (len line)))))
+      (do (.split k line)
+          (if (and (== (len (.-fields k)) 1) (not (.-one k)) (or (> (.-most k) 1) (== (.-to (aget (.-fields k) 0)) (len line))))
+            (do (when (.-only k) (return))
+                (.Write out line))
+            (range [_ s (.-parts k)]
+              (let [to (min (.-to s) (len (.-fields k)))]
+                (when (!= (.-pattern k) nil) ; what stood between the fields of one part stays, and an empty part leaves no trace
+                  (when (> (.-from s) to) (continue))
+                  (let [text (subslice line (.-from (aget (.-fields k) (- (.-from s) 1))) (.-to (aget (.-fields k) (- to 1))))]
+                    (when (and some (> (len text) 0)) (.Say out (.-between k)))
+                    (set! some (or some (> (len text) 0)))
+                    (.Write out text)
+                    (continue)))
+                (for [i (.-from s)] (<= i to) (inc! i)
+                  (when some (.Say out (.-between k)))
+                  (set! some true)
+                  (let [f (aget (.-fields k) (- i 1))] (.Write out (subslice line (.-from f) (.-to f))))))))))
+    (when (and (.-only k) (.-one k) (== (len line) 0)) (return))
+    (.Byte out \newline)))
+
+(go/func cut ^int [^{:tag (* Call)} c]
+  (let [list ""
+        near 0
+        delimiter (.Last c \d "\t")
+        k (addr (lit cutter :out (.-Out c) :between (.Last c \O "") :only (.Has c \s) :one (.Has c \D)))]
+    (range [_ o (.-given c)]
+      (when (>= (strings/IndexByte "bcfF" (.-letter o)) 0)
+        (when (!= (.-kind k) 0) (return (.wrong c "")))
+        (set! (values (.-kind k) list) (values (.-letter o) (.-value o)))))
+    (switch (.-kind k)
+      (case [0] (return (.wrong c "")))
+      (case [\b \c]
+        (set! near 1)
+        (when (.Has c \d) (return (.fail c "-d DELIM requires -f or -F")))
+        (when (.Has c \s) (return (.fail c "-s requires -f or -F"))))
+      (case [\F]
+        (when (not (.Has c \d)) (set! delimiter "[ \t\n\u000b\f\r]+"))
+        (when (not (.Has c \O)) (set! (.-between k) " "))
+        (let [(values p err) (regexp/CompilePOSIX delimiter)]
+          (when (!= err nil) (return (.fail c (+ "bad regex '" delimiter "'"))))
+          (set! (.-pattern k) p)))
+      (default
+        (when (!= delimiter "") (set! (.-delimiter k) (aget delimiter 0)))
+        (when (not (.Has c \O)) (set! (.-between k) (conv string (lit (slice byte) (.-delimiter k)))))))
+    (let [(values parts ok) (spans c list (.-one k) near)]
+      (when (not ok) (return (.-Bad c)))
+      (set! (.-parts k) parts)
+      (range [_ s parts] (set! (.-most k) (max (.-most k) (.-to s)))))
+    (.each c (fn [^{:tag (* In)} in ^int _]
+               (when (and (== (.-kind k) \f) (== (.-delimiter k) \newline)) ; the lines themselves are the fields
+                 (.write k (bytes/TrimSuffix (.Rest in) (lit (slice byte) \newline)))
+                 (return))
+               (while true
+                 (let [(values line _ ok) (.Line in \newline)]
+                   (when (not ok) (break))
+                   (.write k line)))))
+    0))

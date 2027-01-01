@@ -1,0 +1,123 @@
+;; What the kernel tells of files, file systems and processes, found once for all who show it: the commands ls, stat, df, du and ps (cmd/go/lispm/text), and the words of the prompt (init/words.ae), which
+;; loads this file by itself. Nothing is drawn here. What has many numbers is a row of them, each at the place a name below says: Arbace reads such a row as it reads any list.
+(ns go.lispm.look (:require [arbace.go :as go]))
+(go/package look :path "lispm/look" :files ["look.go"])
+(go/file "look.go" :doc "Package look finds what the kernel tells of files, file systems and processes: plan/COMMANDS.md.\n" :imports [[syscall "syscall"]]) ; nothing else: the package strings alone would hold the prompt's start up for a second
+
+(go/func parts "parts are the pieces of S between the bytes that are AT, none of them empty.\n" ^{:tag (slice string)} [^string s ^byte at]
+  (let [^{:tag (slice string)} all (zero (slice string))
+        from 0]
+    (for [i 0] (<= i (len s)) (inc! i)
+      (when (or (== i (len s)) (== (aget s i) at))
+        (when (> i from) (set! all (append all (subslice s from i))))
+        (set! from (+ i 1))))
+    all))
+(go/func number "number reads a number in ten's digits; false when S is none.\n" [^string s] :results [int64 bool]
+  (let [v (conv int64 0)
+        below (and (!= s "") (== (aget s 0) \-))
+        digits s]
+    (when below (set! digits (subslice s 1)))
+    (range [_ c (conv (slice byte) digits)]
+      (when (or (< c \0) (> c \9)) (return 0 false))
+      (set! v (+ (* v 10) (conv int64 (- c \0)))))
+    (when below (set! v (- v)))
+    (return v (!= digits ""))))
+
+;; a file: its mode, how many names it has, whose it is, bytes, blocks of 512, the size it is best read in, its number, the device it is on, the one it is; then its times, each in seconds and nanoseconds
+(go/const [Mode iota] [Links] [User] [Group] [Size] [Blocks] [Best] [Number] [On] [Device] [Read] [ReadNano] [Written] [WrittenNano] [Changed] [ChangedNano])
+(go/func File "File is the row of the file at a place; of a link itself, or of what it leads to when that is followed.\n" [^string at ^bool followed] :results [(slice int64) error]
+  (let [s (lit syscall/Stat_t)
+        how syscall/Lstat]
+    (when followed (set! how syscall/Stat))
+    (let [err (how at (addr s))]
+      (when (!= err nil) (return nil err))
+      (return (lit (slice int64) (conv int64 (.-Mode s)) (conv int64 (.-Nlink s)) (conv int64 (.-Uid s)) (conv int64 (.-Gid s)) (.-Size s) (.-Blocks s) (conv int64 (.-Blksize s))
+                   (conv int64 (.-Ino s)) (conv int64 (.-Dev s)) (conv int64 (.-Rdev s))
+                   (.-Sec (.-Atim s)) (.-Nsec (.-Atim s)) (.-Sec (.-Mtim s)) (.-Nsec (.-Mtim s)) (.-Sec (.-Ctim s)) (.-Nsec (.-Ctim s)))
+              nil))))
+(go/func Kind "Kind is what a mode says the file is, a letter as ls has it: - d l p s b c.\n" ^byte [^int64 mode]
+  (aget "?pc?d?b?-?l?s???" (bit-and (>> mode 12) 15)))
+(go/func Target "Target is where the link at a place leads.\n" [^string at] :results [string error]
+  (for [n 256] _ (set! n * 2)
+    (let [b (make (slice byte) n)
+          (values got err) (syscall/Readlink at b)]
+      (cond (!= err nil) (return "" err)
+            (< got n) (return (conv string (subslice b _ got)) nil)))))
+(go/func Names "Names are the names in a directory as they come, without . and ..\n" [^string at] :results [(slice string) error]
+  (let [(values fd err) (syscall/Open at (bit-or syscall/O_RDONLY syscall/O_DIRECTORY syscall/O_CLOEXEC) 0)]
+    (when (!= err nil) (return nil err))
+    (defer (syscall/Close fd))
+    (Within fd)))
+(go/func Within "Within are the names in the directory that is open as FD.\n" [^int fd] :results [(slice string) error]
+  (let [^{:tag (slice string)} names (zero (slice string))
+        b (make (slice byte) 32768)]
+    (while true
+      (let [(values n err) (syscall/ReadDirent fd b)]
+        (when (or (!= err nil) (<= n 0)) (return names err))
+        (set! (values _ _ names) (syscall/ParseDirent (subslice b _ n) -1 names))))))
+(go/func Text "Text is all that a file holds, a small one or one of the kernel's own.\n" [^string at] :results [string error]
+  (let [(values fd err) (syscall/Open at (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)
+        b (make (slice byte) 0 4096)]
+    (when (!= err nil) (return "" err))
+    (defer (syscall/Close fd))
+    (while true
+      (when (== (len b) (cap b)) (set! b (subslice (append b 0) _ (len b))))
+      (let [(values n err) (syscall/Read fd (subslice b (len b) (cap b)))]
+        (cond (== err syscall/EINTR) (continue)
+              (!= err nil) (return "" err)
+              (<= n 0) (return (conv string b) nil))
+        (set! b (subslice b _ (+ (len b) n)))))))
+
+(go/const [Source iota] [Where] [What]) ; of a mounted file system
+(go/func Mounts "Mounts are the file systems there are, each as what it is, where, and its kind.\n" [] :results [(slice (slice string)) error]
+  (let [(values text err) (Text "/proc/mounts")
+        ^{:tag (slice (slice string))} all (zero (slice (slice string)))]
+    (range [_ line (parts text \newline)]
+      (let [p (parts line \space)]
+        (when (>= (len p) 3) (set! all (append all (lit (slice string) (plain (aget p 0)) (plain (aget p 1)) (plain (aget p 2))))))))
+    (return all err)))
+(go/func plain "plain is S with what the kernel writes as \\040 read: blanks in names.\n" ^string [^string s]
+  (let [b (make (slice byte) 0 (len s))]
+    (for [i 0] (< i (len s)) (inc! i)
+      (let [c (aget s i)]
+        (when (and (== c \\) (< (+ i 3) (len s)))
+          (set! c (+ (* (- (aget s (+ i 1)) \0) 64) (* (- (aget s (+ i 2)) \0) 8) (- (aget s (+ i 3)) \0)))
+          (set! i + 3))
+        (set! b (append b c))))
+    (conv string b)))
+
+;; a file system: the size of its blocks, how many, those free, those free for any user, its files, those that can still be made; what it is by the kernel's number, the longest name, its own number, the block it is best read in
+(go/const [Block iota] [All] [Free] [Usable] [Files] [FilesFree] [Magic] [Longest] [Own] [BestBlock])
+(go/func Space "Space is the row of the file system that holds a place.\n" [^string at] :results [(slice int64) error]
+  (let [s (lit syscall/Statfs_t)
+        err (syscall/Statfs at (addr s))]
+    (when (!= err nil) (return nil err))
+    (let [block (conv int64 (.-Frsize s))]
+      (when (== block 0) (set! block (conv int64 (.-Bsize s))))
+      (return (lit (slice int64) block (conv int64 (.-Blocks s)) (conv int64 (.-Bfree s)) (conv int64 (.-Bavail s)) (conv int64 (.-Files s)) (conv int64 (.-Ffree s)) (conv int64 (.-Type s)) (conv int64 (.-Namelen s))
+                   (bit-or (<< (conv int64 (aget (.-X__val (.-Fsid s)) 0)) 32) (conv int64 (conv uint32 (aget (.-X__val (.-Fsid s)) 1)))) (conv int64 (.-Bsize s)))
+              nil))))
+
+(go/func Processes "Processes are the numbers of those there are; of the threads of one, when AT is its /proc/N/task.\n" ^{:tag (slice int64)} [^string at]
+  (let [^{:tag (slice int64)} all (zero (slice int64))
+        (values names _) (Names at)]
+    (range [_ name names]
+      (let [(values n ok) (number name)] (when ok (set! all (append all n)))))
+    all))
+;; a process: its parent, group and session, its terminal, the processor's time it took in hundredths of a second (its own and the kernel's for it), how nice it is, its threads, when it began, in hundredths of a second since
+;; the machine did, its memory in bytes, and what of it is there, in pages
+(go/const [Parent iota] [Family] [Session] [Terminal] [Ticks] [KernelTicks] [Nice] [Threads] [Begun] [Memory] [Pages])
+(go/func Process "Process tells of the one at /proc/N, or /proc/N/task/N: its name, a letter for what it does, its row; no name and no row when it is gone.\n"
+  [^string at] :results [^string name ^string state ^{:tag (slice int64)} row]
+  (let [(values text _) (Text (+ at "/stat"))
+        (values from to) (values 0 (- (len text) 1))]
+    (while (and (< from (len text)) (!= (aget text from) \()) (inc! from)) ; the name may hold any byte, ) and ( too: it goes to the last one
+    (while (and (> to from) (!= (aget text to) \))) (dec! to))
+    (when (<= to from) (return "" "" nil))
+    (let [f (parts (subslice text (+ to 1)) \space)]
+      (when (< (len f) 22) (return "" "" nil))
+      (range [_ i (lit (slice int) 1 2 3 4 11 12 16 17 19 20 21)]
+        (let [(values v _) (number (aget f i))] (set! row (append row v))))
+      (return (subslice text (+ from 1) to) (aget f 0) row))))
+(go/func Words "Words are the words the process at /proc/N was begun with, a zero byte behind each; none of the kernel's own.\n" ^string [^string at]
+  (let [(values text _) (Text (+ at "/cmdline"))] text))

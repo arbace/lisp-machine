@@ -1,0 +1,4 @@
+# the second start: it is killed on the way (bin/boot-user64 lasting)
+(slurp "/note")
+(defn body [i] (apply str (repeat (* 3000 (inc (rem i 5))) (str i " "))))
+(doseq [i (rest (range))] (spit (str "/w" i) (body i)) (sc/Sync) (println "kept" i) (flush) (spit "/unkept" (body (+ 1000 i))))

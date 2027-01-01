@@ -1,0 +1,425 @@
+(in-ns 'go.lispm.text)
+(go/file "hex.go" :doc "xxd and strings are written from what Alpine's do. hexdump follows BSD's hexdump (parse.c and display.c, Copyright (c) 1989 The Regents of the University of California, the three-clause BSD license in LICENSE.md) in how formats and units are built, in the size of a block, the repeated last unit and the folding of equal blocks; it is written in these forms from memory of it, no file was at hand.\n\nCommands that show bytes as numbers and find texts among them: xxd, strings.\n"
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [math "math"] [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+(go/func seenAs "seenAs is a byte as it is shown beside its number.\n" ^byte [^byte b] (when (or (< b 32) (> b 126)) (return \.)) b)
+(go/const hexes "0123456789abcdef")
+
+;; ---- xxd
+(go/func xxd "xxd reads its options behind a change: -ps is -p, not -p and -s.\n" ^int [^{:tag (* Call)} c]
+  (range [i a (.-Args c)] (when (strings/HasPrefix a "-ps") (set! (aget (.-Args c) i) "-p")))
+  (when (not (.options c "g:c:l:s:o:apir")) (return 1))
+  (let [(values plain named width group left skip add) (values (.Has c \p) (.Has c \i) 16 2 math/MaxInt 0 (conv uint64 0))
+        name "-"
+        in (.-In c)
+        out (.-Out c)]
+    (cond named (set! width 12) plain (set! width 30))
+    (range [_ o (.-given c)]
+      (let [(values v err) (strconv/ParseUint (.-value o) 10 63)
+            text (.-value o)]
+        (switch (.-letter o)
+          (case [\g \c])
+          (case [\l \s] (when (strings/HasPrefix text "0x") (set! (values v err) (strconv/ParseUint (subslice text 2) 16 63))))
+          (case [\o]
+            (let [digits (strings/TrimPrefix text "-")]
+              (set! (values v err) (strconv/ParseUint digits 10 64))
+              (when (strings/HasPrefix digits "0x") (set! (values v err) (strconv/ParseUint (subslice digits 2) 16 64)))
+              (when (!= digits text) (set! v (- v)))
+              (set! add v)))
+          (default (continue)))
+        (when (!= err nil) (return (.fail c (+ "invalid number '" text "'"))))
+        (switch (.-letter o)
+          (case [\g] (set! group (conv int v)))
+          (case [\c] (when (!= v 0) (set! width (conv int (min v 65536)))))
+          (case [\l] (set! left (conv int v)))
+          (case [\s] (set! skip (conv int v))))))
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (== (len (.-Args c)) 1)
+      (set! name (aget (.-Args c) 0))
+      (let [(values opened err) (.open c name)]
+        (when (!= err nil)
+          (when (.Has c \r) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+          (return (.fail c (+ name ": " (reason err)))))
+        (set! in opened)))
+    (when (.Has c \r) (return (unxxd c in plain (conv uint64 skip))))
+    (let [s (addr (lit source :Call c :in in :left skip))
+          block (make (slice byte) 0 (max full width))
+          bytes 0
+          called ""]
+      (while (> (.-left s) 0) (set! block (.take s (subslice block _ 0) full)) (when (== (len block) 0) (break)))
+      (set! (.-left s) left)
+      (set! add + (conv uint64 skip))
+      (when (and named (== (len (.-Args c)) 1))
+        (range [_ b (conv (slice byte) name)] (if (letterOrDigit b) (set! called + (conv string (lit (slice byte) b))) (set! called + "_")))
+        (when (and (!= called "") (<= (aget called 0) \9)) (set! called (+ "__" called)))
+        (.Say out (+ "unsigned char " called "[] = {\n")))
+      (while true
+        (set! block (.take s (subslice block _ 0) width))
+        (when (== (len block) 0) (break))
+        (cond
+          plain (range [_ b block] (.Byte out (aget hexes (>> b 4))) (.Byte out (aget hexes (bit-and b 15))))
+          named (range [i b block]
+                  (when (== i 0) (.Byte out \space))
+                  (.Say out " 0x")
+                  (.Byte out (aget hexes (>> b 4)))
+                  (.Byte out (aget hexes (bit-and b 15)))
+                  (.Byte out \,))
+          :else
+          (let [address (+ add (conv uint64 bytes))
+                n 8]
+            (while (and (< n 16) (!= (>> address (conv uint (* 4 n))) 0)) (inc! n))
+            (for [k (- n 1)] (>= k 0) (dec! k) (.Byte out (aget hexes (bit-and (>> address (conv uint (* 4 k))) 15))))
+            (.Say out ": ")
+            (let [used 0]
+              (range [i b block]
+                (when (and (> group 0) (> i 0) (== (% i group) 0)) (.Byte out \space) (inc! used))
+                (.Byte out (aget hexes (>> b 4)))
+                (.Byte out (aget hexes (bit-and b 15)))
+                (set! used + 2))
+              (let [all (* 2 width)]
+                (when (> group 0) (set! all + (/ (- width 1) group)))
+                (.blanks out \space (+ (- all used) 2))))
+            (range [_ b block] (.Byte out (seenAs b)))))
+        (.Byte out \newline)
+        (set! bytes + (len block)))
+      (when (!= called "") (.Say out (+ "};\nunsigned int " called "_len = " (strconv/Itoa bytes) ";\n")))
+      (set! (.-status c) 0) ; what can't be read is told and counts as empty
+      0)))
+
+(go/func hexOf ^int [^byte b]
+  (cond (and (>= b \0) (<= b \9)) (return (conv int (- b \0)))
+        (hexDigit b) (return (conv int (+ (- (bit-or b 0x20) \a) 10))))
+  -1)
+(go/func unxxd
+  "unxxd makes the bytes again from what xxd wrote; each line's go to the place it tells, ADD further. PLAIN: there are digits alone, and blanks and the ends of lines may stand anywhere among them. One sign that is no digit is passed over, at two the rest of the line is.\n"
+  ^int [^{:tag (* Call)} c ^{:tag (* In)} in ^bool plain ^uint64 add]
+  (let [out (.-Out c)
+        (values ^uint64 at) (values 0) ; where the next byte would go
+        half -1]
+    (while true
+      (let [(values line _ ok) (.Line in \newline)
+            odd 0]
+        (when (not ok) (break))
+        (when (not plain)
+          (let [n (bytes/IndexAny line ": \t")]
+            (when (< n 0) (set! n (len line)))
+            (let [(values v err) (strconv/ParseUint (strings/TrimPrefix (conv string (subslice line _ n)) "0x") 16 64)]
+              (when (!= err nil) (return (.fail c (+ "invalid number '" (conv string line) "'"))))
+              (when (and (< n (len line)) (== (aget line n) \:)) (inc! n))
+              (set! (values line half) (values (subslice line n) -1))
+              (set! v + add)
+              (when (!= v at)
+                (.Flush out)
+                (let [(values _ err) (syscall/Seek (.-fd out) (conv int64 (- v at)) 1)]
+                  (when (!= err nil)
+                    (when (< v at) (return (.fail c (+ "cannot seek: " (reason err)))))
+                    (.blanks out 0 (conv int (- v at)))))
+                (set! at v)))))
+        (range [_ b line]
+          (let [d (hexOf b)]
+            (cond
+              (and plain (or (== b 0) (blank b))) (continue)
+              (and (>= half 0) (>= d 0)) (do (.Byte out (conv byte (+ (* 16 half) d))) (inc! at) (set! half -1))
+              (>= half 0) (set! half -1)
+              (>= d 0) (set! (values half odd) (values d 0))
+              :else (do (inc! odd) (when (== odd 2) (break))))))))
+    (.unread c in)
+    0))
+
+;; ---- hexdump
+(go/type unit "A part of a format, 8/2 \"%04x \": TIMES as often SIZE bytes (none of a text or a place), with what stands before, how, and what stands behind; what: the conversion, x d _c _ax, empty for a text alone.\n"
+  (struct ^int times ^bool told ^int size ^string before ^shape as ^string what ^string behind ^int room)) ; room: of how many bytes of a block it disposes, those of further conversions in its text too, which are not shown
+(go/type format "The units that write one block, and of how many bytes it is.\n" (struct ^{:tag (slice unit)} units ^int size))
+(go/var ^{:tag (map byte (slice string)) :doc "What the letters stand for.\n"} forms
+  (lit (map byte (slice string)) [\b (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 16/1 \"%03o \" \"\n\"")]
+         [\c (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 16/1 \"%3_c \" \"\n\"")]
+         [\d (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 8/2 \"  %05u \" \"\n\"")]
+         [\o (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 8/2 \" %06o \" \"\n\"")]
+         [\x (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 8/2 \"   %04x \" \"\n\"")]
+         [\C (lit (slice string) "\"%08.8_Ax\n\"" "\"%08.8_ax  \" 8/1 \"%02x \" \"  \" 8/1 \"%02x \"" "\"  |\" 16/1 \"%_p\" \"|\n\"")]
+         [0 (lit (slice string) "\"%07.7_Ax\n\"" "\"%07.7_ax \" 8/2 \"%04x \" \"\n\"")]))
+(go/const controls "nul soh stx etx eot enq ack bel bs  ht  lf  vt  ff  cr  so  si  dle dc1 dc2 dc3 dc4 nak syn etb can em  sub esc fs  gs  rs  us  ")
+
+(go/method formatOf "formatOf reads a format; false when it is none, which is told.\n" [^{:tag (* Call)} c ^string s] :results [^format f ^bool ok]
+  (let [all s
+        bad (fn [^string why] (.fail c why))]
+    (while true
+      (set! s (unblanked s))
+      (when (== s "") (return f true))
+      (let [u (addr (lit unit :times 1))
+            n (digits s)
+            wrong (+ "bad format {" all "}")]
+        (when (> n 0)
+          (when (or (== n (len s)) (not (or (blank (aget s n)) (== (aget s n) \/)))) (bad wrong) (return f false))
+          (set! (values (.-times u) _) (strconv/Atoi (subslice s _ n)))
+          (set! (.-told u) true)
+          (set! s (unblanked (subslice s n))))
+        (when (strings/HasPrefix s "/") (set! s (unblanked (subslice s 1))))
+        (set! n (digits s))
+        (when (> n 0)
+          (when (or (== n (len s)) (not (blank (aget s n)))) (bad wrong) (return f false))
+          (set! (values (.-size u) _) (strconv/Atoi (subslice s _ n)))
+          (set! s (unblanked (subslice s n))))
+        (when (not (strings/HasPrefix s "\"")) (bad wrong) (return f false))
+        (let [(values text rest closed) (strings/Cut (subslice s 1) "\"")
+              ^{:tag (slice byte)} plain (zero (slice byte))]
+          (when (not closed) (bad wrong) (return f false))
+          (set! s rest)
+          (while (!= text "")
+            (let [b (aget text 0)
+                  k 1]
+              (when (and (== b \\) (> (len text) 1))
+                (let [at (strings/IndexByte "abfnrtv" (aget text 1))]
+                  (when (>= at 0) (set! (values b k) (values (aget "\u0007\u0008\u000c\n\r\t\u000b" at) 2)))))
+              (set! plain (append plain b))
+              (set! text (subslice text k))))
+          (let [why (.read u (conv string plain))]
+            (when (!= why "") (bad why) (return f false)))
+          (set! (.-units f) (append (.-units f) (deref u))))))))
+
+(go/method read "read takes the unit's text apart; what is wrong, if anything is.\n" ^string [^{:tag (* unit)} u ^string text]
+  (let [given (.-size u)
+        first true]
+    (set! (values (.-size u) (.-room u)) (values 0 given))
+    (set! (.-before u) text)
+    (while true
+      (let [at (strings/IndexByte text \%)
+            s (lit shape :places -1)
+            i (+ at 1)
+            size 0]
+        (when (< at 0) (return ""))
+        (while (and (< i (len text)) (strings/Contains " -0+#" (subslice text i (+ i 1))))
+          (switch (aget text i)
+            (case [\space] (set! (.-space s) true)) (case [\-] (set! (.-left s) true)) (case [\0] (set! (.-zeros s) true))
+            (case [\+] (set! (.-plus s) true)) (case [\#] (set! (.-other s) true)))
+          (inc! i))
+        (let [n (digits (subslice text i))]
+          (set! (values (.-width s) _) (strconv/Atoi (+ "0" (subslice text i (+ i n)))))
+          (set! i + n))
+        (when (and (< i (len text)) (== (aget text i) \.))
+          (let [n (digits (subslice text (+ i 1)))]
+            (set! (values (.-places s) _) (strconv/Atoi (+ "0" (subslice text (+ i 1) (+ i n 1)))))
+            (set! i + (+ n 1))))
+        (let [end (min (+ i 1) (len text))
+              more (fn [^int k] (set! end (min (+ i k) (len text))))
+              fits (fn ^bool [& ^{:tag (slice int)} sizes]
+                     (set! size given)
+                     (when (== given 0) (set! size (aget sizes 0)) (return true))
+                     (slices/Contains sizes given))
+              ok true]
+          (cond
+            (== i (len text)) (return (+ "bad conversion character %" (subslice text i)))
+            (== (aget text i) \l) (do (more 2) (set! ok false) (when (and (== (len text) end) (> end i)) (set! ok true))))
+          (let [what (strings/TrimPrefix (subslice text i end) "l")]
+            (switch what
+              (case ["_"]
+                (more 2)
+                (set! what (subslice text i end))
+                (switch what
+                  (case ["_a" "_A"]
+                    (more 3)
+                    (set! what (subslice text i end))
+                    (when (or (< (len what) 3) (not (strings/Contains "dox" (subslice what 2)))) (return (+ "bad conversion character %" (subslice text i))))
+                    (set! ok true))
+                  (case ["_c" "_p" "_u"] (set! ok (fits 1)))
+                  (default (return (+ "bad conversion character %" (subslice text i))))))
+              (case ["c"] (set! ok (fits 1)))
+              (case ["d" "i"] (set! ok (fits 4 1 2 8)))
+              (case ["o" "u" "x" "X"] (set! ok (fits 4 1 2)))
+              (case ["e" "E" "f" "g" "G"] (set! ok (fits 8 4)))
+              (case ["s"]
+                (set! size (max 0 (.-places s)))
+                (cond (> given 0) (set! size given) (< (.-places s) 0) (return "%s needs precision or byte count")))
+              (default (return (+ "bad conversion character %" (subslice text i)))))
+            (when (not ok) (return (+ "bad byte count for conversion character " (strings/Replace (subslice text i) "_p" "cp" 1)))) ; so Alpine names it
+            (if first
+              (let [(values behind _ _) (strings/Cut (subslice text end) "%")]
+                (set! (values (.-before u) (.-as u) (.-what u) (.-behind u) (.-size u)) (values (subslice text _ at) s what behind size))
+                (set! first false))
+              (when (> given 0) (return "byte count with multiple conversion characters")))
+            (when (== given 0) (set! (.-room u) + size))
+            (set! text (subslice text end))))))))
+
+(go/method show "show writes the unit once for B, which stands at ADDRESS; nothing but its width when that is behind the end.\n" [^{:tag (* unit)} u ^{:tag (* Out)} out ^{:tag (slice byte)} b ^int address ^bool over]
+  (let [s (.-as u)
+        text ""
+        (values ^uint64 v) (values 0)]
+    (when (and over (strings/HasPrefix (.-what u) "_a")) (return))
+    (.Say out (.-before u))
+    (when over (.blanks out \space (.-width s)) (.Say out (.-behind u)) (return))
+    (switch (subslice (.-what u) _ (min 2 (len (.-what u))))
+      (case ["_a" "_A"] (.whole s out (aget (.-what u) 2) (conv uint64 address)) (.Say out (.-behind u)) (return))
+      (case ["_p"] (set! text (conv string (lit (slice byte) (seenAs (aget b 0))))))
+      (case ["_c"]
+        (let [at (bytes/IndexByte (lit (slice byte) 0 7 8 12 10 13 9 11) (aget b 0))]
+          (cond (>= at 0) (set! text (+ "\\" (subslice "0abfnrtv" at (+ at 1))))
+                (== (seenAs (aget b 0)) (aget b 0)) (set! text (conv string (subslice b _ 1)))
+                :else (set! text (zeros (strconv/FormatUint (conv uint64 (aget b 0)) 8) 3)))))
+      (case ["_u"]
+        (let [k (conv int (aget b 0))]
+          (cond (< k 32) (set! text (strings/TrimSpace (subslice controls (* 4 k) (+ (* 4 k) 4))))
+                (== k 127) (set! text "del")
+                (< k 127) (set! text (conv string (subslice b _ 1)))
+                :else (do (.whole s out \x (conv uint64 k)) (.Say out (.-behind u)) (return)))))
+      (case ["c"] (set! text (conv string (subslice b _ 1))))
+      (case ["s"]
+        (when (and (>= (.-places s) 0) (< (.-places s) (len b))) (set! b (subslice b _ (.-places s))))
+        (let [n (bytes/IndexByte b 0)] (when (>= n 0) (set! b (subslice b _ n))))
+        (set! text (conv string b)))
+      (case ["e" "E" "f" "g" "G"]
+        (let [f 0.0]
+          (if (== (len b) 4) (set! f (conv float64 (math/Float32frombits (.Uint32 binary/LittleEndian b)))) (set! f (math/Float64frombits (.Uint64 binary/LittleEndian b))))
+          (.float s out (aget (.-what u) 0) f)
+          (.Say out (.-behind u))
+          (return)))
+      (default
+        (switch (len b)
+          (case [1] (set! v (conv uint64 (aget b 0))))
+          (case [2] (set! v (conv uint64 (.Uint16 binary/LittleEndian b))))
+          (case [4] (set! v (conv uint64 (.Uint32 binary/LittleEndian b))))
+          (default (set! v (.Uint64 binary/LittleEndian b))))
+        (let [letter (aget (.-what u) 0)]
+          (cond (and (.-zeros s) (not (.-left s)) (not (.-other s)) (< (.-places s) 0) (< (.-width s) 24) (or (== letter \x) (== letter \o))) ; what every line of a dump is made of
+                (let [^{:tag (array 24 byte)} digits (zero (array 24 byte))
+                      (values n shift) (values 24 (conv uint 4))]
+                  (when (== letter \o) (set! shift 3))
+                  (while (or (!= v 0) (== n 24) (< (- 24 n) (.-width s)))
+                    (dec! n)
+                    (set! (aget digits n) (aget hexes (bit-and v (- (<< 1 shift) 1))))
+                    (set! v (>> v shift)))
+                  (.Write out (subslice digits n)))
+                :else
+                (do (when (or (== letter \d) (== letter \i))
+                      (switch (len b)
+                        (case [1] (set! v (conv uint64 (conv int8 v))))
+                        (case [2] (set! v (conv uint64 (conv int16 v))))
+                        (default (set! v (conv uint64 (conv int32 v)))))) ; as on Alpine: of eight bytes the first four
+                    (.whole s out letter v))))
+        (.Say out (.-behind u))
+        (return)))
+    (set! (.-zeros s) false)
+    (when (and (>= (.-places s) 0) (< (.-places s) (len text)) (!= (.-what u) "c") (!= (.-what u) "_p")) (set! text (subslice text _ (.-places s))))
+    (.wide s out "" text)
+    (.Say out (.-behind u))))
+
+(go/func hexdump ^int [^{:tag (* Call)} c]
+  (let [^{:tag (slice format)} all (zero (slice format))
+        (values size skip) (values 0 0)
+        s (addr (lit source :Call c :names (.-Args c) :left math/MaxInt))
+        limit math/MaxInt
+        ^{:tag (* unit)} tail (zero (* unit)) ; what is written at the end, where that is
+        add (fn ^bool [& ^{:tag (slice string)} texts]
+              (range [_ text texts]
+                (let [(values f ok) (.formatOf c text)] (when (not ok) (return false)) (set! all (append all f))))
+              true)]
+    (when (== (len (.-names s)) 0) (set! (.-names s) (lit (slice string) "-")))
+    (when (and (== (.-Name c) "hd") (not (add (spread (aget forms \C))))) (return 1))
+    (range [_ o (.-given c)]
+      (let [ok true]
+        (switch (.-letter o)
+          (case [\v])
+          (case [\n \s]
+            (let [text (.-value o)
+                  n 0]
+              (if (strings/HasPrefix text "0x")
+                (let [(values v err) (strconv/ParseUint (subslice text 2) 16 63)]
+                  (when (!= err nil) (return (.fail c (+ "invalid number '" text "'"))))
+                  (set! n (conv int v)))
+                (set! (values n ok) (.counted c text)))
+              (if (== (.-letter o) \n) (set! limit n) (set! skip n))))
+          (case [\e] (set! ok (add (.-value o))))
+          (case [\f]
+            (let [(values in err) (.open c (.-value o))]
+              (when (!= err nil) (return (.fail c (+ "can't open '" (.-value o) "': " (reason err)))))
+              (while ok
+                (let [(values line _ more) (.Line in \newline)
+                      text (unblanked (conv string line))]
+                  (when (not more) (break))
+                  (when (and (!= text "") (!= (aget text 0) \#)) (set! ok (add text)))))))
+          (default (set! ok (add (spread (aget forms (.-letter o)))))))
+        (when (not ok) (return 1))))
+    (when (and (== (len all) 0) (not (add (spread (aget forms 0))))) (return 1))
+    (range [i all]
+      (let [f (addr (aget all i))]
+        (range [_ u (.-units f)] (set! (.-size f) + (* (.-times u) (.-room u))))
+        (set! size (max size (.-size f)))))
+    (range [i all]
+      (let [f (addr (aget all i))
+            cut -1] ; at the end's unit a line ends
+        (range [k (.-units f)]
+          (let [u (addr (aget (.-units f) k))]
+            (when (and (== k (- (len (.-units f)) 1)) (< (.-size f) size) (not (.-told u)) (> (.-room u) 0))
+              (set! (.-times u) + (/ (- size (.-size f)) (.-room u))))
+            (when (strings/HasPrefix (.-what u) "_A") (set! tail u) (when (< cut 0) (set! cut k)))))
+        (when (>= cut 0) (set! (.-units f) (subslice (.-units f) _ cut)))))
+    (when (== size 0) (return 0))
+    (let [block (make (slice byte) 0 (max full size))
+          before (make (slice byte) size)
+          (values address starred) (values 0 false)]
+      (for [n skip] (> n 0) _
+        (set! (.-left s) n)
+        (set! block (.take s (subslice block _ 0) (min n full)))
+        (when (== (len block) 0) (break))
+        (set! address + (len block))
+        (set! n - (len block)))
+      (set! (.-left s) limit)
+      (for [first true] true (set! first false)
+        (set! block (.take s (subslice block _ 0) size))
+        (let [n (len block)
+              (values end from past) (values (+ address n) address math/MaxInt)]
+          (when (== n 0) (break))
+          (when (and (not (.Has c \v)) (not first) (bytes/Equal block (subslice before _ n)))
+            (when (not starred) (.Say (.-Out c) "*\n") (set! starred true))
+            (when (== n size) (set! address end) (continue)))
+          (if (== n size) (set! starred false) (set! past end))
+          (set! block (append block (spread (make (slice byte) (- size n)))))
+          (copy before block)
+          (range [i all]
+            (let [(values at rest units) (values from block (.-units (aget all i)))]
+              (range [k units]
+                (let [u (addr (aget units k))]
+                  (for [times (.-times u)] (> times 0) (dec! times)
+                    (cond (!= (.-what u) "") (.show u (.-Out c) (subslice rest _ (min (.-size u) (len rest))) at (>= at past))
+                          :else (.Say (.-Out c) (.-before u)))
+                    (when (and (== times 1) (> (.-times u) 1) (not (and (>= at past) (strings/HasPrefix (.-what u) "_a"))))
+                      (if (== (.-what u) "") (.unblank (.-Out c) (.-before u)) (.unblank (.-Out c) (.-behind u))))
+                    (set! at + (.-size u))
+                    (set! rest (subslice rest (min (.-size u) (len rest)))))))))
+          (set! address end)))
+      (when (and (!= tail nil) (> address 0)) (.show tail (.-Out c) nil address false)))
+    0))
+(go/method unblank "unblank takes back the blank TEXT ended with, if so it did: what is repeated has it only between.\n" [^{:tag (* Out)} o ^string text]
+  (when (and (!= text "") (blank (aget text (- (len text) 1))))
+    (set! (.-buf o) (subslice (.-buf o) _ (- (len (.-buf o)) 1)))))
+
+;; ---- strings
+(go/func stringsOf ^int [^{:tag (* Call)} c]
+  (let [(values least ok) (.whole c (.Last c \n "4") 1 2147483647)
+        base 0]
+    (when (not ok) (return 1))
+    (range [_ o (.-given c)]
+      (when (and (== (.-letter o) \o) (== base 0)) (set! base 8))
+      (when (== (.-letter o) \t)
+        (switch (.-value o) (case ["o"] (set! base 8)) (case ["d"] (set! base 10)) (case ["x"] (set! base 16)) (default (return (.wrong c ""))))))
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (let [(values before n) (values 0 0) ; of what was read before; how much of the piece is seen
+              name (.-Name in)]
+          (when (== (.-fd in) 0) (set! name "{standard input}"))
+          (when (and (== (.-fd in) 0) (> (len (.-Args c)) 0)) (set! name "-"))
+          (while true ; a text stands in the stream until its end is found
+            (let [b (subslice (.-buf in) (.-at in) (.-end in))]
+              (while (and (< n (len b)) (or (and (>= (aget b n) 32) (< (aget b n) 127)) (== (aget b n) \tab))) (inc! n))
+              (when (and (== n (len b)) (.more in)) (continue))
+              (set! b (subslice (.-buf in) (.-at in) (.-end in)))
+              (when (>= n least)
+                (when (.Has c \f) (.Say (.-Out c) (+ name ": ")))
+                (when (> base 0) (.Say (.-Out c) (+ (padded (strconv/FormatInt (conv int64 before) base) 7) " ")))
+                (.keep (.-Out c) (subslice b _ n) true))
+              (when (== n (len b)) (break))
+              (let [k n]
+                (while (and (< k (len b)) (not (or (and (>= (aget b k) 32) (< (aget b k) 127)) (== (aget b k) \tab)))) (inc! k))
+                (set! (.-at in) + k)
+                (set! before + k)
+                (set! n 0)))))))
+    0))

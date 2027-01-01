@@ -1,0 +1,50 @@
+;; Where the small commands differ from busybox on purpose, each with its reason, for test/commands-small.ae. :when sees a case (:cmd, :line, :env) and what busybox and ours gave (:out :err :status :files).
+(let [is (fn [& cmds] (let [s (set cmds)] #(s (:cmd %))))
+      but (fn [a b & ks] (= (apply dissoc a ks) (apply dissoc b ks)))
+      words (fn [c] (map (fn [[_ q w]] (or q w)) (re-seq #"'([^']*)'|(\S+)" (:line c))))
+      core (fn [c] (loop [w (if (= "test" (:cmd c)) (words c) (butlast (words c)))] (if (and (= "!" (first w)) (> (count w) 1)) (recur (rest w)) w)))]
+  [{:name "test: of three or four words the first ( and the last ) enclose what is between them, as POSIX says; busybox reads four as if the last weren't there"
+    :when (fn [c a b] (and ((is "test" "[" "[[") c) (let [w (core c)] (and (#{3 4} (count w)) (= "(" (first w)) (= ")" (last w))))))}
+   {:name "sleep: a wrong number with a point is told whole, 0.5x; busybox tells its end, or how sleep is called"
+    :when (fn [c a b] (and ((is "sleep") c) (str/includes? (:line c) ".") (but a b :err) (re-matches #"(?s)sleep: invalid number '[^']*\.[^']*'\n" (:err b)) (or (= "<help>" (:err a)) (re-matches #"(?s)sleep: invalid number '\d.*'\n" (:err a)))))}
+   {:name "a folder among the files is told, and the status is 1, as Alpine's own cat has it; there some say I/O error, and some take it for an empty file"
+    :when (fn [c a b] (and (str/includes? (:err b) "Is a directory") (= (:out a) (:out b)) (= (:files a) (:files b)) (or (= "" (:err a)) (str/includes? (:err a) "I/O error") (= (:err a) (:err b)))))}
+   {:name "a line goes on behind a zero byte; on Alpine it ends there, and what follows is lost or a line of its own"
+    :when (fn [c a b] (let [ones (fn [x] (cond (string? x) (str/replace x "\u0000" "\u0001") (seq? x) (sort (map #(str/replace % "\u0000" "\u0001") x)) :else x))]
+                        (or (and (:asked c) (= (update-vals b ones) (update-vals (:asked c) ones))))))}
+   {:name "split: -b 0 is no number of bytes; busybox makes empty files until the names run out"
+    :when (fn [c a b] (and ((is "split") c) (= (:err b) "split: invalid number '0'\n") (= {} (:files b)) (= (:err a) "split: suffixes exhausted\n")))}
+   {:name "split: with -a 0 there is one name; busybox goes on counting in the prefix, x y z"
+    :when (fn [c a b] (and ((is "split") c) (str/includes? (:line c) "-a 0") (= (:err b) "split: suffixes exhausted\n")))}
+   {:name "diff -r tells of a folder that only one side has, and of a folder that is a file on the other side; busybox passes over both, even with status 0"
+    :when (fn [c a b] (let [bare (fn [s] (str/replace s #"(?m)^(Only in \S+: (\S+/)?(only2?|e1|deep|t)|File d[12]/t is a .* while file d[12]/t is a .*)\n" ""))]
+                        (and ((is "diff") c) (re-find #"-r" (:line c)) (not= (:out a) (:out b)) (= (bare (:out a)) (bare (:out b))) (= (:err a) (:err b)) (= "1" (:status b)))))}
+   {:name "diff: when a file can't be read the status isn't 0"
+    :when (fn [c a b] (and ((is "diff") c) (but a b :status) (not= "" (:err b)) (= "0" (:status a)) (= "1" (:status b))))}
+   {:name "hexdump -s: when a file ends just where the showing is to begin, the next one follows; busybox begins the file anew"
+    :when (fn [c a b] (and ((is "hexdump" "hd") c) (str/includes? (:line c) "-s 3 c")))}
+   {:name "hexdump -e: %d without a count takes four bytes, as %x does; behind it busybox goes on eight bytes further, and doesn't repeat it"
+    :when (fn [c a b] (and ((is "hexdump" "hd") c) (but a b :out) (re-find #"(^|[^/0-9 ]) *(\d+ +)?\"[^\"%]*%[-+ #0-9.]*[di]" (:line c))))}
+   {:name "xxd -s: nothing is behind the last byte; busybox shows the whole file again when just all of it is passed over"
+    :when (fn [c a b] (and ((is "xxd") c) (str/includes? (:line c) "-s") (but a b :out) (not (str/includes? (:out b) "0x")) (not (re-find #"^[0-9a-f]+: " (:out b)))))}
+   {:name "xxd -i -c 1: as with every other width; busybox writes the digits without 0x and comma"
+    :when (fn [c a b] (and ((is "xxd") c) (str/includes? (:line c) "-c 1 ") (but a b :out) (str/includes? (:out b) " 0x")))}
+   {:name "xxd -i -s: the length told is that of the bytes shown; busybox adds what was passed over"
+    :when (fn [c a b] (and ((is "xxd") c) (str/includes? (:line c) "-i") (str/includes? (:line c) "-s") (but a b :out) (= (str/replace (:out a) #"_len = \d+" "") (str/replace (:out b) #"_len = \d+" ""))))}
+   {:name "xxd -i: the array begins when the file is open"
+    :when (fn [c a b] (and ((is "xxd") c) (but a b :out) (= "" (:out b)) (= "1" (:status b)) (str/starts-with? (:out a) "unsigned char")))}
+   {:name "expr: the smallest number divided by -1 is itself again, as the sum of the largest and 1 is the smallest; busybox is ended by a signal"
+    :when (fn [c a b] (and ((is "expr") c) (= "136" (:status a))))}
+   {:name "date -Ins: now has its nanoseconds; busybox always writes nine zeros"
+    :when (fn [c a b] (and ((is "date") c) (:moves c) (but a b :out) (str/includes? (:line c) "-Ins") (str/includes? (:out a) ",000000000") (= (subs (:out a) 0 17) (subs (:out b) 0 17))))}
+   {:name "base64 -d: what is no letter of it is passed over, and the letters about it count; busybox sometimes loses one before it"
+    :when (fn [c a b] (and ((is "base64") c) (str/includes? (:line c) "-d") (re-find #"[^A-Za-z0-9+/=\n]" (str (:read c)))
+                           (= (:out b) (let [says (zipmap "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (range)) padded? (str/includes? (:read c) "=")]
+                                         (apply str (mapcat (fn [four] (let [n (count four) v (reduce (fn [v x] (+ (* 64 v) (says x 0))) 0 (take 4 (concat four (repeat \A))))]
+                                                                         (when (or (= n 4) padded?) (map #(char (mod (quot v %) 256)) (take (dec n) [65536 256 1]))))) (partition-all 4 (filter says (:read c)))))))))}
+   {:name "base64 -d: a = too many, or apart from the one before it, does no harm; busybox calls the input truncated"
+    :when (fn [c a b] (and ((is "base64" "uudecode") c) (re-find #"=[^=A-Za-z0-9+/]+=|===|=[^=]" (str/replace (str (:read c)) #"[\s]+$" "")) (str/includes? (str (:err a)) "truncated")))}
+   {:name "sha3sum -a: 224, 256, 384 and 512 bits, those of the standard (FIPS 202); busybox makes up others of 32 bits' steps, 128, 160"
+    :when (fn [c a b] (and ((is "sha3sum") c) (str/starts-with? (str (:err b)) "sha3sum: bad -a")))}
+   {:name "a file that can't be read is told and the others go on; busybox's cksum ends there"
+    :when (fn [c a b] (and ((is "cksum") c) (but a b :out) (str/starts-with? (str (:out b)) (str (:out a)))))}])

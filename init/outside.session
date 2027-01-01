@@ -20,14 +20,14 @@ big
 (digest "https://web.test/64m")
 (trust)
 (why #(fetch "https://web.test/"))
-(import '(java.net InetAddress InetSocketAddress Socket))
+(import '(java.util Arrays) '(java.net InetAddress InetSocketAddress Socket))
 (defn to [host port] (doto (Socket.) (.setSoTimeout 20000) (.connect (InetSocketAddress. (InetAddress/getByName host) (int port)) 20000)))
 (defn say [c s] (doto (.getOutputStream c) (.write (.getBytes s "ISO-8859-1")) (.flush)))
 (with-open [c (to "web.test" 80)] (say c "GET /endless HTTP/1.0\r\n\r\n") (alength (.readNBytes (.getInputStream c) 1000000)))
 # there and back, 300,000 bytes; the other side ends when this one has
 (def sent (let [b (byte-array 300000)] (dotimes [i (alength b)] (aset-byte b i (unchecked-byte (* i 31)))) b))
 (defn all [c] (.readAllBytes (.getInputStream c)))
-(defn echo [] (with-open [c (to "echo.test" 7)] (future (.write (.getOutputStream c) sent) (.shutdownOutput c)) (java.util.Arrays/equals (all c) sent)))
+(defn echo [] (with-open [c (to "echo.test" 7)] (future (.write (.getOutputStream c) sent) (.shutdownOutput c)) (Arrays/equals (all c) sent)))
 (echo)
 (frequencies (mapv deref (vec (repeatedly 8 #(future (echo))))))
 # the other side ends first; it resets

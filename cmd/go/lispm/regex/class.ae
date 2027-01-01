@@ -1,0 +1,101 @@
+(in-ns 'go.lispm.regex)
+(go/file "class.go" :imports [[strconv "strconv"] [strings "strings"] [utf8 "unicode/utf8"]])
+
+(go/const names " alnum alpha blank cntrl digit graph lower print punct space upper xdigit")
+(go/const [^byte alnum (+ iota 1)] [alpha] [blank] [cntrl] [digit] [graph] [lower] [printing] [punct] [space] [upper] [xdigit])
+(go/func classOf "classOf is the class of that name, 0 when there is none.\n" ^byte [^string name]
+  (range [i n (strings/Fields names)] (when (== n name) (return (conv byte (+ i 1)))))
+  0)
+
+(go/func char "char is the character at I and how many bytes it has. A byte that belongs to none is one by itself, as every byte beyond ASCII is when WIDE is false: musl's number for it, 0xdf00 and the byte.\n"
+  [^string s ^int i ^bool wide] :results [rune int]
+  (let [b (aget s i)]
+    (when (< b utf8/RuneSelf) (return (conv rune b) 1))
+    (when wide
+      (let [(values c n) (utf8/DecodeRuneInString (subslice s i))]
+        (when (> n 1) (return c n))))
+    (return (bit-or 0xdf00 (conv rune b)) 1)))
+(go/func charBefore "charBefore is the character that ends at I; none, -1, at the beginning.\n" ^rune [^string s ^int i ^bool wide]
+  (when (== i 0) (return -1))
+  (when (and wide (>= (aget s (- i 1)) utf8/RuneSelf))
+    (let [(values c n) (utf8/DecodeLastRuneInString (subslice s _ i))]
+      (when (> n 1) (return c))))
+  (let [(values c _) (char s (- i 1) false)] (return c)))
+
+(go/type span (struct ^rune from ^rune to))
+(go/type run (struct ^rune from ^rune to ^rune step ^rune off))
+(go/var (values ^{:tag (slice span)} letters ^{:tag (slice span)} marks)) ; read from the tables when first asked for
+(go/var (values ^{:tag (slice run)} uppers ^{:tag (slice run)} lowers))
+
+(go/func numbers ^{:tag (slice rune)} [^string s]
+  (let [f (strings/Fields s)
+        all (make (slice rune) (len f))]
+    (range [i one f] (let [(values v _) (strconv/ParseInt one 36 32)] (aset all i (conv rune v))))
+    all))
+(go/func spans ^{:tag (slice span)} [^string s]
+  (let [n (numbers s)
+        all (make (slice span) (/ (len n) 2))
+        at (rune 0)]
+    (range [i all]
+      (let [from (+ at (aget n (* i 2)))]
+        (set! at (+ from (aget n (+ (* i 2) 1))))
+        (aset all i (lit span from at))))
+    all))
+(go/func runs ^{:tag (slice run)} [^string s]
+  (let [n (numbers s)
+        all (make (slice run) (/ (len n) 4))
+        at (rune 0)]
+    (range [i all]
+      (let [k (subslice n (* i 4))]
+        (set! at + (aget k 0))
+        (aset all i (lit run at (+ at (* (aget k 1) (aget k 2))) (aget k 2) (aget k 3)))))
+    all))
+(go/func among ^bool [^rune c ^{:tag (slice span)} all]
+  (let [(values lo hi) (values 0 (len all))]
+    (while (< lo hi)
+      (let [m (/ (+ lo hi) 2)]
+        (cond (< c (.-from (aget all m))) (set! hi m)
+              (> c (.-to (aget all m))) (set! lo (+ m 1))
+              :else (return true))))
+    false))
+(go/func shifted ^rune [^rune c ^{:tag (slice run)} all]
+  (let [(values lo hi) (values 0 (len all))] ; the last run that begins at c or before, and those before it: two may be woven into each other
+    (while (< lo hi) (let [m (/ (+ lo hi) 2)] (if (<= (.-from (aget all m)) c) (set! lo (+ m 1)) (set! hi m))))
+    (for [i (- lo 1)] (and (>= i 0) (> i (- lo 4))) (dec! i)
+      (let [r (aget all i)] (when (and (<= c (.-to r)) (== (% (- c (.-from r)) (.-step r)) 0)) (return (+ c (.-off r))))))
+    c))
+(go/func toUpper ^rune [^rune c]
+  (when (< c 0x80) (when (and (>= c \a) (<= c \z)) (return (- c 32))) (return c))
+  (when (== uppers nil) (set! uppers (runs upperRuns)))
+  (shifted c uppers))
+(go/func toLower ^rune [^rune c]
+  (when (< c 0x80) (when (and (>= c \A) (<= c \Z)) (return (+ c 32))) (return c))
+  (when (== lowers nil) (set! lowers (runs lowerRuns)))
+  (shifted c lowers))
+
+(go/func letter ^bool [^rune c]
+  (when (< c 0x80) (return (and (>= (bit-or c 32) \a) (<= (bit-or c 32) \z))))
+  (when (== letters nil) (set! letters (spans letterSpans)))
+  (among c letters))
+(go/func blankOrEnd ^bool [^rune c] (or (== c 32) (and (>= c 9) (<= c 13)) (== c 0x85) (and (>= c 0x2000) (<= c 0x200a) (!= c 0x2007)) (== c 0x2028) (== c 0x2029) (== c 0x205f) (== c 0x3000)))
+(go/func shown ^bool [^rune c]
+  (or (and (>= c 32) (< c 127)) (and (>= c 0xa0) (< c 0x2028)) (and (>= c 0x202a) (< c 0xd800)) (and (>= c 0xe000) (< c 0xfff9)) (== c 0xfffc) (== c 0xfffd) (and (>= c 0x10000) (< c 0x10ffff) (< (bit-and c 0xffff) 0xfffe))))
+(go/func in "in says whether the character is of the class.\n" ^bool [^rune c ^byte class]
+  (switch class
+    (case [alnum] (return (or (and (>= c \0) (<= c \9)) (letter c))))
+    (case [alpha] (return (letter c)))
+    (case [blank] (return (or (== c 32) (== c 9))))
+    (case [cntrl] (return (or (and (>= c 0) (< c 32)) (and (>= c 127) (< c 0xa0)) (== c 0x2028) (== c 0x2029) (and (>= c 0xfff9) (<= c 0xfffb)))))
+    (case [digit] (return (and (>= c \0) (<= c \9))))
+    (case [graph] (return (and (shown c) (not (blankOrEnd c)))))
+    (case [lower] (return (!= (toUpper c) c)))
+    (case [printing] (return (shown c)))
+    (case [punct]
+      (when (< c 0x80) (return (and (> c 32) (< c 127) (not (letter c)) (not (and (>= c \0) (<= c \9))))))
+      (when (== marks nil) (set! marks (spans markSpans)))
+      (return (among c marks)))
+    (case [space] (return (blankOrEnd c)))
+    (case [upper] (return (!= (toLower c) c)))
+    (case [xdigit] (return (or (and (>= c \0) (<= c \9)) (and (>= (bit-or c 32) \a) (<= (bit-or c 32) \f))))))
+  false)
+(go/func word "word says whether the character is one of a word; none is not.\n" ^bool [^rune c] (or (== c \_) (and (>= c 0) (in c alnum))))

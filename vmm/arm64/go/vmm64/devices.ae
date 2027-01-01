@@ -1,0 +1,103 @@
+;; The disks and the network card, on the board's virtio-mmio slots: virtio.ae, disk.ae and nic.ae as kdvmm has them, a slot's functions around each. The device tree
+;; names every slot that is taken, so the kernel's command line says nothing of them. A request is served inside the store that announces it, under the monitor's
+;; lock; what the wire brings comes from another goroutine, under the same lock, and wakes the processor.
+(in-ns 'go.vmm64)
+
+(go/file "devices.go"
+  :imports [[fmt "fmt"] [io "io"] [board "arbace/a64m/board"]])
+
+;; a page for each, from where QEMU's `virt` has the first of its own, and the interrupts that follow
+(go/var
+  [diskAt (lit place :at 0x0a000000 :irq 48)]
+  [disk2At (lit place :at 0x0a001000 :irq 49)]
+  [cardAt (lit place :at 0x0a002000 :irq 50)])
+
+(go/type plug
+  "plug is a device to be: its place, and what makes it once there is a machine. MAKE is given the device's registers and the machine that it is in.\n"
+  (struct
+    ^place at
+    ^{:tag (func [^mmio r ^{:tag (* monitor)} m] [registers])} make))
+
+(go/method slot "slot puts P's device on the board to be.\n" ^board/Slot [^{:tag (* monitor)} m ^memory mem ^plug p]
+  (let [d ((.-make p) (newMMIO mem (.-at p) (.-line m)) m)]
+    (lit board/Slot :Addr (.-at (.-at p)) :Size 0x1000 :IRQ (conv int (.-irq (.-at p)))
+      :Load (fn ^uint32 [^uint64 off ^int size] (.read d off size))
+      :Store (fn ^error [^uint64 off ^int size ^uint32 v]
+          (when (and (< off 0x100) (!= size 4))
+            (return (fmt/Errorf "a store of %d bytes to the register %#x" size off)))
+          (.write d off v)))))
+
+(go/method line
+  "line is the interrupt's line of a shared number, a level. Whoever changes it has the lock; inside a store of the guest's the processor looks by itself.\n"
+  ^{:tag (func [^bool level])} [^{:tag (* monitor)} m ^uint32 irq]
+  (fn [^bool level]
+    (.Line (.-b m) 0 (conv int irq) level)
+    (when (and level (not (.-asking m)))
+      (.poke m))))
+
+;; ---- what main's options make
+
+(go/type drives
+  "drives is the options: a disk read whole and never written back (-disk), or one that lasts (-disk-file, -disk-layers); one that is only read (-disk2); the card (-net).\n"
+  (struct
+    ^{:tag (* disk)} first ^{:tag (* disk)} second
+    ^{:tag (* nic)} card))
+
+(go/method plugs ^{:tag (slice plug)} [^{:tag (* drives)} d ^string file ^bool ro ^string lasting ^string layers ^string second ^string net]
+  (when [why (diskRefusal file lasting layers ro "" "")] (!= why "")
+    (fail "%s" why))
+  (let [^{:tag (slice plug)} l (zero (slice plug))]
+    (when (!= (+ file lasting layers) "")
+      (set! l (append l (lit plug :at diskAt :make (fn ^registers [^mmio r ^{:tag (* monitor)} _]
+                (if (!= file "")
+                  (set! (.-first d) (newDisk file ro false r))
+                  (set! (.-first d) (newLasting lasting layers false r)))
+                (return (.-first d)))))))
+    (when (!= second "")
+      (when (== (len l) 0)
+        (fail "-disk2 without a first disk"))
+      (set! l (append l (lit plug :at disk2At :make (fn ^registers [^mmio r ^{:tag (* monitor)} _]
+                (set! (.-second d) (newDisk2 second r))
+                (return (.-second d)))))))
+    (switch net
+      (case [""])
+      (case ["inside"]
+        (set! l (append l (lit plug :at cardAt :make (fn ^registers [^mmio r ^{:tag (* monitor)} m]
+                  (set! (.-card d) (newCard r m))
+                  (return (.-card d)))))))
+      (default (fail "-net %s: only `inside`, the invented outside, is here" net)))
+    l))
+
+(go/func newCard "newCard is the card with the invented outside behind it: no socket is opened.\n" ^{:tag (* nic)} [^mmio r ^{:tag (* monitor)} m]
+  (let [(values o p) (newInside)
+      n (addr (lit nic :mmio r))]
+    (set! (.-wire n) (newWire (addr (.-mu m)) n o p (fn [^error err] (.halt m (+ "network: " (.Error err))))))
+    n))
+
+(go/method close
+  "close has a disk that lasts write all it was given, flushed or not: the end is no pulled plug. An error when that failed, or a flush before it.\n"
+  ^error [^{:tag (* drives)} d]
+  (let [f (.-first d)]
+    (when (or (== f nil) (== (.-s f) nil))
+      (return nil))
+    (when (.-broken f)
+      (return (fmt/Errorf "a flush had failed")))
+    (.sync (.-s f))))
+
+(go/method end
+  "end is the disks' and the card's end, under the lock: the report, and the code that the program ends with. A guest that ended well on a disk that may lack something is a 5.\n"
+  ^int [^{:tag (* drives)} d ^io/Writer w ^int code]
+  (when [err (.close d)] (!= err nil)
+    (fmt/Fprintln w "vmm64: the disk may lack what was written:" err)
+    (when (== code 0)
+      (set! code 5)))
+  (.about d w)
+  code)
+
+(go/method about "about is a line for each, for the report.\n" [^{:tag (* drives)} d ^io/Writer w]
+  (when [f (.-first d)] (!= f nil)
+    (fmt/Fprintf w "vmm64: the disk: read %d, written %d, flushed %d, refused %d\n" (aget (.-requests f) 0) (aget (.-requests f) 1) (aget (.-requests f) 2) (.-refused f)))
+  (when [f (.-second d)] (!= f nil)
+    (fmt/Fprintf w "vmm64: the second disk: read %d, refused %d\n" (aget (.-requests f) 0) (.-refused f)))
+  (when (!= (.-card d) nil)
+    (fmt/Fprintf w "vmm64: the network%s\n" (.about (.-wire (.-card d))))))

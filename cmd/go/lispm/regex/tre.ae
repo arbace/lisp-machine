@@ -1,0 +1,653 @@
+;; Derived from TRE as musl 1.2.6 has it: src/regex/regcomp.c, regexec.c and tre.h, Copyright (c) 2001-2009 Ville Laurikari, two-clause BSD licence (its text: LICENSE.md); the errors' texts from regerror.c (musl, MIT).
+;; Which part of the text a group holds is decided there by numbered tags and the rules that place and compare them, not always as POSIX says; so grammar, tags, positions and both searches keep those rules, and with them each answer.
+(in-ns 'go.lispm.regex)
+(go/file "tre.go" :doc "Package regex holds the regular expressions of Alpine's commands: plan/COMMANDS.md.\n" :imports [[slices "slices"] [strings "strings"]])
+
+(go/type How "How says how an expression is read: as an extended one, any case, a newline as the end of a line, as a text without signs, byte by byte; that a match has no letter of a word beside it, or is the whole line.\n" (struct ^bool Extended ^bool Fold ^bool Newline ^bool Literal ^bool Bytes ^bool Word ^bool Line))
+
+;; ---- the tree. A leaf is a character of a range, or something that takes none: nothing, a condition, a tag; or a group's text again
+(go/const [^byte leaf iota] [both] [either] [again])
+(go/const [nothing (- -1 iota)] [holds] [tag] [back]) ; what stands in low then; high is the condition, the tag, the group
+(go/const highest 0x10ffff)
+(go/const [atStart (<< 1 iota)] [atEnd] [freeBefore] [freeBehind] [wordStart] [wordEnd] [wordEdge] [noEdge])
+(go/const words (bit-or freeBefore freeBehind wordStart wordEnd wordEdge noEdge))
+(go/type node
+  (struct ^byte kind ^bool empty ^byte class ; class: the character must be of it; none: and of none of those
+          ^{:tag (slice byte)} none ^rune low ^rune high ^int position ; which leaf it is among those that take something: a bracket's ranges are one
+          ^{:tag (* node)} left ^{:tag (* node)} right ^int min ^int max ; again: left, so many times, -1: any number
+          ^int group ^int groups ^int tags ; the group it is, -1: none; how many are in it; its tags
+          ^{:tag (slice place)} first ^{:tag (slice place)} last)) ; the places it may begin and end at
+(go/type place (struct ^int position ^rune low ^rune high ^byte class ^{:tag (slice byte)} none ^int group ^{:tag (slice int)} tags ^int holds))
+
+(go/func leafOf ^{:tag (* node)} [^rune low ^rune high ^int position] (addr (lit node :low low :high high :position position :group -1)))
+(go/func pair ^{:tag (* node)} [^byte kind ^{:tag (* node)} left ^{:tag (* node)} right]
+  (when (== left nil) (return right))
+  (addr (lit node :kind kind :left left :right right :group -1 :groups (+ (.-groups left) (.-groups right)))))
+(go/func repeated ^{:tag (* node)} [^{:tag (* node)} what ^int min ^int max] (addr (lit node :kind again :left what :min min :max max :group -1 :groups (.-groups what))))
+
+;; ---- the grammar, with musl's additions: \+ \? \| in a basic expression, \w \s \d and theirs, \t \n \x41, \b \B \< \>
+(go/type parser (struct ^string s ^How how ^int at ^int start ^int position ^int back ^int groups ^bool loose ^bool weak ^{:tag (* node)} node)) ; loose: a group's text again is read as any text; weak: conditions as nothing
+(go/const [badText "Invalid regexp"] [badElement "Unknown collating element"] [badClass "Unknown character class name"] [badEscape "Trailing backslash"] [badBack "Invalid back reference"] [openBracket "Missing ']'"] [openGroup "Missing ')'"]
+  [openBrace "Missing '}'"] [badBrace "Invalid contents of {}"] [badRange "Invalid character range"] [tooLarge "Out of memory"] [badRepeat "Repetition not preceded by valid expression"])
+(go/const mostTimes 255)
+
+(go/func at ^byte [^string s ^int i] (when (< i (len s)) (return (aget s i))) 0)
+(go/method leaf [^{:tag (* parser)} p ^rune low ^rune high] (set! (.-node p) (leafOf low high (.-position p))) (inc! (.-position p)))
+
+(go/type range1 (struct ^rune low ^rune high ^byte class))
+(go/method bracket "bracket reads what is in brackets, from I on; where it ends.\n" [^{:tag (* parser)} p ^string s ^int i] :results [^int end ^string wrong]
+  (let [^{:tag (slice range1)} ranges (zero (slice range1))
+        ^{:tag (slice byte)} none (zero (slice byte))
+        wide (not (.-Bytes (.-how p)))
+        other (== (at s i) \^)]
+    (when other (inc! i))
+    (for [start i] true _
+      (when (>= i (len s)) (return i openBracket))
+      (let [(values c n) (char s i wide)
+            (values b next) (values (aget s i) (at s (+ i 1)))
+            r (lit range1 c c 0)]
+        (cond (and (== b \]) (!= i start)) (do (set! end (+ i 1)) (break))
+              (and (== b \-) (!= i start) (!= next \]) (or (!= next \-) (== (at s (+ i 2)) \]))) (return i badRange)
+              (and (== b \[) (or (== next \.) (== next \=))) (return i badElement))
+        (if (and (== b \[) (== next \:))
+          (let [name (subslice s (+ i 2) (min (len s) (+ i 2 14)))
+                k (strings/IndexByte name \:)]
+            (when (< k 0) (return i badClass))
+            (set! (.-class r) (classOf (subslice name _ k)))
+            (when (or (== (.-class r) 0) (!= (at s (+ i k 3)) \])) (return i badClass))
+            (set! (values (.-low r) (.-high r)) (values 0 highest))
+            (set! i + (+ k 4)))
+          (do (set! i + n)
+              (when (and (== (at s i) \-) (!= (at s (+ i 1)) \]))
+                (inc! i)
+                (when (>= i (len s)) (return i badRange))
+                (set! (values (.-high r) n) (char s i wide))
+                (when (> (.-low r) (.-high r)) (return i badRange))
+                (set! i + n))))
+        (when (and other (!= (.-class r) 0))
+          (when (== (len none) 64) (return i tooLarge))
+          (set! none (append none (.-class r)))
+          (continue))
+        (set! ranges (append ranges r))
+        (when (and (.-Fold (.-how p)) (== (.-class r) 0)) (set! ranges (folded ranges (.-low r) (.-high r))))))
+    (when other
+      (when (.-Newline (.-how p)) (set! ranges (append ranges (lit range1 \newline \newline 0))))
+      (slices/SortFunc ranges (fn ^int [^range1 a ^range1 b] (conv int (- (.-low a) (.-low b)))))
+      (let [^{:tag (slice range1)} between (zero (slice range1))
+            from (rune 0)]
+        (range [_ r (append ranges (lit range1 (+ highest 1) (+ highest 1) 0))]
+          (when (> (.-low r) from) (set! between (append between (lit range1 from (- (.-low r) 1) 0))))
+          (set! from (max from (+ (.-high r) 1))))
+        (set! ranges between)))
+    (set! (.-node p) nil)
+    (range [_ r ranges]
+      (let [l (leafOf (.-low r) (.-high r) (.-position p))]
+        (set! (values (.-class l) (.-none l)) (values (.-class r) none))
+        (set! (.-node p) (pair either (.-node p) l))))
+    (inc! (.-position p))
+    (when (== (.-node p) nil) (return end tooLarge))
+    (return end "")))
+(go/func folded "folded adds the other case of each character from LOW to HIGH.\n" ^{:tag (slice range1)} [^{:tag (slice range1)} ranges ^rune low ^rune high]
+  (for [c low] (<= c high) (inc! c)
+    (let [o (toUpper c)]
+      (when (== o c) (set! o (toLower c)))
+      (when (== o c) (continue))
+      (let [l (addr (aget ranges (- (len ranges) 1)))]
+        (if (== (+ (.-high l) 1) o) (set! (.-high l) o) (set! ranges (append ranges (lit range1 o o 0)))))))
+  ranges)
+
+(go/func hex ^rune [^byte c]
+  (cond (and (>= c \0) (<= c \9)) (return (conv rune (- c \0)))
+        (and (>= (bit-or c 32) \a) (<= (bit-or c 32) \f)) (return (conv rune (+ (- (bit-or c 32) \a) 10))))
+  -1)
+(go/method atom "atom reads one thing that can be repeated; what is wrong with it.\n" ^string [^{:tag (* parser)} p]
+  (let [(values s ext i) (values (.-s p) (.-Extended (.-how p)) (.-at p))
+        special (fn ^string [^rune low ^rune high ^int n] (when (and (.-weak p) (== low holds)) (set! low nothing)) (set! (.-node p) (leafOf low high -1)) (set! (.-at p) (+ i n)) "")]
+    (when (>= i (len s)) (return (special nothing -1 0)))
+    (when (not (.-Literal (.-how p)))
+      (switch (aget s i)
+        (case [\[]
+          (let [(values end wrong) (.bracket p s (+ i 1))] (set! (.-at p) end) (return wrong)))
+        (case [\\]
+          (let [c (at s (+ i 1))]
+            (when (== (+ i 1) (len s)) (return badEscape))
+            (let [k (strings/IndexByte "tnrfae" c)
+                  sets ""]
+              (when (>= k 0)
+                (.leaf p (conv rune (aget "\t\n\r\u000c\u0007\u001b" k)) (conv rune (aget "\t\n\r\u000c\u0007\u001b" k)))
+                (set! (.-at p) (+ i 2))
+                (return ""))
+              (switch c
+                (case [\w] (set! sets "[:alnum:]_]")) (case [\W] (set! sets "^[:alnum:]_]"))
+                (case [\s] (set! sets "[:space:]]")) (case [\S] (set! sets "^[:space:]]"))
+                (case [\d] (set! sets "[:digit:]]")) (case [\D] (set! sets "^[:digit:]]"))
+                (case [\b] (return (special holds wordEdge 2)))
+                (case [\B] (return (special holds noEdge 2)))
+                (case [\<] (return (special holds wordStart 2)))
+                (case [\>] (return (special holds wordEnd 2)))
+                (case [\x]
+                  (let [(values v most) (values (rune 0) 2)]
+                    (set! i + 2)
+                    (when (== (at s i) \{) (set! most 8) (inc! i))
+                    (for [k 0] (and (< k most) (<= v highest) (>= (hex (at s i)) 0)) (inc! k) (set! v (+ (* v 16) (hex (at s i)))) (inc! i))
+                    (when (== most 8)
+                      (when (!= (at s i) \}) (return openBrace))
+                      (inc! i))
+                    (.leaf p v v)
+                    (set! (.-at p) i)
+                    (return "")))
+                (case [\{ \+ \?] (when (not ext) (return badRepeat)))
+                (case [\|] (when (not ext) (return (special nothing -1 0))))
+                (default
+                  (when (and (not ext) (>= c \1) (<= c \9))
+                    (if (.-loose p) (do (.leaf p 0 highest) (set! (.-node p) (repeated (.-node p) 0 -1)))
+                      (.leaf p back (conv rune (- c \0))))
+                    (set! (.-back p) (max (.-back p) (conv int (- c \0))))
+                    (set! (.-at p) (+ i 2))
+                    (return ""))))
+              (when (!= sets "")
+                (set! (.-at p) (+ i 2))
+                (let [(values _ wrong) (.bracket p sets 0)] (return wrong)))
+              (inc! i)))) ; any other is itself
+        (case [\.]
+          (if (.-Newline (.-how p))
+            (do (.leaf p 0 (- \newline 1))
+                (let [below (.-node p)] (.leaf p (+ \newline 1) highest) (set! (.-node p) (pair either below (.-node p)))))
+            (.leaf p 0 highest))
+          (inc! (.-at p))
+          (return ""))
+        (case [\^] (when (or ext (== i (.-start p))) (return (special holds atStart 1)))) ; in a basic one only at the beginning, of a group too
+        (case [\$] (when (or ext (== (+ i 1) (len s)) (and (== (at s (+ i 1)) \\) (or (== (at s (+ i 2)) \)) (== (at s (+ i 2)) \|)))) (return (special holds atEnd 1))))
+        (case [\* \{ \+ \?] (when ext (return badRepeat)))
+        (case [\|] (when ext (return (special nothing -1 0))))))
+    (let [(values c n) (char s i (not (.-Bytes (.-how p))))]
+      (if (and (.-Fold (.-how p)) (or (!= (toUpper c) c) (!= (toLower c) c)))
+        (set! (.-node p) (pair either (leafOf (toUpper c) (toUpper c) (.-position p)) (leafOf (toLower c) (toLower c) (.-position p))))
+        (set! (.-node p) (leafOf c c (.-position p))))
+      (inc! (.-position p))
+      (set! (.-at p) (+ i n))
+      "")))
+
+(go/func times "times reads the numbers in braces, from I on; where they end, 0 when they are wrong.\n" [^string s ^int i ^bool ext] :results [^int end ^int min ^int max]
+  (let [number (fn ^int []
+                 (when (or (< (at s i) \0) (> (at s i) \9)) (return -1))
+                 (let [n 0]
+                   (while (and (>= (at s i) \0) (<= (at s i) \9) (<= n mostTimes)) (set! n (+ (* n 10) (conv int (- (at s i) \0)))) (inc! i))
+                   (return n)))]
+    (set! min (number))
+    (set! max min)
+    (when (== (at s i) \,) (inc! i) (set! max (number)))
+    (when (or (and (< max min) (>= max 0)) (> max mostTimes) (> min mostTimes) (< min 0)) (return 0 0 0))
+    (when (not ext) (when (!= (at s i) \\) (return 0 0 0)) (inc! i))
+    (when (!= (at s i) \}) (return 0 0 0))
+    (return (+ i 1) min max)))
+(go/method repeats "repeats reads the signs of repetition behind the node.\n" ^string [^{:tag (* parser)} p]
+  (let [ext (.-Extended (.-how p))]
+    (while (not (.-Literal (.-how p)))
+      (let [(values k c) (values (.-at p) (at (.-s p) (.-at p)))]
+        (when (and (== c \\) (not ext)) (inc! k) (set! c (at (.-s p) k)) (when (== c \*) (break)))
+        (when (and (!= c \*) (or (and (!= c \+) (!= c \?) (!= c \{)) (and (not ext) (== k (.-at p))))) (break))
+        (when (and (not ext) (== k (+ (.-start p) 1)) (== (aget (.-s p) (- k 1)) \^)) (break)) ; ^* at the beginning of a basic one
+        (let [(values end min max) (values (+ k 1) 0 -1)]
+          (switch c
+            (case [\+] (set! min 1))
+            (case [\?] (set! max 1))
+            (case [\{]
+              (set! (values end min max) (times (.-s p) (+ k 1) ext))
+              (when (== end 0) (return badBrace))))
+          (set! (.-at p) end)
+          (if (== max 0) (set! (.-node p) (leafOf nothing -1 -1)) (set! (.-node p) (repeated (.-node p) min max)))))))
+  "")
+(go/type opened (struct ^{:tag (* node)} whole ^{:tag (* node)} branch ^int group))
+(go/method parse "parse reads the whole; what is wrong with it.\n" ^string [^{:tag (* parser)} p]
+  (let [^{:tag (slice opened)} open (zero (slice opened))
+        ^{:tag (* node)} whole nil
+        ^{:tag (* node)} branch nil
+        (values groups group) (values 1 0)
+        ext (.-Extended (.-how p))
+        sign (fn ^bool [^byte c] ; whether c stands here as a sign: bare in an extended one, behind a backslash in a basic one
+               (cond (.-Literal (.-how p)) (return false)
+                     ext (return (== (at (.-s p) (.-at p)) c)))
+               (and (== (at (.-s p) (.-at p)) \\) (== (at (.-s p) (+ (.-at p) 1)) c)))
+        wide 2]
+    (when ext (set! wide 1))
+    (while true
+      (when (sign \()
+        (set! open (append open (lit opened whole branch group)))
+        (set! (values group whole branch) (values groups nil nil))
+        (inc! groups)
+        (set! (.-at p) + wide)
+        (set! (.-start p) (.-at p))
+        (continue))
+      (if (and (sign \)) (or (not ext) (> (len open) 0)))
+        (set! (.-node p) (leafOf nothing -1 -1))
+        (when [wrong (.atom p)] (!= wrong "") (return wrong)))
+      (while true
+        (when [wrong (.repeats p)] (!= wrong "") (return wrong))
+        (set! branch (pair both branch (.-node p)))
+        (let [over (>= (.-at p) (len (.-s p)))
+              closes (and (sign \)) (or (not ext) (> (len open) 0)))]
+          (when (not (or over closes (sign \|))) (break))
+          (set! whole (pair either whole branch))
+          (set! branch nil)
+          (when (not (or over closes)) (set! (.-at p) + wide) (set! (.-start p) (.-at p)) (break))
+          (when (and closes (== (len open) 0)) (return openGroup))
+          (when (>= (.-group whole) 0) (set! whole (addr (lit node :kind both :left (leafOf nothing -1 -1) :right whole :groups (.-groups whole))))) ; a group that is all of another
+          (set! (.-group whole) group)
+          (inc! (.-groups whole))
+          (set! (.-node p) whole)
+          (when over
+            (when (> (len open) 0) (return openGroup))
+            (when (>= (.-back p) groups) (return badBack))
+            (set! (.-groups p) groups)
+            (return ""))
+          (set! (.-at p) + wide)
+          (let [o (aget open (- (len open) 1))]
+            (set! open (subslice open _ (- (len open) 1)))
+            (set! (values whole branch group) (values (.-whole o) (.-branch o) (.-group o)))))))))
+
+;; ---- the tags: the places in the tree that must be remembered so that the groups' ends are known, and for each whether the smaller or the larger one is better when two ways lead to the same place
+(go/type groupEnds (struct ^int from ^int to ^{:tag (slice int)} in)) ; the tags of its ends; the groups it is in
+(go/type tagger
+  (struct ^bool counts ; the first of two walks only counts
+          ^{:tag (slice int)} waiting ^int base ; the ends of groups that wait for the next tag: twice the group's number, and 1 when it is its end; those before base can't be seen
+          ^{:tag (slice int)} inside ^int tag ^int next ^int all ^bool larger
+          ^{:tag (slice bool)} least ^{:tag (slice groupEnds)} ends))
+(go/method set "set gives the tag to all that wait.\n" [^{:tag (* tagger)} t ^int tag]
+  (range [_ w (subslice (.-waiting t) (.-base t))]
+    (let [e (addr (aget (.-ends t) (/ w 2)))] (if (== (% w 2) 0) (set! (.-from e) tag) (set! (.-to e) tag))))
+  (set! (.-waiting t) (subslice (.-waiting t) _ (.-base t))))
+(go/method before "before puts the tag before the node if any end waits; whether it did.\n" ^bool [^{:tag (* tagger)} t ^{:tag (* node)} n]
+  (when (== (len (.-waiting t)) (.-base t)) (return false))
+  (if (.-counts t) (set! (.-waiting t) (subslice (.-waiting t) _ (.-base t)))
+    (let [inner (new node)]
+      (set! @inner @n)
+      (set! (values (.-group inner) (.-groups inner) (.-tags inner)) (values -1 0 0))
+      (set! (values (.-kind n) (.-left n) (.-right n)) (values both (leafOf tag (conv rune (.-tag t)) -1) inner))
+      (aset (.-least t) (.-tag t) (not (.-larger t)))
+      (.set t (.-tag t))))
+  (set! (.-tag t) (.-next t))
+  (inc! (.-all t))
+  (inc! (.-next t))
+  true)
+(go/method behind [^{:tag (* tagger)} t ^{:tag (* node)} n ^int tag1]
+  (let [inner (new node)]
+    (set! @inner @n)
+    (set! (values (.-group inner) (.-groups inner) (.-tags inner)) (values -1 0 0))
+    (set! (values (.-kind n) (.-left n) (.-right n)) (values both inner (leafOf tag (conv rune tag1) -1)))))
+(go/method walk [^{:tag (* tagger)} t ^{:tag (* node)} n]
+  (let [group (.-group n)]
+    (when (>= group 0)
+      (set! (.-waiting t) (append (.-waiting t) (* group 2)))
+      (when (not (.-counts t)) (set! (.-in (aget (.-ends t) group)) (slices/Clone (.-inside t))))
+      (set! (.-inside t) (append (.-inside t) group)))
+    (let [(values left right) (values (.-left n) (.-right n))]
+      (switch (.-kind n)
+        (case [leaf]
+          (when (and (or (>= (.-low n) 0) (== (.-low n) back)) (.before t n) (.-counts t)) (set! (.-tags n) 1)))
+        (case [both]
+          (let [(values after kept) (values (+ (.-next t) (.-tags left)) -1)]
+            (when (and (> (.-tags left) 0) (> (.-tags right) 0)) (set! kept (.-next t)) (inc! (.-next t)))
+            (.walk t left)
+            (set! (.-next t) after)
+            (when (>= kept 0) (set! (.-tag t) kept))
+            (.walk t right)
+            (when (.-counts t) (set! (.-tags n) (+ (.-tags left) (.-tags right))))))
+        (case [again]
+          (let [added (.before t n)]
+            (set! (.-larger t) false)
+            (.walk t left)
+            (set! (.-larger t) true)
+            (when (.-counts t) (set! (.-tags n) (.-tags left)) (when added (inc! (.-tags n))))))
+        (case [either]
+          (let [(values l r) (values (.-tag t) (.-next t))
+                base (.-base t)
+                many (> (.-groups n) 0)]
+            (when (> (len (.-waiting t)) base) (set! (values l r) (values (.-next t) (+ (.-next t) 1))))
+            (let [added (.before t n)]
+              (when many (set! (.-tag t) (+ (.-next t) 1)) (set! (.-next t) + 2))
+              (.walk t left)
+              (set! (.-base t) (len (.-waiting t)))
+              (.walk t right)
+              (set! (.-base t) base)
+              (when (.-counts t)
+                (set! (.-tags n) (+ (.-tags left) (.-tags right)))
+                (when added (inc! (.-tags n)))
+                (when many (set! (.-tags n) + 2)))
+              (when many ; the left way is the better one
+                (when (not (.-counts t)) (.behind t left l) (.behind t right r))
+                (set! (.-all t) + 2))
+              (set! (.-larger t) true)))))
+      (when (>= group 0)
+        (set! (.-waiting t) (append (.-waiting t) (+ (* group 2) 1)))
+        (set! (.-inside t) (subslice (.-inside t) _ (- (len (.-inside t)) 1)))))))
+
+;; ---- repetitions with numbers become copies, one behind the other
+(go/type expander (struct ^int add ^int total ^int highest ^int depth ^int made ^{:tag (slice bool)} least))
+(go/const mostNodes 1000000)
+(go/method copy "copy copies the tree, its leaves moved on by add: without its tags, or with the first of them the larger the better.\n"
+  ^{:tag (* node)} [^{:tag (* expander)} x ^{:tag (* node)} n ^int add ^{:tag (* int)} leaves ^bool bare ^{:tag (* bool)} first]
+  (let [c (new node)]
+    (inc! (.-made x))
+    (set! @c @n)
+    (set! (.-group c) -1)
+    (when (> (.-made x) mostNodes) (return c))
+    (cond (!= (.-kind n) leaf)
+          (do (set! (.-left c) (.copy x (.-left n) add leaves bare first))
+              (when (!= (.-right n) nil) (set! (.-right c) (.copy x (.-right n) add leaves bare first))))
+          (or (>= (.-low n) 0) (== (.-low n) back)) (do (set! (.-position c) + add) (inc! @leaves) (set! (.-highest x) (max (.-highest x) (.-position c))))
+          (and (== (.-low n) tag) bare) (set! (values (.-low c) (.-high c)) (values nothing -1))
+          (and (== (.-low n) tag) @first) (do (when (!= (.-least x) nil) (aset (.-least x) (.-high n) false)) (set! @first false)))
+    c))
+(go/method expand [^{:tag (* expander)} x ^{:tag (* node)} n]
+  (when (> (.-made x) mostNodes) (return))
+  (switch (.-kind n)
+    (case [leaf] (when (or (>= (.-low n) 0) (== (.-low n) back)) (set! (.-position n) + (.-add x)) (set! (.-highest x) (max (.-highest x) (.-position n)))))
+    (case [both either] (.expand x (.-left n)) (.expand x (.-right n)))
+    (case [again]
+      (let [(values add counted) (values (.-add x) (or (> (.-min n) 1) (> (.-max n) 1)))]
+        (when counted (set! (.-add x) 0))
+        (inc! (.-depth x))
+        (.expand x (.-left n))
+        (set! (.-add x) add)
+        (when counted
+          (let [^{:tag (* node)} seq nil
+                ^{:tag (* node)} rest nil
+                saved (.-add x)
+                next (fn ^{:tag (* node)} [^bool bare ^bool first]
+                       (let [leaves 0]
+                         (set! saved (.-add x))
+                         (let [c (.copy x (.-left n) (.-add x) (addr leaves) bare (addr first))]
+                           (set! (.-add x) + leaves)
+                           (return c))))]
+            (for [j 0] (< j (.-min n)) (inc! j) (set! seq (pair both seq (next (< (+ j 1) (.-min n)) (== (+ j 1) (.-min n))))))
+            (if (< (.-max n) 0) (set! rest (repeated (next false false) 0 -1))
+              (for [j (.-min n)] (< j (.-max n)) (inc! j)
+                (let [c (next false false)]
+                  (when (!= rest nil) (set! c (pair both c rest)))
+                  (set! rest (pair either (leafOf nothing -1 -1) c)))))
+            (set! (.-add x) saved)
+            (cond (== seq nil) (set! seq rest)
+                  (!= rest nil) (set! seq (pair both seq rest)))
+            (set! (values (.-kind n) (.-low n) (.-high n) (.-class n) (.-none n) (.-position n)) (values (.-kind seq) (.-low seq) (.-high seq) (.-class seq) (.-none seq) (.-position seq)))
+            (set! (values (.-left n) (.-right n) (.-min n) (.-max n)) (values (.-left seq) (.-right seq) (.-min seq) (.-max seq)))))
+        (dec! (.-depth x))
+        (set! (.-total x) + (- (.-add x) add))
+        (when (== (.-depth x) 0) (set! (.-add x) (.-total x)))))))
+
+;; ---- where each node may begin and end, and from there the moves: from each place, by the character that stands there, to the next
+(go/func passed "passed walks through a node that may take nothing, as POSIX has it, and collects what stands on that way.\n" [^{:tag (* node)} n ^{:tag (* (slice int))} tags ^{:tag (* int)} conditions]
+  (switch (.-kind n)
+    (case [leaf]
+      (switch (.-low n)
+        (case [tag] (when (not (slices/Contains @tags (conv int (.-high n)))) (set! @tags (append @tags (conv int (.-high n))))))
+        (case [holds] (set! @conditions bit-or (conv int (.-high n))))))
+    (case [either] (if (.-empty (.-left n)) (passed (.-left n) tags conditions) (passed (.-right n) tags conditions)))
+    (case [both] (passed (.-right n) tags conditions) (passed (.-left n) tags conditions))
+    (case [again] (when (.-empty (.-left n)) (passed (.-left n) tags conditions)))))
+(go/func joined "joined are the places of A and of B, those of A with the tags and the conditions of what lies between.\n" ^{:tag (slice place)} [^{:tag (slice place)} a ^{:tag (slice place)} b ^{:tag (slice int)} tags ^int conditions]
+  (let [all (make (slice place) 0 (+ (len a) (len b)))]
+    (range [_ p a]
+      (set! (.-holds p) bit-or conditions)
+      (when (> (len tags) 0) (set! (.-tags p) (append (subslice (.-tags p) _ (len (.-tags p)) (len (.-tags p))) (spread tags))))
+      (set! all (append all p)))
+    (append all (spread b))))
+(go/func edges [^{:tag (* node)} n]
+  (when (!= (.-left n) nil) (edges (.-left n)))
+  (when (!= (.-right n) nil) (edges (.-right n)))
+  (let [(values l r) (values (.-left n) (.-right n))]
+    (switch (.-kind n)
+      (case [leaf]
+        (set! (.-empty n) (and (< (.-low n) 0) (!= (.-low n) back)))
+        (when (not (.-empty n))
+          (let [p (lit place :position (.-position n) :low (.-low n) :high (.-high n) :class (.-class n) :none (.-none n))]
+            (when (== (.-low n) back) (set! (values (.-low p) (.-high p) (.-group p)) (values 0 highest (conv int (.-high n)))))
+            (set! (values (.-first n) (.-last n)) (values (lit (slice place) p) (lit (slice place) p))))))
+      (case [either]
+        (set! (.-empty n) (or (.-empty l) (.-empty r)))
+        (set! (values (.-first n) (.-last n)) (values (joined (.-first l) (.-first r) nil 0) (joined (.-last l) (.-last r) nil 0))))
+      (case [again]
+        (set! (.-empty n) (or (== (.-min n) 0) (.-empty l)))
+        (set! (values (.-first n) (.-last n)) (values (.-first l) (.-last l))))
+      (case [both]
+        (set! (.-empty n) (and (.-empty l) (.-empty r)))
+        (set! (values (.-first n) (.-last n)) (values (.-first l) (.-last r)))
+        (when (.-empty l)
+          (let [^{:tag (slice int)} tags (zero (slice int)) conditions 0] (passed l (addr tags) (addr conditions)) (set! (.-first n) (joined (.-first r) (.-first l) tags conditions))))
+        (when (.-empty r)
+          (let [^{:tag (slice int)} tags (zero (slice int)) conditions 0] (passed r (addr tags) (addr conditions)) (set! (.-last n) (joined (.-last l) (.-last r) tags conditions))))))))
+
+(go/type move (struct ^rune low ^rune high ^int to ^byte class ^{:tag (slice byte)} none ^int holds ^int group ^{:tag (slice int)} tags)) ; group: its text must stand here, not a character
+(go/type program "An expression ready to be searched for: from each place the moves, where to begin, the place that is the end.\n"
+  (struct How ^{:tag (slice (slice move))} moves ^{:tag (slice move)} begin ^int end
+          ^int tags ^{:tag (slice bool)} least ^{:tag (slice groupEnds)} groups ^bool backs ^int size
+          room)) ; what a search works in
+(go/method lead "lead makes the moves from each place of A to each of B.\n" [^{:tag (* program)} g ^{:tag (slice place)} a ^{:tag (slice place)} b]
+  (range [i a]
+    (let [(values p last) (values (addr (aget a i)) -1)]
+      (range [k b]
+        (let [q (addr (aget b k))]
+          (when (== (.-position q) last) (continue)) ; the next range of a bracket
+          (set! last (.-position q))
+          (let [m (lit move :low (.-low p) :high (.-high p) :to (.-position q) :class (.-class p) :none (.-none p) :holds (bit-or (.-holds p) (.-holds q)) :group (.-group p) :tags (.-tags p))]
+            (if (== (len (.-tags p)) 0) (set! (.-tags m) (.-tags q))
+              (range [_ t (.-tags q)] (when (not (slices/Contains (.-tags p) t)) (set! (.-tags m) (append (subslice (.-tags m) _ (len (.-tags m)) (len (.-tags m))) t)))))
+            (inc! (.-size g))
+            (aset (.-moves g) (.-position p) (append (aget (.-moves g) (.-position p)) m))))))))
+(go/method build [^{:tag (* program)} g ^{:tag (* node)} n]
+  (cond (> (.-size g) (* mostNodes 4)) (return)
+        (== (.-kind n) both) (.lead g (.-last (.-left n)) (.-first (.-right n)))
+        (and (== (.-kind n) again) (< (.-max n) 0)) (.lead g (.-last (.-left n)) (.-first (.-left n))))
+  (when (!= (.-left n) nil) (.build g (.-left n)))
+  (when (!= (.-right n) nil) (.build g (.-right n))))
+
+(go/func assemble "assemble makes the program of the tree that parse left; GROUPS: whether it must tell where the groups are.\n" [^{:tag (* parser)} p ^bool groups] :results [(* program) string]
+  (let [g (addr (lit program :How (.-how p) :backs (and (> (.-back p) 0) (not (.-loose p)))))
+        tree (.-node p)
+        x (addr (lit expander))]
+    (when groups
+      (let [first (addr (lit tagger :counts true :next 1))]
+        (.walk first tree)
+        (set! (.-least g) (make (slice bool) (+ (.-all first) 2)))
+        (set! (.-groups g) (make (slice groupEnds) (.-groups p)))
+        (let [t (addr (lit tagger :next 1 :least (.-least g) :ends (.-groups g)))]
+          (.walk t tree)
+          (.set t (.-tag t))
+          (set! (values (.-tags g) (.-least x)) (values (.-all t) (.-least g))))))
+    (.expand x tree)
+    (when (> (.-made x) mostNodes) (return nil tooLarge))
+    (set! (.-end g) (max (.-highest x) (+ (.-position p) (.-total x))))
+    (let [whole (pair both tree (leafOf 0 0 (.-end g)))]
+      (edges whole)
+      (set! (.-moves g) (make (slice (slice move)) (+ (.-end g) 1)))
+      (.build g whole)
+      (when (> (.-size g) (* mostNodes 4)) (return nil tooLarge))
+      (range [_ p (.-first whole)] (set! (.-begin g) (append (.-begin g) (lit move :to (.-position p) :holds (.-holds p) :tags (.-tags p)))))
+      (return g ""))))
+
+;; ---- the searches
+(go/func fails "fails says whether one of the conditions doesn't hold between the characters BEFORE and NEXT (-1: none); FIRST: at the very beginning, WITHIN: that is not the beginning of a line.\n"
+  ^bool [^int conditions ^rune before ^rune next ^bool first ^bool within ^bool lines]
+  (when (and (!= (bit-and conditions atStart) 0) (or (not first) within) (or (!= before \newline) (not lines))) (return true))
+  (when (and (!= (bit-and conditions atEnd) 0) (!= next -1) (or (!= next \newline) (not lines))) (return true))
+  (when (== (bit-and conditions words) 0) (return false))
+  (let [(values a b) (values (word before) (word next))]
+    (or (and (!= (bit-and conditions freeBefore) 0) a)
+        (and (!= (bit-and conditions freeBehind) 0) b)
+        (and (!= (bit-and conditions wordStart) 0) (or a (not b)))
+        (and (!= (bit-and conditions wordEnd) 0) (or (not a) b))
+        (and (!= (bit-and conditions wordEdge) 0) (not first) (!= next -1) (== a b))
+        (and (!= (bit-and conditions noEdge) 0) (or first (== next -1) (!= a b))))))
+(go/method takes "takes says whether the move takes the character.\n" ^bool [^{:tag (* move)} m ^rune c ^bool fold]
+  (when (or (< c (.-low m)) (> c (.-high m))) (return false))
+  (when (and (== (.-class m) 0) (== (len (.-none m)) 0)) (return true))
+  (let [is (fn ^bool [^byte class] (if fold (return (or (in (toLower c) class) (in (toUpper c) class))) (return (in c class))))]
+    (when (and (!= (.-class m) 0) (not (is (.-class m)))) (return false))
+    (range [_ k (.-none m)] (when (is k) (return false)))
+    true))
+(go/method better "better says whether the tags A win over B.\n" ^bool [^{:tag (* program)} g ^{:tag (slice int)} a ^{:tag (slice int)} b]
+  (range [i x a] (when (!= x (aget b i)) (return (== (< x (aget b i)) (aget (.-least g) i)))))
+  false)
+
+(go/type room (struct ^{:tag (slice int)} here ^{:tag (slice int)} there ^{:tag (slice int)} tagsHere ^{:tag (slice int)} tagsThere ^{:tag (slice int)} slot ^{:tag (slice int)} seen ^int now ^{:tag (slice int)} mine ^{:tag (slice int)} best ^{:tag (slice int)} held))
+(go/method run
+  "run follows all ways at once, a character at a time, from FROM on (ONLY: beginning nowhere else); of two that meet at a place the better one stays. Where the leftmost longest match ends, -1: none; its tags are in best then.\n"
+  ^int [^{:tag (* program)} g ^string s ^int from ^bool only ^bool within]
+  (let [r (addr (.-room g))
+        (values places tags) (values (len (.-moves g)) (.-tags g))]
+    (when (== (.-slot r) nil)
+      (set! (values (.-slot r) (.-seen r) (.-here r) (.-there r)) (values (make (slice int) places) (make (slice int) places) (make (slice int) places) (make (slice int) places)))
+      (set! (values (.-tagsHere r) (.-tagsThere r) (.-mine r) (.-best r)) (values (make (slice int) (* places tags)) (make (slice int) (* places tags)) (make (slice int) tags) (make (slice int) tags))))
+    (let [(values here there tagsHere tagsThere) (values (.-here r) (.-there r) (.-tagsHere r) (.-tagsThere r))
+          (values mine best) (values (.-mine r) (.-best r))
+          wide (not (.-Bytes g))
+          (values before next step) (values (charBefore s from wide) (conv rune -1) 0)
+          (values n end) (values 0 -1)]
+      (when (< from (len s)) (set! (values next step) (char s from wide)))
+      (inc! (.-now r))
+      (for [at from] true _
+        (cond (< end 0)
+              (when (or (not only) (== at from))
+                (range [i (.-begin g)]
+                  (let [m (addr (aget (.-begin g) i))]
+                    (when (or (== (aget (.-seen r) (.-to m)) (.-now r)) (and (!= (.-holds m) 0) (fails (.-holds m) before next (== at 0) within (.-Newline g)))) (continue))
+                    (let [t (subslice tagsThere (* n tags) (* (+ n 1) tags))]
+                      (range [k t] (aset t k -1))
+                      (range [_ k (.-tags m)] (aset t k at))
+                      (when (== (.-to m) (.-end g)) (set! end at) (copy best t))
+                      (set! (values (aget there n) (aget (.-seen r) (.-to m)) (aget (.-slot r) (.-to m))) (values (.-to m) (.-now r) n))
+                      (inc! n)))))
+              (== tags 0) (break))
+        (when (or (< next 0) (and (== n 0) (or only (>= end 0)))) (break))
+        (set! before next)
+        (set! at + step)
+        (if (< at (len s)) (set! (values next step) (char s at wide)) (set! next -1))
+        (set! (values here there tagsHere tagsThere) (values there here tagsThere tagsHere))
+        (inc! (.-now r))
+        (let [count n]
+          (set! n 0)
+          (for [i 0] (< i count) (inc! i)
+            (let [(values ways had) (values (aget (.-moves g) (aget here i)) (subslice tagsHere (* i tags) (* (+ i 1) tags)))]
+              (range [k ways]
+                (let [m (addr (aget ways k))]
+                  (when (or (not (.takes m before (.-Fold g))) (and (!= (.-holds m) 0) (fails (.-holds m) before next false within (.-Newline g)))) (continue))
+                  (copy mine had)
+                  (range [_ k (.-tags m)] (aset mine k at))
+                  (if (!= (aget (.-seen r) (.-to m)) (.-now r))
+                    (do (copy (subslice tagsThere (* n tags)) mine)
+                        (set! (values (aget there n) (aget (.-seen r) (.-to m)) (aget (.-slot r) (.-to m))) (values (.-to m) (.-now r) n))
+                        (inc! n)
+                        (when (and (== (.-to m) (.-end g)) (or (< end 0) (and (> tags 0) (<= (aget mine 0) (aget best 0))))) (set! end at) (copy best mine)))
+                    (let [k (* (aget (.-slot r) (.-to m)) tags)
+                          other (subslice tagsThere k (+ k tags))]
+                      (when (.better g mine other)
+                        (copy other mine)
+                        (when (== (.-to m) (.-end g)) (set! end at) (copy best mine)))))))))))
+      end)))
+
+(go/method fill "fill writes where the groups 0, 1 ... begin and end into AT, -1 where one took no part, from the tags and the end of the match.\n" [^{:tag (* program)} g ^{:tag (slice int)} at ^{:tag (slice int)} tags ^int end]
+  (let [place (fn ^int [^int t] (cond (== t (.-tags g)) (return end) (> t (.-tags g)) (return -1)) (aget tags t))]
+    (range [i at] (aset at i -1))
+    (for [i 0] (and (< i (len (.-groups g))) (< (+ (* i 2) 1) (len at))) (inc! i)
+      (let [e (addr (aget (.-groups g) i))
+            (values from to) (values (place (.-from e)) (place (.-to e)))]
+        (when (and (!= from -1) (!= to -1)) (set! (values (aget at (* i 2)) (aget at (+ (* i 2) 1))) (values from to)))))
+    (for [i 0] (and (< i (len (.-groups g))) (< (+ (* i 2) 1) (len at))) (inc! i) ; one that isn't within all it is in is none
+      (range [_ k (.-in (aget (.-groups g) i))]
+        (when (or (< (aget at (* i 2)) (aget at (* k 2))) (> (aget at (+ (* i 2) 1)) (aget at (+ (* k 2) 1)))) (set! (values (aget at (* i 2)) (aget at (+ (* i 2) 1))) (values -1 -1)))))))
+
+(go/type way (struct ^int pos ^int read ^int place ^rune next ^{:tag (slice int)} tags))
+(go/method retrace
+  "retrace is the search for expressions with back references: one way after the other, those left for later on a pile, the longest wins. It may take very long, as Alpine's may. Where the match ends, -1: none; its tags are in best.
+What it counts is what TRE counts: a group's text is looked for one byte before the end of the next character, and the first step of a later try is as wide as the last one read; so characters of several bytes aren't found again, there and here. A group that seems to end before it begins is none: this goes on with the next way.\n"
+  ^int [^{:tag (* program)} g ^string s ^int from ^bool within]
+  (let [r (addr (.-room g))
+        (values places tags wide) (values (len (.-moves g)) (.-tags g) (not (.-Bytes g)))
+        end -1]
+    (when (== (.-slot r) nil)
+      (set! (values (.-seen r) (.-mine r) (.-best r) (.-held r)) (values (make (slice int) places) (make (slice int) tags) (make (slice int) tags) (make (slice int) (* 2 (len (.-groups g))))))
+      (set! (.-slot r) (.-seen r)))
+    (let [(values mine best seen) (values (.-mine r) (.-best r) (.-seen r))
+          ^{:tag (slice way)} pile (zero (slice way))
+          (values ^rune before ^rune next) (values 0 0)
+          (values pos width read) (values 0 1 from) ; read: behind the next character
+          (values start nextStart readStart) (values (- from 1) (rune 0) 0)
+          lost false
+          step (fn []
+                 (set! before next)
+                 (set! pos + width)
+                 (if (and (>= read 0) (< read (len s))) (set! (values next width) (char s read wide)) (set! (values next width) (values -1 1)))
+                 (when (and wide (>= next 0xdf80) (<= next 0xdfff)) (set! lost true)) ; TRE gives up at a byte that belongs to no character, and at the middle of one
+                 (set! read + width))
+          push (fn [^{:tag (* move)} m]
+                 (let [w (lit way :pos pos :read read :place (.-to m) :next next :tags (slices/Clone mine))]
+                   (range [_ t (.-tags m)] (aset (.-tags w) t pos))
+                   (set! pile (append pile w))))
+          fold (.-Fold g)]
+      (set! next (charBefore s from wide))
+      (label :Tries
+        (while true
+          (range [i mine] (aset mine i -1) (aset best i -1))
+          (range [i seen] (aset seen i 0))
+          (set! pos start)
+          (step)
+          (when lost (return -1))
+          (set! (values start nextStart readStart) (values pos next read))
+          (let [^{:tag (* move)} first nil
+                place -1]
+            (range [i (.-begin g)]
+              (let [m (addr (aget (.-begin g) i))]
+                (cond (and (!= (.-holds m) 0) (fails (.-holds m) before next (<= pos 0) within (.-Newline g))) (continue)
+                      (== first nil) (set! first m)
+                      :else (push m))))
+            (when (!= first nil)
+              (set! place (.-to first))
+              (range [_ t (.-tags first)] (aset mine t pos)))
+            (while true
+              (when (== place (.-end g))
+                (when (or (< end pos) (and (== end pos) (.better g mine best))) (set! end pos) (copy best mine))
+                (set! place -1))
+              (when (>= place 0)
+                (let [ways (aget (.-moves g) place)
+                      again1 (and (> (len ways) 0) (> (.-group (aget ways 0)) 0))]
+                  (set! place -1)
+                  (cond again1
+                        (let [m (addr (aget ways 0))
+                              held (subslice (.-held r) _ (+ (* 2 (.-group m)) 2))]
+                          (.fill g held mine pos)
+                          (let [(values from to) (values (aget held (* 2 (.-group m))) (aget held (+ (* 2 (.-group m)) 1)))
+                                size (- to from)
+                                same (== size 0)]
+                            (when (and (> size 0) (>= from 0) (<= to (len s)) (>= read 1) (<= (+ (- read 1) size) (len s))) (set! same (== (subslice s from to) (subslice s (- read 1) (+ (- read 1) size)))))
+                            (when (and same (== size 0) (!= (aget seen (.-to m)) 0)) (set! same false))
+                            (if same
+                              (do (aset seen (.-to m) 0)
+                                  (when (== size 0) (aset seen (.-to m) 1))
+                                  (set! read + (- size 1))
+                                  (set! pos + (- size 1))
+                                  (step))
+                              (set! ways nil))))
+                        (< next 0) (set! ways nil)
+                        :else (step))
+                  (when lost (return -1))
+                  (set! first nil)
+                  (range [i ways]
+                    (let [m (addr (aget ways i))]
+                      (when (or (and (not again1) (not (.takes m before fold))) (and (!= (.-holds m) 0) (fails (.-holds m) before next (<= pos 0) within (.-Newline g)))) (continue))
+                      (if (== first nil) (set! first m) (push m))))
+                  (when (!= first nil)
+                    (set! place (.-to first))
+                    (range [_ t (.-tags first)] (aset mine t pos))
+                    (continue))))
+              (when (== (len pile) 0)
+                (cond (>= end 0) (break :Tries)
+                      (< next 0) (break :Tries))
+                (set! (values next read) (values nextStart readStart))
+                (break))
+              (let [w (addr (aget pile (- (len pile) 1)))
+                    ways (aget (.-moves g) (.-place w))]
+                (when (and (> (len ways) 0) (> (.-group (aget ways 0)) 0)) (aset seen (.-place w) 0))
+                (set! (values pos read next place) (values (.-pos w) (.-read w) (.-next w) (.-place w)))
+                (copy mine (.-tags w))
+                (set! pile (subslice pile _ (- (len pile) 1)))))))))
+    end))

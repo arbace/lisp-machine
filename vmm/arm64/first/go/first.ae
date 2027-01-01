@@ -1,0 +1,47 @@
+;; The first program of a machine whose Arbace lies on a disk: /init of a small initramfs. It loads the modules /m/1.ko and so on, in that order, waits for
+;; /dev/vda, makes it the root and becomes /init there, with the words it was given. A kernel that has its disk built in needs no module.
+(ns go.first
+  (:require [arbace.go :as go]))
+
+(go/package main :path "first" :files ["first.go"])
+
+(go/file "first.go"
+  :build ["//go:build linux && arm64"]
+  :imports [[fmt "fmt"] [os "os"] [syscall "syscall"] [time "time"] [unsafe "unsafe"]])
+
+(go/func need "need ends the machine's start with a line; the kernel panics then, for its process 1 is gone.\n" [^string what ^error err]
+  (when (!= err nil)
+    (fmt/Println "first:" what (+ (.Error err) ""))
+    (os/Exit 1)))
+
+(go/func load "load gives the kernel a module; false: there is no such file.\n" ^bool [^string name]
+  (let [(values f err) (os/Open name)]
+    (when (os/IsNotExist err)
+      (return false))
+    (need name err)
+    (let [none (lit (array 1 byte))
+        (values _ _ e) (syscall/Syscall syscall/SYS_FINIT_MODULE (.Fd f) (conv uintptr (conv unsafe/Pointer (addr none))) 0)]
+      (when (!= e 0)
+        (need name e))
+      (.Close f)
+      true)))
+
+(go/func main []
+  (when (!= (os/Getpid) 1)
+    (os/Exit 1))
+  (need "/dev" (syscall/Mount "dev" "/dev" "devtmpfs" 0 ""))
+  (let [n 0
+      ^error err (zero error)]
+    (while (load (fmt/Sprintf "/m/%d.ko" (+ n 1))) (inc! n))
+    (for [i 0] (< i 500) (inc! i)
+      (set! err (syscall/Mount "/dev/vda" "/root" "ext4" syscall/MS_NOATIME ""))
+      (when (!= err syscall/ENOENT) ; (the disk is looked for beside this)
+        (break))
+      (time/Sleep (* 10 time/Millisecond)))
+    (need (fmt/Sprintf "/dev/vda, with %d modules loaded:" n) err))
+  (need "/dev moved" (syscall/Mount "/dev" "/root/dev" "" syscall/MS_MOVE ""))
+  (need "/root" (syscall/Chdir "/root"))
+  (need "the root moved" (syscall/Mount "." "/" "" syscall/MS_MOVE ""))
+  (need "the root" (syscall/Chroot "."))
+  (need "/" (syscall/Chdir "/"))
+  (need "/init" (syscall/Exec "/init" (append (lit (slice string) "/init") (spread (subslice os/Args 1))) (os/Environ))))

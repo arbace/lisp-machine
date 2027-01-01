@@ -1,0 +1,3 @@
+;; Where ls, stat, du, df and ps differ from busybox on purpose, each with its reason, for test/commands-look.ae. :when sees what a case asked (:words, its :place) and what the two gave (:theirs, :ours; :twin, what busybox said when asked in another way).
+{:look [{:name "du: -H follows the links that are named, not every one: as busybox does when it is given what they lead to"
+         :when (fn [{:keys [ours twin]}] (and twin (= (update-vals ours commands-look/untwined) (update-vals twin commands-look/untwined))))}]}

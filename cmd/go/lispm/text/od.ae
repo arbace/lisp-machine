@@ -1,0 +1,221 @@
+(in-ns 'go.lispm.text)
+(go/file "od.go" :imports [[bytes "bytes"] [binary "encoding/binary"] [math "math"] [strconv "strconv"] [strings "strings"]])
+
+(go/type dump "One way to write a block: LETTER as od has it, SIZE bytes an item, WIDE columns; seen: the characters behind it.\n" (struct ^byte letter ^int size ^int wide ^bool seen))
+
+(go/func dumps "dumps reads a type, x1, cz, d2x4.\n" [^{:tag (* Call)} c ^string text] :results [^{:tag (slice dump)} all ^bool ok]
+  (let [s text]
+    (while (!= s "")
+      (let [d (lit dump :letter (aget s 0) :wide 4)
+            sizes "CSIL"
+            unit 1] ; the size the first of them means
+        (set! s (subslice s 1))
+        (switch (.-letter d)
+          (case [\a \c] (set! (values (.-size d) sizes) (values 1 "")))
+          (case [\d \o \u \x] (set! (.-size d) 4))
+          (case [\f] (set! (values (.-size d) sizes unit) (values 8 "FDL" 4)))
+          (default (.fail c (+ "invalid character '" (conv string (lit (slice byte) (.-letter d))) "' in type string '" text "'")) (return nil false)))
+        (when (!= sizes "")
+          (let [n (digits s)]
+            (cond (> n 0) (do (set! (values (.-size d) _) (strconv/Atoi (subslice s _ n))) (set! s (subslice s n)))
+                  (and (!= s "") (strings/Contains sizes (subslice s _ 1))) (do (set! (.-size d) (<< unit (strings/IndexByte sizes (aget s 0)))) (set! s (subslice s 1)))))
+          (let [^{:tag (map int int)} width (lit (map int int) [1 4] [2 7] [4 12] [8 23])]
+            (switch (.-letter d)
+              (case [\d] (set! width (lit (map int int) [1 5] [2 7] [4 12] [8 21])))
+              (case [\u] (set! width (lit (map int int) [1 4] [2 6] [4 11] [8 21])))
+              (case [\x] (set! width (lit (map int int) [1 3] [2 5] [4 9] [8 17])))
+              (case [\f] (set! width (lit (map int int) [4 16] [8 24]))))
+            (set! (.-wide d) (aget width (.-size d))))
+          (when (== (.-wide d) 0)
+            (let [kind "integral"]
+              (when (== (.-letter d) \f) (set! kind "floating point"))
+              (.fail c (+ "invalid type string '" text "'; " (strconv/Itoa (.-size d)) "-byte " kind " type is not supported"))
+              (return nil false))))
+        (when (strings/HasPrefix s "z") (set! (.-seen d) true) (set! s (subslice s 1)))
+        (set! all (append all d))))
+    (return all true)))
+
+(go/func size "size reads how many bytes, as C has it, 16 0x10 020, and with b, k or m behind it.\n" ^int [^{:tag (* Call)} c ^string s]
+  (let [times 1 t s]
+    (when (and (> (len s) 1) (not (strings/HasPrefix s "0x")))
+      (switch (aget s (- (len s) 1))
+        (case [\b] (set! times 512))
+        (case [\k] (set! times 1024))
+        (case [\m] (set! times (<< 1 20))))
+      (when (> times 1) (set! t (subslice s _ (- (len s) 1)))))
+    (let [(values v err) (strconv/ParseInt t 0 64)]
+      (when (or (!= err nil) (< v 0) (> (digits (subslice s _ 1)) 1) (strings/Contains s "_") (== (digits s) 0)) (.fail c (+ "invalid number '" s "'")) (return -1))
+      (* (conv int v) times))))
+
+(go/type source "The files one behind the other, as one input.\n" (struct (* Call) ^{:tag (slice string)} names ^{:tag (* In)} in ^int opened ^int left)) ; left: how many bytes may still be taken
+(go/method take "take gives up to N bytes, fewer only at the end of all.\n" ^{:tag (slice byte)} [^{:tag (* source)} s ^{:tag (slice byte)} b ^int n]
+  (set! n (min n (.-left s)))
+  (while (< (len b) n)
+    (when (== (.-in s) nil)
+      (when (== (len (.-names s)) 0) (break))
+      (let [name (aget (.-names s) 0)
+            (values in err) (.open s name)]
+        (set! (.-names s) (subslice (.-names s) 1))
+        (when (!= err nil) (.complain s (+ name ": " (reason err))) (continue))
+        (inc! (.-opened s))
+        (set! (.-in s) in)))
+    (let [piece (.Piece (.-in s))
+          k (min (len piece) (- n (len b)))]
+      (when (== (len piece) 0)
+        (when (!= (.-Err (.-in s)) nil) (.complain s (+ (.-Name (.-in s)) ": " (reason (.-Err (.-in s))))))
+        (.Close (.-in s))
+        (set! (.-in s) nil)
+        (continue))
+      (set! b (append b (spread (subslice piece _ k))))
+      (set! (.-at (.-in s)) - (- (len piece) k))))
+  (set! (.-left s) - (len b))
+  b)
+
+(go/var ^{:tag (slice string) :doc "What -c and -a write for a byte; od fills them, so that no other command waits for it.\n"} asC)
+(go/var ^{:tag (slice string)} named)
+(go/func tables []
+  (set! asC (make (slice string) 256))
+  (range [i asC]
+    (let [s (padded (strconv/FormatInt (conv int64 i) 8) 3)]
+      (cond (and (>= i 32) (< i 127)) (set! s (+ "  " (conv string (lit (slice byte) (conv byte i)))))
+            (and (>= i 7) (<= i 13)) (set! s (+ " \\" (subslice "abtnvfr" (- i 7) (- i 6))))
+            (== i 0) (set! s " \\0")
+            :else (set! s (strings/ReplaceAll s " " "0")))
+      (set! (aget asC i) (+ " " s))))
+  (set! named (strings/Fields "nul soh stx etx eot enq ack bel bs ht nl vt ff cr so si dle dc1 dc2 dc3 dc4 nak syn etb can em sub esc fs gs rs us sp")))
+
+(go/func item "item writes one item to B.\n" ^{:tag (slice byte)} [^{:tag (slice byte)} b ^dump d ^{:tag (slice byte)} from]
+  (let [text (make (slice byte) 0 32)
+        ^uint64 v 0
+        base 10
+        zeros 0]
+    (switch (.-letter d)
+      (case [\c] (return (append b (spread (aget asC (aget from 0))))))
+      (case [\a]
+        (let [k (bit-and (aget from 0) 127)]
+          (cond (< (conv int k) (len named)) (set! text (append text (spread (aget named k))))
+                (== k 127) (set! text (append text (spread "del")))
+                :else (set! text (append text k)))
+          (for [n (len text)] (< n (.-wide d)) (inc! n) (set! b (append b \space)))
+          (return (append b (spread text))))))
+    (switch (.-size d)
+      (case [1] (set! v (conv uint64 (aget from 0))))
+      (case [2] (set! v (conv uint64 (.Uint16 binary/LittleEndian from))))
+      (case [4] (set! v (conv uint64 (.Uint32 binary/LittleEndian from))))
+      (case [8] (set! v (.Uint64 binary/LittleEndian from))))
+    (switch (.-letter d)
+      (case [\d] (let [up (conv uint (- 64 (* 8 (.-size d))))] (set! text (strconv/AppendInt text (>> (conv int64 (<< v up)) up) 10))))
+      (case [\u] (set! text (strconv/AppendUint text v 10)))
+      (case [\o \x]
+        (set! (values base zeros) (values 8 (- (.-wide d) 1)))
+        (when (== (.-letter d) \x) (set! base 16))
+        (set! text (strconv/AppendUint text v base)))
+      (case [\f]
+        (let [f (math/Float64frombits v) places 15]
+          (when (== (.-size d) 4) (set! (values f places) (values (conv float64 (math/Float32frombits (conv uint32 v))) 7)))
+          (when (math/Signbit f) (set! text (append text \-)))
+          (set! f (math/Abs f))
+          (cond (math/IsNaN f) (set! text (append text (spread "nan")))
+                (math/IsInf f 0) (set! text (append text (spread "inf")))
+                :else (set! text (strconv/AppendFloat text f \e places 64))))))
+    (for [n (max (len text) zeros)] (< n (.-wide d)) (inc! n) (set! b (append b \space)))
+    (for [n (len text)] (< n zeros) (inc! n) (set! b (append b \0)))
+    (append b (spread text))))
+
+(go/var ^{:tag (map byte string) :doc "The old letters, and the types they mean.\n"} short
+  (lit (map byte string) [\a "a"] [\b "o1"] [\c "c"] [\d "u2"] [\f "f4"] [\h "x2"] [\i "d4"] [\l "d8"] [\o "o2"] [\s "d2"] [\x "x2"] [\B "o2"] [\D "u4"] [\H "x4"] [\I "d8"] [\L "d8"] [\O "o4"] [\X "x4"]))
+
+(go/method line "line writes a block in each of the ways, the first behind its address AT.\n" [^{:tag (* Call)} c ^{:tag (slice dump)} all ^{:tag (slice byte)} block ^string at ^int width]
+  (let [n (len block)
+        ^{:tag (slice byte)} b (zero (slice byte))
+        most 1]
+    (range [_ d all] (set! most (max most (.-size d))))
+    (while (!= (% (len block) most) 0) (set! block (append block 0)))
+    (range [i d all]
+      (if (== i 0) (set! b (append b (spread at))) (set! b (append b (spread (strings/Repeat " " (len at))))))
+      (for [k 0] (< k (len block)) (set! k + (.-size d)) (set! b (item b d (subslice block k))))
+      (when (.-seen d)
+        (set! b (append b (spread (strings/Repeat " " (* (/ (- width (len block)) (.-size d)) (.-wide d))))))
+        (set! b (append b (spread "  >")))
+        (range [_ v (subslice block _ n)]
+          (when (or (< v 32) (> v 126)) (set! v \.))
+          (set! b (append b v)))
+        (set! b (append b \<)))
+      (set! b (append b \newline)))
+    (.Write (.-Out c) b)))
+
+(go/func od ^int [^{:tag (* Call)} c]
+  (tables)
+  (let [^{:tag (slice dump)} all (zero (slice dump))
+        (values width skip least left) (values 16 0 -1 math/MaxInt)
+        radix (.Last c \A "o")
+        s (addr (lit source :Call c :names (.-Args c)))]
+    (when (== (len (.-names s)) 0) (set! (.-names s) (lit (slice string) "-")))
+    (when (or (== radix "") (not (strings/Contains "doxn" (subslice radix _ 1)))) (return (.fail c (+ "bad output address radix '" radix "' (must be [doxn])"))))
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\A \v])
+        (case [\w] (if (== (.-value o) "") (set! width 32) (set! width (size c (.-value o)))))
+        (case [\j] (set! skip (size c (.-value o))))
+        (case [\N] (set! left (size c (.-value o))))
+        (case [\S] (set! least (size c (.-value o))))
+        (default
+          (let [what (.-value o)]
+            (when (!= (.-letter o) \t) (set! what (aget short (.-letter o))))
+            (let [(values more ok) (dumps c what)]
+              (when (not ok) (return (.-Bad c)))
+              (set! all (append all (spread more)))))))
+      (when (!= (.-status c) 0) (return (.-Bad c))))
+    (when (== (len all) 0) (set! all (lit (slice dump) (lit _ :letter \o :size 2 :wide 7))))
+    (let [most 1
+          address (fn ^string [^int n]
+                    (switch (aget radix 0)
+                      (case [\n] (return ""))
+                      (case [\x] (return (zeros (strconv/FormatInt (conv int64 n) 16) 6)))
+                      (case [\d] (return (zeros (strconv/Itoa n) 7))))
+                    (zeros (strconv/FormatInt (conv int64 n) 8) 7))
+          block (make (slice byte) 0 full)]
+      (range [_ d all] (set! most (max most (.-size d))))
+      (when (or (== width 0) (!= (% width most) 0))
+        (.Say (.-Err c) (+ "od: warning: invalid width " (strconv/Itoa width) "; using " (strconv/Itoa most) " instead\n"))
+        (set! width most))
+      (for [n skip] (> n 0) _
+        (set! (.-left s) n)
+        (set! block (.take s (subslice block _ 0) (min n full)))
+        (when (== (len block) 0) (return (.fail c "can't skip past end of combined input")))
+        (set! n - (len block)))
+      (set! (.-left s) left)
+      (when (>= least 0) (texts s least skip address) (return 0))
+      (let [at skip
+            starred false
+            ^{:tag (slice byte)} before (zero (slice byte))]
+        (while true
+          (set! block (.take s (subslice block _ 0) width))
+          (when (== (len block) 0) (break))
+          (if (and (== (len block) width) (> at skip) (not (.Has c \v)) (bytes/Equal block before))
+            (do (when (not starred) (.Say (.-Out c) "*\n"))
+                (set! starred true))
+            (do (set! starred false)
+                (.line c all block (address at) width)))
+          (set! at + (len block))
+          (set! before (append (subslice before _ 0) (spread block))))
+        (when (and (or (> (.-opened s) 0) (== (.-status c) 0)) (!= radix "n")) (.Say (.-Out c) (+ (address at) "\n")))
+        0))))
+
+(go/func zeros ^string [^string s ^int width] (+ (strings/Repeat "0" (max 0 (- width (len s)))) s))
+
+(go/func texts "texts writes the texts that a zero byte ends, LEAST characters at least, each behind its place.\n" [^{:tag (* source)} s ^int least ^int at ^{:tag (func [int] [string])} address]
+  (let [^{:tag (slice byte)} block (zero (slice byte))
+        ^{:tag (slice byte)} text (zero (slice byte))]
+    (while true
+      (set! block (.take s (subslice block _ 0) full))
+      (when (== (len block) 0) (return))
+      (range [_ b block]
+        (inc! at)
+        (when (and (>= b 32) (< b 127)) (set! text (append text b)) (continue))
+        (when (and (== b 0) (>= (len text) least))
+          (let [place (address (- at 1 (len text)))]
+            (when (!= place "") (.Say (.-Out s) (+ place " ")))
+            (.Write (.-Out s) text)
+            (.Byte (.-Out s) \newline)))
+        (set! text (subslice text _ 0))))))

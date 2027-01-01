@@ -1,0 +1,208 @@
+(in-ns 'go.lispm.regex)
+(go/file "automaton.go" :imports [[slices "slices"] [utf8 "unicode/utf8"]])
+
+;; An automaton made while it is used: its state is the set of places that can be reached, and what a state and the next character lead to is worked out once and then stands in a table. It says whether there is a match, and how
+;; long the longest is that begins here, in one look at each character, whatever the expression. A condition that needs the next character ($ \> \b) stays with its place until that one is known.
+(go/const [atFirst iota] [atLater] [behindOther] [behindWord] [behindLine]) ; what stands before: nothing, at the beginning of a line or (atLater) not of one; a character that is of no word, of one; a newline that ends a line
+(go/const [hit (<< 1 iota)] [ends] [dead]) ; what a move in the table says besides the state: a match ended before the character, one ends behind it, nothing can come any more
+(go/const flags 7)
+(go/const mostCells (<< 1 20))
+(go/type state (struct ^int before ^{:tag (slice int)} items)) ; an item: a place times 256, and its conditions
+(go/type fresh (struct ^bool known ^bool hit ^{:tag (slice int)} items)) ; what begins before a character
+(go/type seenKind (struct ^rune c ^int kind))
+(go/type automaton
+  (struct How ^{:tag (slice (slice move))} moves ^{:tag (slice move)} begin ^{:tag (slice bool)} final ^bool here ; here: a match begins where the search does and nowhere else
+          ^{:tag (slice move)} tests ^bool edges ; the moves that differ in what they take; whether words' edges matter
+          ^bool beginEdges ^bool beginStart ^bool beginEnds ; what the conditions at the beginning ask for; whether nothing at all is a match
+          ^{:tag (array 128 int)} ascii ^{:tag (slice rune)} like ^{:tag (map string int)} kinds ^{:tag (array 256 seenKind)} others ; characters no test tells apart are of one kind; like: one of each; 0 is the end
+          ^int stride ^{:tag (slice int32)} table ^{:tag (slice state)} states ^{:tag (map string int)} index ^{:tag (slice fresh)} fresh
+          ^{:tag (array 5 int)} starts
+          ^{:tag (slice int)} stamp ^int now ^{:tag (slice byte)} key))
+
+(go/func automatonOf "automatonOf makes the automaton of the programs together; HERE: for matches that begin where the search does.\n" ^{:tag (* automaton)} [^{:tag (slice (* program))} programs ^bool here]
+  (let [a (addr (lit automaton :How (.-How (aget programs 0)) :here here :like (lit (slice rune) -1) :kinds (make (map string int)) :stride 8))]
+    (range [_ g programs]
+      (let [base (len (.-moves a))
+            moved (fn ^{:tag (slice move)} [^{:tag (slice move)} ms]
+                    (when (== base 0) (return ms))
+                    (let [all (slices/Clone ms)] (range [i all] (set! (.-to (aget all i)) + base)) (return all)))]
+        (range [_ ms (.-moves g)] (set! (.-moves a) (append (.-moves a) (moved ms))))
+        (set! (.-begin a) (append (.-begin a) (spread (moved (.-begin g)))))
+        (set! (.-final a) (append (.-final a) (spread (make (slice bool) (len (.-moves g))))))
+        (aset (.-final a) (+ base (.-end g)) true)))
+    (set! (.-stamp a) (make (slice int) (len (.-moves a))))
+    (let [known (make (map (struct ^rune low ^rune high ^byte class ^string none) bool))]
+      (range [_ ms (.-moves a)]
+        (range [_ m ms]
+          (when (!= (bit-and (.-holds m) words) 0) (set! (.-edges a) true))
+          (let [k (lit (struct ^rune low ^rune high ^byte class ^string none) (.-low m) (.-high m) (.-class m) (conv string (.-none m)))]
+            (when (not (aget known k)) (aset known k true) (set! (.-tests a) (append (.-tests a) m)))))))
+    (range [_ m (.-begin a)]
+      (when (!= (bit-and (.-holds m) words) 0) (set! (.-edges a) true) (set! (.-beginEdges a) true))
+      (when (!= (bit-and (.-holds m) atStart) 0) (set! (.-beginStart a) true))
+      (when (and (== (.-holds m) 0) (aget (.-final a) (.-to m))) (set! (.-beginEnds a) true)))
+    (range [i (.-others a)] (set! (.-c (aget (.-others a) i)) -1))
+    (range [i (.-ascii a)] (aset (.-ascii a) i (.sort a (conv rune i))))
+    (.clear a)
+    a))
+(go/method sort "sort is the kind of a character, a new one perhaps.\n" ^int [^{:tag (* automaton)} a ^rune c]
+  (set! (.-key a) (subslice (.-key a) _ 0))
+  (range [i (.-tests a)] (if (.takes (addr (aget (.-tests a) i)) c (.-Fold a)) (set! (.-key a) (append (.-key a) \1)) (set! (.-key a) (append (.-key a) \0))))
+  (when (and (.-edges a) (word c)) (set! (.-key a) (append (.-key a) \w)))
+  (when (and (.-Newline a) (== c \newline)) (set! (.-key a) (append (.-key a) \n)))
+  (let [(values k ok) (aget (.-kinds a) (conv string (.-key a)))]
+    (when ok (return k)))
+  (aset (.-kinds a) (conv string (.-key a)) (len (.-like a)))
+  (set! (.-like a) (append (.-like a) c))
+  (- (len (.-like a)) 1))
+(go/method kind "kind is the kind of a character beyond ASCII.\n" ^int [^{:tag (* automaton)} a ^rune c]
+  (let [o (addr (aget (.-others a) (bit-and c 255)))]
+    (when (!= (.-c o) c) (set! (.-kind o) (.sort a c)) (set! (.-c o) c))
+    (.-kind o)))
+(go/method clear "clear forgets the states; the table is made wide enough for all kinds.\n" [^{:tag (* automaton)} a]
+  (while (< (.-stride a) (len (.-like a))) (set! (.-stride a) * 2))
+  (set! (.-table a) (subslice (.-table a) _ 0))
+  (set! (.-states a) (subslice (.-states a) _ 0))
+  (set! (.-index a) (make (map string int)))
+  (set! (.-fresh a) (make (slice fresh) (* 5 (.-stride a))))
+  (range [i (.-starts a)] (aset (.-starts a) i -1)))
+
+(go/method add "add puts an item among those of the state that is being made.\n" ^{:tag (slice int)} [^{:tag (* automaton)} a ^{:tag (slice int)} items ^int place ^int holds]
+  (let [item (+ (* place 256) holds)]
+    (when (== (aget (.-stamp a) place) (.-now a))
+      (range [_ other items] (when (or (== other item) (== other (* place 256))) (return items))))
+    (aset (.-stamp a) place (.-now a))
+    (append items item)))
+(go/func failsBehind "failsBehind is fails for what stands before.\n" ^bool [^int conditions ^int before ^rune next ^bool lines]
+  (let [c (rune 0)]
+    (switch before (case [atFirst atLater] (set! c -1)) (case [behindOther] (set! c \space)) (case [behindWord] (set! c \a)) (case [behindLine] (set! c \newline)))
+    (fails conditions c next (<= before atLater) (== before atLater) lines)))
+(go/method follow "follow adds what the place leads to by a character of the kind; true when the place is an end.\n"
+  [^{:tag (* automaton)} a ^{:tag (slice int)} items ^int place ^int kind] :results [(slice int) bool]
+  (when (aget (.-final a) place) (return items true))
+  (when (> kind 0)
+    (range [i (aget (.-moves a) place)]
+      (let [m (addr (aget (aget (.-moves a) place) i))]
+        (when (.takes m (aget (.-like a) kind) (.-Fold a)) (set! items (.add a items (.-to m) (.-holds m)))))))
+  (return items false))
+(go/method entry "entry is the state with these items behind what stands before, as the table has it.\n" ^int [^{:tag (* automaton)} a ^{:tag (slice int)} items ^int before]
+  (let [(values n edges says) (values 0 (and (not (.-here a)) (.-beginEdges a)) 0)]
+    (range [_ item items]
+      (let [holds (bit-and item 255)]
+        (when (!= (bit-and holds atStart) 0)
+          (when (failsBehind atStart before -1 (.-Newline a)) (continue))
+          (set! holds bit-and-not atStart)
+          (set! item bit-and-not atStart))
+        (cond (!= (bit-and holds words) 0) (set! edges true)
+              (and (== holds 0) (aget (.-final a) (/ item 256))) (set! says ends))
+        (aset items n item)
+        (inc! n)))
+    (set! items (subslice items _ n))
+    (when (and (not (.-here a)) (.-beginEnds a)) (set! says ends))
+    (when (and (.-here a) (== n 0)) (return dead))
+    (let [starts (and (not (.-here a)) (.-beginStart a))]
+      (switch before
+        (case [atFirst] (when (and (not edges) (not starts)) (set! before behindOther)))
+        (case [atLater behindWord] (when (not edges) (set! before behindOther)))
+        (case [behindLine] (when (not starts) (set! before behindOther)))))
+    (slices/Sort items)
+    (set! (.-key a) (append (subslice (.-key a) _ 0) (conv byte before)))
+    (range [_ item items]
+      (while (>= item 128) (set! (.-key a) (append (.-key a) (bit-or 128 (conv byte (bit-and item 127))))) (set! item >> 7))
+      (set! (.-key a) (append (.-key a) (conv byte item))))
+    (let [(values at ok) (aget (.-index a) (conv string (.-key a)))]
+      (when (not ok)
+        (when (> (+ (len (.-table a)) (.-stride a)) mostCells) (.clear a))
+        (set! at (len (.-table a)))
+        (aset (.-index a) (conv string (.-key a)) at)
+        (set! (.-states a) (append (.-states a) (lit state before (slices/Clone items))))
+        (range [(.-stride a)] (set! (.-table a) (append (.-table a) -1))))
+      (bit-or at says))))
+(go/method step "step works out where the state at AT is led to by a character of the kind, and writes it into the table.\n" ^int [^{:tag (* automaton)} a ^int at ^int kind]
+  (let [s (aget (.-states a) (/ at (.-stride a)))
+        next (aget (.-like a) kind)
+        ^{:tag (slice int)} items (zero (slice int))
+        (values says is kept) (values 0 false true)] ; kept: the state is still there when what it leads to is known
+    (when (>= kind (.-stride a)) (.clear a) (set! kept false))
+    (when (not (.-here a)) ; first what begins here, for it needs the stamps for itself when it isn't known yet
+      (let [f (addr (aget (.-fresh a) (+ (* (.-before s) (.-stride a)) kind)))]
+        (when (not (.-known f))
+          (inc! (.-now a))
+          (range [i (.-begin a)]
+            (let [m (addr (aget (.-begin a) i))]
+              (when (and (!= (.-holds m) 0) (failsBehind (.-holds m) (.-before s) next (.-Newline a))) (continue))
+              (set! (values (.-items f) is) (.follow a (.-items f) (.-to m) kind))
+              (when is (set! (.-hit f) true))))
+          (set! (.-known f) true))
+        (when (.-hit f) (set! says hit))
+        (inc! (.-now a))
+        (range [_ item (.-items f)] (set! items (.add a items (/ item 256) (bit-and item 255))))))
+    (when (.-here a) (inc! (.-now a)))
+    (range [_ item (.-items s)]
+      (when (and (!= (bit-and item 255) 0) (failsBehind (bit-and item 255) (.-before s) next (.-Newline a))) (continue))
+      (set! (values items is) (.follow a items (/ item 256) kind))
+      (when is (set! says hit)))
+    (let [to (bit-or says dead)] ; at the end only whether it is one counts
+      (when (> kind 0)
+        (let [(values before count) (values behindOther (len (.-states a)))]
+          (cond (and (.-Newline a) (== next \newline)) (set! before behindLine)
+                (and (.-edges a) (word next)) (set! before behindWord))
+          (set! to (bit-or (.entry a items before) says))
+          (when (< (len (.-states a)) count) (set! kept false))))
+      (when kept (aset (.-table a) (+ at kind) (conv int32 to)))
+      to)))
+(go/method start "start is the state to begin in at FROM.\n" ^int [^{:tag (* automaton)} a ^string s ^int from ^bool within]
+  (let [before atFirst]
+    (cond (> from 0) (let [c (charBefore s from (not (.-Bytes a)))]
+                       (set! before behindOther)
+                       (cond (and (.-Newline a) (== c \newline)) (set! before behindLine)
+                             (and (.-edges a) (word c)) (set! before behindWord)))
+          within (set! before atLater))
+    (when (>= (aget (.-starts a) before) 0) (return (aget (.-starts a) before)))
+    (let [^{:tag (slice int)} items (zero (slice int))]
+      (when (.-here a)
+        (inc! (.-now a))
+        (range [i (.-begin a)] (let [m (addr (aget (.-begin a) i))] (set! items (.add a items (.-to m) (.-holds m))))))
+      (let [at (.entry a items before)] (aset (.-starts a) before at) (return at)))))
+
+(go/method any "any says whether there is a match in S that begins at FROM or later.\n" ^bool [^{:tag (* automaton)} a ^string s ^int from ^bool within]
+  (let [v (.start a s from within)]
+    (when (!= (bit-and v ends) 0) (return true))
+    (let [(values at table wide stride) (values (bit-and-not v flags) (.-table a) (not (.-Bytes a)) (.-stride a))]
+      (for [i from] (< i (len s)) _
+        (let [(values b kind n) (values (aget s i) 0 1)
+              to -1]
+          (if (< b utf8/RuneSelf) (set! kind (aget (.-ascii a) b))
+            (let [(values c size) (char s i wide)] (set! (values kind n) (values (.kind a c) size))))
+          (when (< kind stride) (set! to (conv int (aget table (+ at kind)))))
+          (when (< to 0) (set! to (.step a at kind)) (set! (values table stride) (values (.-table a) (.-stride a))))
+          (when (!= (bit-and to flags) 0) (return true))
+          (set! at to)
+          (set! i + n)))
+      (let [to (conv int (aget table at))]
+        (when (< to 0) (set! to (.step a at 0)))
+        (!= (bit-and to hit) 0)))))
+(go/method longest "longest is where the longest match that begins at FROM ends, -1 when none does, and how far it looked.\n" [^{:tag (* automaton)} a ^string s ^int from ^bool within] :results [^int end ^int looked]
+  (let [v (.start a s from within)
+        i from]
+    (set! end -1)
+    (when (!= (bit-and v ends) 0) (set! end from))
+    (when (!= (bit-and v dead) 0) (return end i))
+    (let [(values at table wide stride) (values (bit-and-not v flags) (.-table a) (not (.-Bytes a)) (.-stride a))]
+      (while (< i (len s))
+        (let [(values b kind n) (values (aget s i) 0 1)
+              to -1]
+          (if (< b utf8/RuneSelf) (set! kind (aget (.-ascii a) b))
+            (let [(values c size) (char s i wide)] (set! (values kind n) (values (.kind a c) size))))
+          (when (< kind stride) (set! to (conv int (aget table (+ at kind)))))
+          (when (< to 0) (set! to (.step a at kind)) (set! (values table stride) (values (.-table a) (.-stride a))))
+          (when (!= (bit-and to flags) 0)
+            (when (!= (bit-and to hit) 0) (set! end i))
+            (when (!= (bit-and to ends) 0) (set! end (+ i n)))
+            (when (!= (bit-and to dead) 0) (return end (+ i n))))
+          (set! at (bit-and-not to flags))
+          (set! i + n)))
+      (let [to (conv int (aget table at))]
+        (when (< to 0) (set! to (.step a at 0)))
+        (when (!= (bit-and to hit) 0) (set! end i))
+        (return end i)))))

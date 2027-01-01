@@ -200,6 +200,11 @@
   ([f] (arbace.core/keep f))
   ([f coll] (arbace.core/keep f coll)))
 (words/add! "the machine" #'kernel #'keep #'halt)
+(let [f (File. (str (or (.getParent (File. ^String *file*)) ".") "/commands/commands.ae")), there (atom false)] ; (commands): on a disk that has their forms. They are read at its first call, not at the start
+  (when (.exists f)
+    (words/add! "Alpine's commands"
+      (intern 'init (with-meta 'commands {:arglists '([]) :doc "Alpine's commands in Arbace's forms, by kind. From the first call on each is a word, as (commands/sort \"-n\" \"/file\"), which gives its text."})
+              (fn [] (locking f (when-not @there (load-file (str f)) (reset! there true))) ((ns-resolve 'commands 'listed)))))))
 
 ;; ---- the start
 (when first?

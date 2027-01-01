@@ -1,0 +1,244 @@
+;; The judge of the commands that search (plan/COMMANDS.md), for test/commands-search: arbace test/commands-search.ae make DIR SEED N writes a folder of files, a list of cases, those made by hand (test/commands-search-made.ae) and N random
+;; ones for each command, and the script that runs them; ... judge DIR [faults | default] compares what Alpine's busybox and ours gave: output, error output up to the help text, status, and the files left behind. A difference must be one of
+;; test/commands-search-known.ae; for grep the reason has to hold besides: ours must be what a small slow grep in this file, which tries every place and every length, says.
+(ns search-judge (:require [arbace.string :as str]) (:import (java.io File) (java.util Random) (java.util.regex Pattern)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn raw [f] (let [g (File. (str f))] (if (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") nil)))
+(defn utf "S as bytes, each a character." [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+
+;; ---- bytes as the characters they are, a byte that belongs to none as one of its own; or, in the locale C, each byte
+(defn characters [s bytes?]
+  (if bytes? s
+    (loop [i 0 out (StringBuilder.)]
+      (if (>= i (count s)) (str out)
+        (let [b (int (nth s i)) n (cond (< b 0x80) 1 (<= 0xc2 b 0xdf) 2 (<= 0xe0 b 0xef) 3 :else 0)
+              whole (and (< 1 n) (<= (+ i n) (count s)) (every? #(<= 0x80 (int %) 0xbf) (subs s (inc i) (+ i n))))]
+          (cond (= n 1) (recur (inc i) (.append out (nth s i)))
+                whole (recur (+ i n) (.append out (String. (.getBytes (subs s i (+ i n)) "ISO-8859-1") "UTF-8")))
+                :else (recur (inc i) (.append out (char (+ 0xe000 b))))))))))
+(defn as-bytes [s bytes?] (if bytes? s (apply str (map (fn [c] (if (<= 0xe000 (int c) 0xe0ff) (str (char (- (int c) 0xe000))) (utf (str c)))) s))))
+
+;; ---- drawn expressions, each as [basic extended java's]
+(def java-word "[\\p{L}\\p{Nd}_]")
+(defn sign [c] (if (str/includes? "\\.[]()*+?{}|^$" c) (str "\\" c) c))
+(declare branch)
+(defn atom-of [deep]
+  (case (if (pos? deep) (n< 12) (n< 10))
+    (0 1 2 3 4) (let [c (one ["a" "b" "f" "o" "o" "a" "1" "_" "-" " " "é"])] [c c c])
+    5 ["." "." "."]
+    6 (one [["[ab]" "[ab]" "[ab]"] ["[^a]" "[^a]" "[^a]"] ["[a-f]" "[a-f]" "[a-f]"] ["[[:alpha:]]" "[[:alpha:]]" "[\\p{L}]"] ["[^[:space:]o]" "[^[:space:]o]" "[^\\s0o]"] ["[[:digit:]_]" "[[:digit:]_]" "[\\p{Nd}_]"]])
+    7 (one [["\\w" "\\w" java-word] ["\\W" "\\W" "[^\\p{L}\\p{Nd}_]"]])
+    8 (one [["\\." "\\." "\\."] ["\\*" "\\*" "\\*"] ["\\[" "\\[" "\\["]])
+    9 (let [w (one ["foo" "ab" "bar"])] [w w w])
+    (let [[b e j] (branch (dec deep))] [(str "\\(" b "\\)") (str "(" e ")") (str "(?:" j ")")])))
+(defn piece [deep]
+  (let [[b e j :as a] (atom-of deep) again #(vector (str (if (< 1 (count b) 4) (if (re-matches #"[fb][oa][or]|ab" b) (str "\\(" b "\\)") b) b) %1) (str (if (re-matches #"[fb][oa][or]|ab" e) (str "(" e ")") e) %2) (str "(?:" j ")" %3))]
+    (case (n< 9) 0 (again "*" "*" "*") 1 (again "\\+" "+" "+") 2 (again "\\?" "?" "?") 3 (let [r (one ["{2}" "{1,2}" "{0,1}" "{1,}"])] (again (str/replace (str/replace r "{" "\\{") "}" "\\}") r r)) a)))
+(defn all-of [ps] (reduce (fn [a b] (mapv str a b)) ["" "" ""] ps))
+(defn branch [deep]
+  (let [a (all-of (repeatedly (inc (n< 3)) #(piece deep)))]
+    (if (zero? (n< 5)) (mapv str a ["\\|" "|" "|"] (all-of (repeatedly (inc (n< 2)) #(piece deep)))) a)))
+(defn expression []
+  (let [edge #(one [["" "" ""] ["" "" ""] ["" "" ""] %1 %2]) b (branch 1), b (if (str/includes? (b 1) "|") [(str "\\(" (b 0) "\\)") (str "(" (b 1) ")") (str "(?:" (b 2) ")")] b)]
+    (mapv str (edge ["^" "^" "\\A"] ["\\<" "\\<" (str "(?<!" java-word ")(?=" java-word ")")]) b (edge ["$" "$" "\\z"] ["\\>" "\\>" (str "(?<=" java-word ")(?!" java-word ")")]))))
+
+;; ---- a small slow grep. A case has the expressions in Java's words, :java, where it was drawn
+(defn long-options [args] ; the letters given, and the values of A B C m; nil when a word is none of the simple ones
+  (reduce (fn [m a] (cond (re-matches #"-[a-zA-Z]+" a) (update m :letters into (rest a)) :else m)) {:letters []} args))
+(defn slow-grep "What grep has to write: {:out :status}." [{:keys [java letters numbers operands cmd env]} text-of]
+  (let [bytes? (= env "LC_ALL=C") on (set letters) wide #(characters % bytes?)
+        ps (mapv #(Pattern/compile (wide (utf (if bytes? (-> % (str/replace "\\p{L}" "a-zA-Z") (str/replace "\\p{Nd}" "0-9")) %))) (if (on \i) (bit-or Pattern/CASE_INSENSITIVE Pattern/UNICODE_CASE) 0)) java)
+        letter? #(boolean (and % (re-matches #"[\p{L}\p{Nd}_]" (str %)) (or (not bytes?) (< (int %) 128))))
+        fits (fn [s i j] (cond (on \x) (= [0 (count s)] [i j]) (on \w) (not (or (letter? (when (pos? i) (nth s (dec i)))) (letter? (when (< j (count s)) (nth s j))))) :else true))
+        found (fn [s at] (first (for [i (range at (inc (count s))), j (range (count s) (dec i) -1) :when (and (fits s i j) (some (fn [^Pattern p] (.matches (doto (.matcher p s) (.useTransparentBounds true) (.useAnchoringBounds false) (.region i j)))) ps))] [i j])))
+        parts (fn [s] (loop [at 0 out []] (if-let [[i j] (when (<= at (count s)) (found s at))] (if (= i j) (recur (inc j) out) (recur j (conj out (subs s i j)))) out)))
+        named (cond (seq (filter #{\h \H} letters)) (= \H (last (filter #{\h \H} letters))) :else (< 1 (count operands)))
+        most (get numbers "m" Long/MAX_VALUE) before (get numbers "B" 0) behind (get numbers "A" 0)
+        out (StringBuilder.) prior (atom 0) some-found (atom false)]
+    (doseq [f (if (empty? operands) ["-"] operands) :let [t (text-of f)] :when t]
+      (let [name (if (= f "-") "(standard input)" f)
+            ls (let [x (str/split t #"\n" -1)] (mapv wide (if (= "" (peek x)) (pop x) x)))
+            hit (mapv #(not= (some? (found % 0)) (contains? on \v)) ls)
+            hits (vec (take most (keep-indexed #(when %2 %1) hit)))
+            say (fn [i sign s] (when (and (pos? (+ before behind)) (pos? @prior) (not= (inc i) (inc @prior))) (.append out "--\n")) (reset! prior (inc i))
+                  (.append out (str (when named (str name sign)) (when (on \n) (str (inc i) sign)) (as-bytes s bytes?) "\n")))
+            quiet (some on "lLcq")]
+        (when (cond (and (on \L) (on \l)) true (on \L) (empty? hits) :else (seq hits)) (reset! some-found true))
+        (when-not quiet
+          (loop [i 0 done -1 left (seq hits)]
+            (when left
+              (let [h (first left) next-hit (first (drop-while #(<= % h) (keep-indexed #(when %2 %1) hit)))]
+                (doseq [k (range (max (inc done) (- h before)) h)] (say k "-" (ls k)))
+                (if (on \o) (when-not (on \v) (doseq [p (parts (ls h))] (say h ":" p))) (say h ":" (ls h)))
+                (let [end (min (count ls) (+ h 1 behind) (or next-hit (count ls)))]
+                  (doseq [k (range (inc h) end)] (say k "-" (ls k)))
+                  (recur 0 (max h (dec end)) (next left)))))))
+        (when (and (on \c) (not (and (seq hits) (some on "lL")))) (.append out (str (when named (str name ":")) (count hits) "\n")))
+        (when (or (and (on \l) (seq hits)) (and (on \L) (empty? hits))) (.append out (str name "\n")))))
+    {:out (str out) :status (if @some-found "0" "1")}))
+
+;; ---- the input
+(def words ["a" "b" "ab" "B" "A" "Ab" "abc" "x" "foo" "bar" "foobar" "Foo" "foo_bar" "x-foo" "foofoo" "10" "1" "é" "éa" "É" "oo" "_" "-" "." "*" "a.b" "[x]" "fo"])
+(defn line [] (utf (str (one ["" "" "" "" " "]) (str/join (one [" " " " " " "-" ""]) (some-of 5 words)) (one ["" "" "" "" " "]))))
+(defn lines [n] (str/join "\n" (repeatedly n line)))
+(defn ended [s] (str s "\n"))
+(defn files [] (merge {"empty" "" "nl" "\n" "one" "foo\n" "accents" (utf "éa\nÉ\ne\n") "noend" (lines 4) "list" "foo\nab\n" "answers" "y\nn\n yes\nY\n\nno\ny\n" "bad" "ab\u00fffoo\nfoo\u00c3\n\u00e9\nfoo\n" "zeros" "a\u0000foo\nb\u0000\nfoo\n" "d/f" (ended (lines 5)) "d/e/g" (ended (lines 4)) "d/e/h.c" "int foo;\n" "d/i" "bar\n"
+                       "a.b" "foo in a.b\n" "long" (str (apply str (repeat 30000 "ab c-")) "foo\n" (lines 3))}
+                      (into {} (for [i (range 12)] [(str "t" i) (cond-> (lines (inc (n< 12))) (pos? (n< 5)) ended)]))))
+(def texts (concat (map #(str "t" %) (range 12)) ["noend" "nl" "empty" "one"]))
+
+;; ---- grep's random cases
+(defn number [] (one [0 1 1 2 2 3 5]))
+(defn a-grep []
+  (let [kind (one [:basic :basic :extended :extended :extended :text])
+        es (vec (repeatedly (one [1 1 1 1 2 2 3]) #(if (= kind :text) (let [t (one ["foo" "a" "ab" "oo" "b " "a.b" "*" "[x]" "é" "" "É" "o"])] [t t (if (= t "") "" (Pattern/quote t))]) (expression))))
+        way (n< 6), text #(% (if (= kind :extended) 1 0))
+        letters (vec (concat (case kind :extended [\E] :text [\F] []) (some-of 2 "iiwwxvnnoohHclLqs") (when (zero? (n< 25)) [\c \l])))
+        numbers (into {} (when (zero? (n< 4)) (some-of 2 (for [k ["A" "B" "m"]] [k (number)]))))
+        operands (case (n< 7) (0 1) [] (2 3 4) [(one texts)] 5 (vec (repeatedly (+ 2 (n< 2)) #(one texts))) 6 (one [["-"] ["-" (one texts)] ["bad"] ["zeros"] ["bad" (one texts)]]))
+        given (concat (map #(str "-" %) letters) (mapcat (fn [[k v]] (one [[(str "-" k v)] [(str "-" k) (str v)]])) numbers))
+        ps (cond (or (< 1 (count es)) (zero? way)) (if (zero? (n< 3)) ["-e" (str/join "\n" (map text es))] (mapcat #(one [["-e" (text %)] (if (= "" (text %)) ["-e" ""] [(str "-e" (text %))])]) es)) (str/starts-with? (text (es 0)) "-") ["-e" (text (es 0))])]
+    {:cmd (one ["grep" "grep" "grep" (case kind :extended "egrep" :text "fgrep" "grep")]) :java (mapv peek es) :letters letters :numbers numbers :operands operands :in (one (concat texts ["bad" "zeros"])) :env (when (zero? (n< 12)) "LC_ALL=C")
+     :args (mapv utf (concat (if (zero? (n< 2)) (concat given ps) (concat ps given)) (when-not ps [(text (es 0))]) (when (and (zero? (n< 15)) (seq operands)) ["--"]) operands))}))
+
+;; ---- sed's: scripts that end, without what is known to differ (that stands among the cases made by hand, each with what ours must give)
+(def some-files (vec (concat ["t0" "t1" "t2" "noend" "one"])))
+(defn plain-expression "An expression for flags that are read differently when it can match nothing or asks for the edge of a word." []
+  (let [t (expression)] (if (or (re-find #"\\[<>]" (t 0)) (re-find (re-pattern (t 2)) "") (re-find #"[\u0080-\uffff\n]|^\^" (t 1))) (recur) t)))
+(defn delimited [re] (let [d (one ["/" "/" "/" "%"])] (str (when (not= d "/") "\\") d (str/replace re d (str "\\" d)) d)))
+(defn an-address [kind]
+  (let [re #(delimited ((expression) kind)) line #(one ["1" "2" "3" "4" "$"])]
+    (str (one ["" "" "" (line) (line) (re) (re) (str (line) "," (line)) (str (line) "," (re)) (str (re) "," (line)) (str (re) "," (re)) (str (line) ",+" (n< 3)) (str (re) ",+" (n< 3))]) (when (zero? (n< 6)) "!"))))
+(defn a-substitution [kind]
+  (let [d (one ["/" "/" "/" "," "|"]) flag (n< 6) re (((if (< 2 flag) plain-expression expression)) kind), 
+        groups (count (re-seq (if (zero? kind) #"\\\(" #"(?<!\\)\(") re)) with (apply str (some-of 3 (concat ["x" "-" "&" "[&]" "\\n" "\\t" "\\&" "é" "" " "] (when (pos? groups) ["\\1" "<\\1>"]) (when (< 1 groups) ["\\2\\1"]))))
+        in-d #(str/replace % d (str "\\" d))]
+    (str "s" d (if (= d "|") (str/replace re "|" "") (in-d re)) d (in-d with) d (case flag 3 "g" 4 "gp" 5 (str (inc (n< 3))) "") (when (zero? (n< 8)) (one ["p" "i" "I"])) (when (zero? (n< 15)) (one ["w out" "w out2"])))))
+(defn an-order [kind deep]
+  (let [w #(one ["foo" "  two words " "a\\tb" "x\\\ny" "" "é"])]
+    (case (n< 20)
+      (0 1 2 3 4) (a-substitution kind) 5 "p" 6 "d" 7 "=" 8 "$!N" 9 (one ["n" "$!n" "N"]) 10 (one ["h" "H" "g" "G" "x"]) 11 (one ["h" "x" "G"]) 12 (one ["P" "P" "q"])
+      13 (str (one ["a" "i" "c" "a\\\n" "i\\\n"]) (one [" " " " ""]) (w) "\n") 14 (str "y/" (one ["abo/xyz" "o\\n/0," " f/_F" "ab/ba"]) "/") 15 (one ["r list\n" "r nofile\n" "w out\n" "w out2\n" "r noend\n"])
+      16 (one ["b" "bend" "tend" "T end" "t"]) (17 18) (if (zero? deep) "p" (str "{" (one ["" " " "\n"]) (str/join ";" (repeatedly (inc (n< 3)) #(str (an-address kind) (an-order kind (dec deep))))) "\n}")) 19 "l0")))
+(defn a-script [kind]
+  (let [os (repeatedly (inc (n< 4)) #(str (an-address kind) (one ["" "" " "]) (an-order kind 1)))
+        s (str (str/join (one [";" "\n" " ; "]) (map #(str/replace % "l0" "p") os)) ";:end")
+        s (if (and (zero? (n< 8)) (not (re-find #"[GgHhxNq]|\\n" s))) (str "$!N;P;D;" s) s)]
+    ;; a, i and r take one address
+    (if (re-find #"(?m),[^;\n]*[!\s]*[air] ?[^;\n]*$" s) (recur kind) s)))
+(defn a-sed []
+  (let [kind (n< 2) s (a-script kind) within (zero? (n< 5)), s (if within (str/replace s #"q" "p") s)
+        more (when (zero? (n< 6)) ["-e" (str (an-address kind) (a-substitution kind))])]
+    ;; (what follows a last line without an end: a number is written behind it there; and what is within two addresses when a file ends: with -i that ends there too, but not in busybox)
+    {:cmd "sed" :in (one some-files) :own true
+     :args (mapv utf (concat (when (zero? (n< 3)) ["-n"]) (when (= kind 1) [(one ["-E" "-r"])]) (when within [(one ["-i" "-i.old"])]) (if more (concat ["-e" s] more) [s]) (let [fs (if (str/includes? s "=") (vec (remove #{"noend"} some-files)) some-files)] (if within (repeatedly (if (str/includes? (str s more) ",") 1 (inc (n< 2))) #(one fs)) (some-of 3 fs)))))}))
+
+;; ---- find's: over a tree of its own, which the script makes (grown), all of whose times are whole hours or minutes and a half ago
+(defn a-test []
+  (let [sign #(one ["" "+" "-"])]
+    (case (n< 15)
+      (0 1 2) [(one ["-name" "-name" "-iname"]) (one ["a*" "*" "?" "*e*" "[a-d]*" "[!a-d]*" ".*" "D" "five" "*w*" "x" "\\[*" "*[0-9]" "[[:alpha:]]" "d*e" "??*"])]
+      3 [(one ["-path" "-ipath"]) (one ["t/*" "*/d/*" "t/?" "*e" "*/x*" "*T/D*" "t"])]
+      4 ["-regex" (one ["t/.*" ".*[0-9]" ".*/[a-d]*" "t/\\(d\\|x\\).*" ".*e" "t" ".*\\.hid"])]
+      (5 6 7) ["-type" (one ["f" "f" "d" "d" "l" "p"])]
+      8 ["-size" (str (sign) (n< 4) (one ["" "k" "c" "b" "w"]))] 9 ["-perm" (str (one ["" "-" "-" "/" "+"]) (one ["644" "755" "111" "022" "4000" "u+x" "a+r" "go=r" "u=rw,go=r" "0" "a+t" "g+w,o+x"]))]
+      10 ["-mtime" (str (sign) (n< 4))] 11 ["-mmin" (str (sign) (one [0 1 2 60 2160]))] 12 ["-links" (str (sign) (n< 4))] 13 [(one ["-empty" "-executable"])] 14 ["-newer" (one ["t/a" "t/d" "t/d/five" "t/x"])])))
+(defn an-action [] (one [["-print"] ["-print"] ["-print0"] ["-prune"] ["-prune"] ["-delete"] ["-quit"] ["-exec" "echo" "{}" ";"] ["-exec" "echo" "x{}" "." "+"] ["-exec" "test" "-f" "{}" ";"] ["-exec" "false" ";"] ["-exec" "test" "-d" "{}" "+"] ["-exec" "rm" "-f" "{}" ";"] ["-ok" "echo" "{}" ";"]]))
+(defn asked [deep]
+  (let [part #(case (n< 10) (0 1 2) (an-action) 3 (if (pos? deep) (concat ["("] (asked (dec deep)) [")"]) (a-test)) 4 (cons (one ["!" "-not"]) (a-test)) (a-test))]
+    (reduce (fn [a b] (concat a (one [[] [] ["-a"] ["-and"] ["-o"] ["-o"] ["-or"]]) b)) (repeatedly (inc (n< 4)) part))))
+(defn a-find []
+  (let [e (vec (concat (when (zero? (n< 6)) (one [["-maxdepth" (str (n< 3))] ["-mindepth" (str (n< 3))] ["-depth"] ["-xdev"] ["-follow"]])) (asked 1)))]
+    (if (or (and (some #{"-quit"} e) (some #{"+"} e)) (= "-ok" (peek e)) (re-find #"\( .* \+ .*\)| \+ .* \+" (str/join " " e))) (recur) ; what is gathered for + when -quit comes, or by a + in ( ) or behind another, stands among those made by hand
+      {:cmd "find" :own true :in (one ["answers" "one"]) :args (mapv utf (concat (one [[] [] [] ["-L"] ["-H"]]) (one [["t"] ["t"] ["t"] ["t/"] ["t/d" "t"] ["./t"] ["t/x/up"] ["t" "nofile"] ["t/a" "t/d"]]) e))})))
+(def random {"find" a-find "grep" a-grep "sed" a-sed})
+
+;; ---- running and judging
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+(defn script [cases]
+  (str "# WHOSE...: the words that go before a command's name. In the folder of the input; what case N gives goes to $TO/N.o, .e, .s, and the files it leaves to N.f when it has a folder of its own, a copy of new.\nulimit -f 20000\n"
+       "r() { n=$1 i=$2; shift 2; timeout -s KILL 3 env \"$@\" < \"$i\" > \"$UP/$TO/$n.o\" 2> \"$UP/$TO/$n.e\"; echo $? > \"$UP/$TO/$n.s\"; }\n"
+       "UP=..\nwhose() { case $WHOSE in /*) echo $WHOSE ;; *) echo $UP/$WHOSE ;; esac; }\n"
+       ;; (cd -P: a folder above may be shut to this user)
+       "own() { rm -rf own; cp -r new own; (cd -P own || exit; UP=../..; IFS='\n'; r \"$@\"; head -v -c 100000 $(find . -type f | sort) > \"../../$TO/$1.f\"); rm -rf own; }\n"
+       ;; (find's: r links to itself, u/s is shut; what is left are the names)
+       "at() { touch -h -d \"@$((NOW - $1))\" \"$2\"; }\n"
+       "grown() { NOW=$(date +%s); mkdir -p t/d/e/f t/x u/s r n w 't/two e e' t/hollow; ln -s . r/round; chmod 0 u/s; touch -d '2020-01-01 00:00:00.1' n/first; touch -d '2020-01-01 00:00:00.6' n/second\n"
+       "  echo a > t/a; echo 12345 > t/d/five; printf 12345 > t/d/five5; head -c 1024 /dev/zero > t/k; head -c 513 /dev/zero > t/d/z1; : > t/empty; echo > t/.hid; echo > 't/[b]'; echo > 't/a\\b'; echo > 't/new\nline'; echo > t/w1; echo > w/" (utf "é") "; echo > w/x$(printf '\\377'); echo > n/read; touch -m -d @$((NOW - 302400)) n/read; touch -a -d @$((NOW - 129600)) n/read; echo > t/x/abc\n"
+       "  ln -s ../d t/x/up; ln -s nowhere t/lost; ln -s d/five t/l; ln t/a t/d/hard; mkfifo t/pipe; printf '#!/bin/sh\\necho run $#\\n' > t/d/e/run\n"
+       "  chmod 644 t/k t/d/five t/d/z1 t/empty t/.hid t/x/abc; chmod 640 t/a; chmod 755 t/d t/x t/d/e/run; chmod 1777 t/hollow; chmod 4711 t/d/five5; chmod 666 t/w1; chmod 0 't/[b]'; chmod 600 't/a\\b'\n"
+       "  at 90 t/a; at 30 t/k; at 43200 t/d/five; at 129600 t/x/abc; at 216000 t/empty; at 302400 t/d/z1; at 5400 t/x/up; at 129600 t/lost; at 150 t/w1; at 43200 t/d/e/f; at 129600 t/d/e; at 90 t/d; at 216000 t/x; at 5400 t; }\n"
+       "tree() { rm -rf own; mkdir own; (cd -P own || exit; UP=../..; grown; r \"$@\"; chmod -R u+rwX .; /bin/busybox find . | sort > \"../../$TO/$1.f\"); rm -rf own; }\n"
+       (apply str (map-indexed (fn [i {:keys [cmd in args env own]}]
+                                 (str (cond (not own) "r " (= cmd "find") "tree " :else "own ") i " " (if own (str "../" in) in) " " (when env (str env " ")) (if own "\"$(UP=../..; whose)\" " "\"$(whose)\" ") cmd " " (str/join " " (map quoted args)) "\n")) cases))))
+(defn split-command "The words of a case made by hand: a word like X=y before the command is for its environment." [[in & ws]]
+  (let [[env [cmd & args]] (if (re-matches #"[A-Z_]+=.*" (first ws)) [(first ws) (rest ws)] [nil ws])] (let [[args [_ out files]] (split-with #(not= := %) args)] (cond-> {:cmd cmd :args (mapv utf args) :in in :env env} out (assoc :gives (utf out)) files (assoc :leaves (utf files))))))
+
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "make" (let [[seed n] (map parse-long more) _ (.setSeed chance seed) fs (files)
+                 made (vec (for [[kind & cases] (read-string (slurp (str here "/commands-search-made.ae"))) c cases] (if (string? kind) (assoc (split-command c) :own true :why kind) (cond-> (split-command c) (= kind :own) (assoc :own true)))))
+                 cases (into made (for [cmd (sort (keys random)) _ (range n)] ((random cmd))))]
+             (doseq [[f s] fs] (write! (str dir "/files/" f) s))
+             (doseq [f ["one" "t0" "t1" "t2" "noend" "list" "empty" "accents" "bad"]] (write! (str dir "/files/new/" f) (let [s (fs f)] (if (and (re-matches #"t." f) (not (str/ends-with? s "\n"))) (ended s) s))))
+             (doseq [[f s] {"num" "one\ntwo\nthree\nfour\nfive\n" "xy" "x\ny" "words" "aaa bbb\nfoo bar foo_x\n" "odd" "a\tb\\c/d\n" "prog" "p\n" "progn" "#n\np\n" "prog2" "s/o/0/\n\n  # note\n2d;p" "dir/x" "foo\n"}] (write! (str dir "/files/new/" f) s))
+             (write! (str dir "/script") (script cases))
+             (spit (str dir "/cases") (pr-str cases))
+             (println (count cases) "cases," (count made) "of them made by hand"))
+    ;; the prompt's own (init/commands.ae): the same forms, not compiled, in this process, for the cases that name no file; compared with what our program gave
+    "prompt" (let [cases (read-string (slurp (str dir "/cases"))), plain? (fn [s] (every? #(< (int %) 128) s))
+                   named (into #{"in" "nofile" "-" "l" "round" "shut" "unread" "d/" "d/link" "one/x"} (concat (map #(str/replace % #"/.*" "") (keys (files))) (keys (files))))
+                   _ (load-file (str here "/../init/commands.ae")), run (resolve 'commands/run)
+                   tried (for [[i {:keys [cmd args in env own]}] (map-indexed vector cases)
+                               :let [input (raw (str dir "/files/" in)), [out err status] (map #(raw (str dir "/ours/" i %)) [".o" ".e" ".s"])]
+                               :when (and (not env) (not own) (not-any? #(named (str/replace % #"^-[a-zA-Z]*f" "")) args) (every? plain? (cons input (concat args [out err]))) (< (count input) 20000))
+                               :let [got (run cmd args input)]]
+                           (when (not= [out err (str/trim status)] [(:out got) (:err got) (str (:status got))]) (println "DIFFERENT in the prompt" i cmd (pr-str args) "<" in "\n   program" (pr-str [out err status]) "\n   prompt " (pr-str got)) :fault))
+                   ;; find -exec there: a command of ours is done in the same process, another program writes into a file that is read back
+                   there (str dir "/files/list"), all (str dir "/files/d")
+                   tried (concat tried (for [[args want] [[[there "-exec" "grep" "-n" "a" "{}" ";"] {:out "2:ab\n" :err "" :status 0}]
+                                                          [[there "-exec" "/bin/busybox" "sh" "-c" "echo out $1; echo err >&2; exit 3" "x" "7" "{}" "+"] {:out "out 7\n" :err "err\n" :status 1}]
+                                                          [[there "-exec" "sed" "s/x/y/" "/no/file" ";" "-print"] {:out "" :err "sed: /no/file: No such file or directory\n" :status 0}]
+                                                          [[all "-name" "e" "-prune" "-o" "-name" "i" "-exec" "cat" "{}" ";"] {:out "bar\n" :err "" :status 0}]]
+                                               :let [got (run "find" args "")]]
+                                           (when (not= want got) (println "DIFFERENT in the prompt find" (pr-str args) "\n   wanted" (pr-str want) "\n   prompt" (pr-str got)) :fault)))
+                   n (count tried) faults (count (filter some? tried))]
+               (println (if (and (zero? faults) (< 50 n)) "ok:" "FAIL:") (- n faults) "of" n "cases: the prompt's as the program's, and find -exec there")
+               (System/exit (if (and (zero? faults) (< 50 n)) 0 1)))
+    "judge" (let [cases (read-string (slurp (str dir "/cases"))), known (load-file (str here "/commands-search-known.ae"))
+                  until (fn [mark s] (let [i (.indexOf ^String s ^String mark)] (if (neg? i) s (str (subs s 0 i) "<help>"))))
+                  gave (fn [who i mark] (let [f #(raw (str dir "/" who "/" i %))] {:out (until mark (f ".o")) :err (until mark (f ".e")) :status (str/trim (f ".s")) :files (f ".f")}))
+                  seen (atom {})
+                  judged (doall (map-indexed (fn [i c] (let [theirs (gave "theirs" i "BusyBox v") ours (gave "ours" i "Usage: ")
+                                                              slow (delay (slow-grep c #(raw (str dir "/files/" (if (= % "-") (:in c) %)))))
+                                                              c (assoc c :right (fn [] (and (:java c) (= [(:out @slow) (:status @slow)] [(:out ours) (:status ours)]))))
+                                                              why (if (:why c)
+                                                                    (if (and (not= theirs ours) (= (:gives c) (:out ours)) (or (nil? (:leaves c)) (str/includes? (:files ours) (:leaves c)))) (:why c) :fault)
+                                                                    (when (not= theirs ours) (or (some (fn [k] (when ((:when k) c theirs ours) (:name k))) known) :fault)))]
+                                                          (when (and why (not= why :fault)) (swap! seen update why (fnil inc 0)))
+                                                          {:i i :c c :theirs theirs :ours ours :why why :slow slow})) cases))
+                  faults (filter #(= :fault (:why %)) judged)
+                  short #(let [s (pr-str %)] (if (> (count s) 400) (str (subs s 0 400) "...") s))]
+              (doseq [{:keys [i c theirs ours slow]} (take 25 faults)]
+                (println "DIFFERENT" i (:cmd c) (pr-str (:args c)) "<" (:in c) (or (:env c) ""))
+                (doseq [k [:out :err :status] :when (not= (k theirs) (k ours))] (println "   Alpine's" k (short (k theirs))) (println "   ours    " k (short (k ours))))
+                (when (and (:files ours) (not= (:files ours) (:files theirs)))
+                  (let [[a b] (map #(str/split (:files %) #"(?m)(?=^==> )") [theirs ours])] (println "   files there, not here:" (short (remove (set b) a))) (println "   files here, not there:" (short (remove (set a) b)))))
+                (when (:why c) (println "   ours must give" (short (:gives c)) (short (:leaves c)) "and Alpine's not"))
+                (when (:java c) (println "   the slow one" (short @slow))))
+              (doseq [[cmd js] (sort-by key (group-by (comp :cmd :c) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (remove #(contains? #{nil :fault} (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (doseq [k (concat (map :name known) (distinct (keep :why cases)))] (println (format "meant: %5d %s" (get @seen k 0) k)))
+              (if (= "faults" (first more))
+                (let [planted (distinct (map :cmd cases)), missed (remove (set (map (comp :cmd :c) faults)) planted)]
+                  (println (if (empty? missed) (str "ok: control: a fault planted in each of " (count planted) " commands, each told") (str "FAIL: control: not told: " (str/join " " (sort missed)))))
+                  (System/exit (if (empty? missed) 0 1)))
+                (let [stale (if (= "default" (first more)) (remove #(or (:rare %) (@seen (:name %))) known) [])]
+                  (doseq [k stale] (println "FAIL: this difference no longer occurs:" (:name k)))
+                  (println (if (and (empty? faults) (empty? stale)) "ok:" "FAIL:") (- (count cases) (count faults)) "of" (count cases) "cases as Alpine's, or different as meant")
+                  (System/exit (if (and (empty? faults) (empty? stale)) 0 1)))))))

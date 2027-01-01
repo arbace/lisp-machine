@@ -27,6 +27,53 @@ All code, plans, records and documentation in this repository not listed below a
 - `results/user/`: sessions at the prompt, what was typed and what Arbace answered. The C and Rust printed there (`look-own.txt`) are of our own file `init/own.c`; of the session that shows a function of the kernel only the digest is here (`look.sha256`).
 - Some records and the configurations' first lines name kernel-demo or its variables, for they were made there. They stay as they were made: their digests are recorded.
 
+## The regular expressions of the commands
+
+`cmd/go/lispm/regex/tre.ae` is derived from TRE, the regular expressions of Ville Laurikari, as musl 1.2.6 has them (https://musl.libc.org, the release `musl-1.2.6`): from `src/regex/regcomp.c`, `src/regex/regexec.c` and `src/regex/tre.h`, read and then written anew in Arbace's forms. Those files are under the two-clause BSD license below, and so is what is derived from them.
+The texts of the errors in the same file are those of musl's `src/regex/regerror.c`, and musl changed the three files named above; its own part is under the MIT license below. `cmd/go/lispm/regex/table.ae` holds what musl's `iswalpha`, `iswpunct`, `towupper` and `towlower` answer for each character; if there is anything of musl's in it, the MIT license covers it too. In `cmd/go/lispm/text/find.ae` the function `bracket`, which finds where a `[` in a pattern for names ends, follows the rule of musl's `src/regex/fnmatch.c`, written anew.
+`cmd/go/lispm/text/date.ae` does as musl does when it reads a TZ and a file of zones, and when it writes or reads a time by a pattern (`src/time/__tz.c`, `strftime.c`, `strptime.c`): written anew in Arbace's forms, from memory of those files. The MIT license below covers what is musl's in it.
+The other files of `cmd/go/lispm/regex/` are ours. A program that contains these forms (`bin/commands`) carries both notices with it.
+
+### TRE: the two-clause BSD license
+
+Copyright (c) 2001-2009 Ville Laurikari <vl@iki.fi> All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER AND CONTRIBUTORS ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+### musl: the MIT license
+
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## hexdump
+
+The part `hexdump` of `cmd/go/lispm/text/hex.ae` follows BSD's hexdump (`parse.c` and `display.c`, 1989): how a format is built of units, the size of a block, the last unit that is repeated, what is written behind the end, and the folding of equal blocks. It was written anew in Arbace's forms from memory of those files; none was at hand and no line is copied. What is derived is under the three-clause BSD license below, and a program that contains it (`bin/commands`) carries the notice with it.
+
+### BSD's hexdump: the three-clause BSD license
+
+Copyright (c) 1989 The Regents of the University of California. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the University nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## Eclipse Public License 1.0
 
 Copyright (c) the Arbace authors.

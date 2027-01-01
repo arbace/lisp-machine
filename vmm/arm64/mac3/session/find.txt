@@ -1,0 +1,6 @@
+(slurp "/proc/uptime")
+(slurp "/note")
+(slurp "/held")
+(def ^java.security.MessageDigest sha (java.security.MessageDigest/getInstance "SHA-256"))
+(apply str (map #(format "%02x" %) (.digest sha (.getBytes ^String (slurp "/big")))))
+(halt)

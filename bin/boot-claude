@@ -27,7 +27,10 @@ packages=(alpine-baselayout alpine-baselayout-data busybox busybox-binsh musl mu
 ours() { # ours TREE: this repository's files on such a disk, all but the person's own ~/.profile. A new disk is made with them, an older one gets them at its next start (init/claude/update)
   mkdir -p "$1"/{etc,usr/bin,usr/lib/lispm}
   install -m 644 "$repo/init/claude/inittab" "$1/etc/inittab"; install -m 755 "$repo/init/claude/"{start,console} "$1/etc/"; install -m 755 "$repo/init/claude/arbace" "$1/usr/bin/arbace"
-  install -m 644 "$repo/init/"{words,editor,prompt,program,pty,who,serve,net}.ae "$1/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$1/usr/lib/lispm/init.ae"; install -m 755 "$repo/init/claude/reach" "$1/usr/lib/lispm/"
+  install -m 644 "$repo/init/"{look,words,editor,prompt,program,pty,who,serve,net}.ae "$1/usr/lib/lispm/"; install -m 644 "$repo/init/user.ae" "$1/usr/lib/lispm/init.ae"; install -m 755 "$repo/init/claude/reach" "$1/usr/lib/lispm/"; install -m 644 "$repo/init/claude/path" "$1/usr/lib/lispm/"
+}
+commands() { # commands TREE: Alpine's commands in Arbace's forms, in a folder of their own that a person's PATH has first (plan/COMMANDS.md); no file of Alpine's gives way to them
+  "$repo/bin/commands" --install "$1/usr/lib/lispm/bin"
 }
 disk() { # disk PROGRAM: the tree, then the ext4 of it
   local t=$disk.root p
@@ -41,7 +44,8 @@ disk() { # disk PROGRAM: the tree, then the ext4 of it
   printf 'root:x:0:\ntty:x:5:\nlisp:x:1000:\nnobody:x:65534:\n' > "$t/etc/group"
   echo lispm > "$t/etc/hostname"; printf '127.0.0.1\tlocalhost lispm\n' > "$t/etc/hosts"; echo 'nameserver 10.0.2.3' > "$t/etc/resolv.conf"; rm -f "$t/etc/motd"; echo ttyS0 > "$t/etc/securetty"
   printf '/dev/vda\t/\text4\trw\t0 0\n' > "$t/etc/fstab"; printf '/bin/sh\n/bin/bash\n' > "$t/etc/shells"
-  ours "$t"
+  ours "$t"; commands "$t"
+  "$repo/bin/commands" --forms "$t/usr/lib/lispm/commands" # and as forms, for the prompt's word (commands). Not among ours: a disk of before has each of them as a program, and goes without the word
   mkdir -p "$t/exe" "$t/home/lisp/.local/bin" "$t/home/lisp/.local/share"; ln -s /exe/arbace "$t/arbace"; install -m 644 "$repo/init/claude/profile" "$t/home/lisp/.profile"
   if [ -n "${1:-}" ]; then
     mkdir -p "$t/home/lisp/.local/share/claude/versions"; cp --reflink=auto "$1" "$t/home/lisp/.local/share/claude/versions/"
@@ -60,7 +64,7 @@ initrd() { # initrd OUT MODULE...: busybox, its libc, the modules, init/claude/i
   done
   "$repo/bin/lib/tool" alpine-root "$t.packages" busybox musl > /dev/null
   cp "$t.packages/bin/busybox" "$t/bin/"; cp "$t.packages/lib/ld-musl-x86_64.so.1" "$t/lib/"; ln -s /bin/busybox "$t/bin/sh"; install -m 755 "$repo/init/claude/initrd" "$t/init"
-  ours "$t/update/new"; install -m 755 "$repo/init/claude/update" "$t/update/update"; install -m 644 "$repo/init/claude/older" "$t/update/older"
+  ours "$t/update/new"; commands "$t/update/new"; install -m 755 "$repo/init/claude/update" "$t/update/update"; install -m 644 "$repo/init/claude/older" "$t/update/older"
   "$repo/bin/lib/tool" archive tree "$t" "$1"; rm -r "$t" "$t.packages" "$t.packages.tsv"
 }
 exe_img=$LISPM_WORK/user/arbace-$(stat -Lc '%s-%Y' "${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}").img
@@ -154,6 +158,8 @@ END
     e2fsck -fn "$disk" > "$dir/$name.fsck" 2>&1 || { echo "FAIL: $name: the disk has faults: $dir/$name.fsck"; exit 1; }
     # a line `echo typed-N` of a session must stand behind bash's prompt in what the terminal was sent: whoever types there sees it
     while read -r w; do grep -qaF "lisp:~\$ $w" "$dir/$name.txt" || { echo "FAIL: $name: typed and not seen: $w"; unseen=1; }; done < <(grep -x 'echo typed-[0-9]*' "$repo/init/claude/$name.session")
+    # and a session's own word that something isn't as it should be
+    ! grep -a '^FAULT: ' "$dir/$name.txt" || { echo "FAIL: $name"; exit 1; }
     [ -z "${unseen:-}" ] || exit 1
     closed && lost || { echo "FAIL: $name"; exit 1; }; echo "ok: $name: the machine halted, and e2fsck finds the disk clean" ;;
   tty)

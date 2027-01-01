@@ -1,0 +1,47 @@
+;; Random cases for test/commands-files.ae: a drawn tree of a few names, and drawn options and operands for one command.
+(in-ns 'commands-files)
+(def names (mapv utf ["a" "b" "c" "d" "e" "-x" "a b" "é" "n\nl" "\\xff\\xfe" ".h" "z*" "q'"]))
+(def file-modes [0644 0644 0644 0600 0444 0000 0755 0664 0700])
+(def dir-modes [0755 0755 0755 0755 0700 0555 0000 0300 0500 01777])
+(defn drawn-tree "Up to N names, some within others. KINDS: how likely each is." [n kinds]
+  (loop [i 0 dirs [""] tree [] taken #{}]
+    (if (>= i n) tree
+      (let [up (one dirs) place (str up (one names)) kind (one kinds)
+            files (keep (fn [[k p]] (when (#{"file" "pipe"} k) p)) tree)]
+        (if (taken place) (recur (inc i) dirs tree taken)
+          (let [e (case kind
+                    "file" [kind place (one ["" "x" "one\ntwo\n" "same" "0123456789"]) {:mode (one file-modes)}]
+                    "dir" [kind place "" {:mode (one dir-modes)}]
+                    "pipe" [kind place "" nil]
+                    "link" [kind place (one (concat ["none" "." (one names) (one names) (str "@/" (one names))] (map #(str "@/" %) (map second tree)))) nil]
+                    "hard" (if (seq files) [kind place (one files) nil] [ "file" place "h" nil]))]
+            (recur (inc i) (if (= "dir" kind) (conj dirs (str place "/")) dirs) (conj tree e) (conj taken place))))))))
+(def kinds ["file" "file" "file" "file" "dir" "dir" "dir" "link" "link" "hard" "pipe"])
+(defn operand "A word for a place: mostly one that is there, in one of the ways to write it." [tree]
+  (let [p (if (or (empty? tree) (zero? (n< 5))) (one (concat names ["none" "new" "a/b" "d/none/x"])) (second (one tree)))
+        p (case (n< 12) 0 (str p "/") 1 (str "./" p) 2 (str "@/" p) 3 (str p "//") 4 (str (one ["d" "a" "b"]) "/../" p) p)]
+    (if (str/starts-with? p "-") (str "./" p) p)))
+(defn operands [tree n] (vec (repeatedly n #(operand tree))))
+(defn letters [n s] (let [p (some-of n (seq s))] (if (empty? p) [] (if (zero? (n< 2)) [(str "-" (apply str p))] (mapv #(str "-" %) p)))))
+(defn value [o v] (if (zero? (n< 2)) [(str o v)] [o v]))
+(defn a-mode [] (one ["644" "755" "0" "700" "600" "444" "1777" "07" "00755" "u+x" "+x" "a+x" "go-rwx" "u=rwx,go=rx" "g=u" "o=g-w" "+X" "a+X" "+t" "a=" "=" "u=r" "+w" "-w" "a-w" "ug+rw,o-r" "u-r+w" "g+u" "o+rwxt" "a=rX" "=r" "u+xt" "9" "x" "u+q" "77777" "1755" "u=g=o" "u+rwx,"]))
+(defn a-date [] (one ["2020-02-29 12:34:56" "2021-03-04 05:06" "2001-01-01" "@86400" "@-5" "12:34" "202001020304" "202001020304.05" "01020304" "2020.01.02-03:04:05" "01.02-03:04" "2020-13-01" "x" "" "2020-02-30 1:2:3" "2020-01-02 03:04:05.678" "2020-01-02T03:04:05" "1999123123595" "@1.5" "0001-01-01 0:0" "2020-01-02 03:04:05 +0100"]))
+(def drawing
+  {"mkdir" (fn [t] [(letters 1 "p") (if (zero? (n< 3)) (value "-m" (a-mode)) []) (mapv #(if (zero? (n< 4)) (str % "/" (one ["n" "n/m" "n/m/" "."])) %) (operands t (inc (n< 3))))])
+   "rmdir" (fn [t] [(letters 1 "p") (if (zero? (n< 6)) ["--ignore-fail-on-non-empty"] []) (operands t (inc (n< 3)))])
+   "rm" (fn [t] [(letters 3 "rRfi") (operands t (inc (n< 3)))])
+   "touch" (fn [t] [(letters 2 "cham") (one [[] [] (value "-d" (a-date)) (value "-t" (a-date)) ["-r" (operand t)]]) (operands t (inc (n< 2)))])
+   "chmod" (fn [t] [(letters 2 "Rcvf") [(a-mode)] (operands t (inc (n< 2)))])
+   "chown" (fn [t] [(letters 2 "RhLHPcvf") [(one ["65534" ":65533" "65534:65533" "nobody" "nobody:staff" ":staff" "nobody:" "nobody." "none" ":none" "0" "0:0" ":" "ann" "65534:" "nobody.staff" "+65534" "65534:x"])] (operands t (inc (n< 2)))])
+   "ln" (fn [t] [(letters 3 "sfnbvT") (if (zero? (n< 5)) (value "-S" (one [".bak" "" "x"])) []) (operands t (one [1 2 2 2 2 3]))])
+   "readlink" (fn [t] [(letters 2 "fnv") (operands t (one [1 1 1 1 2 0]))])
+   "realpath" (fn [t] [(operands t (inc (n< 3)))])
+   "mktemp" (fn [t] [(letters 3 "dqtu") (one [[] [] (value "-p" (operand t))]) (one [[] ["aXXXXXX"] ["a.XXXXXXX"] ["XXXXXX"] ["XXXXX"] ["aXXXXXXb"] [(str (operand t) "/XXXXXX")] ["xXXXXXXXXX"] ["a" "b"]])])
+   "cp" (fn [t] [(letters 4 "arRPLHdpfinlsTu") (one [[] [] [] [] [] ["-t" (operand t)]]) (operands t (one [1 2 2 2 2 3]))])
+   "mv" (fn [t] [(letters 2 "finT") (one [[] [] [] [] [] ["-t" (operand t)]]) (operands t (one [1 2 2 2 2 3]))])})
+(def commands (sort (filter (fn [c] (or (not (System/getenv "ONLY_THERE")) (str/includes? (System/getenv "ONLY_THERE") c))) (keys drawing))))
+(defn drawn "A random case of the command, one that stays in its folder." [cmd]
+  (let [t (drawn-tree (+ 2 (n< 7)) (if (= "cp" cmd) (remove #{"pipe"} kinds) kinds))
+        c {:tree t :cmd cmd :args (vec (apply concat ((drawing cmd) t))) :umask (one [022 022 022 077 002 0 0777 0277]) :in (one ["" "y\n" "n\ny\nn\ny\n" "y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n" "Yes\nyo\n" "maybe\n\ny\n"])}
+        c (if (= "mktemp" cmd) (assoc c :env {"TMPDIR" (one ["d" "none" "a" "@/d"])}) c)]
+    (if (let [p (placed 0 c)] (leaves (:home p) p)) (recur cmd) c)))

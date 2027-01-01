@@ -1,0 +1,167 @@
+(in-ns 'go.lispm.regex)
+(go/file "pattern.go" :imports [[strconv "strconv"] [strings "strings"] [utf8 "unicode/utf8"]])
+
+;; What a command uses. For each question the cheapest that can answer it: a search for a piece of text that every match must hold; the automaton, which says whether and how long; and only for the ends of groups the ways themselves.
+(go/type Pattern "Pattern is an expression that was read: Count groups are in it.\n"
+  (struct ^int Count ^How how ^string text
+          ^bool whole ^string front ^string must ; whether it is a mere text, front; what a match begins with; what it must hold
+          ^bool backs ^{:tag (* program)} plain ^{:tag (* program)} exact ; exact: with what tells the groups, and the groups' texts again
+          ^{:tag (* automaton)} some ^{:tag (* automaton)} here
+          ^bool late)) ; whether a later match may be the one that is given: see Groups
+
+(go/method read "read reads the expression and puts around it what How says of a match's place.\n" ^string [^{:tag (* parser)} p]
+  (let [wrong (.parse p)
+        around (fn [^rune before ^rune behind] (set! (.-node p) (pair both (pair both (leafOf holds before -1) (.-node p)) (leafOf holds behind -1))))]
+    (cond (or (!= wrong "") (.-weak p)) (do)
+          (.-Line (.-how p)) (around atStart atEnd)
+          (.-Word (.-how p)) (around freeBefore freeBehind))
+    wrong))
+(go/func Compile "Compile reads an expression, or says what is wrong with it in the words of Alpine's C library.\n" [^string s ^How how] :results [(* Pattern) string]
+  (let [p (addr (lit parser :s s :how how :loose true))]
+    (when [wrong (.read p)] (!= wrong "") (return nil wrong))
+    (when (> (.-back p) 0) ; what is asked first, whether there can be a match, may only err in saying yes: a way through a group's text may be free where the one that takes nothing has a condition
+      (set! p (addr (lit parser :s s :how how :loose true :weak true)))
+      (.read p))
+    (let [t (addr (lit Pattern :Count (- (.-groups p) 1) :how how :text s :backs (> (.-back p) 0)))
+          k (textsOf (.-node p) how)]
+      (set! (values (.-whole t) (.-front t) (.-must t)) (values (and (.-all k) (not (.-holds k)) (not (.-backs t))) (.-front k) (.-must k)))
+      (when (> (len (.-front k)) (len (.-must k))) (set! (.-must t) (.-front k)))
+      (when (.-whole t) (return t ""))
+      (let [(values g wrong) (assemble p false)]
+        (set! (.-plain t) g)
+        (return t wrong)))))
+
+(go/type texts (struct ^bool all ^bool holds ^string front ^string rear ^string must)) ; all: it is this text, front; holds: with a condition somewhere
+(go/func textsOf "textsOf finds the texts that whatever N takes must hold.\n" ^texts [^{:tag (* node)} n ^How how]
+  (switch (.-kind n)
+    (case [leaf]
+      (cond (== (.-low n) nothing) (return (lit texts :all true))
+            (== (.-low n) holds) (return (lit texts :all true :holds true))
+            (or (< (.-low n) 0) (!= (.-low n) (.-high n)) (!= (.-class n) 0) (> (len (.-none n)) 0)) (return (lit texts)))
+      (let [c (.-low n)
+            s (conv string c)]
+        (cond (and (>= c 0xdf80) (<= c 0xdfff)) (set! s (conv string (lit (slice byte) (conv byte (bit-and c 255)))))
+              (or (not (utf8/ValidRune c)) (and (.-Bytes how) (>= c utf8/RuneSelf))) (return (lit texts))) ; such a character is never read
+        (return (lit texts :all true :front s :rear s :must s))))
+    (case [both]
+      (let [(values l r) (values (textsOf (.-left n) how) (textsOf (.-right n) how))
+            t (lit texts :all (and (.-all l) (.-all r)) :holds (or (.-holds l) (.-holds r)) :front (.-front l) :rear (.-rear r) :must (.-must l))]
+        (when (.-all l) (set! (.-front t) + (.-front r)))
+        (when (.-all r) (set! (.-rear t) (+ (.-rear l) (.-rear r))))
+        (range [_ m (lit (slice string) (.-must r) (+ (.-rear l) (.-front r)) (.-front t))] (when (> (len m) (len (.-must t))) (set! (.-must t) m)))
+        (return t)))
+    (case [again]
+      (when (> (.-min n) 0)
+        (let [t (textsOf (.-left n) how)]
+          (set! (.-all t) (and (.-all t) (== (.-min n) 1) (== (.-max n) 1)))
+          (return t)))))
+  (lit texts))
+
+(go/method automata "automata makes the two automata when they are first needed.\n" [^{:tag (* Pattern)} p]
+  (when (== (.-some p) nil)
+    (set! (.-some p) (automatonOf (lit (slice (* program)) (.-plain p)) false))
+    (set! (.-here p) (automatonOf (lit (slice (* program)) (.-plain p)) true))
+    (when (> (.-Count p) 0)
+      (let [^{:tag (slice move)} last (zero (slice move))] ; the moves to the end, each with the place it comes from
+        (range [i ways (.-moves (.-plain p))] (range [_ m ways] (when (== (.-to m) (.-end (.-plain p))) (set! (.-to m) i) (set! last (append last m)))))
+        (range [i a last] (range [_ b (subslice last _ i)] (when (and (!= (.-to a) (.-to b)) (<= (.-low a) (.-high b)) (<= (.-low b) (.-high a))) (set! (.-late p) true))))))))
+(go/method strict "strict makes the program that tells the groups.\n" ^{:tag (* program)} [^{:tag (* Pattern)} p]
+  (when (== (.-exact p) nil)
+    (let [r (addr (lit parser :s (.-text p) :how (.-how p)))]
+      (.read r)
+      (set! (values (.-exact p) _) (assemble r true))))
+  (.-exact p))
+(go/func ascii ^bool [^string s] (for [i 0] (< i (len s)) (inc! i) (when (>= (aget s i) utf8/RuneSelf) (return false))) true)
+
+(go/method Must "Must is a text that every match holds, \"\" when none is known; and whether to hold it is all that is asked.\n" [^{:tag (* Pattern)} p] :results [string bool] (return (.-must p) (.-whole p)))
+(go/method Has "Has says whether there is a match in S; WITHIN: S doesn't begin at the beginning of a line.\n" ^bool [^{:tag (* Pattern)} p ^string s ^bool within]
+  (when (and (!= (.-must p) "") (not (strings/Contains s (.-must p)))) (return false))
+  (when (.-whole p) (return true))
+  (.automata p)
+  (when (not (.-backs p)) (return (.any (.-some p) s 0 within)))
+  (when (and (ascii s) (not (.any (.-some p) s 0 within))) (return false))
+  (>= (.retrace (.strict p) s 0 within) 0))
+
+(go/method find "find is where the leftmost match begins and where the longest that begins there ends; -1, -1: none.\n" [^{:tag (* Pattern)} p ^string s ^int at ^bool within] :results [^int from ^int to]
+  (set! from at)
+  (when (.-whole p)
+    (let [n (strings/Index (subslice s from) (.-front p))]
+      (when (< n 0) (return -1 -1))
+      (return (+ from n) (+ from n (len (.-front p))))))
+  (when (and (!= (.-must p) "") (not (strings/Contains (subslice s at) (.-must p)))) (return -1 -1))
+  (.automata p)
+  (let [(values spent sure wide) (values 0 false (not (.-Bytes (.-how p))))]
+    (while (<= from (len s)) ; from each place that may be one the automaton looks how long a match there is
+      (when (!= (.-front p) "")
+        (let [n (strings/Index (subslice s from) (.-front p))]
+          (when (< n 0) (return -1 -1))
+          (set! from + n)))
+      (let [(values end looked) (.longest (.-here p) s from within)]
+        (when (>= end 0) (return from end))
+        (set! spent + (- looked from))
+        (when (> spent (+ 256 (* 2 (len s)))) ; it looks at the same text again and again: first whether there is a match at all, then all places at once
+          (when (and (not sure) (not (.any (.-some p) s from within))) (return -1 -1))
+          (when sure
+            (let [g (.strict p)
+                  end (.run g s from false within)
+                  ^{:tag (array 2 int)} at (zero (array 2 int))]
+              (when (< end 0) (return -1 -1))
+              (.fill g (subslice at) (.-best (.-room g)) end)
+              (return (aget at 0) (aget at 1))))
+          (set! (values sure spent) (values true 0))))
+      (when (== from (len s)) (break))
+      (let [(values _ n) (char s from wide)] (set! from + n)))
+    (return -1 -1)))
+
+(go/method Find "Find is where the match begins that is the first from AT on, and where it ends; -1, -1: none. WITHIN: S doesn't begin at the beginning of a line.\n" [^{:tag (* Pattern)} p ^string s ^int at ^bool within] :results [^int from ^int to]
+  (when (or (.-backs p) (> (.-Count p) 0))
+    (let [^{:tag (array 2 int)} ends (zero (array 2 int))]
+      (.Groups p s at within (subslice ends))
+      (return (aget ends 0) (aget ends 1))))
+  (.find p s at within))
+(go/method Groups
+  "Groups writes into AT where the match, the first from FROM on, and its groups begin and end, -1 where a group took no part; false when there is no match.
+The match is the leftmost, and of those that begin there the longest, but for one case that TRE has: when two ways of a later match end at the same place, in different places of the expression, the better of them takes the place of the match found before; as on Alpine, ((ab*|a*b)ab*)b? finds abbab in bbabbab, not babb.\n"
+  ^bool [^{:tag (* Pattern)} p ^string s ^int from ^bool within ^{:tag (slice int)} at]
+  (range [i at] (aset at i -1))
+  (let [g (.strict p)
+        end -1]
+    (if (.-backs p)
+      (do (when (and (!= (.-must p) "") (not (strings/Contains (subslice s from) (.-must p)))) (return false))
+          (.automata p)
+          (when (and (ascii s) (not (.any (.-some p) s from within))) (return false))
+          (set! end (.retrace g s from within)))
+      (let [(values from to) (.find p s from within)]
+        (when (< from 0) (return false))
+        (set! (values (aget at 0) (aget at 1)) (values from to))
+        (when (not (or (.-late p) (and (> (.-Count p) 0) (> (len at) 2)))) (return true))
+        (set! end (.run g s from (not (.-late p)) within))))
+    (when (< end 0) (return false))
+    (.fill g at (.-best (.-room g)) end)
+    true))
+
+(go/type Several "Several are patterns of which one is asked for.\n" (struct ^{:tag (* automaton)} together ^{:tag (slice (* Pattern))} apart))
+(go/func Together "Together puts the patterns into one automaton; those with groups' texts again stay apart.\n" ^{:tag (* Several)} [^{:tag (slice (* Pattern))} all]
+  (let [s (addr (lit Several))
+        ^{:tag (slice (* program))} gs (zero (slice (* program)))]
+    (range [_ p all]
+      (when (.-backs p) (set! (.-apart s) (append (.-apart s) p)) (continue))
+      (when (== (.-plain p) nil)
+        (let [r (addr (lit parser :s (.-text p) :how (.-how p)))] (.read r) (set! (values (.-plain p) _) (assemble r false))))
+      (set! gs (append gs (.-plain p))))
+    (when (> (len gs) 0) (set! (.-together s) (automatonOf gs false)))
+    s))
+(go/method Has "Has says whether there is a match of one of them in S.\n" ^bool [^{:tag (* Several)} s ^string text ^bool within]
+  (when (and (!= (.-together s) nil) (.any (.-together s) text 0 within)) (return true))
+  (range [_ p (.-apart s)] (when (.Has p text within) (return true)))
+  false)
+
+(go/func Classes "Classes writes for every character its classes and its other cases, for the test that compares them with the C library's.\n" [^{:tag (interface (WriteString [^string s] :results [int error]))} to]
+  (for [c (rune 0)] (<= c highest) (inc! c)
+    (let [m 0]
+      (for [k alnum] (<= k xdigit) (inc! k) (when (in c k) (set! m bit-or (<< 1 (- k alnum)))))
+      (when (or (!= m 0) (!= (toUpper c) c) (!= (toLower c) c))
+        (range [i v (lit (slice int64) (conv int64 c) (conv int64 m) (conv int64 (toUpper c)) (conv int64 (toLower c)))]
+          (when (> i 0) (.WriteString to " "))
+          (.WriteString to (strconv/FormatInt v 16)))
+        (.WriteString to "\n")))))

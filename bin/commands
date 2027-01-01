@@ -1,0 +1,31 @@
+#!/bin/bash
+# bin/commands [--build | --install DIR | --forms DIR | NAME [ARG...]]: Alpine's commands in Arbace's forms (cmd/, plan/COMMANDS.md): built when their forms changed, then run.
+# Built by Arbace's bin/build-go: it prints the forms, TamaGo's go1.27.1 (LISPM_GO, never the host's go) compiles them, with six declarations of its runtime
+# replaced by those of cmd/overlay (the only program that has them: test/commands-runtime-test). The executable goes into the store's commands/KEY, KEY the digest of cmd/ and the toolchain's version.
+# --build: build only, and print the executable's path. --install DIR: a copy of it in DIR, commands-KEY, KEY of its forms, and a link to it for each name but find, which starts programs: whether that may be with this runtime isn't decided yet (plan/COMMANDS.md).
+# --forms DIR: nothing is built; the forms themselves in DIR with init/commands.ae beside them, for the word (commands) of a machine's prompt (init/user.ae). init/machine.ae has the same list.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" = --forms ]; then
+  d=${2:?commands --forms DIR}; mkdir -p "$d"/{regex,text}; install -m 644 "$repo/init/commands.ae" "$repo"/cmd/go/lispm/{look,regex}.ae "$d/"
+  for f in regex text; do install -m 644 "$repo/cmd/go/lispm/$f"/*.ae "$d/$f/"; done; exit
+fi
+. "$repo/bin/lib/store.bash"
+[ -x "$LISPM_GO" ] || { echo "commands: no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)" >&2; exit 1; }
+arb=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} goroot=$(dirname "$(dirname "$LISPM_GO")")
+[ -x "$arb" ] || { echo "commands: no Arbace at $arb (ARBACE_EXE)" >&2; exit 1; }
+key=$( (cd "$repo/cmd" && find . -type f | LC_ALL=C sort | xargs sha256sum; cat "$goroot/VERSION") | sha256sum | cut -c1-16)
+exe=$LISPM_STORE/commands/$key/commands
+if [ ! -x "$exe" ]; then
+  t=$LISPM_STORE/commands/.$key.$$; mkdir -p "$t/overlay"; trap 'rm -rf "${t:?}"' EXIT
+  { env -u ARBACE_PATH "$arb" "$repo/cmd/overlay.ae" "$goroot" "$t/overlay" &&
+    ARBACE_GOROOT=$goroot ARBACE_HOST_EXE=$arb "$ARBACE/bin/build-go" --overlay "$t/overlay/overlay.json" --go-flag "-ldflags=-s -w -buildid=" -o "$t/commands" "$repo/cmd"; } > "$t/log" 2>&1 \
+    || { cat "$t/log" >&2; echo "commands: not built" >&2; exit 1; }
+  rm -rf "$t/overlay"; mv -T "$t" "$LISPM_STORE/commands/$key" 2>/dev/null || [ -x "$exe" ] # another start may have made it meanwhile
+  trap - EXIT
+fi
+case ${1:-} in
+  --build) echo "$exe" ;;
+  --install) d=${2:?commands --install DIR}; mkdir -p "$d"; install -m 755 "$exe" "$d/commands-$key"; for n in $("$exe" | grep -vx find); do ln -sfn "commands-$key" "$d/$n"; done ;;
+  *) exec "$exe" "$@" ;;
+esac

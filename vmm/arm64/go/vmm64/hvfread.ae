@@ -1,0 +1,73 @@
+;; What an exit of Hypervisor.framework says, read from its numbers alone: the syndrome is ESR_EL2's (Arm DDI 0487, D24.2.40), the tables those of the
+;; architecture's translation (D8). No state, nobody asked: tested over made-up numbers and over those that a Mac gave.
+(in-ns 'go.vmm64)
+
+(go/file "hvfread.go" :imports [[fmt "fmt"]])
+
+(go/type access "access is a load or a store as a data abort's syndrome describes it. Reg 31 is the zero register.\n" (struct
+    ^bool write ^bool signed ^bool wide
+    ^int size
+    ^Reg reg))
+
+(go/func readAbort "readAbort is false where the syndrome describes no instruction.\n" [^uint64 s] :results [^access a ^bool ok]
+  (return (lit access
+      :write (!= (bit-and s (<< 1 6)) 0)
+      :signed (!= (bit-and s (<< 1 21)) 0)
+      :wide (!= (bit-and s (<< 1 15)) 0)
+      :size (<< 1 (bit-and (>> s 22) 3))
+      :reg (conv Reg (bit-and (>> s 16) 31)))
+    (!= (bit-and s (<< 1 24)) 0)))
+
+(go/method extend "extend is what the register gets of the loaded value.\n" ^uint64 [^access a ^uint64 v]
+  (let [n (- 64 (* 8 (.-size a)))]
+    (set! v << n)
+    (if (.-signed a)
+      (set! v (conv uint64 (>> (conv int64 v) n)))
+      (set! v >> n))
+    (when (not (.-wide a))
+      (set! v (conv uint64 (conv uint32 v))))
+    v))
+
+(go/func readSystem "readSystem is mrs or msr: the register, the general one, and whether it is read.\n" [^uint64 s] :results [^Reg r ^Reg rt ^bool read]
+  (return (conv Reg (bit-or (<< (bit-and (>> s 20) 3) 14) (<< (bit-and (>> s 14) 7) 11) (<< (bit-and (>> s 10) 15) 7) (<< (bit-and (>> s 1) 15) 3) (bit-and (>> s 17) 7)))
+    (conv Reg (bit-and (>> s 5) 31))
+    (== (bit-and s 1) 1)))
+
+(go/func walk
+  "walk is where a virtual address leads by the guest's own tables, of pages of 4, 16 or 64 KiB, permissions left out. ENTRY gives eight bytes of its memory.\n"
+  [^{:tag (func [^uint64 pa] [uint64 bool])} entry ^uint64 sctlr ^uint64 tcr ^uint64 ttbr0 ^uint64 ttbr1 ^uint64 va] :results [^uint64 pa ^bool ok]
+  (when (== (bit-and sctlr 1) 0)
+    (return va true))
+  (let [(values tsz grain table) (values (bit-and tcr 63) (aget (lit (array 4 uint64) 12 16 14 0) (bit-and (>> tcr 14) 3)) ttbr0)
+      high (== (bit-and (>> va 55) 1) 1)]
+    (when high
+      (set! (values tsz grain table) (values (bit-and (>> tcr 16) 63) (aget (lit (array 4 uint64) 0 14 12 16) (bit-and (>> tcr 30) 3)) ttbr1)))
+    (let [n (- 64 tsz)
+        top (>> (conv int64 (<< va 8)) (+ n 8))] ; the bits above the tables', but for the uppermost eight, which may be a tag
+      (when (or (== grain 0) (> n 52) (<= n grain) (and high (!= top -1)) (and (not high) (!= top 0)))
+        (return 0 false))
+      (let [step (- grain 3)
+          sh (+ grain (* step (- (/ (+ (- n grain) (- step 1)) step) 1))) ; the first level's
+          bits (- n sh)]
+        (set! table (bit-and table 0xfffffffffffe (bit-not (- (<< (conv uint64 8) bits) 1))))
+        (while true
+          (let [(values d ok) (entry (+ table (* 8 (bit-and (>> va sh) (- (<< (conv uint64 1) bits) 1)))))]
+            (when (or (not ok) (== (bit-and d 1) 0) (and (== sh grain) (== (bit-and d 2) 0)))
+              (return 0 false))
+            (let [in (- (<< (conv uint64 1) sh) 1)]
+              (when (or (== sh grain) (== (bit-and d 2) 0))
+                (return (bit-or (bit-and d 0xfffffffff000 (bit-not in)) (bit-and va in)) true)))
+            (set! table (bit-and d 0xfffffffff000 (bit-not (- (<< (conv uint64 1) grain) 1))))
+            (set! sh - step)
+            (set! bits step)))))))
+
+(go/func regName "regName is a system register's name as the assemblers write its encoding, and of the ones met first their own.\n" ^string [^Reg r]
+  (let [n (fmt/Sprintf "s%d_%d_c%d_c%d_%d" (>> r 14) (bit-and (>> r 11) 7) (bit-and (>> r 7) 15) (bit-and (>> r 3) 15) (bit-and r 7))]
+    (when [own (aget regNames r)] (!= own "")
+      (set! n + (+ " (" own ")")))
+    n))
+
+(go/var regNames (lit (map Reg string) [OSLAR "oslar_el1"] [OSLSR "oslsr_el1"] [OSDLR "osdlr_el1"] [0x8012 "mdscr_el1"] [0x8010 "mdccint_el1"] [MPIDR "mpidr_el1"]
+    [CNTPCT "cntpct_el0"] [CNTVCTL "cntv_ctl_el0"] [CNTVCVAL "cntv_cval_el0"] [0xc609 "disr_el1"] [0xc298 "erridr_el1"] [0xc299 "errselr_el1"]
+    [0xc520 "lorsa_el1"] [0xc521 "lorea_el1"] [0xc522 "lorn_el1"] [0xc523 "lorc_el1"] [0xc527 "lorid_el1"] [0xc800 "ccsidr_el1"] [AIDR "aidr_el1"] [0xc022 "id_aa64pfr2_el1"] [0xc025 "id_aa64smfr0_el1"]
+    [0xc027 "id_aa64fpfr0_el1"] [0xc033 "id_aa64isar3_el1"] [0xc03b "id_aa64mmfr3_el1"] [0xc03c "id_aa64mmfr4_el1"]))

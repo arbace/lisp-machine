@@ -1,0 +1,91 @@
+(in-ns 'go.lispm.text)
+(go/file "stream.go" :imports [[bytes "bytes"] [os "os"] [syscall "syscall"]])
+
+(go/type In "What a command reads: a file of the kernel's, or a text in memory (fd -1). buf[at:end] is read and not used yet.\n"
+  (struct ^string Name ^int fd ^{:tag (slice byte)} buf ^int at ^int end ^bool over ^error Err ^{:tag (* Out)} before)) ; before: written out before a read that may wait
+
+(go/type Out "What a command writes, kept until there is a buffer full; in memory (fd -1) all of it.\n"
+  (struct ^int fd ^{:tag (slice byte)} buf ^error Err))
+
+(go/const full 65536)
+
+(go/func From ^{:tag (* In)} [^int fd] (addr (lit In :Name "standard input" :fd fd)))
+(go/func To ^{:tag (* Out)} [^int fd] (addr (lit Out :fd fd)))
+(go/func Given "Given is a stream that reads the text S.\n" ^{:tag (* In)} [^string s]
+  (addr (lit In :Name "standard input" :fd -1 :buf (conv (slice byte) s) :end (len s) :over true)))
+
+(go/func read "read asks the kernel once, again only when a signal came between.\n" [^int fd ^{:tag (slice byte)} b] :results [int error]
+  (while true
+    (let [(values n err) (syscall/Read fd b)]
+      (when (!= err syscall/EINTR) (return n err)))))
+
+(go/method more "more reads on behind what is there; false at the end, or at an error, which Err keeps.\n" ^bool [^{:tag (* In)} in]
+  (when (.-over in) (return false))
+  (cond (== (.-at in) (.-end in)) (set! (values (.-at in) (.-end in)) (values 0 0))
+        (and (> (.-at in) 0) (== (.-end in) (len (.-buf in)))) (do (set! (.-end in) (copy (.-buf in) (subslice (.-buf in) (.-at in) (.-end in)))) (set! (.-at in) 0)))
+  (when (== (.-end in) (len (.-buf in)))
+    (let [wider (make (slice byte) (max full (* 2 (len (.-buf in)))))]
+      (copy wider (subslice (.-buf in) _ (.-end in)))
+      (set! (.-buf in) wider)))
+  (when (!= (.-before in) nil) (.Flush (.-before in)))
+  (let [(values n err) (read (.-fd in) (subslice (.-buf in) (.-end in)))]
+    (when (!= err nil) (set! (.-Err in) err))
+    (when (<= n 0) (set! (.-over in) true) (return false))
+    (set! (.-end in) + n)
+    true))
+
+(go/method Piece "Piece is what is there, read when nothing is; empty at the end.\n" ^{:tag (slice byte)} [^{:tag (* In)} in]
+  (when (== (.-at in) (.-end in)) (.more in))
+  (let [b (subslice (.-buf in) (.-at in) (.-end in))]
+    (set! (.-at in) (.-end in))
+    b))
+
+(go/method Line "Line is the next line without its END; ended says whether it had one, ok whether there was a line. It stands until the next read.\n"
+  [^{:tag (* In)} in ^byte end] :results [^{:tag (slice byte)} line ^bool ended ^bool ok]
+  (let [seen 0]
+    (while true
+      (let [n (bytes/IndexByte (subslice (.-buf in) (+ (.-at in) seen) (.-end in)) end)]
+        (when (>= n 0)
+          (let [from (.-at in)]
+            (set! (.-at in) + (+ seen n 1))
+            (return (subslice (.-buf in) from (- (.-at in) 1)) true true)))
+        (set! seen (- (.-end in) (.-at in)))
+        (when (not (.more in))
+          (set! line (subslice (.-buf in) (.-at in) (.-end in)))
+          (set! (.-at in) (.-end in))
+          (return line false (> (len line) 0)))))))
+
+(go/method Rest "Rest is all that is still to come.\n" ^{:tag (slice byte)} [^{:tag (* In)} in]
+  (while (.more in))
+  (.Piece in))
+
+(go/method Close [^{:tag (* In)} in]
+  (when (> (.-fd in) 0) (syscall/Close (.-fd in))))
+
+(go/func writeAll "writeAll writes B. When nobody reads any more, Go's own standard output ends the command by SIGPIPE, silently, as Alpine's ends; a call of the kernel alone would only say so.\n" ^error [^int fd ^{:tag (slice byte)} b]
+  (while (> (len b) 0)
+    (let [(values n err) (syscall/Write fd b)]
+      (cond (== err syscall/EINTR) (continue)
+            (and (== err syscall/EPIPE) (== fd 1)) (do (.Write os/Stdout b) (return err))
+            (!= err nil) (return err))
+      (set! b (subslice b n))))
+  nil)
+
+(go/method Flush [^{:tag (* Out)} o]
+  (when (and (>= (.-fd o) 0) (> (len (.-buf o)) 0))
+    (when (== (.-Err o) nil) (set! (.-Err o) (writeAll (.-fd o) (.-buf o))))
+    (set! (.-buf o) (subslice (.-buf o) _ 0))))
+
+(go/method room "room writes out what is kept when N bytes more would pass the buffer.\n" [^{:tag (* Out)} o ^int n]
+  (when (< (.-fd o) 0) (return))
+  (when (== (.-buf o) nil) (set! (.-buf o) (make (slice byte) 0 full)))
+  (when (> (+ (len (.-buf o)) n) full) (.Flush o)))
+
+(go/method Write [^{:tag (* Out)} o ^{:tag (slice byte)} b]
+  (.room o (len b))
+  (if (and (>= (len b) full) (>= (.-fd o) 0))
+    (when (== (.-Err o) nil) (set! (.-Err o) (writeAll (.-fd o) b)))
+    (set! (.-buf o) (append (.-buf o) (spread b)))))
+(go/method Say [^{:tag (* Out)} o ^string s] (.room o (len s)) (set! (.-buf o) (append (.-buf o) (spread s))))
+(go/method Byte [^{:tag (* Out)} o ^byte c] (.room o 1) (set! (.-buf o) (append (.-buf o) c)))
+(go/method Text "Text is what was written into memory.\n" ^string [^{:tag (* Out)} o] (conv string (.-buf o)))

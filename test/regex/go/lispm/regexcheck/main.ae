@@ -1,0 +1,31 @@
+(in-ns 'go.lispm.regexcheck)
+(go/file "main.go" :imports [[bufio "bufio"] [fmt "fmt"] [os "os"] [strings "strings"] [regex "lispm/regex"]])
+
+(go/func main
+  "Reads the cases as test/regex-oracle.c does and answers as it does (its answers are the second word: where it gave up, a group's text again and too many ways, this doesn't begin); what the pattern's other questions answer must agree with its groups, else that is said.\n"
+  []
+  (let [(values data _) (os/ReadFile (aget os/Args 1))
+        out (bufio/NewWriter os/Stdout)
+        (values answers _) (os/ReadFile (aget os/Args 2))
+        theirs (strings/Split (conv string answers) "\n")
+        known (make (map string (* regex/Pattern)))]
+    (when (and (> (len os/Args) 2) (== (aget os/Args 2) "classes")) (regex/Classes out) (.Flush out) (return))
+    (range [n record (strings/Split (strings/TrimSuffix (conv string data) "\u001e") "\u001e")]
+      (let [f (strings/SplitN record "\u001f" 3)
+            flags (aget f 0)
+            is (fn ^bool [^string x] (strings/Contains flags x))
+            how (lit regex/How :Extended (is "E") :Fold (is "i") :Newline (is "N") :Bytes (is "C"))
+            within (is "B")
+            (values p wrong) (values (aget known (+ (aget f 0) "\u001f" (aget f 1))) "")]
+        (when (strings/HasSuffix (aget theirs n) "too long") (fmt/Fprintln out (aget theirs n)) (continue))
+        (when (== p nil)
+          (set! (values p wrong) (regex/Compile (aget f 1) how))
+          (when (!= wrong "") (fmt/Fprintln out wrong) (continue))
+          (aset known (+ (aget f 0) "\u001f" (aget f 1)) p))
+        (let [at (make (slice int) 20)
+              ok (.Groups p (aget f 2) 0 within at)
+              (values from to) (.Find p (aget f 2) 0 within)]
+          (when (or (!= ok (.Has p (aget f 2) within)) (!= ok (.Has (regex/Together (lit (slice (* regex/Pattern)) p)) (aget f 2) within)) (!= from (aget at 0)) (!= to (aget at 1))) (fmt/Fprint out "(not at one with itself) "))
+          (if ok (do (fmt/Fprint out (.-Count p)) (range [i 10] (when (>= (aget at (* i 2)) 0) (fmt/Fprintf out " %d:%d-%d" i (aget at (* i 2)) (aget at (+ (* i 2) 1))))) (fmt/Fprintln out))
+            (fmt/Fprintln out (.-Count p) "no")))))
+    (.Flush out)))

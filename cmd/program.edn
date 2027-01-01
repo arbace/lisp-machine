@@ -1,0 +1,2 @@
+;; The commands (plan/COMMANDS.md): Go forms, built by bin/commands.
+{:module "lispm"}

@@ -1,0 +1,43 @@
+# What bin/vmm64 --faults puts into the printed Go, one at a time: what, file, the text that stands there once, what stands there instead.
+a kick is never looked at	soft.go	if s.kicked.Swap(false) {	if false {
+the refused instruction isn't given back	soft.go	c.PC = s.at	_ = s.at
+the time stands still over wfi	soft.go	y.SetNow(now * a64i.TickSteps)	y.SetNow(y.Now())
+write-back is let through	soft.go	w&0x3f200c00 == 0x38000000,	w&0x3f200000 == 0x38000000,
+nothing is refused	soft.go	if s.vm.cfg.Lenient {	if true {
+one that sleeps isn't woken	monitor.go	case m.wake <- struct{}{}:	case (chan struct{})(nil) <- struct{}{}:
+one at work isn't kicked	monitor.go	m.p.Kick() }	}
+the time jumps a tick too far	monitor.go	return max(at, now) }	return max(at, now) + 1 }
+the end is never said	monitor.go	m.p.End(why)	_ = why
+the devices don't learn the time	monitor.go	(m.now-m.born)/hz	0*(m.now-m.born)/hz
+the lock is told in another bit	monitor.go	m.osLock<<1	m.osLock<<2
+what is typed isn't told to the board	monitor.go	m.b.Typed()	_ = m
+a line is typed without a prompt	session.go	!bytes.HasSuffix(out, s.lines[0].wait)	false
+what a script types is lost	monitor.go	m.keys = append(m.keys, string(m.typing.next(m.sent))...)	_ = m.typing.next(m.sent)
+the kick's flag is never looked at	hvf.go	if s.kicked.Swap(false) {	if false {
+the framework hears of no kick	hvf.go	if !s.closed.Load() {	if false {
+the timer's fall is never told	hvf.go	if err != nil || rings {	if err != nil || rings || true {
+the timer's mask is believed	hvf.go	err != nil || s.flag == 0 {	false {
+no interrupt before a run	hvf.go	up = 1	up = 0
+smc comes again	hvf.go	err = s.skip()	_ = s.skip
+the processor stands at what it has done	hvf.go	return s.Set(PC, pc+4)	return s.Set(PC, pc)
+the zero register is stored as another	hvf.go	s.note("a store to a device")	a.reg = 0
+a sign is lost	hvfread.go	if a.signed {	if false {
+the half is left as it is	hvfread.go	if !a.wide {	if false {
+a block is a table	hvfread.go	sh == grain || d&2 == 0 {	sh == grain {
+the upper half by the lower tables	hvfread.go	tcr>>30&3], ttbr1 }	tcr>>30&3], ttbr0 }
+a processor that doesn't come back loses its exits	main.go	.Load(); m != nil	.Load(); m == nil
+an unknown ID register is refused	monitor.go	r >= 0xc008	r >= 0xd008
+a device's interrupt never falls	devices.go	m.b.Line(0, int(irq), level)	m.b.Line(0, int(irq), true)
+what the wire brings wakes nobody	devices.go	if level && !m.asking {	if false {
+a disk that lasts is never synced at the end	devices.go	return f.s.sync()	return nil
+a flush that failed is forgotten	devices.go	if f.broken {	if false {
+a disk that may lack something ends with 0	devices.go	code = 5	code = 0
+a register takes any width	devices.go	off < 0x100 && size != 4	false
+the network's own error ends nothing	devices.go	m.halt("network: " + err.Error())	_ = err
+the memory goes from under the wire	monitor.go	monitor) close() error {	monitor) close() error { defer m.mu.Unlock()
+the second disk is where the first is	devices.go	irq: 49	irq: 48
+main leaves the disk's end out	main.go	code = (&has).end(os.Stderr, code)	_ = code
+a panic is taken for a restart	monitor.go	if wanted(m.sent) {	if true {
+a restart's word is believed anywhere	monitor.go	sent[bytes.LastIndexByte(l, '\n')+1:]	sent[0*len(l):]
+a restart that was asked for is a fault	monitor.go	if wanted(m.sent) {	if false {
+-clock 0 is no clock given	main.go	if *clock == 1<<63 {	if *clock == 1<<63 || *clock == 0 {

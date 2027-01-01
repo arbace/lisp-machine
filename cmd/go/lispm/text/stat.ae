@@ -1,0 +1,144 @@
+(in-ns 'go.lispm.text)
+(go/file "stat.go" :imports [[fmt "fmt"] [strings "strings"] [look "lispm/look"]])
+
+(go/func stat ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        users (addr (lit people :file "/etc/passwd"))
+        groups (addr (lit people :file "/etc/group"))
+        system (.Has c \f)
+        given (.Has c \c)
+        end "\n"]
+    (when (== (len names) 0) (return (.wrong c "")))
+    (range [_ name names]
+      (let [format (.Last c \c "")
+            ^{:tag (slice int64)} row (zero (slice int64))
+            ^error err (zero error)]
+        (if system (set! (values row err) (look/Space name)) (set! (values row err) (look/File name (.Has c \L))))
+        (when (!= err nil)
+          (if system (.complain c (+ "can't read file system information for '" name "': " (reason err))) (.complain c (+ "can't stat '" name "': " (reason err))))
+          (continue))
+        (let [kind (conv byte \-)
+              value (fn ^any [^byte letter] (if system (return (ofSystem name row letter)) (return (ofFile name row letter users groups (.Has c \L)))))]
+          (when (not system) (set! kind (look/Kind (aget row look/Mode))))
+          (when (not given)
+            (cond (and system (.Has c \t)) (set! format "%n %i %l %t %s %b %f %a %c %d")
+                  system (set! format "  File: \"%n\"\n    ID: %-8i Namelen: %-7l Type: %T\nBlock size: %-10s\nBlocks: Total: %-10b Free: %-10f Available: %a\nInodes: Total: %-10c Free: %d")
+                  (.Has c \t) (set! format "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %o")
+                  :else (do (set! format "  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\nDevice: %Dh/%dd\tInode: %-10i  Links: ")
+                            (if (or (== kind \b) (== kind \c)) (set! format + "%-5h Device type: %t,%T") (set! format + "%h"))
+                            (set! format + "\nAccess: (%04a/%10.10A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: %z"))))
+          (let [(values text whole) (filled format value)]
+            (set! end "\n")
+            (when (not whole) (set! end ""))
+            (.Say (.-Out c) (+ text end))))))
+    0))
+
+(go/func filled
+  "filled is FORMAT with each %LETTER as the VALUE of the letter, in the width and with the signs that stand between, as printf has them. False when it ends in the middle of one, where % alone is left.\n"
+  [^string format ^{:tag (func [byte] [any])} value] :results [string bool]
+  (let [^strings/Builder out (zero strings/Builder)]
+    (while true
+      (let [(values before rest found) (strings/Cut format "%")]
+        (.WriteString out before)
+        (when (not found) (return (.String out) true))
+        (let [n (- (len rest) (len (strings/TrimLeft rest "-+ #0123456789.")))]
+          (when (== n (len rest)) (.WriteString out "%") (return (.String out) false))
+          (let [how (strings/NewReplacer "+" "" " " "")
+                shape (+ "%" (.Replace how (subslice rest _ n)))
+                size (strings/TrimLeft shape "%-0#")
+                bare (+ (strings/ReplaceAll (strings/TrimSuffix shape size) "0" "") size)
+                letter (aget rest n)]
+            (set! format (subslice rest (+ n 1)))
+            (when (strings/Contains size ".") (set! shape bare)) ; as in C, only a number of no given length is filled up with zeros
+            (type-switch [v (value letter)]
+              (case [string] (if (== letter \%) (.WriteString out "%") (.WriteString out (fmt/Sprintf (+ (strings/ReplaceAll bare "#" "") "s") v))))
+              (case [asItIs] (.WriteString out (conv string v))) ; no width and no length change it
+              (case [octal] (.WriteString out (fmt/Sprintf (+ shape "o") (conv int64 v))))
+              (case [hex] (.WriteString out (fmt/Sprintf (+ shape "x") (conv uint64 v))))
+              (case [int64] (.WriteString out (fmt/Sprintf (+ (strings/ReplaceAll shape "#" "") "d") v))))))))))
+(go/type asItIs string)
+(go/type octal int64)
+(go/type hex int64)
+
+(go/func ofFile ^any [^string name ^{:tag (slice int64)} row ^byte letter ^{:tag (* people)} users ^{:tag (* people)} groups ^bool followed]
+  (let [mode (aget row look/Mode)
+        exact "2006-01-02 15:04:05.000000000 -0700"]
+    (switch letter
+      (case [\n] (return name))
+      (case [\N] (when (== (look/Kind mode) \l) (let [(values to _) (look/Target name)] (return (conv asItIs (+ "'" name "' -> '" to "'"))))) (return name))
+      (case [\a] (return (conv octal (bit-and mode 07777))))
+      (case [\A] (return (rights mode)))
+      (case [\b] (return (aget row look/Blocks)))
+      (case [\B] (return (conv int64 512)))
+      (case [\d] (return (aget row look/On)))
+      (case [\D] (return (conv hex (aget row look/On))))
+      (case [\f] (return (conv hex mode)))
+      (case [\F] (return (kindOf mode (aget row look/Size))))
+      (case [\g] (return (aget row look/Group)))
+      (case [\G] (return (.of groups (aget row look/Group) "UNKNOWN")))
+      (case [\h] (return (aget row look/Links)))
+      (case [\i] (return (aget row look/Number)))
+      (case [\o] (return (aget row look/Best)))
+      (case [\s] (return (aget row look/Size)))
+      (case [\t] (return (conv hex (major (aget row look/Device)))))
+      (case [\T] (return (conv hex (minor (aget row look/Device)))))
+      (case [\u] (return (aget row look/User)))
+      (case [\U] (return (.of users (aget row look/User) "UNKNOWN")))
+      (case [\x] (return (dated (aget row look/Read) (aget row look/ReadNano) exact)))
+      (case [\X] (return (aget row look/Read)))
+      (case [\y] (return (dated (aget row look/Written) (aget row look/WrittenNano) exact)))
+      (case [\Y] (return (aget row look/Written)))
+      (case [\z] (return (dated (aget row look/Changed) (aget row look/ChangedNano) exact)))
+      (case [\Z] (return (aget row look/Changed))))
+    (conv string (lit (slice byte) letter))))
+(go/func kindOf ^string [^int64 mode ^int64 size]
+  (switch (look/Kind mode)
+    (case [\d] (return "directory"))
+    (case [\l] (return "symbolic link"))
+    (case [\p] (return "fifo"))
+    (case [\s] (return "socket"))
+    (case [\b] (return "block special file"))
+    (case [\c] (return "character special file")))
+  (when (== size 0) (return "regular empty file"))
+  "regular file")
+
+(go/func ofSystem ^any [^string name ^{:tag (slice int64)} row ^byte letter]
+  (switch letter
+    (case [\n] (return name))
+    (case [\a] (return (aget row look/Usable)))
+    (case [\b] (return (aget row look/All)))
+    (case [\c] (return (aget row look/Files)))
+    (case [\d] (return (aget row look/FilesFree)))
+    (case [\f] (return (aget row look/Free)))
+    (case [\i] (return (conv hex (aget row look/Own))))
+    (case [\l] (return (aget row look/Longest)))
+    (case [\s] (return (aget row look/BestBlock)))
+    (case [\S] (return (aget row look/Block)))
+    (case [\t] (return (conv hex (aget row look/Magic))))
+    (case [\T] (return (systemOf (aget row look/Magic)))))
+  (conv string (lit (slice byte) letter)))
+(go/func systemOf "systemOf is the name Alpine's stat has for a file system's number (linux/magic.h); it knows few of today's.\n" ^string [^int64 magic]
+  (switch magic
+    (case [0xadff] (return "affs"))
+    (case [0x1cd1] (return "devpts"))
+    (case [0xef53] (return "ext2/ext3"))
+    (case [0x3153464a] (return "jfs"))
+    (case [0x58465342] (return "xfs"))
+    (case [0xf995e849] (return "hpfs"))
+    (case [0x9660] (return "isofs"))
+    (case [0x137f] (return "minix"))
+    (case [0x138f] (return "minix (30 char.)"))
+    (case [0x2468] (return "minix v2"))
+    (case [0x2478] (return "minix v2 (30 char.)"))
+    (case [0x4d44] (return "msdos"))
+    (case [0x6969] (return "nfs"))
+    (case [0x9fa0] (return "proc"))
+    (case [0x517b] (return "smb"))
+    (case [0x01021994] (return "tmpfs"))
+    (case [0x52654973] (return "reiserfs"))
+    (case [0x28cd3d45] (return "cramfs"))
+    (case [0x7275] (return "romfs"))
+    (case [0x858458f6] (return "ramfs"))
+    (case [0x73717368] (return "squashfs"))
+    (case [0x62656572] (return "sysfs")))
+  "UNKNOWN")

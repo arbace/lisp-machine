@@ -1,0 +1,114 @@
+;; The judge of the small commands (cmd/go/lispm/text small.ae, texts.ae, tell.ae, sums.ae), for test/commands-small. arbace test/commands-small.ae make DIR SEED N writes DIR/files, what they read, the cases, those by hand
+;; (test/commands-small-made.ae) and N drawn ones for each command, and the scripts that run them; judge DIR [faults] compares what Alpine's busybox and ours gave: output, error output up to the help text, status, and the
+;; files left. A difference must be one of test/commands-small-known.ae. What moves, the time and the memory, is asked of Alpine's before and after ours, one right behind the other. prompt DIR: the same commands at the prompt.
+;; A case is {:cmd NAME :line SHELL-WORDS :in FILE}; :box when it runs in an empty folder of its own, whose files are compared (what it reads is then ../FILE); :first N: of what it writes only so many bytes are read; :moves.
+(ns commands-small (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn raw [f] (let [g (File. (str f))] (when (.isFile g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1"))))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn quoted [s] (if (re-matches #"[-a-zA-Z0-9_./,:=+@%]+" s) s (str "'" (str/replace s "'" "'\\''") "'")))
+(defn letters [n s] (let [p (some-of n (seq s))] (if (empty? p) [] (if (zero? (n< 2)) [(str "-" (apply str p))] (mapv #(str "-" %) p)))))
+(defn maybe "The words, one time in N." [n & words] (if (zero? (n< n)) (vec words) []))
+(defn many [n f] (vec (repeatedly n f)))
+
+(def made (read-string (slurp (str here "/commands-small-made.ae")))) ; {:files {NAME TEXT} :plant SHELL :cases {NAME [LINE...]}}
+(load-file (str here "/commands-small-drawn.ae")) ; commands-small/drawn: {NAME (fn [] {:words [...] ...})}, commands-small/drawn-files
+
+(defn case-of "A line of the list by hand: <FILE before it: what it reads; [] : in a folder of its own; |N behind it: only N bytes of it are read; ~: what it says moves." [cmd line]
+  (loop [l line c {:cmd cmd :in "in"}]
+    (let [[_ in more] (re-matches #"(?s)<(\S+) (.*)" l) [_ box] (re-matches #"(?s)\[\] ?(.*)" l) [_ moves] (re-matches #"(?s)~ ?(.*)" l) [_ short k] (re-matches #"(?s)(.*) \|(\d+)" l)]
+      (cond in (recur more (assoc c :in in)) (and box (not= cmd "[")) (recur box (assoc c :box true)) moves (recur moves (assoc c :moves true)) k (recur short (assoc c :first (parse-long k)))
+            :else (let [[_ set words] (re-matches #"(?s)((?:[A-Z_]+=(?:'[^']*'|\S*) )*)(.*)" l)] (assoc c :env (str/trim set) :line words))))))
+(def texts "The files by name." (atom {}))
+(defn zeros? [s] (str/includes? (or s "") "\u0000"))
+(defn twin "The case with files that hold byte 1 where its own hold byte 0, when its own do: what Alpine's makes of a whole line, for there a line ends at byte 0." [{:keys [cmd line in box moves] :as c}]
+  (when (and (#{"comm" "expand" "unexpand" "nl" "paste" "rev" "shuf" "diff"} cmd) (not box) (not moves))
+    (let [other (fn [w] (if (zeros? (@texts w)) (str "twin/" w) w)) l (str/join " " (map other (str/split line #" " -1)))]
+      (when (or (not= l line) (not= in (other in))) (assoc c :line l :in (other in))))))
+(defn drawn-case [cmd {:keys [words] :as c}] (merge {:cmd cmd :in "in" :env ""} (dissoc c :words) {:line (str/join " " (map (comp quoted utf) words))}))
+(defn script "r N IN NAME WORDS...: WHOSE is the program; what it gives goes to TO/N.o .e .s, and the files it leaves in a folder of its own to TO/N.d; b: such a case; f: whose output is cut off; m: one whose answer moves." [cases]
+  (str "[ -z \"$THIRD\" ] && TWIN=1\nt() { [ -z \"$TWIN\" ] || r \"$@\"; }\nulimit -f 20000\ntrap '' XFSZ 2> /dev/null; trap - XFSZ\n"
+       "r() { n=$1 i=$2; shift 2; timeout -s KILL 10 $WHOSE \"$@\" < \"$i\" > \"$TO/$n.o\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; }\n"
+       "b() { n=$1 i=$2; shift 2; mkdir box; (cd -P box; umask 022; timeout -s KILL 10 $BOXED \"$@\" < \"../$i\" > \"../$TO/$n.o\" 2> \"../$TO/$n.e\"; echo $? > \"../$TO/$n.s\"); mv box \"$TO/$n.d\"; }\n"
+       "f() { n=$1 i=$2 k=$3; shift 3; { timeout -s KILL 10 $WHOSE \"$@\" < \"$i\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; } | head -c $k > \"$TO/$n.o\"; }\n"
+       "m() { n=$1 i=$2; shift 2; [ -n \"$THIRD\" ] || return; for w in 1 2 3; do p=$THIRD; [ $w != 2 ] || p=$WHOSE; $p \"$@\" < \"$i\" > \"$TO/$n.$w.o\" 2> \"$TO/$n.$w.e\"; echo $? > \"$TO/$n.$w.s\"; done; }\n"
+       (apply str (map-indexed (fn [i {:keys [cmd line in env box moves] k :first :as c}]
+                                 (let [run (str (cond box "b " k "f " moves "m " :else "r ") i " " in " " (when k (str k " ")) (quoted cmd) " " line "\n")]
+                                   (if (= "" env) (str run (when-let [w (twin c)] (str "t " i ".t " (:in w) " " (quoted cmd) " " (:line w) "\n"))) (str "(export " env "; " (str/trim run) ")\n")))) cases))))
+
+(defn until [mark s] (let [i (.indexOf ^String (or s "") ^String mark)] (if (neg? i) s (str (subs s 0 i) "<help>"))))
+(defn left "The files in a folder: their names, modes and what they hold." [d]
+  (let [f (File. (str d))] (when (.isDirectory f) (into (sorted-map) (for [n (.list f)] [n [(if (.canExecute (File. f ^String n)) :x :-) (raw (str d "/" n))]])))))
+(defn gave [at i mark] (when-let [s (raw (str at i ".s"))] {:out (raw (str at i ".o")) :err (until mark (raw (str at i ".e"))) :status (str/trim s) :files (left (str at i ".d"))}))
+(defn help-out "The help on the output says it in words of its own." [mark {:keys [out] :as g}] (if (and out (str/includes? (subs out 0 (min 200 (count out))) mark)) (assoc g :out "<help>") g))
+(defn settle "What shuf writes, in an order that doesn't move; with -n only how much it is." [{:keys [cmd line]} g]
+  (let [calm (fn [s] (when s (let [parts (re-seq (if (re-find #"-e?z" line) #"[^\n\u0000]*[\n\u0000]|[^\n\u0000]+" #"[^\n]*\n|[^\n]+") s)] (if (str/includes? line "-n") (count parts) (sort parts)))))]
+    (if (and g (= cmd "shuf")) (-> g (update :out calm) (update :files (fn [m] (into (sorted-map) (for [[n [x t]] m] [n [x (calm t)]]))))) g)))
+(defn between? "Each number of ours lies between Alpine's two, or a twentieth off; the rest is the same." [a b c]
+  (let [cut #(str/split % #"((?<=[\d.])(?![\d.]))|((?<![\d.])(?=[\d.]))") [xs ys zs] (map cut [a b c]) number #(when (re-matches #"\d+(\.\d+)?" %) (parse-double %))]
+    (and (= (count xs) (count ys) (count zs))
+         (every? (fn [[x y z]] (or (= x y) (= z y) (let [[p q r] (map number [x y z])] (and p q r (or (<= (min p r) q (max p r)) (<= (abs (- p q)) (max 1.0 (* 0.05 p)))))) (and (str/blank? x) (str/blank? y)))) (map vector xs ys zs)))))
+
+(let [[what dir & more] *command-line-args*
+      cases-of #(read-string (raw (str dir "/cases"))) names (sort (keys drawn))]
+  (case what
+    "make" (let [[seed n] (map parse-long more) only (some-> (System/getenv "ONLY") (str/split #" ") set) mine? #(or (nil? only) (only %))]
+             (.setSeed chance seed)
+             (reset! texts (merge (:files made) (drawn-files)))
+             (doseq [[f text] @texts] (write! (str dir "/files/" f) text) (when (zeros? text) (write! (str dir "/files/twin/" f) (str/replace text "\u0000" "\u0001"))))
+             (write! (str dir "/plant") (utf (:plant made)))
+             (let [cases (vec (concat (for [[cmd lines] (sort-by key (:cases made)) :when (mine? cmd), l lines] (case-of cmd (utf l)))
+                                      (for [cmd names :when (mine? cmd), _ (range n)] (drawn-case cmd ((drawn cmd))))))]
+               (write! (str dir "/script") (script cases))
+               (spit (str dir "/cases") (pr-str cases))
+               (println (count cases) "cases," (count (mapcat val (:cases made))) "made by hand")))
+    "prompt" (let [_ (load-file (str here "/../init/commands.ae")) run (resolve 'commands/run)
+                   words (fn [line] ; the words of a line as the shell has them, nil when it has more to do than to part them
+                           (let [bare "[^\\s'$`;&|*?<>()\\\\\"~#]+" w (str "(?:'[^']*'|" bare ")")]
+                             (when (re-matches (re-pattern (str "(?s)\\s*(?:" w "(?:\\s+" w ")*)?\\s*")) line) (map (fn [[_ q b]] (or q b)) (re-seq (re-pattern (str "'([^']*)'|(" bare ")")) line)))))
+                   files (set (.list (File. (str dir "/files")))) plain? (fn [s] (every? #(< (int %) 128) s))
+                   tried (for [[i {:keys [cmd line in env box moves] k :first}] (map-indexed vector (cases-of))
+                               :let [args (words line) input (raw (str dir "/files/" in)) ours (map #(raw (str dir "/ours/" i %)) [".o" ".e" ".s"])]
+                               :when (and args (= "" env) (not box) (not moves) (not k) (not (#{"env" "tty" "pwd" "shuf" "which" "yes" "id" "groups" "whoami" "printenv"} cmd)) ; the last four tell who the prompt itself is, and its surroundings
+                                         (not-any? (fn [w] (or (files w) (str/includes? w "/") (re-find #"nofile|^-o|^dir|^d\d$" w))) args) (every? plain? (cons (or input "") (concat args ours))) (< (count input) 100000))
+                               :let [{:keys [out err status]} (run cmd args input)]]
+                           (when (not= [out err (str status)] [(first ours) (second ours) (str/trim (last ours))])
+                             (println "DIFFERENT in the prompt" i cmd line "<" in "\n   program" (pr-str ours) "\n   prompt " (pr-str [out err status])) :fault))
+                   n (count tried) faults (count (filter some? tried))]
+               (println (if (and (zero? faults) (< 500 n)) "ok:" "FAIL:") (- n faults) "of" n "cases of the small commands that name no file: the prompt's as the program's")
+               (System/exit (if (and (zero? faults) (< 500 n)) 0 1)))
+    "judge" (let [known (load-file (str here "/commands-small-known.ae")) seen (atom {})
+                  judged (doall (map-indexed
+                                 (fn [i {:keys [moves] :as c}]
+                                   (let [at (if moves "/ours/" "/theirs/")
+                                         theirs (settle c (help-out "BusyBox v" (gave (str dir at) (if moves (str i ".1") i) "BusyBox v"))) again (when moves (help-out "BusyBox v" (gave (str dir at) (str i ".3") "BusyBox v")))
+                                         ours (settle c (help-out "Usage: " (gave (str dir "/ours/") (if moves (str i ".2") i) "Usage: ")))
+                                         same (or (= theirs ours) (and moves (or (= again ours) (and (= (dissoc theirs :out) (dissoc ours :out)) (between? (:out theirs) (:out ours) (:out again))))))
+                                         asked (some-> (settle c (gave (str dir "/theirs/") (str i ".t") "BusyBox v")) (update-vals #(cond (string? %) (str/replace % "twin/" "") (seq? %) (sort (map (fn [s] (str/replace s "twin/" "")) %)) :else %)))
+                                         c (cond-> (assoc c :asked asked) (#{"base64" "uudecode"} (:cmd c)) (assoc :read (or (raw (str dir "/files/" (last (str/split (:line c) #" ")))) (raw (str dir "/files/" (:in c))))))
+                                         why (when-not same (or (some (fn [k] (when ((:when k) c theirs ours) (:name k))) known) :fault))]
+                                     (when (and why (not= why :fault)) (swap! seen update why (fnil inc 0)))
+                                     {:i i :c c :theirs theirs :ours ours :why why})) (cases-of)))
+                  faults (filter #(= :fault (:why %)) judged)
+                  short #(let [s (pr-str %)] (if (> (count s) 500) (str (subs s 0 500) "...") s))]
+              (doseq [{:keys [i c theirs ours]} (take 40 faults)]
+                (println "DIFFERENT" i (:env c) (:cmd c) (:line c) "<" (:in c))
+                (doseq [k [:out :err :status :files] :when (not= (k theirs) (k ours))]
+                  (let [cut (fn [a b] (if (and (string? a) (string? b)) (let [n (count (take-while true? (map = a b)))] (if (> n 300) (str "..." (subs a (- n 100))) a)) a))]
+                    (println "   Alpine's" k (short (cut (k theirs) (k ours)))) (println "   ours    " k (short (cut (k ours) (k theirs)))))))
+              (doseq [[cmd js] (sort-by key (group-by (comp :cmd :c) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (remove #(contains? #{nil :fault} (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (get @seen (:name k) 0) (:name k))))
+              (if (= "faults" (first more))
+                (let [missed (remove (set (map (comp :cmd :c) faults)) (read-string (second more)))]
+                  (println (if (empty? missed) "ok: control: a fault planted in each of the small commands, each told" (str "FAIL: control: not told: " (str/join " " missed))))
+                  (System/exit (if (empty? missed) 0 1)))
+                (let [stale (if (= "default" (first more)) (remove #(or (:rare %) (@seen (:name %))) known) [])]
+                  (doseq [k stale] (println "FAIL: this difference no longer occurs:" (:name k)))
+                  (println (if (and (empty? faults) (empty? stale)) "ok:" "FAIL:") (- (count judged) (count faults)) "of" (count judged) "cases of the small commands as Alpine's, or different as meant")
+                  (System/exit (if (and (empty? faults) (empty? stale)) 0 1)))))))

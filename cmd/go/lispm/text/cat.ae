@@ -1,0 +1,63 @@
+(in-ns 'go.lispm.text)
+(go/file "cat.go" :imports [[strconv "strconv"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func cat ^int [^{:tag (* Call)} c]
+  (let [all (.Has c \A)
+        show (or all (.Has c \v) (.Has c \t) (.Has c \e))
+        tabs (or all (.Has c \t))
+        ends (or all (.Has c \e))
+        filled (.Has c \b)
+        number (or filled (.Has c \n))
+        begins true ; the next byte begins a line
+        n 0
+        count (fn [^string behind] (inc! n) (.Say (.-Out c) (+ (padded (strconv/Itoa n) 6) behind)))]
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (cond
+          show
+          (while true
+            (let [piece (.Piece in)]
+              (when (== (len piece) 0) (break))
+              (range [_ b piece]
+                (when (and begins number (not (and filled (== b \newline)))) (count "  "))
+                (set! begins (== b \newline))
+                (cond begins (when ends (.Byte (.-Out c) \$))
+                      (and (== b \tab) (not tabs)) (do)
+                      :else (do (when (>= b 128) (.Say (.-Out c) "M-") (set! b - 128))
+                                (when (or (< b 32) (== b 127)) (.Byte (.-Out c) \^) (set! b bit-xor 64))))
+                (.Byte (.-Out c) b))))
+          number
+          (while true
+            (let [(values line _ ok) (.Line in \newline)]
+              (when (not ok) (break))
+              (when (or (not filled) (> (len line) 0)) (count "\t"))
+              (.Write (.-Out c) line)
+              (.Byte (.-Out c) \newline)))
+          :else (pass in (.-Out c)))))
+    0))
+
+(go/func pass "pass hands on all that comes, as it comes.\n" [^{:tag (* In)} in & ^{:tag (slice (* Out))} to]
+  (while true
+    (let [piece (.Piece in)]
+      (when (== (len piece) 0) (return))
+      (range [_ o to] (.Write o piece) (.Flush o)))))
+
+(go/func tee ^int [^{:tag (* Call)} c]
+  (let [to (lit (slice (* Out)) (.-Out c))
+        names (lit (slice string) "standard output")
+        how (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_CLOEXEC)]
+    (when (.Has c \i) (ignore syscall/SIGINT))
+    (if (.Has c \a) (set! how bit-or syscall/O_APPEND) (set! how bit-or syscall/O_TRUNC))
+    (range [_ name (.-Args c)]
+      (when (== name "-") (set! to (append to (.-Out c))) (set! names (append names name)) (continue))
+      (let [(values fd err) (syscall/Open name how 0666)]
+        (if (!= err nil) (.complain c (+ name ": " (reason err)))
+          (do (set! to (append to (To fd))) (set! names (append names name))))))
+    (pass (.-In c) (spread to))
+    (range [i o to]
+      (when (and (> i 0) (!= (.-Err o) nil) (!= o (.-Out c))) (.complain c (+ (aget names i) ": " (reason (.-Err o))))))
+    0))
+
+(go/func ignore "ignore has the kernel drop the signal S.\n" [^syscall/Signal s]
+  (let [^{:tag (array 4 uint64)} action (lit (array 4 uint64) 1)] ; SIG_IGN, and nothing else
+    (syscall/RawSyscall6 syscall/SYS_RT_SIGACTION (conv uintptr s) (conv uintptr (conv unsafe/Pointer (addr action))) 0 8 0 0)))

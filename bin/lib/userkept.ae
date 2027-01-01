@@ -220,9 +220,9 @@
 (defn- older-image "The machine's files as they were (test/older-user.ae: no words, no editor), the user's file with them." []
   (let [old (str place "/old.ae")]
     (host/copy! (str checkout "/test/older-user.ae") old)
-    (apply debugfs kept "rm /init.ae" (str "write " old " init.ae") "set_inode_field /init.ae mtime 0" (map #(str "rm /" % ".ae") ["words" "editor" "prompt" "serve" "net" "web"]))
+    (apply debugfs kept "rm /init.ae" (str "write " old " init.ae") "set_inode_field /init.ae mtime 0" (map #(str "rm /" % ".ae") ["look" "words" "editor" "prompt" "serve" "net" "web"]))
     (let [{:keys [answers all status]} (visit {} "(println (count (filter #{\"my.ae\" \"words.ae\" \"editor.ae\"} (map :name (ls \"/\")))))" (show "/my.ae"))]
-      (trial (and (has? all "the machine's own files on your disk are the new ones: init.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae") (shown? answers "3") (shown? answers "(def answer 42)") (= status 0))
+      (trial (and (has? all "the machine's own files on your disk are the new ones: init.ae look.ae words.ae editor.ae prompt.ae serve.ae net.ae web.ae") (shown? answers "3") (shown? answers "(def answer 42)") (= status 0))
              "a disk of an older image: the demo's files made new, and said; the user's stay; it works" all))))
 
 (defn- another-kernel []

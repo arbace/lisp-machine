@@ -1,0 +1,494 @@
+(in-ns 'go.lispm.text)
+(go/file "date.go" :doc "date, which only shows, and cal; with them zones, the writing of a moment by a pattern, and its reading.\nWhat a TZ means, how a moment is written (%F, %+5Y) and read (-D) is as musl has it, Alpine's C library (src/time/__tz.c, strftime.c, strptime.c; Rich Felker and others, MIT license), known from memory and written anew.\n"
+  :imports [[strings "strings"] [syscall "syscall"] [time "time"] [look "lispm/look"]])
+
+(go/func tenfold "tenfold is the number that S is, digits alone.\n" [^string s] :results [int64 bool]
+  (let [w (addr (lit words s))
+        v (.number w)]
+    (return v (and (!= s "") (== (.-left w) "")))))
+
+;; ---- zones: a file of /usr/share/zoneinfo, and behind its last change, or alone, a rule as POSIX writes it: CET-1CEST,M3.5.0,M10.5.0/3
+(go/type phase "How far east of Greenwich the clocks are, in seconds, and what that time is called.\n" (struct ^int64 east ^bool summer ^string name))
+(go/type turn "A day of the year: M month, week, weekday; J counted without 29 February; 0 counted with it; and the second of that day.\n" (struct ^byte kind ^int64 month ^int64 week ^int64 day ^int64 second))
+(go/type zonal (struct ^{:tag (slice int64)} since ^{:tag (slice byte)} which ^{:tag (slice phase)} phases ; what a file has: moments, and the phase that begins at each
+                      ^bool two ^phase winter ^phase summer ^turn begins ^turn ends))
+(go/type words "What is still to be read of a text.\n" (struct ^string left))
+(go/method byte "byte takes the next byte if it is one of THESE; else it gives 0.\n" ^byte [^{:tag (* words)} w ^string these]
+  (when (or (== (.-left w) "") (< (strings/IndexByte these (aget (.-left w) 0)) 0)) (return 0))
+  (let [b (aget (.-left w) 0)] (set! (.-left w) (subslice (.-left w) 1)) b))
+(go/method number "number takes the digits that come next.\n" ^int64 [^{:tag (* words)} w]
+  (let [n (digits (.-left w))
+        v (conv int64 0)]
+    (range [_ d (conv (slice byte) (subslice (.-left w) _ n))] (set! v (+ (* v 10) (conv int64 (- d \0)))))
+    (set! (.-left w) (subslice (.-left w) n))
+    v))
+(go/method name "name takes a zone's name, letters or <what is between>; six bytes of it count.\n" ^string [^{:tag (* words)} w]
+  (let [s (.-left w) n 0]
+    (if (strings/HasPrefix s "<")
+      (do (set! s (subslice s 1))
+          (while (and (< n (len s)) (!= (aget s n) \>)) (inc! n))
+          (set! (.-left w) (subslice s (min (len s) (+ n 1)))))
+      (do (while (and (< n (len s)) (>= (bit-or (aget s n) 0x20) \a) (<= (bit-or (aget s n) 0x20) \z)) (inc! n))
+          (set! (.-left w) (subslice s n))))
+    (subslice s _ (min n 6))))
+(go/method clock "clock takes a time, [+-]H[:M[:S]], in seconds.\n" ^int64 [^{:tag (* words)} w]
+  (let [sign (.byte w "+-")
+        v (* 3600 (.number w))]
+    (when (!= (.byte w ":") 0) (set! v + (* 60 (.number w))) (when (!= (.byte w ":") 0) (set! v + (.number w))))
+    (if (== sign \-) (return (- v)) (return v))))
+(go/method turn ^turn [^{:tag (* words)} w]
+  (let [r (lit turn :kind (.byte w "MJ") :second 7200)]
+    (if (!= (.-kind r) \M) (set! (.-day r) (.number w))
+      (do (set! (.-month r) (.number w)) (.byte w ".") (set! (.-week r) (.number w)) (.byte w ".") (set! (.-day r) (.number w))))
+    (when (!= (.byte w "/") 0) (set! (.-second r) (.clock w)))
+    r))
+(go/method rule "rule takes what a TZ says itself.\n" [^{:tag (* zonal)} z ^string text]
+  (let [w (addr (lit words text))]
+    (set! (.-winter z) (lit phase :name (.name w)))
+    (set! (.-east (.-winter z)) (- (.clock w)))
+    (when (and (!= (.-left w) "") (!= (aget (.-left w) 0) \,))
+      (set! (.-two z) true)
+      (set! (.-summer z) (lit phase (+ (.-east (.-winter z)) 3600) true (.name w)))
+      (when (and (!= (.-left w) "") (strings/Contains "+-0123456789" (subslice (.-left w) _ 1))) (set! (.-east (.-summer z)) (- (.clock w)))))
+    (when (!= (.byte w ",") 0) (set! (.-begins z) (.turn w)))
+    (when (!= (.byte w ",") 0) (set! (.-ends z) (.turn w)))))
+(go/func big "big is the number that the bytes of S make, the greatest first.\n" ^int64 [^string s]
+  (let [v (conv int64 0)]
+    (when (and (== (len s) 4) (>= (aget s 0) 128)) (set! v -1))
+    (range [_ b (conv (slice byte) s)] (set! v (bit-or (<< v 8) (conv int64 b))))
+    v))
+(go/method file "file takes what a file of zoneinfo holds; false when it isn't one.\n" ^bool [^{:tag (* zonal)} z ^string text]
+  (let [wide 4]
+    (while true
+      (when (or (< (len text) 44) (!= (subslice text _ 4) "TZif")) (return false))
+      (let [n (fn ^int [^int i] (return (conv int (big (subslice text (+ 20 (* 4 i)) (+ 24 (* 4 i)))))))
+            (values utc std leaps times kinds chars) (values (n 0) (n 1) (n 2) (n 3) (n 4) (n 5))
+            size (+ (* times (+ wide 1)) (* 6 kinds) chars (* leaps (+ wide 4)) std utc)
+            two (>= (aget text 4) \2)
+            body (subslice text 44)]
+        (when (or (< (len body) size) (< size 0)) (return false))
+        (when (and two (== wide 4)) (set! text (subslice body size)) (set! wide 8) (continue))
+        (let [names (subslice body (+ (* times (+ wide 1)) (* 6 kinds)))]
+          (for [i 0] (< i times) (inc! i)
+            (set! (.-since z) (append (.-since z) (big (subslice body (* i wide) (* (+ i 1) wide)))))
+            (set! (.-which z) (append (.-which z) (aget body (+ (* times wide) i)))))
+          (for [i 0] (< i kinds) (inc! i)
+            (let [one (subslice body (+ (* times (+ wide 1)) (* 6 i)))
+                  (values name _ _) (strings/Cut (subslice names (conv int (aget one 5))) "\u0000")]
+              (set! (.-phases z) (append (.-phases z) (lit phase (big (subslice one _ 4)) (!= (aget one 4) 0) name))))))
+        (let [(values last _ _) (strings/Cut (strings/TrimPrefix (subslice body size) "\n") "\n")]
+          (if (!= last "") (.rule z last)
+            (range [_ p (.-phases z)] (if (.-summer p) (do (set! (.-summer z) p) (set! (.-two z) true)) (set! (.-winter z) p)))))
+        (return true)))
+    false))
+(go/func zoneFor "zoneFor is the zone a TZ means; Greenwich's when it means none.\n" ^{:tag (* zonal)} [^string tz]
+  (let [z (addr (lit zonal))
+        utc (addr (lit zonal :winter (lit phase :name "UTC")))
+        w (addr (lit words tz))
+        name (.name w)
+        text ""
+        err (conv error nil)]
+    (when (== tz "") (return utc))
+    (when (and (!= (.-left w) tz) (or (== name "UTC") (== name "GMT") (and (!= (.-left w) "") (strings/Contains "+-0123456789" (subslice (.-left w) _ 1)))))
+      (.rule z tz)
+      (return z))
+    (set! tz (strings/TrimPrefix tz ":"))
+    (cond (or (strings/HasPrefix tz "/") (strings/HasPrefix tz ".")) (set! (values text err) (look/Text tz))
+          (not (strings/Contains tz "."))
+          (range [_ at (lit (slice string) "/usr/share/zoneinfo/" "/share/zoneinfo/" "/etc/zoneinfo/")]
+            (set! (values text err) (look/Text (+ at tz)))
+            (when (== err nil) (break))))
+    (when (or (!= err nil) (not (.file z text))) (return utc))
+    z))
+(go/func zoneNow "zoneNow is the zone of the one who asks: TZ's, else the machine's.\n" ^{:tag (* zonal)} []
+  (let [(values tz there) (syscall/Getenv "TZ")]
+    (when (not there) (set! tz "/etc/localtime"))
+    (zoneFor tz)))
+(go/func startOf "startOf is the second a year begins with, at Greenwich.\n" ^int64 [^int year] (.Unix (time/Date year 1 1 0 0 0 0 time/UTC)))
+(go/method in "in is the second at which the change comes in the year, by the clocks as they are then.\n" ^int64 [^turn r ^int year]
+  (let [day (.-day r)
+        leap (== (.YearDay (time/Date year 12 31 0 0 0 0 time/UTC)) 366)]
+    (if (!= (.-kind r) \M) (when (and (== (.-kind r) \J) (or (< day 60) (not leap))) (dec! day))
+      (let [first (time/Date year (conv time/Month (.-month r)) 1 0 0 0 0 time/UTC)
+            days (- day (conv int64 (.Weekday first)))
+            many (conv int64 (.Day (time/Date year (conv time/Month (+ 1 (.-month r))) 0 0 0 0 0 time/UTC)))]
+        (when (< days 0) (set! days + 7))
+        (set! days + (* 7 (- (.-week r) 1)))
+        (while (>= days many) (set! days - 7))
+        (set! day (+ days (conv int64 (- (.YearDay first) 1))))))
+    (+ (startOf year) (* 86400 day) (.-second r))))
+(go/method phase "phase is what holds at the second T, which is counted by the zone's own clocks when LOCAL.\n" ^phase [^{:tag (* zonal)} z ^int64 t ^bool local]
+  (let [(values from till) (values 0 (len (.-since z)))
+        east (fn ^int64 [^int i]
+               (when (or (not local) (< i 1)) (return 0))
+               (return (.-east (aget (.-phases z) (aget (.-which z) (- i 1))))))]
+    (when (and (== till 0) (> (len (.-phases z)) 0)) (return (aget (.-phases z) 0)))
+    (while (< from till) ; the first change that is still to come
+      (let [m (/ (+ from till) 2)]
+        (if (< (- t (east m)) (aget (.-since z) m)) (set! till m) (set! from (+ m 1)))))
+    (when (< from (len (.-since z)))
+      (when (> from 0) (return (aget (.-phases z) (aget (.-which z) (- from 1)))))
+      (range [_ p (.-phases z)] (when (not (.-summer p)) (return p)))
+      (return (aget (.-phases z) 0)))
+    (when (not (.-two z)) (return (.-winter z)))
+    (let [year (.Year (.UTC (time/Unix t 0)))
+          (values on off) (values (.in (.-begins z) year) (.in (.-ends z) year))]
+      (when (not local) (set! on - (.-east (.-winter z))) (set! off - (.-east (.-summer z))))
+      (if (< on off) (when (and (>= t on) (< t off)) (return (.-summer z)))
+        (when (not (and (>= t off) (< t on))) (return (.-summer z))))
+      (.-winter z))))
+
+;; ---- a moment, written by a pattern
+(go/type instant "A moment as the clocks of a zone show it.\n" (struct time/Time ^int64 second ^phase in)) ; Time: what they show, as if at Greenwich
+(go/method at ^instant [^{:tag (* zonal)} z ^int64 t]
+  (let [p (.phase z t false)] (lit instant (.UTC (time/Unix (+ t (.-east p)) 0)) t p)))
+(go/method of "of is the second at which the zone's clocks show what TIME says.\n" ^int64 [^{:tag (* zonal)} z ^time/Time shown] (- (.Unix shown) (.-east (.phase z (.Unix shown) true))))
+(go/func padWith "padWith is V at least WIDTH wide; the sign comes before zeros.\n" ^string [^int64 v ^int width ^byte pad]
+  (let [s (decimal v)]
+    (when (== pad \_) (return (padded s width)))
+    (when (== pad \-) (return s))
+    (let [sign ""]
+      (when (< v 0) (set! sign "-") (set! s (subslice s 1)))
+      (when (< (+ (len s) (len sign)) width) (set! s (+ (strings/Repeat "0" (- width (len s) (len sign))) s)))
+      (+ sign s))))
+(go/func zeroed "zeroed is V with zeros before it.\n" ^string [^int64 v ^int width] (padWith v width \0))
+(go/func floored "floored is what is left of V in parts of N, never below 0.\n" ^int64 [^int64 v ^int64 n] (% (+ (% v n) n) n))
+(go/func stamp "stamp writes the moment as the pattern has it, %Y and so on; at a letter that none knows it ends.\n" ^string [^string pattern ^instant m ^int64 nano]
+  (let [out ""]
+    (for [i 0] (< i (len pattern)) (inc! i)
+      (when (!= (aget pattern i) \%) (set! out + (subslice pattern i (+ i 1))) (continue))
+      (inc! i)
+      (let [(values pad plus width given) (values (conv byte 0) false 0 false)
+            left (subslice pattern i)]
+        (when (and (!= left "") (strings/Contains "-_0" (subslice left _ 1))) (set! pad (aget left 0)) (set! left (subslice left 1)))
+        (when (strings/HasPrefix left "+") (set! plus true) (set! left (subslice left 1)))
+        (range [_ d (conv (slice byte) (subslice left _ (digits left)))] (set! given true) (set! width (min 100000 (+ (* 10 width) (conv int (- d \0))))))
+        (set! left (subslice left (digits left)))
+        (if (and (!= left "") (strings/Contains "CFGY" (subslice left _ 1))) (when (and given (== width 0)) (set! width 1)) (set! width 0))
+        (let [asked left]
+          (when (and (!= left "") (strings/Contains "EO" (subslice left _ 1))) (set! left (subslice left 1)))
+          (when (== left "") (return out))
+          (let [(values text ok) (.part m (aget left 0) pad)]
+            (when (not ok) (return out))
+            (when (> width 0)
+              (let [below (strings/HasPrefix text "-")]
+                (set! text (strings/TrimLeft text "+-"))
+                (while (and (> (len text) 1) (== (aget text 0) \0) (== (digits (subslice text 1 2)) 1)) (set! text (subslice text 1)))
+                (set! width (max width (len text)))
+                (let [many (+ (digits text) (- width (len text)))
+                      sign ""
+                      least 5]
+                  (when (== (aget asked 0) \C) (set! least 3))
+                  (cond below (set! sign "-") (and plus (>= many least)) (set! sign "+"))
+                  (set! width - (len sign))
+                  (when (< (len text) width) (set! text (+ (strings/Repeat "0" (- width (len text))) text)))
+                  (set! text (+ sign text)))))
+            (set! out + text)
+            (set! i (- (len pattern) (len left)))))))
+    out))
+(go/method part "part is what the letter stands for.\n" [^instant m ^byte letter ^byte pad] :results [string bool]
+  (let [year (conv int64 (.Year m))
+        day (conv int64 (.YearDay m))
+        weekday (conv int64 (.Weekday m))
+        (values weekYear week) (.ISOWeek m)
+        ^int64 v 0
+        width 2
+        by (conv byte \0)
+        all (fn [^string pattern] :results [string bool] (return (stamp pattern m 0) true))]
+    (switch letter
+      (case [\%] (return "%" true))
+      (case [\a] (return (subslice (.String (.Weekday m)) _ 3) true))
+      (case [\A] (return (.String (.Weekday m)) true))
+      (case [\b \h] (return (subslice (.String (.Month m)) _ 3) true))
+      (case [\B] (return (.String (.Month m)) true))
+      (case [\c] (return (all "%a %b %e %T %Y")))
+      (case [\C] (set! v (/ year 100)))
+      (case [\d] (set! v (conv int64 (.Day m))))
+      (case [\D \x] (return (all "%m/%d/%y")))
+      (case [\e] (set! by \_) (set! v (conv int64 (.Day m))))
+      (case [\F] (return (all "%Y-%m-%d")))
+      (case [\g] (set! v (floored (conv int64 weekYear) 100)))
+      (case [\G] (set! width 4) (set! v (conv int64 weekYear)))
+      (case [\H] (set! v (conv int64 (.Hour m))))
+      (case [\I] (set! v (+ 1 (% (conv int64 (+ (.Hour m) 11)) 12))))
+      (case [\j] (set! width 3) (set! v day))
+      (case [\m] (set! v (conv int64 (.Month m))))
+      (case [\M] (set! v (conv int64 (.Minute m))))
+      (case [\n] (return "\n" true))
+      (case [\p] (if (< (.Hour m) 12) (return "AM" true) (return "PM" true)))
+      (case [\r] (return (all "%I:%M:%S %p")))
+      (case [\R] (return (all "%H:%M")))
+      (case [\s] (set! width 1) (set! v (.-second m)))
+      (case [\S] (set! v (conv int64 (.Second m))))
+      (case [\t] (return "\t" true))
+      (case [\T \X] (return (all "%H:%M:%S")))
+      (case [\u] (set! width 1) (set! v (+ 1 (% (+ weekday 6) 7))))
+      (case [\U] (set! v (/ (+ day 6 (- weekday)) 7)))
+      (case [\V] (set! v (conv int64 week)))
+      (case [\w] (set! width 1) (set! v weekday))
+      (case [\W] (set! v (/ (+ day 6 (- (% (+ weekday 6) 7))) 7)))
+      (case [\y] (set! v (floored year 100)))
+      (case [\Y] (set! width 4) (set! v year) (when (> v 9999) (return (+ "+" (decimal v)) true)))
+      (case [\z]
+        (let [(values sign east) (values "+" (.-east (.-in m)))]
+          (when (< east 0) (set! sign "-") (set! east (- east)))
+          (return (+ sign (zeroed (+ (* 100 (/ east 3600)) (/ (% east 3600) 60)) 4)) true)))
+      (case [\Z] (return (.-name (.-in m)) true))
+      (default (return "" false)))
+    (when (!= pad 0) (set! by pad))
+    (return (padWith v width by) true)))
+
+;; ---- a moment, read
+(go/type dial "The parts of a moment while it is read.\n" (struct ^int64 year ^int64 month ^int64 day ^int64 hour ^int64 minute ^int64 second))
+(go/method shows ^time/Time [^{:tag (* dial)} d] (time/Date (conv int (.-year d)) (conv time/Month (.-month d)) (conv int (.-day d)) (conv int (.-hour d)) (conv int (.-minute d)) (conv int (.-second d)) 0 time/UTC))
+(go/type reader "One reading by a pattern: of the century and the years behind it either may be missing.\n" (struct (* dial) (* words) (* zonal) ^int64 century ^int64 short ^bool centuries ^bool shorts))
+(go/method byPattern "byPattern reads what the pattern says; false when the text is another.\n" ^bool [^{:tag (* reader)} r ^string pattern]
+  (let [^int64 unused 0
+        ends (fn ^int [] (return (- (len (.-left r)) (len (strings/TrimLeft (.-left r) " \t\n\u000b\f\r")))))]
+    (for [i 0] (< i (len pattern)) (inc! i)
+      (let [p (aget pattern i)]
+        (when (blank p) (set! (.-left r) (subslice (.-left r) (ends))) (continue))
+        (when (!= p \%) (when (== (.byte r (subslice pattern i (+ i 1))) 0) (return false)) (continue))
+        (inc! i)
+        (when (and (< i (len pattern)) (== (aget pattern i) \+)) (inc! i))
+        (let [n (digits (subslice pattern i))
+              width -1]
+          (when (> n 0) (let [(values v _) (tenfold (subslice pattern i (+ i n)))] (set! width (conv int v))) (set! i + n))
+          (when (== i (len pattern)) (return false))
+          (let [between (fn ^bool [^{:tag (* int64)} to ^int64 least ^int64 many] ; a number of a limited kind: so many digits as the greatest has
+                          (when (== (digits (.-left r)) 0) (return false))
+                          (let [^int64 v 0]
+                            (for [k (conv int64 1)] (and (<= k (+ least many)) (> (digits (.-left r)) 0)) (set! k * 10)
+                              (set! v (+ (* v 10) (conv int64 (- (aget (.-left r) 0) \0))))
+                              (set! (.-left r) (subslice (.-left r) 1)))
+                            (set! (deref to) v)
+                            (return (and (>= v least) (< v (+ least many))))))
+                among (fn ^bool [^{:tag (* int64)} to ^int many ^{:tag (func [int] [string])} name] ; one of the names, whole or its first three letters
+                        (range [_ whole (lit (slice bool) true false)]
+                          (for [k 0] (< k many) (inc! k)
+                            (let [s (name k)]
+                              (when (not whole) (set! s (subslice s _ 3)))
+                              (when (and (>= (len (.-left r)) (len s)) (strings/EqualFold (subslice (.-left r) _ (len s)) s))
+                                (set! (.-left r) (subslice (.-left r) (len s)))
+                                (set! (deref to) (conv int64 k))
+                                (return true)))))
+                        (return false))
+                wide (fn ^bool [^{:tag (* int64)} to ^int most]
+                       (let [sign (.byte r "+-")
+                             k (min most (digits (.-left r)))]
+                         (when (== (digits (.-left r)) 0) (return false))
+                         (let [(values v _) (tenfold (subslice (.-left r) _ k))]
+                           (when (== sign \-) (set! v (- v)))
+                           (set! (deref to) v)
+                           (set! (.-left r) (subslice (.-left r) k)))
+                         (return true)))
+                ok true]
+            (switch (aget pattern i)
+              (case [\a \A] (set! ok (among (addr unused) 7 (fn ^string [^int k] (return (.String (conv time/Weekday k)))))))
+              (case [\b \B \h] (set! ok (among (addr (.-month r)) 12 (fn ^string [^int k] (return (.String (conv time/Month (+ k 1))))))) (when ok (inc! (.-month r))))
+              (case [\c] (set! ok (.byPattern r "%a %b %e %T %Y")))
+              (case [\C] (when (< width 0) (set! width 2)) (set! ok (wide (addr (.-century r)) width)) (set! (.-centuries r) true))
+              (case [\d \e] (set! ok (between (addr (.-day r)) 1 31)))
+              (case [\D \x] (set! ok (.byPattern r "%m/%d/%y")))
+              (case [\F] (set! ok (.byPattern r "%Y-%m-%d")))
+              (case [\g] (set! ok (wide (addr unused) 2)))
+              (case [\G] (when (< width 0) (set! width 4)) (set! ok (wide (addr unused) width)))
+              (case [\H] (set! ok (between (addr (.-hour r)) 0 24)))
+              (case [\I] (set! ok (between (addr (.-hour r)) 1 12)))
+              (case [\j] (set! ok (between (addr unused) 1 366)))
+              (case [\m] (set! ok (between (addr (.-month r)) 1 12)))
+              (case [\M] (set! ok (between (addr (.-minute r)) 0 60)))
+              (case [\n \t] (set! (.-left r) (subslice (.-left r) (ends))))
+              (case [\p]
+                (let [half (strings/ToUpper (subslice (.-left r) _ (min 2 (len (.-left r)))))]
+                  (when (and (!= half "AM") (!= half "PM")) (return false))
+                  (set! (.-hour r) (% (.-hour r) 12))
+                  (when (== half "PM") (set! (.-hour r) + 12))
+                  (set! (.-left r) (subslice (.-left r) 2))))
+              (case [\r] (set! ok (.byPattern r "%I:%M:%S %p")))
+              (case [\R] (set! ok (.byPattern r "%H:%M")))
+              (case [\s] (set! ok (wide (addr unused) 1000)))
+              (case [\S] (set! ok (between (addr (.-second r)) 0 61)))
+              (case [\T \X] (set! ok (.byPattern r "%H:%M:%S")))
+              (case [\u] (set! ok (between (addr unused) 1 7)))
+              (case [\U \W] (set! ok (between (addr unused) 0 54)))
+              (case [\V] (set! ok (between (addr unused) 1 53)))
+              (case [\w] (set! ok (between (addr unused) 0 7)))
+              (case [\y] (set! ok (wide (addr (.-short r)) 2)) (set! (.-shorts r) true))
+              (case [\Y] (when (< width 0) (set! width 4)) (set! ok (wide (addr (.-year r)) width)) (set! (.-centuries r) false) (set! (.-shorts r) false))
+              (case [\z]
+                (let [sign (.byte r "+-")]
+                  (set! ok (and (!= sign 0) (>= (digits (.-left r)) 4)))
+                  (when ok (set! (.-left r) (subslice (.-left r) 4)))))
+              (case [\Z] (set! (.-left r) (strings/TrimPrefix (strings/TrimPrefix (.-left r) (.-name (.-winter (.-zonal r)))) (.-name (.-summer (.-zonal r))))))
+              (case [\%] (set! ok (!= (.byte r "%") 0)))
+              (default (set! ok false)))
+            (when (not ok) (return false))))))
+    (.years r)
+    true))
+(go/method years "years puts a century and the years behind it together.\n" [^{:tag (* reader)} r]
+  (cond (and (.-shorts r) (.-centuries r)) (set! (.-year r) (+ (* 100 (.-century r)) (.-short r)))
+        (.-shorts r) (do (set! (.-year r) (+ 1900 (.-short r))) (when (< (.-short r) 69) (set! (.-year r) + 100)))
+        (.-centuries r) (set! (.-year r) (* 100 (.-century r)))))
+
+(go/func readDate "readDate is the second a text names, in one of the shapes date --help tells; of what is missing in it day, month and year are those of NOW, the time is 0.\n" [^string text ^{:tag (* zonal)} z ^instant now] :results [int64 bool]
+  (when (strings/HasPrefix text "@")
+    (let [(values v ok) (tenfold (subslice text 1))]
+      (return v (and ok (< (len text) 19)))))
+  (range [_ pattern (lit (slice string) "%H:%M" "%H:%M:%S" "%m.%d-%H:%M" "%m.%d-%H:%M:%S" "%Y.%m.%d-%H:%M" "%Y.%m.%d-%H:%M:%S" "%Y-%m-%d %H:%M:%S" "%Y-%m-%d %H:%M" "%Y-%m-%d %H" "%Y-%m-%d")]
+    (let [r (reading text z now)]
+      (when (and (.byPattern r pattern) (== (.-left r) "")) (return (.of z (.shows (.-dial r))) true))))
+  (when (and (> (len text) 5) (strings/Contains "+-" (subslice text (- (len text) 5) (- (len text) 4)))) ; a zone behind it, +0100
+    (let [at (- (len text) 5)
+          (values v ok) (tenfold (subslice text (+ at 1)))
+          east (+ (* 3600 (/ v 100)) (* 60 (% v 100)))]
+      (when (== (aget text at) \-) (set! east (- east)))
+      (range [_ pattern (lit (slice string) "%Y-%m-%d %H:%M:%S " "%Y-%m-%d %H:%M ")]
+        (let [r (reading (subslice text _ at) z now)]
+          (when (and ok (.byPattern r pattern) (== (.-left r) "")) (return (- (.Unix (.shows (.-dial r))) east) true))))))
+  (let [d (.-dial (reading "" z now))
+        (values before after point) (strings/Cut text ".")
+        n (len before)
+        pair (fn ^int64 [^int from] ; the two digits that far before the end
+               (when (> from n) (return -1))
+               (let [(values v _) (tenfold (subslice before (- n from) (+ 2 (- n from))))] (return v)))]
+    (when (or (!= (digits before) n) (== n 0) (> (% n 2) 0) (> n 12)) (return 0 false))
+    (set! (.-minute d) (pair 2))
+    (when (>= n 4) (set! (.-hour d) (pair 4)))
+    (when (>= n 6) (set! (.-day d) (pair 6)))
+    (when (>= n 8) (set! (.-month d) (pair 8)))
+    (when (>= n 10) ; the year nearest to this one that ends so
+      (set! (.-year d) (+ (pair 10) (* 100 (/ (conv int64 (.Year now)) 100))))
+      (when (> (.-year d) (+ 50 (conv int64 (.Year now)))) (set! (.-year d) - 100)))
+    (when (== n 12) (set! (.-year d) (+ (pair 10) (* 100 (pair 12)))))
+    (when point
+      (let [w (addr (lit words (strings/TrimLeft after " \t")))
+            sign (.byte w "+-")
+            some (digits (.-left w))]
+        (set! (.-second d) (.number w))
+        (when (== sign \-) (set! (.-second d) (- (.-second d))))
+        (when (or (== some 0) (!= (.-left w) "")) (return 0 false))))
+    (return (.of z (.shows d)) (and (<= (.-month d) 12) (<= (.-day d) 31) (< (.-hour d) 24) (< (.-minute d) 60) (<= (.-second d) 60)))))
+(go/func reading "reading is a reading of TEXT that has found nothing yet: this day's first second.\n" ^{:tag (* reader)} [^string text ^{:tag (* zonal)} z ^instant now]
+  (addr (lit reader :dial (addr (lit dial :year (conv int64 (.Year now)) :month (conv int64 (.Month now)) :day (conv int64 (.Day now)))) :words (addr (lit words text)) :zonal z)))
+
+(go/func dateShown ^int [^{:tag (* Call)} c]
+  (let [z (zoneNow)
+        real (time/Now)
+        (values second nano) (values (.Unix real) (conv int64 (.Nanosecond real)))
+        pattern "%a %b %e %H:%M:%S %Z %Y"
+        spec ""]
+    (when (and (.Has c \I) (.Has c \R)) (return (.wrong c "")))
+    (when (.Has c \u) (set! z (zoneFor "UTC0")))
+    (when (.Has c \I)
+      (set! spec (.Last c \I ""))
+      (let [kind 0]
+        (when (!= spec "always")
+          (range [i name (lit (slice string) "date" "hours" "minutes" "seconds" "ns")] (when (and (!= spec "") (strings/HasPrefix name spec)) (set! kind (+ i 1)) (break)))
+          (when (and (== kind 0) (!= spec "")) (return (.wrong c ""))))
+        (set! pattern (+ "%Y-%m-%d" (aget (lit (slice string) "" "" "T%H" "T%H:%M" "T%H:%M:%S" "T%H:%M:%S,") kind)))
+        (set! spec "")
+        (when (> kind 1) (set! spec "z"))
+        (when (> kind 4) (set! spec "n"))))
+    (when (.Has c \R) (set! pattern "%a, %d %b %Y %H:%M:%S %z") (set! spec ""))
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (.Has c \s) (return (.fail c "the time is only shown here, never set")))
+    (when (== (len (.-Args c)) 1)
+      (when (not (strings/HasPrefix (aget (.-Args c) 0) "+"))
+        (when (or (.Has c \d) (.Has c \r)) (return (.wrong c "")))
+        (return (.fail c "the time is only shown here, never set")))
+      (set! pattern (subslice (aget (.-Args c) 0) 1))
+      (set! spec ""))
+    (when (and (.Has c \r) (not (.Has c \d)))
+      (let [at (.Last c \r "")
+            (values row err) (look/File at true)]
+        (when (!= err nil) (return (.fail c (+ "can't stat '" at "': " (reason err)))))
+        (set! (values second nano) (values (aget row look/Written) (aget row look/WrittenNano)))))
+    (when (.Has c \d)
+      (let [text (.Last c \d "")
+            now (.at z second)
+            ok true]
+        (set! nano 0)
+        (if (not (.Has c \D)) (set! (values second ok) (readDate text z now))
+          (let [r (reading text z now)]
+            (set! ok (.byPattern r (.Last c \D "")))
+            (set! second (.of z (.shows (.-dial r))))))
+        (when (or (not ok) (>= second 67768036191676800)) (return (.fail c (+ "invalid date '" text "'"))))))
+    (let [m (.at z second)
+          said (stamp pattern m nano)]
+      (when (== spec "n") (set! said + (zeroed nano 9)))
+      (when (!= spec "") (let [east (stamp "%z" m 0)] (set! said + (+ (subslice east _ 3) ":" (subslice east 3)))))
+      (.Say (.-Out c) (+ said "\n")))
+    0))
+
+;; ---- cal: the calendar of Britain and her colonies, where 14 September 1752 followed the 2nd
+(go/func daysBefore "daysBefore is how many days have been since the first of all before that one.\n" ^int [^int year ^int month ^int day]
+  (when (< month 3) (set! month + 12) (dec! year))
+  (let [n (+ (* 365 year) (/ year 4) (/ (- (* 153 month) 457) 5) day)]
+    (when (or (> year 1752) (and (== year 1752) (or (> month 9) (and (== month 9) (> day 2))))) (set! n + (+ (- 2 (/ year 100)) (/ year 400))))
+    n))
+(go/func inYear "inYear is the day's place in the year; in 1752 the days left out count too.\n" ^int [^int year ^int month ^int day]
+  (let [n (+ 1 (- (daysBefore year month day) (daysBefore year 1 1)))]
+    (when (and (== year 1752) (or (> month 9) (and (== month 9) (> day 2)))) (set! n + 11))
+    n))
+(go/func month "month is six weeks of the month, 0 where a day isn't of it; with JULIAN counted from the year's first day.\n" ^{:tag (array 42 int)} [^int year ^int which ^bool monday ^bool julian]
+  (let [^{:tag (array 42 int)} out (zero (array 42 int))
+        first (daysBefore year which 1)
+        at (% first 7)
+        many (lit (slice int) 31 28 31 30 31 30 31 31 30 31 30 31)
+        last (aget many (- which 1))]
+    (when (and (== which 2) (== (- (daysBefore year 3 1) first) 29)) (set! last 29))
+    (when monday (set! at (% (+ at 6) 7)))
+    (for [day 1] (<= day last) (inc! day)
+      (when (and (== year 1752) (== which 9) (> day 2) (< day 14)) (continue))
+      (set! (aget out at) day)
+      (when julian (set! (aget out at) (inYear year which day)))
+      (inc! at))
+    out))
+(go/func cal ^int [^{:tag (* Call)} c]
+  (let [now (.at (zoneNow) (.Unix (time/Now)))
+        (values year which) (values (.Year now) (conv int (.Month now)))
+        args (.-Args c)
+        (values monday julian) (values (.Has c \m) (.Has c \j))
+        wide 2
+        name (fn ^string [^int m] (return (.String (conv time/Month m))))
+        middle (fn ^string [^string s ^int width] ; the place left over goes behind
+                 (let [left (/ (- width (len s)) 2)] (return (behind (+ (strings/Repeat " " left) s) width))))
+        ^{:tag (slice string)} days (lit (slice string) "Su" "Mo" "Tu" "We" "Th" "Fr" "Sa")]
+    (when (> (len args) 2) (return (.wrong c "")))
+    (when (and (== (len args) 2) (not (.Has c \y)))
+      (let [(values m ok) (.whole c (aget args 0) 1 12)] (when (not ok) (return 1)) (set! which m)))
+    (when (> (len args) 0)
+      (let [(values y ok) (.whole c (aget args (- (len args) 1)) 1 9999)] (when (not ok) (return 1)) (set! year y)))
+    (when julian (set! wide 3))
+    (when monday (set! days (append (subslice days 1 _ ) "Su")))
+    (let [across (- (* 7 (+ wide 1)) 1)
+          heads (fn ^string [] (let [s ""] (range [i d days] (when (> i 0) (set! s + " ")) (set! s + (padded d wide))) (return s)))
+          week (fn ^string [^{:tag (slice int)} w] (let [s ""] (range [i d w] (when (> i 0) (set! s + " ")) (if (== d 0) (set! s + (strings/Repeat " " wide)) (set! s + (padded (decimal (conv int64 d)) wide)))) (return s)))
+          tell (fn [^string line ^int width] ; a week without a day keeps its blanks, others lose those at their end
+                 (let [cut (strings/TrimRight line " ")]
+                   (when (== cut "") (set! cut (strings/Repeat " " width)))
+                   (.Say (.-Out c) (+ cut "\n"))))]
+      (when (and (not (.Has c \y)) (!= (len args) 1))
+        (let [all (month year which monday julian)]
+          (tell (middle (+ (name which) " " (decimal (conv int64 year))) across) 0)
+          (tell (heads) 0)
+          (for [i 0] (< i 42) (set! i + 7) (tell (week (subslice all i (+ i 7))) (+ across 1))))
+        (return 0))
+      (let [beside 3]
+        (when julian (set! beside 2))
+        (.Say (.-Out c) (+ (middle (decimal (conv int64 year)) (- (* beside (+ across 2)) 2)) "\n\n"))
+        (for [m 1] (<= m 12) (set! m + beside)
+          (let [(values names head) (values "" "")
+                ^{:tag (array 6 string)} rows (zero (array 6 string))]
+            (for [k 0] (< k beside) (inc! k)
+              (when (> k 0) (set! names + "  ") (set! head + "  "))
+              (set! names + (middle (name (+ m k)) across))
+              (set! head + (heads))
+              (let [all (month year (+ m k) monday julian)]
+                (range [i rows]
+                  (when (> k 0) (set! (aget rows i) + "  "))
+                  (set! (aget rows i) + (week (subslice all (* i 7) (* 7 (+ i 1))))))))
+            (.Say (.-Out c) (+ names "\n" head "\n"))
+            (range [_ row rows] (tell row 79))))
+        0))))

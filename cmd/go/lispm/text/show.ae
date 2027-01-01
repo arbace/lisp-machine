@@ -1,0 +1,94 @@
+(in-ns 'go.lispm.text)
+(go/file "show.go" :doc "What the commands that tell of the machine share: sizes, names of users, modes, dates, the terminal.\n"
+  :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [utf8 "unicode/utf8"] [unsafe "unsafe"] [look "lispm/look"]])
+
+(go/func human "human is a number of bytes for a person, 1023, 4.9K, 10.0M: one place behind the point, rounded.\n" ^string [^int64 v]
+  (when (< v 1024) (return (strconv/FormatInt v 10)))
+  (let [tenths 0
+        unit -1]
+    (while (>= v 1024)
+      (set! tenths (conv int (>> (+ (* (bit-and v 1023) 10) 512) 10)))
+      (set! v >> 10)
+      (inc! unit))
+    (when (== tenths 10) (inc! v) (set! tenths 0))
+    (+ (strconv/FormatInt v 10) "." (strconv/Itoa tenths) (subslice "KMGTPE" unit (+ unit 1)))))
+(go/func roughly "roughly is the same without the point, rounded once more.\n" ^string [^int64 v]
+  (let [s (human v)
+        n (len s)]
+    (when (or (< n 4) (!= (aget s (- n 3)) \.)) (return s))
+    (let [(values whole _) (strconv/Atoi (subslice s _ (- n 3)))]
+      (when (>= (aget s (- n 2)) \5) (inc! whole))
+      (+ (strconv/Itoa whole) (subslice s (- n 1))))))
+(go/func behind "behind is S with blanks after it, WIDTH wide.\n" ^string [^string s ^int width]
+  (if (>= (len s) width) (return s) (return (+ s (strings/Repeat " " (- width (len s)))))))
+(go/func decimal ^string [^int64 v] (strconv/FormatInt v 10))
+
+(go/type people "The names that a file, /etc/passwd or /etc/group, has for numbers; it is read when the first is asked for.\n" (struct ^string file ^{:tag (map int64 string)} names))
+(go/method of "of is the name of the one with that number, INSTEAD when there is none.\n" ^string [^{:tag (* people)} p ^int64 id ^string instead]
+  (when (== (.-names p) nil)
+    (set! (.-names p) (make (map int64 string)))
+    (let [(values text _) (look/Text (.-file p))]
+      (range [line (strings/Lines text)]
+        (let [f (strings/Split line ":")]
+          (when (> (len f) 2)
+            (let [(values n err) (strconv/ParseInt (aget f 2) 10 64)
+                  (values _ there) (aget (.-names p) n)]
+              (when (and (== err nil) (not there)) (set! (aget (.-names p) n) (aget f 0)))))))))
+  (let [(values name there) (aget (.-names p) id)]
+    (if there (return name) (return instead))))
+
+(go/method follows "follows is which links are followed: L all, H those that are operands, whichever was said last; 0 as the command does without.\n" ^byte [^{:tag (* Call)} c]
+  (let [last (conv byte 0)]
+    (range [_ o (.-given c)] (when (or (== (.-letter o) \H) (== (.-letter o) \L)) (set! last (.-letter o))))
+    last))
+
+(go/func rights "rights is a mode as ls writes it: drwxr-xr-x.\n" ^string [^int64 mode]
+  (let [b (append (lit (slice byte) (look/Kind mode)) (spread "rwxrwxrwx"))
+        special (lit (slice byte) \s \s \t)]
+    (for [i 0] (< i 9) (inc! i)
+      (when (== (bit-and mode (>> 0400 (conv uint i))) 0) (set! (aget b (+ i 1)) \-)))
+    (range [k c special]
+      (when (!= (bit-and mode (>> 04000 (conv uint k))) 0)
+        (let [at (* 3 (+ k 1))]
+          (if (== (aget b at) \-) (set! (aget b at) (- c 32)) (set! (aget b at) c)))))
+    (conv string b)))
+(go/func major ^int64 [^int64 device] (bit-or (bit-and (>> device 8) 0xfff) (bit-and (>> device 32) (bit-not 0xfff))))
+(go/func minor ^int64 [^int64 device] (bit-or (bit-and device 0xff) (bit-and (>> device 12) 0xffffff00)))
+(go/func dated "dated is a time in the machine's zone, as LAYOUT, Go's way to say how, has it.\n" ^string [^int64 seconds ^int64 nano ^string layout] (.Format (.In (time/Unix seconds nano) (zone)) layout))
+(go/var ^{:tag (* time/Location)} zoned)
+(go/func zone "zone is the machine's zone, TZ's when that is set: the name of a file, which Go knows, or a rule as POSIX has it, CET-1CEST,M3.5.0,M10.5.0/3. Go reads such rules at the end of a zone's file (RFC 9636), so it is given one that holds nothing else.\n"
+  ^{:tag (* time/Location)} []
+  (when (== zoned nil)
+    (set! zoned time/Local)
+    (let [(values rule _) (syscall/Getenv "TZ")
+          (values _ err) (time/LoadLocation rule)]
+      (when (and (!= err nil) (not (strings/HasPrefix rule "/")) (not (strings/HasPrefix rule ":")))
+        (let [head (+ "TZif2" (strings/Repeat "\u0000" 34) "\u0001\u0000\u0000\u0000\u0004") ; one zone, UTC, whose name takes four bytes
+              one "\u0000\u0000\u0000\u0000\u0000\u0000UTC\u0000"
+              (values made err) (time/LoadLocationFromTZData "" (conv (slice byte) (+ head one head one "\n" rule "\n")))]
+          (when (== err nil) (set! zoned made))))))
+  zoned)
+
+(go/method columns "columns is how wide the terminal is that is written to, 0 when it doesn't say, -1 when there is none.\n" ^int [^{:tag (* Out)} o]
+  (let [^{:tag (array 4 uint16)} size (zero (array 4 uint16))]
+    (when (< (.-fd o) 0) (return -1))
+    (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr (.-fd o)) syscall/TIOCGWINSZ (conv uintptr (conv unsafe/Pointer (addr size))))]
+      (when (!= err 0) (return -1))
+      (conv int (aget size 1)))))
+(go/func seen "seen is NAME with a ? for each character that can't be seen, and how many columns it takes.\n" [^string name] :results [string int]
+  (let [out (make (slice byte) 0 (len name))
+        width 0]
+    (while (!= name "")
+      (let [(values r n) (utf8/DecodeRuneInString name)]
+        (if (or (< r 32) (and (>= r 127) (< r 160)) (and (== r utf8/RuneError) (== n 1))) (do (set! out (append out \?)) (inc! width))
+          (do (set! out (append out (spread (subslice name _ n)))) (set! width + (breadth r))))
+        (set! name (subslice name n))))
+    (return (conv string out) width)))
+(go/func breadth "breadth is how many columns a character takes: two for those of East Asia and most pictures, none for a mark on the one before.\n" ^int [^rune r]
+  (cond (or (and (>= r 0x300) (<= r 0x36f)) (and (>= r 0x200b) (<= r 0x200f))) (return 0)
+        (or (and (>= r 0x1100) (<= r 0x115f)) (and (>= r 0x2e80) (<= r 0xa4cf) (!= r 0x303f)) (and (>= r 0xac00) (<= r 0xd7a3)) (and (>= r 0xf900) (<= r 0xfaff)) (and (>= r 0xfe30) (<= r 0xfe6f))
+            (and (>= r 0xff00) (<= r 0xff60)) (and (>= r 0xffe0) (<= r 0xffe6)) (and (>= r 0x1f300) (<= r 0x1f64f)) (and (>= r 0x1f900) (<= r 0x1f9ff)) (and (>= r 0x20000) (<= r 0x3fffd)))
+        (return 2))
+  1)
+(go/func within "within is the place of NAME in the directory AT; none named is the one we are in.\n" ^string [^string at ^string name]
+  (if (or (== at "") (strings/HasSuffix at "/")) (return (+ at name)) (return (+ at "/" name))))

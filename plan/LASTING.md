@@ -13,7 +13,7 @@ programs and keeps a repository needs a disk that is read and written in place, 
 - **One machine at a time** has a disk, and no snapshot is taken while it runs. A snapshot is sealed: nothing writes it again, and any number of tops may stand on it.
 - **Which kind a file is, only the option says**, never the file: its contents are the guest's, who could else name another of this host's files as the layer below. A layer's parent is a name in the same directory, held to its digest. Devices and links are refused.
 - **What isn't provided for**: this host's stop in the middle of writing a layer's first page (4 KiB, at `snap` and `join` alone).
-- **ext4**: `init/disk.ae` makes an ext2, and the host's `tune2fs` lays a journal on it (our own is to come, as is our own check of such a disk); the modules are built by `bin/gcc-kernel alp disk-modules`. The first program takes ext4 when the kernel has it.
+- **ext4**: `init/disk.ae` makes an ext2, and the host's `tune2fs` lays a journal on it (for arm64's machine, `bin/boot-user64`, our own `init/journal.ae` does, as large as `tune2fs`'s smallest, 1,024 blocks; our own check of such a disk is to come); the modules are built by `bin/gcc-kernel alp disk-modules`. The first program takes ext4 when the kernel has it.
 
 **Memory**: more than 3,328 MiB is given in two pieces, the second from 4 GiB on, for the devices' registers stand between them (`vmm/go/kdvmm/memory.ae`).
 

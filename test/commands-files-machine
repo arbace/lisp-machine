@@ -1,0 +1,30 @@
+#!/bin/bash
+# test/commands-files-machine: test/commands-files-guest in two machines of their own, one with the busybox installed here and one with the commands of cmd/; what the two write must be the same, but for the three moves
+# within one place that is mounted twice, where busybox loses a file (plan/COMMANDS.md), and the last part, which is for ours alone. Nothing of this host is in the machines but copies, in their memory: no disk, no network.
+# A minute; 1 GiB each, one after the other. By hand, in no check: bin/heavy-lock with HEAVY_MEM_GIB=2 (Arbace's) around it. The kernel is Alpine's configuration by gcc (bin/gcc-kernel alp config build).
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+kernel=$LISPM_WORK/alp/a/out/arch/x86/boot/bzImage
+[ -f "$kernel" ] || { echo "commands-files-machine: no kernel at $kernel (bin/gcc-kernel alp config build)" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-machine.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+t=$w/t; mkdir -p "$t"/{bin,lib,etc,proc,dev}; cp /bin/busybox "$("$repo/bin/commands" --build)" "$t/bin/"; cp /lib/ld-musl-x86_64.so.1 "$t/lib/"; cp "$repo/test/commands-files-guest" "$t/guest"; : > "$t/init.ae"
+printf 'root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\nann:x:1000:1001:Ann:/:/bin/sh\n' > "$t/etc/passwd"; printf 'root:x:0:\nnobody:x:65534:\nstaff:x:65533:\nann:x:1001:\n' > "$t/etc/group"
+cat > "$t/init" <<'END'
+#!/bin/busybox sh
+b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t devtmpfs dev /dev
+$b sh /guest "/bin/$($b sed -n 's/.*guest\.program=\([a-z]*\).*/\1/p' /proc/cmdline)"; echo "guest: ended $?"; $b poweroff -f
+END
+chmod 755 "$t/init"; "$repo/bin/lib/tool" archive tree "$t" "$w/root.cpio"
+for p in busybox commands; do
+  "$repo/bin/kdvmm" -mem 1024 -acpi full -irq -timeout 300s -initrd "$w/root.cpio" -cmdline "console=ttyS0 quiet commands-files-guest guest.program=$p" "$kernel" 2> "$w/$p.err" | tr -d '\r' > "$w/$p.txt" || true
+  grep -q '^guest: ended 0$' "$w/$p.txt" || { echo "FAIL: the machine with $p did not come to its end"; tail -3 "$w/$p.err" "$w/$p.txt"; exit 1; }
+  awk '/^=== /{ out = /mv [ad] \/same\/t/ || / cases$/ || / rm -rf? \// } !out' "$w/$p.txt" > "$w/$p.same"
+done
+kept() { awk '/^=== /{ on = /mv a \/same\/t/ } on && / \/work\/t\/a$/ { n++ } END { print n + 0 }' "$1"; }
+bad=0 n=$(grep -c '^=== ' "$w/commands.same")
+cmp -s "$w/busybox.same" "$w/commands.same" && echo "ok: $n cases by root and by nobody, over two file systems and on a full one: the same as Alpine's" || { bad=1; echo "FAIL: not as Alpine's:"; diff "$w/busybox.same" "$w/commands.same" | head -60 || true; }
+[ "$(kept "$w/commands.txt") $(kept "$w/busybox.txt")" = "2 0" ] && echo "ok: a file moved onto itself, through a second mount of its place, stays; busybox loses it" || { bad=1; echo "FAIL: a file moved onto itself through a second mount"; }
+grep '^ok: the whole disk was refused' "$w/commands.txt" || { bad=1; echo "FAIL: the whole disk wasn't refused"; }
+exit $bad

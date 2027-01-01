@@ -36,6 +36,8 @@ the network inside
   net          The network's devices, and the bytes that went through each.
   ports        Who listens in this machine: address and port.
   fetch        The text of PATH from the server of this machine, port 8000 or PORT (init/web.ae)
+Alpine's commands
+  commands     Alpine's commands in Arbace's forms, by kind.
 Tab completes a name; (help "ls") tells all of one; a list is data: (map :name (ls))
 nil
 user=> (help "rm")
@@ -156,9 +158,35 @@ user=> (stop 99999)
 Execution error (ExceptionInfo) at words/refuse (words.ae:58).
 there is no process 99999
 user=> (map :name (ls "/"))
-(".cache" "arbace" "dev" "editor.ae" "exe" "first" "init.ae" "kept.ae" "lost+found" "net.ae" "proc" "prompt.ae" "serve.ae" "sys" "tmp" "twice.ae" "web.ae" "words.ae")
+(".cache" "arbace" "commands" "dev" "editor.ae" "exe" "first" "init.ae" "kept.ae" "look.ae" "lost+found" "net.ae" "proc" "prompt.ae" "serve.ae" "sys" "tmp" "twice.ae" "web.ae" "words.ae")
 user=> (map :name (ls))
 ("a")
+user=> (find-ns 'commands)
+nil
+user=> (commands)
+  text           basename cat cut dirname echo false head printf seq sort tail
+                 tee tr true uniq wc
+  searching      egrep fgrep find grep sed
+  lines          cmp comm diff expand fold nl paste rev shuf split tac unexpand
+  bytes          hd hexdump od strings xxd
+  sums           base64 cksum md5sum sha1sum sha256sum sha384sum sha3sum
+                 sha512sum sum uudecode uuencode
+  what is there  df du ls ps stat
+  files          chmod chown cp ln mkdir mktemp mv readlink realpath rm rmdir
+                 touch
+  the system     arch cal date env free groups hostname id nproc printenv pwd
+                 tty uname uptime which whoami
+  small          [ [[ expr factor sleep test usleep yes
+(commands/head "-n" "2" "/proc/meminfo") gives the text; the first of a kind
+takes some seconds. (help 'commands/head) tells the use.
+nil
+user=> (help 'commands/wc)
+(wc & words)
+  wc [-clwmL] [FILE]... Counts. -l lines -w words -m characters -c bytes -L the widest line
+nil
+user=> (commands/said "sort" ["-n"] "10\n9\n")
+;; sort: its forms are being loaded, this once
+"9\n10\n"
 user=> (with-redefs [words/may-change! (fn [f _] f)] (rm "/tmp/a" :all))
 4
 user=> (map :name (ls "/tmp"))

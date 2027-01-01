@@ -1,0 +1,91 @@
+(in-ns 'go.lispm.text)
+(go/file "tr.go" :imports [[strings "strings"]])
+
+(go/func class "class gives the bytes of the class NAME, [:NAME:].\n" [^string name] :results [^{:tag (slice byte)} members ^bool ok]
+  (let [^{:tag (func [byte] [bool])} is (zero (func [byte] [bool]))
+        upper (fn ^bool [^byte b] (and (>= b \A) (<= b \Z)))
+        lower (fn ^bool [^byte b] (and (>= b \a) (<= b \z)))
+        digit (fn ^bool [^byte b] (and (>= b \0) (<= b \9)))
+        seen (fn ^bool [^byte b] (and (> b 32) (< b 127)))]
+    (switch name
+      (case ["upper"] (set! is upper))
+      (case ["lower"] (set! is lower))
+      (case ["digit"] (set! is digit))
+      (case ["alpha"] (set! is (fn ^bool [^byte b] (or (upper b) (lower b)))))
+      (case ["alnum"] (set! is (fn ^bool [^byte b] (or (upper b) (lower b) (digit b)))))
+      (case ["xdigit"] (set! is hexDigit))
+      (case ["space"] (set! is blank))
+      (case ["blank"] (set! is (fn ^bool [^byte b] (or (== b \space) (== b \tab)))))
+      (case ["cntrl"] (set! is (fn ^bool [^byte b] (or (< b 32) (== b 127)))))
+      (case ["graph"] (set! is seen))
+      (case ["print"] (set! is (fn ^bool [^byte b] (or (seen b) (== b \space)))))
+      (case ["punct"] (set! is (fn ^bool [^byte b] (and (seen b) (not (or (upper b) (lower b) (digit b)))))))
+      (default (return nil false)))
+    (range [i 256] (when (is (conv byte i)) (set! members (append members (conv byte i)))))
+    (return members true)))
+
+(go/func bytesOf "bytesOf gives the bytes that a STRING of tr's names, in its order: escapes, a-z, [:class:], [=c=].\n" ^{:tag (slice byte)} [^string s]
+  (let [^{:tag (slice byte)} all (zero (slice byte))
+        next (fn ^byte []
+               (let [b (aget s 0) n 1]
+                 (when (== b \\) (set! (values b n) (escape s false)))
+                 (set! s (subslice s n))
+                 b))]
+    (while (!= s "")
+      (when (strings/HasPrefix s "[:")
+        (let [(values name rest closed) (strings/Cut (subslice s 2) ":]")]
+          (when closed
+            (let [(values members ok) (class name)]
+              (when ok (set! all (append all (spread members))) (set! s rest) (continue))))))
+      (when (and (>= (len s) 5) (== (subslice s _ 2) "[=") (== (subslice s 3 5) "=]"))
+        (set! (values all s) (values (append all (aget s 2)) (subslice s 5)))
+        (continue))
+      (let [from (conv int (next))
+            to from]
+        (when (and (>= (len s) 2) (== (aget s 0) \-))
+          (set! s (subslice s 1))
+          (set! to (conv int (next))))
+        (for [b from] (<= b to) (inc! b) (set! all (append all (conv byte b))))))
+    all))
+
+(go/func tr ^int [^{:tag (* Call)} c]
+  (let [n (len (.-Args c))
+        delete (.Has c \d)
+        squeeze (.Has c \s)
+        ^{:tag (slice byte)} to (zero (slice byte))]
+    (when (or (== n 0) (> n 2)) (return (.wrong c "")))
+    (let [from (bytesOf (aget (.-Args c) 0))
+          (values ^{:tag (array 256 bool)} gone ^{:tag (array 256 bool)} once) (zero (array 256 bool)) ; what is deleted, and what stays once of many
+          ^{:tag (array 256 byte)} turned (zero (array 256 byte))]
+      (when (or (.Has c \c) (.Has c \C))
+        (let [^{:tag (array 256 bool)} named (zero (array 256 bool))]
+          (range [_ b from] (set! (aget named b) true))
+          (set! from nil)
+          (range [i yes named] (when (not yes) (set! from (append from (conv byte i)))))))
+      (when (== n 2)
+        (set! to (bytesOf (aget (.-Args c) 1)))
+        (when (and (== (len to) 0) (not delete)) (return (.fail c "STRING2 cannot be empty"))))
+      (range [i turned] (set! (aget turned i) (conv byte i)))
+      (range [i b from]
+        (cond delete (set! (aget gone b) true)
+              (== n 2) (set! (aget turned b) (aget to (min i (- (len to) 1))))
+              :else (set! to from)))
+      (when squeeze (range [_ b to] (set! (aget once b) true)))
+      (let [last -1] ; the byte written last
+        (while true
+          (let [piece (.Piece (.-In c))
+                k 0]
+            (when (== (len piece) 0) (break))
+            (if (or delete squeeze)
+              (range [_ b piece]
+                (when (not (aget gone b))
+                  (set! b (aget turned b))
+                  (when (or (not (aget once b)) (!= last (conv int b)))
+                    (set! (aget piece k) b)
+                    (inc! k)
+                    (set! last (conv int b)))))
+              (do (range [i b piece] (set! (aget piece i) (aget turned b)))
+                  (set! k (len piece))))
+            (.Write (.-Out c) (subslice piece _ k)))))
+      (.unread c (.-In c))
+      0)))

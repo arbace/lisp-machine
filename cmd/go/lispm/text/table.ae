@@ -1,0 +1,179 @@
+(in-ns 'go.lispm.text)
+(go/file "table.go" :doc "Package text holds Alpine's commands that read and write text and those that tell of the machine, each a function of its call: plan/COMMANDS.md.\n" :imports [])
+
+(go/var ^{:tag (slice Command)} Commands
+  (lit (slice Command)
+    (lit _ :Name "[" :Options "!" :Bad 2 :Does test)
+    (lit _ :Name "[[" :Options "!" :Bad 2 :Does test)
+    (lit _ :Name "arch" :Options "!" :Line " " :Bad 1 :Does arch
+         :Help "The machine's kind, as uname -m.")
+    (lit _ :Name "base64" :Options "dw:i" :Line "[-d] [-w N] [FILE]" :Bad 1 :Does base64Of
+         :Help "FILE's bytes as letters, or the bytes again.\n\n\t-d\treads letters and writes the bytes\n\t-w N\tN letters a line, not 76; 0: all in one")
+    (lit _ :Name "basename" :Options "+as:" :Line "FILE [ENDING] | -a FILE... | -s ENDING FILE..." :Bad 1 :Does basename
+         :Help "The last name in FILE, without ENDING.\n\n\t-a\t\tevery word is a FILE\n\t-s ENDING\tthe same, and this ENDING is taken off")
+    (lit _ :Name "cal" :Options "jmy" :Line "[-jmy] [[MONTH] YEAR]" :Bad 1 :Does cal
+         :Help "The calendar of a month, this one's, or of a year.\n\n\t-j\tdays counted from the year's first\n\t-m\tweeks begin with Monday\n\t-y\tthe whole year")
+    (lit _ :Name "cat" :Options "nbvteAu" :Line "[-nbvteA] [FILE]..." :Quotes true :Bad 1 :Does cat
+         :Help "Writes the FILEs one behind the other.\n\n\t-n\tnumbers the lines\n\t-b\tnumbers those that aren't empty\n\t-v\tshows what can't be seen, as ^x or M-x\n\t-t\tthe same, and tabs as ^I\n\t-e\tas -v, and $ at the end of each line\n\t-A\tas -vte")
+    (lit _ :Name "chmod" :Options "!" :Line "[-Rcvf] MODE FILE..." :Bad 1 :Does chmod
+         :Help "Changes who may do what with the FILEs.\n\nMODE is 755, or u+x,go=r: for u g o a (the owner, the group, the others, all) + - = these: r w x,\nX (x where it is a directory or has an x), s, t, or the bits u, g or o has\n\n\t-R\talso all that is in a directory\n\t-c\ttells of what it changes; -v: of every FILE\n\t-f\tis silent about what it may not change")
+    (lit _ :Name "chown" :Options "RhLHPcvf" :Long "recursive!R no-dereference!h dereference!L changes!c silent!f quiet!f verbose!v" :Line "[-RhLHPcvf] USER[:[GROUP]]|:GROUP FILE..." :Bad 1 :Does chown
+         :Help "Gives the FILEs to USER and GROUP, names or numbers; USER: is with the user's own group.\n\n\t-h\ta link itself, not what it leads to\n\t-R\talso all that is in a directory; links themselves, unless\n\t-H\ta FILE that is a link is followed, -L: every link, -P: none\n\t-c\ttells of what it changes; -v: of every FILE\n\t-f\tis silent about what it may not change")
+    (lit _ :Name "cksum" :Options "" :Line "[FILE]..." :Bad 1 :Quotes true :Does cksum
+         :Help "The CRC of each FILE, as POSIX has it, and how many bytes it holds.")
+    (lit _ :Name "cmp" :Options "lsn:" :Long "quiet!s silent!s verbose!l bytes=n" :Line "[-ls] [-n N] FILE [FILE2 [SKIP [SKIP2]]]" :Bad 1 :Does cmpOf
+         :Help "Where FILE and FILE2, or standard input, differ first; they are read from byte SKIP and SKIP2 on, counted from 0.\n\n\t-l\tevery byte that differs, with both values in octal digits\n\t-s\tnothing, the status alone tells\n\t-n N\tcompares N bytes at most")
+    (lit _ :Name "comm" :Options "123" :Line "[-123] FILE1 FILE2" :Bad 1 :Does comm
+         :Help "Lines of two sorted files in three columns: those only FILE1 has, only FILE2, both.\n\n\t-1 -2 -3\twithout that column")
+    (lit _ :Name "cp" :Options "arRPLHdpfinlsTuvt:" :Long "archive!a recursive!r no-dereference!P dereference!L force!f interactive!i no-clobber!n link!l symbolic-link!s no-target-directory!T target-directory=t update!u verbose!v remove-destination!D parents!A reflink?C" :Line "[-arRPLHdpfinlsTuv] FROM... TO | -t DIRECTORY FROM..." :Bad 1 :Does cp
+         :Help "Copies FROM to TO, or several into the directory TO.\n\n\t-r\talso directories, with all that is in them\n\t-p\tkeeps owner, mode and times\n\t-d\tlinks stay links, and two names of a file two names\n\t-a\tas -drp\n\t-L\tfollows links, -P: none, -H: only those that are a FROM\n\t-i\tasks before it replaces a file, -n: replaces none, -u: only older ones\n\t-l, -s\tlinks in the place of copies, soft ones\n\t-T\tTO is no directory to copy into\n\t-v\ttells of each\n\t--parents\tto the place in TO that the whole name of FROM says\n\t--reflink[=auto]\ta copy that takes no room until one of the two changes")
+    (lit _ :Name "cut" :Options "b:c:d:f:F:O:sDn" :Long "output-delimiter=O" :Line "{-b|-c LIST | -f|-F LIST [-d DELIMITER] [-s]} [-D] [-O TEXT] [FILE]..." :Bad 1 :Does cut
+         :Help "Writes the parts of each line that LIST names: 2, 1,3-5, 7-.\n\n\t-b, -c LIST\tbytes\n\t-f LIST\t\tfields, with DELIMITER (a tab) between them\n\t-F LIST\t\tfields; DELIMITER is a regular expression (blanks)\n\t-s\t\tleaves out lines without DELIMITER\n\t-D\t\tkeeps the order of LIST; a line without DELIMITER is one field\n\t-O, --output-delimiter TEXT\tstands between the parts\n\t-n\t\tnothing")
+    (lit _ :Name "date" :Options "us:d:D:r:RI;" :Long "utc!u date=d set=s reference=r rfc-822!R rfc-2822!R" :Line "[-u] [-d TIME [-D PATTERN] | -r FILE] [-R | -I[PART] | +PATTERN]" :Bad 1 :Does dateShown
+         :Help "Shows the time; it never sets it.\n\n\t-u\t\tat Greenwich, not in the zone TZ says\n\t-d TIME\t\tthat time, not now\n\t-D PATTERN\thow TIME is written, %d.%m.%Y\n\t-r FILE\t\twhen FILE was changed last\n\t-R\t\tas letters have it\n\t-I[PART]\t2026-12-31, up to PART: date, hours, minutes, seconds, ns\n\nTIME: @SECONDS since 1970, HH:MM[:SS], [YYYY.]MM.DD-HH:MM[:SS], YYYY-MM-DD [HH:MM[:SS]], [[[[[YY]YY]MM]DD]HH]MM[.SS]")
+    (lit _ :Name "df" :Options "PkmhTaiB:t:" :Line "[-PkmhTai] [-B SIZE] [-t KIND] [FILE]..." :Bad 1 :Does df
+         :Help "How large the mounted file systems are and what is free, or those that hold the FILEs.\n\n\t-k, -m\tin KiB (so without them), MiB\n\t-B SIZE\tin pieces of SIZE: 512, 4k, 1M, 1MB\n\t-h\tfor a person: 2.9G\n\t-i\tfiles, not bytes\n\t-T\twhat kind each is\n\t-t KIND\tonly those\n\t-a\talso those that hold nothing\n\t-P\ta line for each, as POSIX has it")
+    (lit _ :Name "diff" :Options "abdiBNqrsS:tTuU:L:wpEP" :Long "unified=U text!a brief!q new-file!N recursive!r report-identical-files!s starting-file=S expand-tabs!t initial-tab!T label=L ignore-case!i ignore-space-change!b ignore-all-space!w ignore-blank-lines!B minimal!d show-c-function!p ignore-tab-expansion!E no-dereference!P" :Line "[-abBdiNqrstTuw] [-U N] [-L LABEL] [-S NAME] FILE1 FILE2" :Bad 1 :Does diff
+         :Help "What must be changed to make FILE2 of FILE1, in the unified form; of two folders the files with the same names are compared.\n\n\t-U N\tN lines around each change, else 3\n\t-L LABEL\tstands for a file's name, the second time for the other's\n\t-q\tonly whether they differ\n\t-s\talso that they are alike\n\t-r\tthe folders within folders too\n\t-N\ta file that is missing counts as empty\n\t-S NAME\tof folders, begins with NAME\n\t-a\tcompares lines whatever the files hold\n\t-b\tmore or fewer blanks are the same\n\t-w\tblanks don't count\n\t-i\tcapital letters are as small ones\n\t-B\twithout changes of empty lines alone\n\t-d\tlooks longer for fewer changes\n\t-t\ttabs become blanks\n\t-T\ta tab behind the sign\n\t--no-dereference\tdoesn't go into folders by links")
+    (lit _ :Name "dirname" :Options "!" :Line "FILE" :Bad 1 :Does dirname
+         :Help "The directory in the name FILE.")
+    (lit _ :Name "du" :Options "aHLd:clsxhmkb" :Line "[-aHLclsxhmkb] [-d N] [FILE]..." :Bad 1 :Does du
+         :Help "How much room the FILEs take, a directory with all that is in it, in KiB.\n\n\t-a\talso tells of each file\n\t-d N\tof directories no deeper than N\n\t-s\tonly of the FILEs\n\t-c\tthe sum of all\n\t-l\tcounts a file of two names twice\n\t-H\tfollows a link that is a FILE\n\t-L\tfollows every link\n\t-x\tstays on one file system\n\t-h\tfor a person: 2.9M\n\t-m\tin MiB\n\t-b\tits bytes, not the room")
+    (lit _ :Name "echo" :Options "!" :Bad 1 :Does echo)
+    (lit _ :Name "egrep" :Options "HhnlLoqvsrRiwxFEaIcm:A:B:C:e:f:" :Long "color?a" :Line "[-HhnlLcoqvsrRiwxFE] [-m N] [-A|-B|-C N] {PATTERN | -e PATTERN... | -f FILE...} [FILE]..." :Bad 2 :Does grep
+         :Help "grep -E: see there.")
+    (lit _ :Name "env" :Options "+i0u:" :Long "ignore-environment!i null!0 unset=u" :Line "[-i0] [-u NAME]... [-] [NAME=VALUE]... [PROGRAM [WORD]...]" :Bad 1 :Does env
+         :Help "Shows the environment, or lets PROGRAM take its place with it, once it is changed.\n\n\t-i, -\tbegins with an empty one\n\t-u NAME\twithout that one\n\t-0\ta zero byte behind each instead of a line's end")
+    (lit _ :Name "expand" :Options "it:" :Long "initial!i tabs=t" :Line "[-i] [-t N] [FILE]..." :Bad 1 :Does expand
+         :Help "Turns tabs into blanks.\n\n\t-i\tonly those at the beginning of a line\n\t-t N\ta tab goes to the next multiple of N columns, else 8")
+    (lit _ :Name "expr" :Options "!" :Line "EXPRESSION" :Bad 2 :Does expr
+         :Help "Works out EXPRESSION, each number, word and sign a word of its own; the status is 1 when that is 0 or empty.\n\n\tA | B\tA, or B when A is 0 or empty\n\tA & B\tA, or 0 when one of them is 0 or empty\n\tA < B\t1 or 0, by number if both are numbers; so <= = == != >= >\n\tA + B\tso - * / %\n\tA : PATTERN\thow many bytes PATTERN, a basic regular expression, takes at A's beginning, or what \\(\\) in it took\n\tmatch A PATTERN\tthe same\n\tsubstr A FROM N\tN bytes of A, the first is 1\n\tindex A BYTES\twhere the first of BYTES stands in A\n\tlength A\n\tquote A\t\tA itself, though it be such a name or sign\n\t( A )")
+    (lit _ :Name "factor" :Options "!" :Line "[NUMBER]..." :Bad 1 :Does factor
+         :Help "The prime factors of each NUMBER, or of those it reads, one a line.")
+    (lit _ :Name "false" :Options "!" :Bad 1 :Does (fn ^int [^{:tag (* Call)} _] (return 1)))
+    (lit _ :Name "fgrep" :Options "HhnlLoqvsrRiwxFEaIcm:A:B:C:e:f:" :Long "color?a" :Line "[-HhnlLcoqvsrRiwxFE] [-m N] [-A|-B|-C N] {PATTERN | -e PATTERN... | -f FILE...} [FILE]..." :Bad 2 :Does grep
+         :Help "grep -F: see there.")
+    (lit _ :Name "find" :Options "!" :Line "[-HL] [PATH]... [TEST | ACTION]..." :Bad 1 :Does seek
+         :Help "Goes through PATH, this directory if none is given, and all below it; of each file it asks the TESTs in turn and does the ACTIONs, up to the first that fails.\n\n\t-L, -follow\tfollows links; -H: only those that are a PATH\n\t-xdev\t\tstays on the file system\n\t-maxdepth N\tno deeper than N below PATH; -mindepth N: only from N on\n\t-depth\t\ta directory after what is in it\n\n\t( A ), ! A, A -a B, A B, A -o B\n\n\t-name PATTERN\tthe name fits: * ? [a-z]; -iname: any case\n\t-path PATTERN\tthe whole path fits; -ipath: any case\n\t-regex E\tthe whole path fits a regular expression\n\t-type X\t\tf file, d directory, l link, b c device, p pipe, s socket\n\t-perm MODE\tthese rights; -MODE: all of these, /MODE: one of these\n\t-executable\tit may be started, or entered\n\t-size N[bckw]\tso large, in 512 bytes, or b the same, c bytes, k 1024, w 2\n\t-mtime N\twritten N days ago; -atime: read, -ctime: changed; -mmin: minutes\n\t-links N\thas so many names\n\t\t\t+N is more than N, -N less\n\t-newer FILE\twritten later than FILE\n\t-user, -group U\twhose it is\n\t-inum N\t\tits number\n\t-empty\t\tnothing is in it\n\n\t-print\t\twrites the path, as without any action; -print0: a zero byte behind it\n\t-exec CMD ;\tstarts CMD, {} in it is the path; fails when CMD does\n\t-exec CMD {} +\tstarts CMD with many paths at once\n\t-ok CMD ;\tasks before\n\t-delete\t\tdeletes it; turns -depth on\n\t-prune\t\tdoesn't go into this directory\n\t-quit\t\tends")
+    (lit _ :Name "fold" :Options "bsw:" :Line "[-bs] [-w N] [FILE]..." :Bad 1 :Does fold
+         :Help "Breaks lines that are too long.\n\n\t-w N\tN columns, else 80\n\t-b\tcounts bytes\n\t-s\tbreaks behind a blank where it can")
+    (lit _ :Name "free" :Options "!" :Line "[-bkmgh]" :Bad 1 :Does free
+         :Help "How much memory there is, taken and free, in KiB.\n\n\t-b -k -m -g\tin bytes, KiB, MiB, GiB\n\t-h\t\tas a person likes it")
+    (lit _ :Name "grep" :Options "HhnlLoqvsrRiwxFEaIcm:A:B:C:e:f:" :Long "color?a" :Line "[-HhnlLcoqvsrRiwxFE] [-m N] [-A|-B|-C N] {PATTERN | -e PATTERN... | -f FILE...} [FILE]..." :Bad 2 :Does grep
+         :Help "The lines of the FILEs in which PATTERN, a regular expression, is found.\n\n\t-e PATTERN\tthis one too\n\t-f FILE\t\teach line of FILE is one\n\t-E\tan extended expression\n\t-F\ta text, not an expression\n\t-i\tany case\n\t-w\tno letter, digit or _ beside it\n\t-x\tnothing beside it\n\t-v\tthe lines without it\n\n\t-n\tbehind their number\n\t-H, -h\tbehind the file's name, or not\n\t-o\tonly what matches\n\t-A N, -B N, -C N\tN lines behind, before, both\n\t-m N\tno more than N\n\t-c\tonly how many\n\t-l, -L\tonly the files that have one, or none\n\t-q\tnothing: the status tells\n\n\t-r\tall files in a directory\n\t-R\tthe same, also behind links\n\t-s\tno word of files that can't be read")
+    (lit _ :Name "groups" :Options "" :Line "[USER]" :Bad 1 :Does groups
+         :Help "The names of the groups that USER is in, or who asks.")
+    (lit _ :Name "hd" :Options "bcdoxCe:f:n:s:v" :Line "[-bcdoxv] [-e FORMAT] [-f FILE] [-n N] [-s N] [FILE]..." :Bad 1 :Does hexdump
+         :Help "hexdump -C: bytes in hexadecimal digits and as characters. See hexdump.")
+    (lit _ :Name "head" :Options "n:c:qv" :Old "-" :Line "[-n N | -c N] [-qv] [FILE]..." :Bad 1 :Does head
+         :Help "Writes the first 10 lines of each FILE; of several, each behind its name.\n\n\t-n N\tthe first N lines; -N: all but the last N\n\t-c N\tthe same with bytes\n\t\tN may end in b (512), k (1024), m (1024 k)\n\t-q\tno names\n\t-v\talways names")
+    (lit _ :Name "hexdump" :Options "bcdoxCe:f:n:s:v" :Line "[-bcdoxCv] [-e FORMAT] [-f FILE] [-n N] [-s N] [FILE]..." :Bad 1 :Does hexdump
+         :Help "Shows what files hold as numbers.\n\n\t-b\tbytes, octal\n\t-c\tcharacters\n\t-d -o -x\ttwo bytes together, decimal, octal, hexadecimal\n\t-C\thexadecimal bytes, and the characters beside\n\t-n N\tonly N bytes\n\t-s N\tfrom byte N on\n\t-v\talso lines that are as the one before\n\t-e FORMAT\tas FORMAT says: 16/1 \"%02x \" \"\\n\"\n\t-f FILE\tFILE holds the formats, one a line")
+    (lit _ :Name "hostname" :Options "sidfF:" :Line "[-sidf]" :Bad 1 :Does hostname
+         :Help "The machine's name; it never sets it.\n\n\t-s\tup to its first point\n\t-f\tthe full one that /etc/hosts has\n\t-d\tthat one behind its first point\n\t-i\tits addresses there")
+    (lit _ :Name "id" :Options "ugGnr" :Line "[-ugGnr] [USER]" :Bad 1 :Does id
+         :Help "Who USER is, or who asks: the numbers and names of the user and of the groups.\n\n\t-u\tthe user's number alone\n\t-g\tthe group's\n\t-G\tthose of all groups\n\t-n\tthe name instead, with -u, -g or -G\n\t-r\tthe real one, not the one that counts")
+    (lit _ :Name "ln" :Options "sfnbvTS:" :Line "[-sfnbvT] [-S ENDING] FROM... [TO]" :Bad 1 :Does ln
+         :Help "Gives FROM one more name, TO, or its own in the directory TO, or here.\n\n\t-s\ta soft link, which only says where FROM is\n\t-f\ttakes away what is at TO\n\t-b\tkeeps it as TO~, -S: with this ENDING\n\t-n\tTO is replaced though it leads to a directory\n\t-T\tTO is no directory to put links in\n\t-v\ttells of each")
+    (lit _ :Name "ls" :Options "1AaCxdLHRFplinshrSXvctuw:gqT:k" :Long "full-time!E group-directories-first!G color?K" :Line "[-1AaCxdLHRFplinshrSXvctugq] [-w N] [FILE]..." :Bad 1 :Does ls
+         :Help "The names in a directory, this one if none is given; or the FILEs.\n\n\t-1\tone a line\n\t-C, -x\tin columns, downwards or across\n\t-a\talso those that begin with a point; -A: but not . and ..\n\t-d\ta directory itself, not what is in it\n\t-R\twhat is in those too\n\t-L, -H\tfollows links, or only those that are FILEs\n\t-F\tmarks / directories * programs @ links | pipes = sockets\n\t-p\tmarks directories\n\t-l\tall about each\n\t-g\tthe same without the owner\n\t-n\tthe same with numbers for names\n\t-i\tthe file's number\n\t-s\tthe room it takes, in KiB\n\t-h\tsizes for a person: 2.9M\n\t-q\t? for what can't be seen in a name\n\t-S -t -X -v\tby size, by time, by ending, by version: a2 before a10\n\t-r\tthe other way round\n\t-c, -u\tthe time of the last change of the file's facts, or of the last look at it\n\t-w N\tN columns wide\n\t--full-time\t-l with the whole time\n\t--group-directories-first\n\t--color[=always|never|auto]")
+    (lit _ :Name "md5sum" :Options "cswbt" :Line "[-c[sw]] [FILE]..." :Bad 1 :Does sums
+         :Help "The MD5 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum")
+    (lit _ :Name "mkdir" :Options "m:pv" :Long "mode=m parents!p verbose!v" :Line "[-m MODE] [-p] DIRECTORY..." :Bad 1 :Does mkdir
+         :Help "Makes directories.\n\n\t-m MODE\tas chmod has it\n\t-p\talso those it is in; one that is there will do\n\t-v\ttells of each")
+    (lit _ :Name "mktemp" :Options "dqtp:u" :Long "directory!d dry-run!u quiet!q tmpdir~p" :Line "[-dtqu] [-p DIRECTORY] [NAME]" :Bad 1 :Does mktemp
+         :Help "Makes a new file that nobody else can read, and tells its name: NAME, tmp.XXXXXX, with other signs for the six X at its end.\n\n\t-d\ta directory\n\t-t\tin $TMPDIR, or /tmp; so without NAME\n\t-p DIR\tin DIR\n\t-u\tmakes nothing, only a name\n\t-q\tsays nothing when it can't")
+    (lit _ :Name "mv" :Options "finTvt:" :Long "force!f interactive!i no-clobber!n no-target-directory!T target-directory=t verbose!v" :Line "[-finTv] FROM... TO | -t DIRECTORY FROM..." :Bad 1 :Does mv
+         :Help "Gives FROM the name TO, or moves several into the directory TO.\n\n\t-i\tasks before it replaces a file, -n: replaces none, -f: doesn't ask\n\t-T\tTO is no directory to move into\n\t-v\ttells of each")
+    (lit _ :Name "nl" :Options "b:i:pv:w:s:" :Long "body-numbering=b line-increment=i no-renumber!p starting-line-number=v number-width=w number-separator=s" :Line "[-b a|t|n] [-i N] [-v N] [-w N] [-s TEXT] [FILE]..." :Bad 1 :Does nl
+         :Help "Numbers lines.\n\n\t-b a\tall\n\t-b t\tthose that aren't empty, unless told otherwise\n\t-b n\tnone\n\t-i N\tby steps of N\n\t-v N\tthe first is N\n\t-w N\tthe number N wide, else 6\n\t-s TEXT\tTEXT behind the number, else a tab")
+    (lit _ :Name "nproc" :Options "" :Long "all!a ignore=i" :Line "[--all] [--ignore=N]" :Bad 1 :Does nproc
+         :Help "How many processors it may run on.\n\n\t--all\t\thow many there are\n\t--ignore=N\tN less, but 1 at least")
+    (lit _ :Name "od" :Options "abcdfhiloxsBDHILOXvt:A:N:j:S:w;" :Line "[-abcdfhilosxv] [-t TYPE] [-A RADIX] [-j N] [-N N] [-S N] [-w[N]] [FILE]..." :Bad 1 :Does od
+         :Help "Writes the bytes of the FILEs as numbers, 16 a line behind their address.\n\n\t-t TYPE\t\ta names, c characters, or d o u x f with a size: x1, d4, f8\n\t\t\ta z behind it adds the text\n\t-A RADIX\tthe address in d, o, x; n: none\n\t-j N\t\tleaves out the first N bytes\n\t-N N\t\tends after N bytes\n\t-S N\t\tonly texts of N characters or more that a zero ends\n\t-w[N]\t\tN bytes a line (32)\n\t-v\t\tevery line, no * for those that are alike")
+    (lit _ :Name "paste" :Options "d:s" :Line "[-d LIST] [-s] [FILE]..." :Bad 1 :Does paste
+         :Help "Puts the lines of the files side by side.\n\n\t-d LIST\tthe characters between them, one after the other, else a tab\n\t-s\ta file's lines beside each other, one file a line")
+    (lit _ :Name "printenv" :Options "!" :Line "[NAME]..." :Bad 1 :Does printenv
+         :Help "The values of those NAMEs in the environment, or all of it.")
+    (lit _ :Name "printf" :Options "!" :Line "FORMAT [WORD]..." :Bad 1 :Does printf
+         :Help "Writes the WORDs as FORMAT says, as C's printf does.")
+    (lit _ :Name "ps" :Options "o:T" :Line "[-o COLUMN[=HEADING],...] [-T]" :Bad 1 :Does ps
+         :Help "What runs.\n\n\t-o\tthese columns: pid ppid pgid sid user group ruser rgroup comm args tty vsz rss stat nice time etime\n\t-T\ttheir threads too")
+    (lit _ :Name "pwd" :Options "LP" :Line " " :Bad 1 :Does pwd
+         :Help "The directory it is called in.")
+    (lit _ :Name "readlink" :Options "fnvqs" :Line "[-fnv] FILE" :Bad 1 :Does readlink
+         :Help "Where a link leads.\n\n\t-f\tthe whole path to what it leads to in the end, for any FILE\n\t-n\tno end of line\n\t-v\ttells why it can't")
+    (lit _ :Name "realpath" :Options "!" :Line "FILE..." :Bad 1 :Does realpath
+         :Help "The whole path to each FILE, without links on it.")
+    (lit _ :Name "rev" :Options "" :Line "[FILE]..." :Bad 1 :Does rev
+         :Help "Writes each line from its end to its beginning.")
+    (lit _ :Name "rm" :Options "rRfiv" :Line "[-rfiv] FILE..." :Bad 1 :Does rm
+         :Help "Takes FILEs away.\n\n\t-r\talso directories, with all that is in them\n\t-f\tdoesn't ask, and says nothing of what isn't there\n\t-i\tasks about each\n\t-v\ttells of each that is gone")
+    (lit _ :Name "rmdir" :Options "pv" :Long "parents!p ignore-fail-on-non-empty!i verbose!v" :Line "[-p] DIRECTORY..." :Bad 1 :Does rmdir
+         :Help "Takes empty directories away.\n\n\t-p\talso those it is in\n\t-v\ttells of each\n\t--ignore-fail-on-non-empty")
+    (lit _ :Name "sed" :Options "nrEsi;e:f:" :Long "quiet!n silent!n regexp-extended!r separate!s expression=e file=f in-place?I version!V" :Line "[-nrEs] [-i[ENDING]] {SCRIPT | -e SCRIPT... | -f FILE...} [FILE]..." :Bad 1 :Does sed
+         :Help "Changes text, line by line, as SCRIPT says; of several files as if they were one.\n\n\t-n\t\twrites only what an order writes\n\t-r, -E\t\textended expressions\n\t-e SCRIPT\tthis too\n\t-f FILE\t\tthe script in FILE too\n\t-i[ENDING]\tthe FILEs themselves are changed; with ENDING the old ones stay under it\n\t-s\t\teach file by itself\n\nan order: [ADDRESS[,ADDRESS]][!]LETTER...; an address: N $ /EXPRESSION/, as second one also +N\n\ts/EXPRESSION/TEXT/[g][p][N][i][w FILE]\ty/abc/xyz/\n\tp P\twrites the lines, or the first\td D\tends with them, or the first\n\tn N\tnext line, instead or behind\tg G h H x\tfrom, to, with the hold space\n\ta i c TEXT\tbehind, before, instead\tr w FILE\treads, writes\n\t= l q\tnumber, all that can't be seen, ends\n\t:L b L t L T L\ta label, goes there; when s changed something; when not\t{ }")
+    (lit _ :Name "seq" :Options "+#ws:" :Line "[-w] [-s TEXT] [FIRST [STEP]] LAST" :Bad 1 :Does seq
+         :Help "Writes the numbers from FIRST (1) to LAST by STEP (1).\n\n\t-w\tall as wide as the widest, with zeros\n\t-s TEXT\tstands between them, for the end of a line")
+    (lit _ :Name "sha1sum" :Options "cswbt" :Line "[-c[sw]] [FILE]..." :Bad 1 :Does sums
+         :Help "The SHA-1 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum")
+    (lit _ :Name "sha256sum" :Options "cswbt" :Line "[-c[sw]] [FILE]..." :Bad 1 :Does sums
+         :Help "The SHA-256 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum")
+    (lit _ :Name "sha384sum" :Options "cswbt" :Line "[-c[sw]] [FILE]..." :Bad 1 :Does sums
+         :Help "The SHA-384 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum")
+    (lit _ :Name "sha3sum" :Options "cswbta:" :Line "[-c[sw]] [-a BITS] [FILE]..." :Bad 1 :Does sums
+         :Help "The SHA-3 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum\n\t-a BITS\t224, as without it, 256, 384 or 512")
+    (lit _ :Name "sha512sum" :Options "cswbt" :Line "[-c[sw]] [FILE]..." :Bad 1 :Does sums
+         :Help "The SHA-512 sum of each FILE, or of standard input.\n\n\t-c\treads such sums from FILE and says whether the files still have them\n\t-s\tnothing is written, the status tells\n\t-w\ttells of lines that are no sum")
+    (lit _ :Name "shuf" :Options "ei:n:o:z" :Line "[-n N] [-o FILE] [-z] [FILE | -e [WORD]... | -i FROM-TO]" :Bad 1 :Does shuf
+         :Help "Lines in an order by chance.\n\n\t-e\tthe WORDs are the lines\n\t-i FROM-TO\tthe numbers from FROM to TO are\n\t-n N\tonly N of them\n\t-o FILE\tinto FILE\n\t-z\ta zero byte ends each that is written")
+    (lit _ :Name "sleep" :Options "!" :Line "N[smhd]..." :Bad 1 :Does sleep
+         :Help "Waits N seconds, minutes, hours or days, 0.5 or 1.5h too; several together.")
+    (lit _ :Name "sort" :Options "nrughMcszbdfimVk:t:o:S:T:" :Line "[-nghMVbdfirsuzcm] [-k KEY]... [-t C] [-o FILE] [FILE]..." :Bad 2 :Does sort
+         :Help "Sorts lines.\n\n\t-n -g\tby number\t-h\tby size, 2K 1G\n\t-M\tby month\t-V\tby version, a2 before a10\n\t-f\tany case\t-d\tby letters, digits and blanks alone\n\t-b\twithout blanks before\t-i\tby what can be seen alone\n\t-r\tthe other way round\n\t-s\tlines alike stay in their order\n\t-u\tof lines alike only the first\n\t-k F[.C][OPTIONS][,F[.C][OPTIONS]]\tby this part, from field to field\n\t-t C\tC stands between fields\n\t-o FILE\twrites there\n\t-c\tonly looks whether they are sorted\n\t-z\ta zero byte ends a line")
+    (lit _ :Name "split" :Options "l:b:a:" :Line "[-l N | -b N[k|m]] [-a N] [FILE [PREFIX]]" :Bad 1 :Does split
+         :Help "Writes FILE in pieces, named xaa xab xac, or with PREFIX for x.\n\n\t-l N\tN lines each, else 1000\n\t-b N\tN bytes each, k and m for 1024 and 1024 times 1024\n\t-a N\tN letters behind the prefix, else 2")
+    (lit _ :Name "stat" :Options "Ltfc:" :Line "[-Ltf] [-c FORMAT] FILE..." :Bad 1 :Does stat
+         :Help "All that is known of a FILE, or with -f of the file system it is on.\n\n\t-L\tfollows a link\n\t-t\tin one line\n\t-c FORMAT\tthese, with a width as printf has it:\n\nof a file\n\t%n name, %N with where a link leads, %F what it is, %s bytes, %b blocks of %B, %o the size to read it in\n\t%a rights, %A as ls has them, %f the mode, %h names it has, %i its number, %d %D the device it is on, %t %T the one it is\n\t%u %U owner, %g %G group, %x %X last read, %y %Y written, %z %Z changed\nof a file system\n\t%n name, %i its number, %t %T its kind, %l the longest name, %s %S its blocks' size\n\t%b blocks, %f free, %a free for all, %c files, %d that can still be made")
+    (lit _ :Name "strings" :Options "afn:ot:" :Line "[-fo] [-n N] [-t o|d|x] [FILE]..." :Bad 1 :Does stringsOf
+         :Help "The texts in files that hold other things too: at least 4 characters that can be read, one behind the other.\n\n\t-n N\tat least N\n\t-f\tthe file's name before each\n\t-t o|d|x\twhere it begins, octal, decimal, hexadecimal\n\t-o\toctal")
+    (lit _ :Name "sum" :Options "rs" :Line "[-rs] [FILE]..." :Bad 1 :Quotes true :Does sum
+         :Help "A small sum of each FILE and how many blocks it has.\n\n\t-r\tas BSD had it, blocks of 1024 bytes; so without an option\n\t-s\tas System V, blocks of 512")
+    (lit _ :Name "tac" :Options "" :Line "[FILE]..." :Bad 1 :Does tac
+         :Help "Writes files with the last line first.")
+    (lit _ :Name "tail" :Options "n:c:qvfFs:" :Old "-+" :Line "[-n N | -c N] [-qvfF] [-s SECONDS] [FILE]..." :Quotes true :Bad 1 :Does tail
+         :Help "Writes the last 10 lines of each FILE; of several, each behind its name.\n\n\t-n N\tthe last N lines; +N: from the Nth on\n\t-c N\tthe same with bytes\n\t\tN may end in b (512), k (1024), m (1024 k)\n\t-q\tno names\n\t-v\talways names\n\t-f\tgoes on as the file grows\n\t-F\tthe same, by name: when another file takes its place, with that\n\t-s SECONDS\tbetween two looks (1)")
+    (lit _ :Name "tee" :Options "ai" :Line "[-ai] [FILE]..." :Bad 1 :Does tee
+         :Help "Writes what it reads to each FILE, and on.\n\n\t-a\tbehind what is there\n\t-i\tan interrupt doesn't end it")
+    (lit _ :Name "test" :Options "!" :Bad 2 :Does test)
+    (lit _ :Name "touch" :Options "cfhamd:t:r:" :Long "no-create!c reference=r date=d no-dereference!h" :Line "[-cham] [-d TIME] [-r FILE] FILE..." :Bad 1 :Does touch
+         :Help "Gives the FILEs the time of now, and makes those that aren't there.\n\n\t-c\tmakes none\n\t-h\ta link itself, not what it leads to\n\t-a\tonly when it was read, -m: only when it was written\n\t-r FILE\tthe times of FILE\n\t-d, -t TIME\t@seconds since 1970, hh:mm[:ss], [YYYY.]MM.DD-hh:mm[:ss], YYYY-MM-DD hh:mm[:ss] [+hhmm], [[[[[YY]YY]MM]DD]hh]mm[.ss]")
+    (lit _ :Name "tr" :Options "+cCds" :Line "[-cds] FROM [TO]" :Quotes true :Bad 1 :Does tr
+         :Help "Writes what it reads, each byte of FROM as the one of TO at its place: a-z, \\n, \\101, [:upper:].\n\n\t-c\tall bytes but those of FROM\n\t-d\tdeletes them\n\t-s\tof a row of the same byte only one")
+    (lit _ :Name "true" :Options "!" :Bad 1 :Does (fn ^int [^{:tag (* Call)} _] (return 0)))
+    (lit _ :Name "tty" :Options "!" :Line " " :Bad 1 :Does tty
+         :Help "The name of the terminal that is standard input.")
+    (lit _ :Name "uname" :Options "amnrspvio" :Long "all!a kernel-name!s nodename!n kernel-release!r release!r kernel-version!v machine!m processor!p hardware-platform!i operating-system!o" :Line "[-asnrvmpio]" :Bad 1 :Does uname
+         :Help "What the kernel says of itself.\n\n\t-a\tall that it knows\n\t-s\tits name, as without an option\n\t-n\tthe machine's name\n\t-r\tthe release\n\t-v\tthe version\n\t-m\tthe machine's kind\n\t-p -i\tthe processor's and the hardware's: unknown\n\t-o\tthe system's name")
+    (lit _ :Name "unexpand" :Options "aft:" :Long "all!a first-only!f tabs=t" :Line "[-af] [-t N] [FILE]..." :Bad 1 :Does unexpand
+         :Help "Turns blanks at the beginning of a line into tabs.\n\n\t-a\tall blanks that reach a tab's end\n\t-f\tnot those further on, though -t is given\n\t-t N\ta tab goes to the next multiple of N columns, else 8; with -a")
+    (lit _ :Name "uniq" :Options "cduizf:s:w:" :Line "[-cduiz] [-f N] [-s N] [-w N] [FILE [TO]]" :Quotes true :Bad 1 :Does uniq
+         :Help "Of lines alike that follow each other writes one.\n\n\t-c\thow many there were, before it\n\t-d\tonly those there were several of\n\t-u\tonly those there was one of\n\t-i\tany case\n\t-z\ta zero byte ends a line\n\t-f N\twithout the first N fields\n\t-s N\twithout the N bytes behind them\n\t-w N\tonly N bytes")
+    (lit _ :Name "uptime" :Options "s" :Line " " :Bad 1 :Does uptime
+         :Help "The time, how long the machine has been up, and its load over 1, 5 and 15 minutes.\n\n\t-s\tsince when it is up")
+    (lit _ :Name "usleep" :Options "!" :Line "N" :Bad 1 :Does usleep
+         :Help "Waits N millionths of a second.")
+    (lit _ :Name "uudecode" :Options "o:" :Line "[-o FILE] [TEXT]" :Bad 1 :Does uudecode
+         :Help "Writes the file that is in TEXT, by the name that stands there.\n\n\t-o FILE\tby this name; - for standard output")
+    (lit _ :Name "uuencode" :Options "m" :Line "[-m] [FILE] NAME" :Bad 1 :Does uuencode
+         :Help "FILE, or standard input, as text that uudecode makes the file NAME of.\n\n\t-m\tin base64")
+    (lit _ :Name "wc" :Options "clwmL" :Line "[-clwmL] [FILE]..." :Bad 1 :Does wc
+         :Help "Counts.\n\n\t-l\tlines\n\t-w\twords\n\t-m\tcharacters\n\t-c\tbytes\n\t-L\tthe widest line")
+    (lit _ :Name "which" :Options "a" :Line "[-a] NAME..." :Bad 1 :Does which
+         :Help "Where in PATH the program of each NAME is.\n\n\t-a\tall places, not the first alone")
+    (lit _ :Name "whoami" :Options "!" :Line " " :Bad 1 :Does whoami
+         :Help "The name of the user who asks.")
+    (lit _ :Name "xxd" :Options "!" :Line "[-ri] [-p|-ps] [-g N] [-c N] [-l N] [-s N] [-o N] [FILE]" :Bad 1 :Does xxd
+         :Help "Shows what a file holds as hexadecimal digits, and makes it again from them.\n\n\t-g N\tN bytes together, else 2\n\t-c N\tN bytes a line, else 16; 30 with -p, 12 with -i\n\t-p\tdigits alone\n\t-i\tas C writes an array\n\t-l N\tonly N bytes\n\t-s N\tfrom byte N on\n\t-o N\tthe places told are N more\n\t-r\tthe other way: digits into bytes")
+    (lit _ :Name "yes" :Options "!" :Line "[WORD]..." :Bad 1 :Does yesOf
+         :Help "Writes the WORDs, or y, a line again and again.")))

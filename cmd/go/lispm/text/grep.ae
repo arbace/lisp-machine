@@ -1,0 +1,163 @@
+(in-ns 'go.lispm.text)
+(go/file "grep.go" :imports [[look "lispm/look"] [regex "lispm/regex"] [strings "strings"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func byBytes "byBytes says whether a character is a byte: in the locale C, or POSIX; Alpine's C library takes every other for UTF-8.\n" ^bool []
+  (range [_ name (lit (slice string) "LC_ALL" "LC_CTYPE" "LANG")]
+    (let [(values v _) (syscall/Getenv name)]
+      (when (!= v "") (return (or (== v "C") (== v "POSIX"))))))
+  false)
+(go/func text "text is B as a string without a copy: it must not outlive what B holds.\n" ^string [^{:tag (slice byte)} b]
+  (when (== (len b) 0) (return ""))
+  (unsafe/String (addr (aget b 0)) (len b)))
+(go/func beyond "beyond is the place behind the character at I.\n" ^int [^string s ^int i ^bool bytes]
+  (inc! i)
+  (when (not bytes) (while (and (< i (len s)) (== (bit-and (aget s i) 0xc0) 0x80)) (inc! i)))
+  i)
+
+(go/type kept (struct ^string line ^int number)) ; a line that may still be asked for, as what stands before
+(go/type searcher
+  (struct (* Call) ^{:tag (* regex/Several)} any ^{:tag (slice (* regex/Pattern))} each
+          ^bool other ^bool only ^bool count ^bool with ^bool without ^bool silent ^bool numbers ^bool named ^bool bytes ; the options -v -o -c -l -L -q -n, and whether the file is told
+          ^int most ^int before ^int behind ^bool around ; -m, -B, -A, whether one of the two is wanted
+          ^int last ; the number of the line written last
+          ^bool found ^bool over)) ; over: nothing more is asked
+
+(go/func grep ^int [^{:tag (* Call)} c]
+  (let [g (addr (lit searcher :Call c :other (.Has c \v) :only (.Has c \o) :count (.Has c \c) :with (.Has c \l) :without (.Has c \L) :silent (.Has c \q) :numbers (.Has c \n) :most -1 :bytes (byBytes)))
+        how (lit regex/How :Extended (or (.Has c \E) (== (.-Name c) "egrep")) :Fold (.Has c \i) :Literal (or (.Has c \F) (== (.-Name c) "fgrep")) :Bytes (.-bytes g) :Line (.Has c \x) :Word (and (.Has c \w) (not (.Has c \x))))
+        ^{:tag (slice string)} wanted (zero (slice string))
+        given false
+        names (.-Args c)]
+    (range [_ o (.-given c)]
+      (let [n 0]
+        (switch (.-letter o)
+          (case [\A \B \C \m]
+            (range [_ d (conv (slice byte) (.-value o))] (if (or (< d \0) (> d \9) (> n 214748364)) (set! n (<< 1 40)) (set! n (+ (* n 10) (conv int (- d \0))))))
+            (when (or (== (.-value o) "") (> n 2147483647)) (return (.fail c (+ "invalid number '" (.-value o) "'"))))))
+        (switch (.-letter o)
+          (case [\A] (set! (values (.-behind g) (.-around g)) (values n true)))
+          (case [\B] (set! (values (.-before g) (.-around g)) (values n true)))
+          (case [\C] (set! (values (.-before g) (.-behind g) (.-around g)) (values n n true)))
+          (case [\m] (set! (.-most g) n))
+          (case [\e] (set! wanted (append wanted (spread (strings/Split (.-value o) "\n")))) (set! given true))
+          (case [\f]
+            (let [(values in err) (.open c (.-value o))]
+              (when (!= err nil) (return (.fail c (+ (.-value o) ": " (reason err)))))
+              (while true
+                (let [(values line _ ok) (.Line in \newline)]
+                  (when (not ok) (break))
+                  (set! wanted (append wanted (conv string line)))))
+              (.Close in)
+              (set! given true))))))
+    (when (not given)
+      (when (== (len names) 0) (return (.wrong c "")))
+      (set! wanted (strings/Split (aget names 0) "\n"))
+      (set! names (subslice names 1)))
+    (range [_ w wanted]
+      (let [(values p why) (regex/Compile w how)]
+        (when (!= why "") (return (.fail c (+ "bad regex '" w "': " why))))
+        (set! (.-each g) (append (.-each g) p))))
+    (set! (.-any g) (regex/Together (.-each g)))
+    (when (== (len names) 0) (set! names (lit (slice string) "-")))
+    (set! (.-named g) (> (len names) 1))
+    (let [told false]
+      (range [_ o (.-given c)] (when (or (== (.-letter o) \H) (== (.-letter o) \h)) (set! (values told (.-named g)) (values true (== (.-letter o) \H)))))
+      (range [_ name names]
+        (when (.-over g) (break))
+        (when (and (!= name "-") (or (.Has c \r) (.Has c \R)))
+          (let [(values row err) (look/File name true)]
+            (when (and (== err nil) (== (look/Kind (aget row look/Mode)) \d))
+              (let [named (.-named g)]
+                (when (not told) (set! (.-named g) true))
+                (.below g name nil)
+                (set! (.-named g) named)
+                (continue)))))
+        (when [err (.file g name)] (!= err nil)
+          (when (not (.Has c \s)) (.complain c (+ name ": " (reason err))))
+          (set! (.-status c) (.-Bad c)))))
+    (cond (and (.-silent g) (.-found g)) (do (set! (.-status c) 0) (return 0))
+          (.-found g) (return 0))
+    1))
+
+(go/method tell "tell says why something below a directory can't be read; as with Alpine's, the status doesn't.\n" [^{:tag (* searcher)} g ^string at ^error err]
+  (when (not (.Has g \s))
+    (.Flush (.-Out g))
+    (.Say (.-Err g) (+ (.-Name g) ": " at ": " (reason err) "\n"))
+    (.Flush (.-Err g))))
+(go/method below "below searches the files in a directory and in those in it; ABOVE: the rows of the directories it is in.\n" [^{:tag (* searcher)} g ^string at ^{:tag (slice (slice int64))} above]
+  (let [(values row _) (look/File at true)
+        (values names err) (look/Names at)]
+    (when (!= err nil) (.tell g at err) (return))
+    (range [_ up above]
+      (when (and (!= row nil) (== (aget up look/Number) (aget row look/Number)) (== (aget up look/On) (aget row look/On))) (.tell g at syscall/ELOOP) (return))) ; a link leads up again: Alpine's goes round forty times
+    (set! above (append (subslice above _ (len above) (len above)) row))
+    (when (not (strings/HasSuffix at "/")) (set! at + "/"))
+    (range [_ name names]
+      (when (.-over g) (return))
+      (let [(values row err) (look/File (+ at name) false)
+            link (and (== err nil) (== (look/Kind (aget row look/Mode)) \l))]
+        (when link (set! (values row err) (look/File (+ at name) true)))
+        (when (!= err nil) (.tell g (+ at name) err) (continue))
+        (switch (look/Kind (aget row look/Mode))
+          (case [\d] (when (or (not link) (.Has g \R)) (.below g (+ at name) above)))
+          (case [\-] (when [err (.file g (+ at name))] (!= err nil) (.tell g (+ at name) err))))))))
+
+(go/method file "file searches one file.\n" ^error [^{:tag (* searcher)} g ^string name]
+  (let [(values in err) (.open (.-Call g) name)]
+    (when (!= err nil) (return err))
+    (when (== name "-") (set! name "(standard input)"))
+    (let [^{:tag (slice kept)} held (zero (slice kept))
+          (values number hits owed full silent) (values 0 0 0 (== (.-most g) 0) (or (.-silent g) (.-with g) (.-without g) (.-count g)))]
+      (while (or (not full) (> owed 0))
+        (let [(values b _ ok) (.Line in \newline)
+              line (text b)]
+          (when (not ok) (break))
+          (inc! number)
+          (let [is (!= (.Has (.-any g) line false) (.-other g))]
+            (when (and full is) (break))
+            (when is
+              (inc! hits)
+              (when (or (.-with g) (not (.-without g))) (set! (.-found g) true))
+              (cond (.-silent g) (do (set! (values (.-found g) (.-over g)) (values true true)) (break))
+                    (.-with g) (do (.Say (.-Out g) (+ name "\n")) (break))
+                    (.-without g) (break))
+              (when (not silent)
+                (range [i held] (.line g name (.-line (aget held i)) (.-number (aget held i)) \-))
+                (set! held (subslice held _ 0))
+                (cond (not (.-only g)) (.line g name line number \:)
+                      (not (.-other g)) (.parts g name line number))
+                (set! owed (.-behind g)))
+              (when (== hits (.-most g)) (set! full true))
+              (continue))
+            (cond silent (do)
+                  (> owed 0) (do (dec! owed) (.line g name line number \-))
+                  (> (.-before g) 0)
+                  (do (when (== (len held) (.-before g)) (copy held (subslice held 1)) (set! held (subslice held _ (- (len held) 1))))
+                      (set! held (append held (lit kept (conv string b) number))))))))
+      (when (and (.-count g) (not (and (> hits 0) (or (.-silent g) (.-with g) (.-without g)))))
+        (when (.-named g) (.Say (.-Out g) (+ name ":")))
+        (.Say (.-Out g) (+ (decimal (conv int64 hits)) "\n")))
+      (when (and (.-without g) (== hits 0))
+        (.Say (.-Out g) (+ name "\n"))
+        (set! (.-found g) true)))
+    (.Close in)
+    nil))
+
+(go/method line "line writes a line, or a part of one, behind what is to be told of it.\n" [^{:tag (* searcher)} g ^string name ^string line ^int number ^byte sign]
+  (let [out (.-Out g)]
+    (when (and (.-around g) (> (+ (.-before g) (.-behind g)) 0) (> (.-last g) 0) (!= (+ (.-last g) 1) number)) (.Say out "--\n"))
+    (set! (.-last g) number)
+    (when (.-named g) (.Say out name) (.Byte out sign))
+    (when (.-numbers g) (.Say out (decimal (conv int64 number))) (.Byte out sign))
+    (.Say out line)
+    (.Byte out \newline)))
+(go/method parts "parts writes what matches in a line: from the left, of all expressions the match that begins first, of those the longest.\n" [^{:tag (* searcher)} g ^string name ^string line ^int number]
+  (let [at 0]
+    (while (<= at (len line))
+      (let [(values from to) (values -1 -1)]
+        (range [_ p (.-each g)]
+          (let [(values f t) (.Find p line at false)]
+            (when (and (>= f 0) (or (< from 0) (< f from) (and (== f from) (> t to)))) (set! (values from to) (values f t)))))
+        (cond (< from 0) (return)
+              (== from to) (set! at (beyond line to (.-bytes g)))
+              :else (do (.line g name (subslice line from to) number \:) (set! at to)))))))

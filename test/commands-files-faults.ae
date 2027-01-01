@@ -1,0 +1,19 @@
+;; Plants one fault in each command that changes files, in the copy of cmd/go/lispm/text named by the argument, for test/commands-files-test --controls: each must then be told by a case. A text that isn't there exactly once ends it, so that
+;; no control goes quiet when the source changes.
+(let [[dir] *command-line-args*]
+  (doseq [[command [file old new]]
+          {"mkdir" ["alter.ae" "(syscall/Umask (conv int (bit-and-not mask 0300)))" "(syscall/Umask (conv int mask))"] ; -p under a mask that shuts us out
+           "rmdir" ["alter.ae" "(when (<= n 0) (break))" "(when (<= n 1) (break))"]
+           "rm" ["alter.ae" "(set! (values (.-asks r) (.-forced r)) (values false true))" "(set! (.-forced r) true)"] ; -if asks still
+           "mktemp" ["alter.ae" "syscall/O_CLOEXEC) 0600)" "syscall/O_CLOEXEC) 0640)"]
+           "chmod" ["alter.ae" "(when (> (len named) 1) (return 0 false))" "(when (> (len named) 2) (return 0 false))"] ; g=ux
+           "chown" ["alter.ae" "(set! change syscall/Lchown)" "(set! change syscall/Chown)"]
+           "touch" ["alter.ae" "(set! (.-second d) 0)" "(set! (.-second d) 1)"]
+           "cp" ["place.ae" "syscall/O_EXCL syscall/O_CLOEXEC) (conv uint32 (bit-and (aget f look/Mode) 07777))" "syscall/O_EXCL syscall/O_CLOEXEC) (conv uint32 (bit-and (aget f look/Mode) 0666))"]
+           "mv" ["place.ae" "(when (== policy \\n) (return))" "(when (== policy \\f) (return))"]
+           "ln" ["place.ae" "(look/File at (not (.Has c \\n)))" "(look/File at true)"]
+           "readlink" ["place.ae" "\"not a symlink\"" "\"no symlink\""]
+           "realpath" ["place.ae" "(when slash (return \"\" syscall/ENOTDIR))" ""]}]
+    (let [f (str dir "/" file), s (slurp f), n (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote old)) s))]
+      (when (not= n 1) (println (str "commands-files-faults: " command ": its text is there " n " times in " file)) (System/exit 1))
+      (spit f (arbace.string/replace s old new)))))

@@ -1,0 +1,271 @@
+(in-ns 'go.lispm.text)
+(go/file "script.go" :imports [[regex "lispm/regex"] [strconv "strconv"] [strings "strings"] [syscall "syscall"]])
+
+;; What sed is told to do, read into a list of orders; sed.ae does them.
+(go/type address "An address: a line's number n; its last, $; / the lines an expression matches (none: the last one used); ~ each STEPth from N on; and as the second of two: + so many lines more, % the next line N divides.\n"
+  (struct ^byte kind ^int n ^int step ^{:tag (* regex/Pattern)} re))
+(go/type order "An order: its letter, for which lines, and what the letter needs.\n"
+  (struct ^byte letter ^{:tag (* address)} one ^{:tag (* address)} two ^bool not
+          ^string text ; what a i c write, the file of r, the label of : b t T
+          ^int next ; where { goes on when it isn't for this line, where b t T go
+          ^{:tag (* regex/Pattern)} re ^{:tag (slice piece)} with ^int ends ^int nth ^bool all ^bool print ; of s; ends: how many places its groups need
+          ^{:tag (* page)} to ; the file of w
+          ^{:tag (* (array 256 byte))} as ^{:tag (map string string)} wide ; of y: for each byte, and for characters of several
+          ^bool active ^bool done ^int until)) ; whether the line is within its two addresses, whether it was, and up to which
+(go/type piece (struct ^string text ^int group)) ; group: the text of this group instead, when it isn't -1
+
+(go/type script "What is being read, and where.\n" (struct ^string s ^int at ^{:tag (* editor)} run))
+(go/method peek "peek is the byte that comes; 0 at the end.\n" ^byte [^{:tag (* script)} t] 
+  (when (< (.-at t) (len (.-s t))) (return (aget (.-s t) (.-at t))))
+  0)
+(go/method over ^bool [^{:tag (* script)} t] (>= (.-at t) (len (.-s t))))
+(go/method skip "skip goes over what is in SET.\n" [^{:tag (* script)} t ^string set]
+  (while (and (not (.over t)) (>= (strings/IndexByte set (.peek t)) 0)) (inc! (.-at t))))
+(go/method until "until is the text up to the next byte that is in SET.\n" ^string [^{:tag (* script)} t ^string set]
+  (let [n (strings/IndexAny (subslice (.-s t) (.-at t)) set)]
+    (when (< n 0) (set! n (- (len (.-s t)) (.-at t))))
+    (set! (.-at t) + n)
+    (return (subslice (.-s t) (- (.-at t) n) (.-at t)))))
+(go/method number ^int [^{:tag (* script)} t]
+  (let [n (digits (subslice (.-s t) (.-at t)))
+        (values v _) (strconv/Atoi (subslice (.-s t) (.-at t) (+ (.-at t) n)))] ; too large a one is the largest there is
+    (set! (.-at t) + n)
+    v))
+(go/func escaped "escaped is what a backslash and C mean in every text of a script, 0 when nothing special.\n" ^byte [^byte c]
+  (switch c (case [\n] (return \newline)) (case [\t] (return \tab)) (case [\r] (return \return)))
+  0)
+
+(go/method expression "expression reads an expression up to MARK, which may stand in it behind a backslash, or in brackets.\n" [^{:tag (* script)} t ^byte mark] :results [^string text ^string wrong]
+  (let [^{:tag (slice byte)} b (zero (slice byte))
+        (values s i) (values (.-s t) (.-at t))
+        within -1] ; within: where the text in brackets begins
+    (for [] (< i (len s)) (inc! i)
+      (let [c (aget s i)]
+        (cond (== c \newline) (break)
+              (and (== c mark) (< within 0)) (do (set! (.-at t) (+ i 1)) (return (conv string b) ""))
+              (and (== c \\) (< (+ i 1) (len s)))
+              (let [e (aget s (+ i 1))]
+                (cond (!= (escaped e) 0) (do (set! b (append b (escaped e))) (inc! i))
+                      (>= within 0) (set! b (append b c))
+                      :else (do (when (!= e mark) (set! b (append b c))) (set! b (append b e)) (inc! i))))
+              (and (== c \[) (< within 0))
+              (do (set! b (append b c))
+                  (when (and (< (+ i 1) (len s)) (== (aget s (+ i 1)) \^)) (inc! i) (set! b (append b \^)))
+                  (when (and (< (+ i 1) (len s)) (== (aget s (+ i 1)) \])) (inc! i) (set! b (append b \])))
+                  (set! within i))
+              (and (== c \[) (< (+ i 1) (len s)) (strings/Contains ":.=" (subslice s (+ i 1) (+ i 2))))
+              (let [n (strings/Index (subslice s (+ i 2)) (+ (subslice s (+ i 1) (+ i 2)) "]"))]
+                (when (< n 0) (break))
+                (set! b (append b (spread (subslice s i (+ i n 4)))))
+                (set! i + (+ n 3)))
+              :else (do (set! b (append b c)) (when (== c \]) (set! within -1))))))
+    (return "" (+ "unmatched '" (subslice s (- (.-at t) 1) (.-at t)) "'"))))
+(go/method compiled "compiled makes a pattern of an expression; none, nil, of an empty one, which stands for the last one used.\n" [^{:tag (* script)} t ^string text ^bool fold] :results [(* regex/Pattern) string]
+  (when (== text "")
+    (when (not (.-some (.-run t))) (return nil "no previous regexp"))
+    (return nil ""))
+  (set! (.-some (.-run t)) true)
+  (let [(values p why) (regex/Compile text (lit regex/How :Extended (.-extended (.-run t)) :Fold fold :Bytes (.-bytes (.-run t))))]
+    (when (!= why "") (return nil (+ "bad regex '" text "': " why)))
+    (return p "")))
+
+(go/method address "address reads an address, when one stands there.\n" [^{:tag (* script)} t] :results [(* address) string]
+  (let [c (.peek t)]
+    (cond (and (>= c \0) (<= c \9))
+          (let [a (addr (lit address :kind \n :n (.number t)))]
+            (when (== (.peek t) \~) (inc! (.-at t)) (set! (values (.-kind a) (.-step a)) (values \~ (.number t))))
+            (return a ""))
+          (== c \$) (do (inc! (.-at t)) (return (addr (lit address :kind \$)) ""))
+          (or (== c \/) (== c \\))
+          (do (inc! (.-at t))
+              (when (== c \\)
+                (when (.over t) (return nil "missing command"))
+                (set! c (.peek t))
+                (inc! (.-at t)))
+              (let [(values text wrong) (.expression t c)
+                    fold (== (.peek t) \I)]
+                (when (!= wrong "") (return nil wrong))
+                (when fold (inc! (.-at t)))
+                (let [(values p why) (.compiled t text fold)]
+                  (return (addr (lit address :kind \/ :re p)) why)))))
+    (return nil "")))
+(go/method second "second reads the address behind a comma.\n" [^{:tag (* script)} t] :results [(* address) string]
+  (let [c (.peek t)]
+    (when (and (or (== c \+) (== c \~)) (> (digits (subslice (.-s t) (+ (.-at t) 1))) 0))
+      (inc! (.-at t))
+      (when (== c \~) (set! c \%))
+      (return (addr (lit address :kind c :n (.number t))) "")))
+  (let [(values a wrong) (.address t)]
+    (when (and (== a nil) (== wrong "")) (return nil "no address after comma"))
+    (return a wrong)))
+
+(go/method words "words reads the text of a, i and c: to the end of the line, on which a backslash carries it over to the next.\n" ^string [^{:tag (* script)} t]
+  (.skip t " \t")
+  (when (== (.peek t) \\)
+    (inc! (.-at t))
+    (when (== (.peek t) \newline) (inc! (.-at t))))
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (while (and (not (.over t)) (!= (.peek t) \newline))
+      (let [c (.peek t)]
+        (inc! (.-at t))
+        (when (== c \\)
+          (when (.over t) (break))
+          (set! c (.peek t))
+          (inc! (.-at t))
+          (when (!= (escaped c) 0) (set! c (escaped c))))
+        (set! b (append b c))))
+    (conv string (append b \newline))))
+
+(go/method replacement "replacement reads what s puts in, up to MARK.\n" ^string [^{:tag (* script)} t ^{:tag (* order)} o ^byte mark]
+  (let [^{:tag (slice byte)} b (zero (slice byte))
+        group (fn [^int n]
+                (when (> (len b) 0) (set! (.-with o) (append (.-with o) (lit piece (conv string b) -1))) (set! b nil))
+                (set! (.-with o) (append (.-with o) (lit piece "" n)))
+                (set! (.-ends o) (max (.-ends o) (* 2 (+ n 1)))))]
+    (set! (.-ends o) 2)
+    (while (and (not (.over t)) (!= (.peek t) \newline))
+      (let [c (.peek t)]
+        (inc! (.-at t))
+        (cond (== c mark)
+              (do (when (> (len b) 0) (set! (.-with o) (append (.-with o) (lit piece (conv string b) -1))))
+                  (return ""))
+              (== c \&) (group 0)
+              (!= c \\) (set! b (append b c))
+              :else
+              (let [e (.peek t)]
+                (inc! (.-at t))
+                (cond (and (!= e mark) (>= e \0) (<= e \9)) (group (conv int (- e \0)))
+                      (and (!= e mark) (!= (escaped e) 0)) (set! b (append b (escaped e)))
+                      :else (set! b (append b e)))))))
+    (+ "unmatched '" (conv string (lit (slice byte) mark)) "'")))
+
+(go/method mark "mark is what an s or a y has between its parts.\n" [^{:tag (* script)} t] :results [byte string]
+  (let [c (.peek t)]
+    (when (or (.over t) (== c \newline) (== c \\)) (return 0 "bad format in substitution expression"))
+    (inc! (.-at t))
+    (return c "")))
+(go/method substitution ^string [^{:tag (* script)} t ^{:tag (* order)} o]
+  (let [(values mark wrong) (.mark t)
+        fold false]
+    (when (!= wrong "") (return wrong))
+    (let [(values text wrong) (.expression t mark)]
+      (when (!= wrong "") (return wrong))
+      (when [wrong (.replacement t o mark)] (!= wrong "") (return wrong))
+      (set! (.-nth o) 1)
+      (label :Flags
+        (while (not (.over t))
+          (switch (.peek t)
+            (case [\g] (set! (.-all o) true))
+            (case [\p] (set! (.-print o) true))
+            (case [\i \I] (set! fold true))
+            (case [\w] (inc! (.-at t)) (set! (values (.-to o) wrong) (.written t)) (when (!= wrong "") (return wrong)) (break :Flags))
+            (case [\0 \1 \2 \3 \4 \5 \6 \7 \8 \9]
+              (set! (.-nth o) (.number t))
+              (when (== (.-nth o) 0) (set! (values (.-nth o) (.-all o)) (values 1 true)))
+              (continue))
+            (case [\space \tab \newline \; \} \#] (break :Flags))
+            (default (return "bad option in substitution expression")))
+          (inc! (.-at t))))
+      (set! (values (.-re o) wrong) (.compiled t text fold))
+      wrong)))
+(go/method exchange "exchange reads the two texts of y, character for character.\n" ^string [^{:tag (* script)} t ^{:tag (* order)} o]
+  (let [(values mark wrong) (.mark t)
+        ^{:tag (array 2 (slice string))} both (zero (array 2 (slice string)))]
+    (when (!= wrong "") (return wrong))
+    (range [k both]
+      (while true
+        (when (or (.over t) (== (.peek t) \newline)) (return (+ "unmatched '" (conv string (lit (slice byte) mark)) "'")))
+        (let [end (beyond (.-s t) (.-at t) (.-bytes (.-run t)))
+              c (subslice (.-s t) (.-at t) end)]
+          (set! (.-at t) end)
+          (when (== c (conv string (lit (slice byte) mark))) (break))
+          (when (and (== c "\\") (not (.over t)))
+            (let [e (.peek t)]
+              (cond (!= (escaped e) 0) (do (set! c (conv string (lit (slice byte) (escaped e)))) (inc! (.-at t)))
+                    (or (== e mark) (== e \\) (== e \newline)) (do (set! c (conv string (lit (slice byte) e))) (inc! (.-at t))))))
+          (aset both k (append (aget both k) c)))))
+    (set! (.-as o) (new (array 256 byte)))
+    (set! (.-wide o) (make (map string string)))
+    (range [i (.-as o)] (aset (.-as o) i (conv byte i)))
+    (range [i c (aget both 0)]
+      (when (>= i (len (aget both 1))) (break)) ; the rest stay as they are
+      (let [to (aget (aget both 1) i)]
+        (cond (and (== (len c) 1) (== (len to) 1)) (aset (.-as o) (aget c 0) (aget to 0))
+              :else (aset (.-wide o) c to))))
+    ""))
+(go/method written "written opens the file that w names, once for all that name it; what was in it is gone.\n" [^{:tag (* script)} t] :results [(* page) string]
+  (.skip t " \t")
+  (let [name (.until t "\n")
+        e (.-run t)]
+    (cond (== name "") (return nil "empty filename")
+          (== name "/dev/stdout") (return (.-first e) "")
+          (!= (aget (.-pages e) name) nil) (return (aget (.-pages e) name) ""))
+    (let [p (addr (lit page :Out (.-Err e)))]
+      (when (!= name "/dev/stderr")
+        (let [(values fd err) (syscall/Open name (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_TRUNC syscall/O_CLOEXEC) 0666)]
+          (when (!= err nil) (return nil (+ "can't open '" name "': " (reason err))))
+          (set! (.-Out p) (To fd))))
+      (aset (.-pages e) name p)
+      (return p ""))))
+
+(go/method orders "orders reads the script into orders; what is wrong with it.\n" ^string [^{:tag (* script)} t]
+  (let [e (.-run t)
+        ^{:tag (slice int)} open (zero (slice int))
+        labels (make (map string int))]
+    (while true
+      (.skip t " \t\n;")
+      (when (.over t) (break))
+      (let [o (addr (lit order))
+            wrong ""]
+        (set! (values (.-one o) wrong) (.address t))
+        (when (!= wrong "") (return wrong))
+        (when (and (!= (.-one o) nil) (== (.peek t) \,))
+          (inc! (.-at t))
+          (set! (values (.-two o) wrong) (.second t))
+          (when (!= wrong "") (return wrong)))
+        (when (and (!= (.-one o) nil) (== (.-kind (.-one o)) \n) (== (.-n (.-one o)) 0))
+          (when (== (.-two o) nil) (set! (.-one o) nil))) ; every line, as there
+        (.skip t " \t")
+        (when (== (.peek t) \!) (set! (.-not o) true) (inc! (.-at t)) (.skip t " \t"))
+        (when (.over t) (return "missing command"))
+        (set! (.-letter o) (.peek t))
+        (inc! (.-at t))
+        (switch (.-letter o)
+          (case [\#]
+            (when (or (!= (.-one o) nil) (.-not o)) (return "unsupported command #"))
+            (.until t "\n")
+            (continue))
+          (case [\{] (set! open (append open (len (.-orders e)))))
+          (case [\}]
+            (when (> (len open) 0)
+              (set! (.-next (aget (.-orders e) (aget open (- (len open) 1)))) (len (.-orders e)))
+              (set! open (subslice open _ (- (len open) 1))))
+            (continue))
+          (case [\a \i \r]
+            (when (!= (.-two o) nil) (return (+ "command '" (conv string (lit (slice byte) (.-letter o))) "' uses only one address")))
+            (if (!= (.-letter o) \r) (set! (.-text o) (.words t))
+              (do (.skip t " \t")
+                  (set! (.-text o) (.until t "\n"))
+                  (when (== (.-text o) "") (return "empty filename")))))
+          (case [\c] (set! (.-text o) (.words t)))
+          (case [\w] (set! (values (.-to o) wrong) (.written t)))
+          (case [\s] (set! wrong (.substitution t o)))
+          (case [\y] (set! wrong (.exchange t o)))
+          (case [\:]
+            (.skip t " \t")
+            (aset labels (.until t " \t\n;") (len (.-orders e)))
+            (continue))
+          (case [\b \t \T] (.skip t " \t") (set! (.-text o) (.until t " \t\n;}")))
+          (case [\= \d \D \g \G \h \H \l \n \N \p \P \q \x])
+          (default (return (+ "unsupported command " (conv string (lit (slice byte) (.-letter o)))))))
+        (when (!= wrong "") (return wrong))
+        (set! (.-orders e) (append (.-orders e) o))))
+    (when (> (len open) 0) (return "unterminated {"))
+    (range [_ o (.-orders e)]
+      (switch (.-letter o)
+        (case [\b \t \T]
+          (let [(values to ok) (aget labels (.-text o))]
+            (cond (== (.-text o) "") (set! (.-next o) (len (.-orders e)))
+                  ok (set! (.-next o) to)
+                  :else (return (+ "can't find label for jump to '" (.-text o) "'")))))))
+    ""))

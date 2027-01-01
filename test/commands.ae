@@ -1,0 +1,167 @@
+;; The judge of the commands (plan/COMMANDS.md), for test/commands-test: arbace test/commands.ae make DIR SEED N writes input files and a list of cases, those made by hand and N random ones for each command, and the script that
+;; runs them; arbace test/commands.ae judge DIR [WANT] compares what Alpine's busybox and ours gave: output, error output up to the help text, status, and the file written, if any. A difference must be one of test/commands-known.ae.
+(ns commands-judge (:require [arbace.string :as str]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn text [bytes-as-chars] (.getBytes ^String bytes-as-chars "ISO-8859-1"))
+(defn write! [f s] (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o ^bytes (text s))))
+(defn raw [f] (let [g (File. (str f))] (if (.exists g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") nil)))
+
+;; ---- the input: a character here is a byte
+(def words ["a" "b" "ab" "B" "A" "Ab" "abc" "x" "foo" "bar" "Zed" "10" "9" "1" "2" "-3" "1.5" "007" "1K" "2M" "3G" "0x1f" "1e2" "+4" "jan" "Feb" "MAR" "dec" "a1" "a10" "a2" "a01" "v1.2.3" "v1.10" "_" "b-2" "é" ":" "a:b" "::" "c:d:e" "#!" "[x]" "\\n" "%d"])
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn line [] (let [s (one [" " " " " " "  " "\t" ":" ":" ""])] (utf (str (one ["" "" "" "" " " "  " "\t"]) (str/join s (some-of 5 words)) (one ["" "" "" "" " "])))))
+(defn lines [n] (str/join "\n" (repeatedly n line)))
+(defn few "Lines of which many are alike." [n] (let [ls (vec (repeatedly 5 line))] (str/join "\n" (mapcat #(repeat (inc (n< 3)) %) (repeatedly n #(one ls))))))
+(defn noise [n] (str/replace (apply str (repeatedly n #(char (n< 256)))) "\u0001" "\u0002")) ; (no 1: see the twins)
+(defn files! [d]
+  (let [ended #(str % "\n")
+        fs (merge {"empty" "" "nl" "\n" "nls" "\n\n\n" "noend" "one\ntwo" "nonl" "x\ny" "in3" "abc" "seven" "\u0000\u0000\u0000\u0000\u0000\u0000\u0000" "zeros" (apply str (repeat 100 (char 0))) "z" (str/join (char 0) ["b a" "a\nb" "a" "a" "" "c"])
+                   "fold" (utf "é\nÉ\nK\nk\nK\n@\n`\n0\n\u0010\n") "minus" "-3\n1\n-1\n2\n-10\n9\n" "bytes" (apply str (map char (remove #{1} (range 256)))) "utf" (ended (utf "aéb 日本 c\nüx\ty\n\u00a0z"))
+                   "long" (str (apply str (repeat 70000 "ab c:")) "\n" (lines 5) "\nx") "nums" (ended (str/join "\n" (repeatedly 40 #(- (n< 2000) 1000))))
+                   "many" (ended (lines 9000)) "strings" "hello\u0000ab\u0000wx\tyz\n\u0000last wor\u0002d\u0000end" "one" "a\u0001b\n"}
+                  (into {} (for [i (range 12)] [(str "t" i) (cond-> (lines (inc (n< 14))) (pos? (n< 5)) ended)]))
+                  (into {} (for [i (range 6)] [(str "u" i) (cond-> (few (inc (n< 8))) (pos? (n< 5)) ended)]))
+                  (into {} (for [i (range 6)] [(str "r" i) (noise (n< 90))])))]
+    (.mkdirs (File. (str d "/d")))
+    (doseq [[n s] fs] (write! (str d "/" n) s))
+    (vec (keys fs))))
+(def texts (concat (map #(str "t" %) (range 12)) (map #(str "u" %) (range 6)) ["noend" "nls" "nl" "empty" "utf"]))
+(def anything (concat texts texts (map #(str "r" %) (range 6)) ["bytes" "zeros" "strings"]))
+(defn operands "None, one, or some; seldom one that isn't there, or a directory." [pool]
+  (case (n< 8) (0 1 2) [] (3 4 5) [(one pool)] 6 (vec (repeatedly (+ 2 (n< 2)) #(one pool))) 7 (one [["none"] [(one pool) "none" (one pool)] ["-"] ["-" (one pool)] ["d"] [(one pool) "d"]])))
+
+;; ---- the options of each command: a letter, or a letter and what makes its value
+(defn number [] (str (one [0 1 1 2 2 3 4 5 7 10 20 100])))
+(defn letters [n s] (let [p (some-of n (seq s))] (if (empty? p) [] (if (zero? (n< 2)) [(str "-" (apply str p))] (mapv #(str "-" %) p)))))
+(defn value [o v] (if (zero? (n< 2)) [(str o v)] [o v]))
+(defn a-list [] (str/join "," (repeatedly (inc (n< 3)) #(let [a (inc (n< 5))] (one [a a (str a "-") (str "-" a) (str a "-" (+ a (n< 4)))])))))
+(defn a-key [] (let [f (inc (n< 3)) o #(apply str (some-of 1 (seq "nrfdibghMV")))]
+                 (str f (when (zero? (n< 3)) (str "." (inc (n< 3)))) (o) (when (pos? (n< 3)) (str "," (+ f (n< 2)) (when (zero? (n< 4)) (str "." (inc (n< 4)))) (o))))))
+(defn a-number [] (one [(str (- (n< 40) 20)) (str (n< 12)) (str (/ (- (n< 80) 40) 4.0)) (str "." (n< 10)) "1e1" "0x10" "+3" "007"]))
+(defn a-set [] (apply str (repeatedly (inc (n< 2)) #(one ["a" "b" "abc" "a-z" "A-Z" "0-9" "\\n" "\\t" " " ":" "\\101" "\\\\" "[:upper:]" "[:lower:]" "[:digit:]" "[:space:]" "[:alnum:]" "[:punct:]" "[:cntrl:]" "[:blank:]" "[:alpha:]" "[:xdigit:]" "[=a=]" "x-" "z-a" "[a-c]" "\\x41" "é"]))))
+(defn a-format [] (apply str (repeatedly (inc (n< 3)) #(one [(str "%" (apply str (some-of 2 (seq "-+ 0#"))) (one ["" "" "5" "12"]) (one ["" "" ".0" ".3" ".10"]) (one (seq "diouxXeEfFgGsc"))) "\\n" "|" "%%" "\\t" "%s" "%b" "x\\101" "%d "]))))
+(def random
+  {"cat" #(vector (letters 3 "nbvteAu") (operands anything))
+   "tee" #(vector (letters 1 "ai") (one [[] ["w"] ["w" "-"] ["d"] ["d/no/x"]]))
+   "head" #(vector (one [[] (value "-n" (str (one ["" "" "-"]) (number) (one ["" "" "" "b"]))) (value "-c" (str (one ["" "" "-"]) (number) (one ["" "" "" "k"]))) [(str "-" (n< 9))]]) (letters 1 "qv") (operands anything))
+   "tail" #(vector (one [[] (value "-n" (str (one ["" "" "-" "+"]) (number) (one ["" "" "" "b"]))) (value "-c" (str (one ["" "" "-" "+"]) (number) (one ["" "" "" "k"]))) [(str (one ["-" "+"]) (inc (n< 9)))]]) (letters 1 "qv") (operands anything))
+   "wc" #(vector (letters 3 "clwmL") (operands anything))
+   "sort" #(vector (letters 2 "nrufdibsghMVc") (if (zero? (n< 2)) (mapcat (fn [_] (value "-k" (a-key))) (range (inc (n< 2)))) []) (one [[] [] [] ["-t:"] ["-t" " "]]) (one [[] [] [] ["-o" "w"]]) (one [[] [(one texts)] ["nums"] [(one texts) (one texts)]]))
+   "uniq" #(vector (letters 2 "cdui") (one [[] [] (value "-f" (number)) (value "-s" (number)) (value "-w" (number))]) (one [[] [(one texts)] [(one texts) "w"] ["-" "w"] ["none"]]))
+   "cut" #(vector (let [k (one ["-b" "-c" "-f" "-f" "-f" "-F"])] (into (value k (a-list)) (one [[] (if (#{"-f" "-F"} k) ["-d" (one [":" " " "a"])] []) (if (#{"-f" "-F"} k) ["-s"] [])]))) (one [[] [] [] ["-D"] ["-O" "<>"] ["--output-delimiter=;"] ["--output-delimiter" "_"]]) (operands texts))
+   "tr" #(vector (one [["-d"] ["-s"] ["-c"] ["-cd"] ["-cs"] ["-ds"] [] [] []]) (vec (repeatedly (one [1 2 2 2]) a-set)))
+   "seq" #(vector (one [[] [] ["-w"] ["-s" ":"]]) (let [v (vec (repeatedly (inc (n< 3)) a-number))] (if (and (= 3 (count v)) (zero? (Double/parseDouble (let [s (v 1)] (if (= s "0x10") "16" s))))) (assoc v 1 "2") v)))
+   "basename" #(vector (one [[] [] [] ["-a"] ["-s" ".c"]]) (vec (repeatedly (one [1 1 2 2 3]) (fn [] (one ["/a/b.c" "a//b/" "/" "//" "" ".c" "b.c" "x" "c" "a.c/" "../.."])))))
+   "dirname" #(vector [(one ["/a/b.c" "a//b/" "/" "//" "" ".c" "/x" "x" "x/" "//x" "/a//" "a/b///" "../.." "///a//b" "a b/c"])])
+   "echo" #(vector (one [[] ["-n"] ["-e"] ["-ne"] ["-e" "-n"] ["-E"] ["-x"] ["-en"]]) (some-of 3 ["a" "\\n" "\\t|" "\\0101" "\\101" "\\x4a" "\\c" "b\\" "-n" "" "\\\\" "\\0" "\\777" "\\e[" "\\z" "\\x"]))
+   "printf" #(vector [(a-format)] (some-of 4 ["1" "0" "-1" "42" "0x1f" "017" "+5" " 7" "'a" "\"b" "abc" "" "a b" "1.5" "-2.25" "1e10" "1e-7" "100000" "x\\ty" "\\0101" "3x" "9223372036854775807" "18446744073709551615"]))
+   "od" #(vector (one [[] [] ["-v"] ["-An"] ["-Ax"] ["-Ad"]]) (one [[] (letters 1 "abcdfhiloxsBDHILOX") (value "-t" (one ["x1" "x2" "x4" "x8" "o1" "o4" "o8" "d1" "d2" "d4" "d8" "u1" "u4" "u8" "a" "c" "cz" "f4" "f8" "fF" "dC" "xS" "dI" "uL"])) ["-tx1" "-tc"]])
+                   (one [[] [] (value "-N" (one ["0" "3" "16" "17" "0x11" "1b"])) (value "-j" (one ["0" "3" "8" "010" "1k"])) ["-w4"] ["-w8"] ["-w"] ["-S3"]]) (operands anything))})
+(defn case-of [cmd] {:cmd cmd :args (mapv utf (apply concat ((random cmd)))) :in (one (if (#{"sort" "uniq" "cut"} cmd) texts anything))})
+
+
+;; ---- twins: where busybox's answer isn't what is wanted, because of a zero byte in a line or a list of cut's with parts that overlap, busybox itself says what is, asked in another way: the zero
+;; bytes written as 1 (in files that hold none) and turned back in the answer; the list with the parts that overlap joined
+(defn lists "The parts of a list of cut's, [from to]; nil when S is none." [s]
+  (when (re-matches #"(\d+-?\d*|-\d+)(,(\d+-?\d*|-\d+))*" s)
+    (for [p (str/split s #",")] (let [[_ a d b] (re-matches #"(\d*)(-?)(\d*)" p) from (if (= "" a) 1 (parse-long a))] [from (cond (= "" d) from (= "" b) Long/MAX_VALUE :else (parse-long b))]))))
+(defn cuts "The options of a cut and what it reads, {:kind :list :at :D ...}; :at is the word that holds the list." [args]
+  (loop [i 0 m {:files []}]
+    (if (>= i (count args)) m
+      (let [a (args i) [_ k v] (re-matches #"(?s)-([bcfFdO])(.*)" a) [_ w] (re-matches #"(?s)--output-delimiter=(.*)" a), here (or (= "" v) (= a "--output-delimiter"))]
+        (cond w (recur (inc i) (assoc m "O" w))
+              (or k here) (let [k (or k "O") v (if here (get args (inc i) "") v) i (if here (inc i) i) m (assoc m k v)] (recur (inc i) (if (#{"b" "c" "f" "F"} k) (assoc m :kind k :list v :at i :before (if here "" (str "-" k))) m)))
+              (#{"-s" "-D"} a) (recur (inc i) (assoc m (subs a 1) true))
+              :else (recur (inc i) (update m :files conj a)))))))
+(defn overlap? [spans] (some true? (for [i (range (count spans)) j (range i) :let [[a b] (nth spans i) [x y] (nth spans j)]] (and (<= a y) (<= x b)))))
+(defn joined [spans] (str/join "," (map (fn [[a b]] (cond (= a b) (str a) (= b Long/MAX_VALUE) (str a "-") :else (str a "-" b)))
+                                        (reduce (fn [out [a b]] (let [[x y] (peek out)] (if (and x (<= a y)) (conj (pop out) [x (max y b)]) (conj out [a b])))) [] (sort spans)))))
+(defn twin "How busybox is asked what is wanted of the case: {:args ARGS :zeros true :joined true}, or nil." [{:keys [cmd args in]} text-of]
+  (let [read (apply str (map text-of (cons in args)))
+        m (when (= cmd "cut") (cuts args)) spans (some-> (:list m) lists)
+        over (and spans (overlap? spans) (not (m "D")))
+        zeros (and (#{"cat" "sort" "uniq" "cut" "head" "tail"} cmd) (str/includes? read "\u0000") (not (str/includes? read "\u0001")) (not-any? #(re-find #"^-[a-zA-Z]*z" %) args))]
+    (when (or over zeros) {:args (if over (assoc args (:at m) (str (:before m) (joined spans))) args) :zeros (boolean zeros) :joined (boolean over)})))
+(defn as-named "What cut -D gives when parts overlap, each as often as it is named: here busybox can't be asked. TEXTS: what it reads, file by file." [m texts]
+  (let [spans (lists (:list m)) sep (m "d" "\t") between (m "O" (if (= "f" (:kind m)) sep "")) most count]
+    (apply str (for [t texts, l (let [ls (str/split t #"\n" -1)] (if (= "" (last ls)) (butlast ls) ls)) :when (not (and (m "s") (= "" l)))]
+                 (str (str/join between (if (= "f" (:kind m))
+                                          (let [fs (vec (str/split l (re-pattern (java.util.regex.Pattern/quote sep)) -1))] (for [[a b] spans, i (range a (inc (min b (count fs))))] (fs (dec i))))
+                                          (for [[a b] spans :when (<= a (most l))] (subs l (dec a) (min b (most l)))))) "\n")))))
+
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+(defn script "The cases that KEY-OF gives words for." [cases args-of]
+  (str "IN=\n# WHOSE...: the words that go before a command's name. In the folder of the input; what it gives goes to ../o-N\nulimit -f 20000\ntrap '' XFSZ 2> /dev/null; trap - XFSZ\n"
+       "r() { n=$1 i=$2; shift 2; timeout -s KILL 10 $WHOSE \"$@\" < \"$i\" > \"$TO/$n.o\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; [ ! -e w ] || mv w \"$TO/$n.w\"; }\n"
+       (apply str (map-indexed (fn [i {:keys [cmd in] :as c}] (when-let [args (args-of c)] (str (when (str/starts-with? in "m") (str "[ \"$IN\" = " in " ] || { IN=" in "; cat $IN > in; }\n")) "r " i " " in " " cmd " " (str/join " " (map quoted args)) "\n"))) cases))))
+
+(let [[what dir & more] *command-line-args*]
+  (case what
+    "text" (let [n (parse-long (first more)) some-lines (vec (repeatedly 5000 line))] (with-open [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. (File. ^String dir)))]
+             (loop [left n] (when (pos? left) (let [b (text (str (one some-lines) (n< 100000) "\n"))] (.write o ^bytes b) (recur (- left (count b))))))))
+    "make" (let [[seed n] (map parse-long more)]
+             (.setSeed chance seed)
+             (files! (str dir "/files"))
+             (let [made (apply concat (map-indexed (fn [i [text & cases]]
+                                                     (write! (str dir "/files/m" i) text)
+                                                     (for [[cmd & args] cases] {:cmd cmd :in (str "m" i) :args (vec args)}))
+                                                   (read-string (slurp (str here "/commands-made.ae")))))
+                   text-of (memoize #(let [f (File. (str dir "/files/" %))] (if (.isFile f) (raw f) "")))
+                   cases (vec (for [c (concat made (for [cmd (sort (keys random)) _ (range n)] (case-of cmd)))] (if-let [t (twin c #(text-of (if (= % "in") (:in c) %)))] (assoc c :twin t) c)))]
+               (.mkdirs (File. (str dir "/zeros/d")))
+               (doseq [f (.list (File. (str dir "/files"))) :when (not= f "d")] (write! (str dir "/zeros/" f) (str/replace (text-of f) "\u0000" "\u0001")))
+               (write! (str dir "/script") (script cases :args))
+               (write! (str dir "/script-twins") (script cases (comp :args :twin)))
+               (spit (str dir "/cases") (pr-str cases))
+               (println (count cases) "cases," (count made) "of them made by hand")))
+    ;; the prompt's own (init/commands.ae): the same forms, not compiled, in this process, for the cases that name no file; compared with what our program gave
+    "prompt" (let [cases (read-string (slurp (str dir "/cases")))
+                   named (into #{"in" "nofile" "w" "w2" "d/no/x" "nodir/x" "d" "-"} (.list (File. (str dir "/files"))))
+                   plain? (fn [s] (every? #(< (int %) 128) s))
+                   _ (load-file (str here "/../init/commands.ae"))
+                   run (resolve 'commands/run)
+                   tried (for [[i {:keys [cmd args in]}] (map-indexed vector cases)
+                               :let [input (raw (str dir "/files/" in)), ours (map #(raw (str dir "/ours/" i %)) [".o" ".e" ".s"])]
+                               :when (and (not= cmd "tee") (not-any? named args) (not-any? #(str/starts-with? % "-o") args) (every? plain? (cons input (concat args ours))) (< (count input) 100000))
+                               :let [{:keys [out err status]} (run cmd args input)]]
+                           (when (not= [out err (str status)] [(first ours) (second ours) (str/trim (last ours))])
+                             (println "DIFFERENT in the prompt" i cmd (pr-str args) "<" in "\n   program" (pr-str ours) "\n   prompt " (pr-str [out err status])) :fault))
+                   n (count tried) faults (count (filter some? tried))]
+               (println (if (and (zero? faults) (< 500 n)) "ok:" "FAIL:") (- n faults) "of" n "cases without a file's name: the prompt's as the program's")
+               (System/exit (if (and (zero? faults) (< 500 n)) 0 1)))
+    "judge" (let [cases (read-string (slurp (str dir "/cases")))
+                  known (load-file (str here "/commands-known.ae"))
+                  until (fn [mark s] (let [i (.indexOf ^String s ^String mark)] (if (neg? i) s (str (subs s 0 i) "<help>"))))
+                  gave (fn [who i c mark] {:out ((if (= ["od" "--help"] [(:cmd c) (first (:args c))]) (partial until mark) identity) (raw (str dir "/" who "/" i ".o"))) :err (until mark (raw (str dir "/" who "/" i ".e"))) :status (str/trim (raw (str dir "/" who "/" i ".s"))) :file (raw (str dir "/" who "/" i ".w"))})
+                  seen (atom {})
+                  judged (doall (map-indexed
+                                 (fn [i c] (let [theirs (gave "theirs" i c "BusyBox v") ours (gave "ours" i c "Usage: ")
+                                                 text-of #(let [f (File. (str dir "/files/" (if (= % "in") (:in c) %)))] (when (.isFile f) (raw f)))
+                                                 back (fn [s] (if (and s (:zeros (:twin c))) (str/replace (str/replace s "\u0001" "\u0000") "^A" "^@") s))
+                                                 m (when (= "cut" (:cmd c)) (cuts (:args c)))
+                                                 c (cond-> c (:twin c) (assoc :wanted (delay (update-vals (gave "twins" i c "BusyBox v") back)))
+                                                             (and m (m "D") (#{"b" "c" "f"} (:kind m)) (some-> (lists (:list m)) overlap?))
+                                                             (assoc :named (delay (as-named m (keep #(if (= "-" %) (text-of (:in c)) (text-of %)) (if (empty? (:files m)) ["-"] (:files m)))))))
+                                                 why (when (not= theirs ours) (or (some (fn [[k f]] (when (f c theirs ours) k)) (map (juxt :name :when) known)) :fault))]
+                                             (when (and why (not= why :fault)) (swap! seen update why (fnil inc 0)))
+                                             {:i i :c c :theirs theirs :ours ours :why why})) cases))
+                  faults (filter #(= :fault (:why %)) judged)
+                  short #(let [s (pr-str %)] (if (> (count s) 400) (str (subs s 0 400) "...") s))]
+              (doseq [{:keys [i c theirs ours]} (take 40 faults)]
+                (println "DIFFERENT" i (:cmd c) (pr-str (:args c)) "<" (:in c))
+                (doseq [k [:out :err :status :file] :when (not= (k theirs) (k ours))] (println "   Alpine's" k (short (k theirs))) (println "   ours    " k (short (k ours)))))
+              (doseq [[cmd js] (sort-by key (group-by (comp :cmd :c) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d faults" cmd (count js) (count (remove :why js)) (count (remove #(contains? #{nil :fault} (:why %)) js)) (count (filter #(= :fault (:why %)) js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (get @seen (:name k) 0) (:name k))))
+              (if (= "faults" (first more))
+                (let [planted (if (= "narrow" (second more)) ["cut" "uniq"] (keys random)) missed (remove (set (map (comp :cmd :c) faults)) planted)]
+                  (println (if (empty? missed) (str "ok: control: a fault planted in each of " (count planted) " commands, each told") (str "FAIL: control: not told: " (str/join " " (sort missed)))))
+                  (System/exit (if (empty? missed) 0 1)))
+                (let [stale (if (= "default" (first more)) (remove #(or (:rare %) (@seen (:name %))) known) [])]
+                  (doseq [k stale] (println "FAIL: this difference no longer occurs:" (:name k)))
+                  (println (if (and (empty? faults) (empty? stale)) "ok:" "FAIL:") (- (count cases) (count faults)) "of" (count cases) "cases as Alpine's, or different as meant")
+                  (System/exit (if (and (empty? faults) (empty? stale)) 0 1)))))))

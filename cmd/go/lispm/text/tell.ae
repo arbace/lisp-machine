@@ -1,0 +1,308 @@
+(in-ns 'go.lispm.text)
+(go/file "tell.go" :doc "What the system says of itself and of the one who asks: id, groups, whoami, env, printenv, uname, arch, nproc, uptime, free, which, pwd, tty, hostname. None of them sets anything; env alone lets another program take its place.\n"
+  :imports [[strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [look "lispm/look"]])
+
+;; ---- who: id, groups, whoami
+(go/type person (struct ^string name ^int64 user ^int64 group))
+(go/func personOf "personOf is the user of that name in /etc/passwd.\n" [^string name] :results [person bool]
+  (let [(values text _) (look/Text "/etc/passwd")]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Split line ":")]
+        (when (and (> (len f) 6) (== (aget f 0) name))
+          (let [(values user e) (strconv/ParseUint (aget f 2) 10 32)
+                (values group e2) (strconv/ParseUint (aget f 3) 10 32)]
+            (when (and (== e nil) (== e2 nil)) (return (lit person name (conv int64 user) (conv int64 group)) true)))))))
+  (return (lit person) false))
+(go/func groupsWith "groupsWith are the groups that name the user as one of theirs.\n" ^{:tag (slice int64)} [^string name]
+  (let [^{:tag (slice int64)} out (zero (slice int64))
+        (values text _) (look/Text "/etc/group")]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Split (strings/TrimSuffix line "\n") ":")]
+        (when (== (len f) 4)
+          (let [(values n err) (strconv/ParseUint (aget f 2) 10 32)]
+            (range [_ who (strings/Split (aget f 3) ",")]
+              (when (and (== err nil) (== who name)) (set! out (append out (conv int64 n))) (break)))))))
+    out))
+(go/method shown "shown writes the number, or with NAMED the name; that there is none is told.\n" [^{:tag (* Call)} c ^{:tag (* people)} names ^int64 id ^bool named]
+  (let [name (decimal id)]
+    (when named (set! name (.of names id "")))
+    (if (!= name "") (.Say (.-Out c) name)
+      (do (.Say (.-Out c) (decimal id)) (.complain c (+ "unknown ID " (decimal id)))))))
+(go/method belongs "belongs writes the group and then the others, each once more only if the list has it so.\n" [^{:tag (* Call)} c ^int64 group ^{:tag (slice int64)} others ^bool named]
+  (let [names (addr (lit people :file "/etc/group"))]
+    (.shown c names group named)
+    (range [_ g others] (when (!= g group) (.Byte (.-Out c) \space) (.shown c names g named)))
+    (.Byte (.-Out c) \newline)))
+(go/method asked "asked is the user NAME, or when it is empty the one who asks, with all groups; false when there is none, which it has told.\n"
+  [^{:tag (* Call)} c ^string name] :results [person (slice int64) bool]
+  (when (!= name "")
+    (let [(values p ok) (personOf name)]
+      (when (not ok) (.complain c (+ "unknown user " name)))
+      (return p (append (lit (slice int64) (.-group p)) (spread (groupsWith name))) ok)))
+  (let [^{:tag (slice int64)} all (zero (slice int64))
+        (values groups _) (syscall/Getgroups)]
+    (range [_ g groups] (set! all (append all (conv int64 g))))
+    (return (lit person "" (conv int64 (syscall/Geteuid)) (conv int64 (syscall/Getegid))) all true)))
+
+(go/func id ^int [^{:tag (* Call)} c]
+  (let [asks 0 name "" named (.Has c \n)]
+    (range [_ letter (conv (slice byte) "ugG")] (when (.Has c letter) (inc! asks)))
+    (when (or (> asks 1) (> (len (.-Args c)) 1) (and (== asks 0) (or named (.Has c \r)))) (return (.wrong c "")))
+    (when (== (len (.-Args c)) 1)
+      (set! name (aget (.-Args c) 0))
+      (when (== name "") (return (.fail c "unknown user "))))
+    (let [(values p all ok) (.asked c name)
+          users (addr (lit people :file "/etc/passwd"))
+          groups (addr (lit people :file "/etc/group"))
+          own (lit person name (conv int64 (syscall/Getuid)) (conv int64 (syscall/Getgid)))
+          full (fn [^string before ^{:tag (* people)} names ^int64 n]
+                 (.Say (.-Out c) (+ before (decimal n)))
+                 (let [called (.of names n "")] (when (!= called "") (.Say (.-Out c) (+ "(" called ")")))))]
+      (when (not ok) (return 1))
+      (when (!= name "") (set! own p))
+      (cond (.Has c \G) (.belongs c (.-group p) all named)
+            (> asks 0)
+            (do (when (.Has c \r) (set! p own))
+                (if (.Has c \u) (.shown c users (.-user p) named) (.shown c groups (.-group p) named))
+                (.Byte (.-Out c) \newline))
+            :else
+            (do (full "uid=" users (.-user own))
+                (full " gid=" groups (.-group own))
+                (when (!= (.-user p) (.-user own)) (full " euid=" users (.-user p)))
+                (when (!= (.-group p) (.-group own)) (full " egid=" groups (.-group p)))
+                (range [i g all] (if (== i 0) (full " groups=" groups g) (full "," groups g)))
+                (.Byte (.-Out c) \newline)))
+      0)))
+(go/func groups ^int [^{:tag (* Call)} c]
+  (let [name ""]
+    (when (> (len (.-Args c)) 0)
+      (set! name (aget (.-Args c) 0))
+      (when (== name "") (return (.fail c "unknown user "))))
+    (let [(values p all ok) (.asked c name)]
+      (when ok (.belongs c (.-group p) all true)))
+    0))
+(go/func whoami ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [n (conv int64 (syscall/Geteuid))
+        name (.of (addr (lit people :file "/etc/passwd")) n "")]
+    (when (== name "") (return (.fail c (+ "unknown uid " (decimal n)))))
+    (.Say (.-Out c) (+ name "\n"))
+    0))
+
+;; ---- the environment: env, printenv
+(go/func added "added is the environment with WORD, NAME=VALUE, in it, where another with that name stood.\n" ^{:tag (slice string)} [^{:tag (slice string)} all ^string word]
+  (let [till (+ 1 (strings/IndexByte word \=))]
+    (range [i one all] (when (strings/HasPrefix one (subslice word _ till)) (set! (aget all i) word) (return all)))
+    (append all word)))
+(go/func env ^int [^{:tag (* Call)} c]
+  (let [all (syscall/Environ)
+        words (.-Args c)
+        end "\n"
+        plain (.Has c \i)]
+    (when (and (> (len words) 0) (== (aget words 0) "-")) (set! plain true) (set! words (subslice words 1)))
+    (when plain (set! all nil))
+    (when (.Has c \0) (set! end "\u0000"))
+    (range [_ o (.-given c)]
+      (cond (!= (.-letter o) \u) (do)
+            (strings/Contains (.-value o) "=") (set! all (added all (.-value o))) ; so does Alpine's
+            :else (let [left (subslice all _ 0)]
+                    (range [_ one all] (when (not (strings/HasPrefix one (+ (.-value o) "="))) (set! left (append left one))))
+                    (set! all left))))
+    (while (and (> (len words) 0) (strings/Contains (aget words 0) "="))
+      (when (strings/HasPrefix (aget words 0) "=") (return (.fail c "putenv: Invalid argument")))
+      (set! all (added all (aget words 0)))
+      (set! words (subslice words 1)))
+    (when (== (len words) 0)
+      (range [_ one all] (.Say (.-Out c) (+ one end)))
+      (return 0))
+    (when (< (.-fd (.-Out c)) 0) (.fail c "a program would take the place of this one: ask the shell for it") (return 126))
+    (let [err (become words all)]
+      (.fail c (+ "can't execute '" (aget words 0) "': " (reason err)))
+      (if (== err syscall/ENOENT) (return 127) (return 126)))))
+(go/func become "become lets the program that words name take the place of this one, looked for in the PATH of the environment ALL; it returns only when that fails. No other program is started and none is waited for.\n"
+  ^error [^{:tag (slice string)} words ^{:tag (slice string)} all]
+  (let [name (aget words 0)
+        path "/usr/local/bin:/bin:/usr/bin"
+        denied false]
+    (when (strings/Contains name "/") (return (syscall/Exec name words all)))
+    (when (== name "") (return syscall/ENOENT))
+    (range [_ one all] (when (strings/HasPrefix one "PATH=") (set! path (subslice one 5)) (break)))
+    (range [_ at (strings/Split path ":")]
+      (when (!= at "") (set! at + "/"))
+      (let [err (syscall/Exec (+ at name) words all)]
+        (cond (== err syscall/EACCES) (set! denied true)
+              (and (!= err syscall/ENOENT) (!= err syscall/ENOTDIR)) (return err))))
+    (when denied (return syscall/EACCES))
+    syscall/ENOENT))
+(go/func printenv ^int [^{:tag (* Call)} c]
+  (let [all (syscall/Environ)]
+    (when (== (len (.-Args c)) 0) (range [_ one all] (.Say (.-Out c) (+ one "\n"))))
+    (label :Names
+      (range [_ name (.-Args c)]
+        (range [_ one all]
+          (when (and (strings/HasPrefix one (+ name "=")) (!= name "")) (.Say (.-Out c) (+ (subslice one (+ 1 (len name))) "\n")) (continue :Names)))
+        (set! (.-status c) 1)))
+    0))
+
+;; ---- the machine: uname, arch, nproc, uptime, free, hostname
+(go/func unameOf "unameOf is what the kernel says of itself, by uname's letters.\n" ^string [^byte letter]
+  (let [^syscall/Utsname u (zero syscall/Utsname)
+        said (fn ^string [^{:tag (slice int8)} s]
+               (let [^{:tag (slice byte)} b (zero (slice byte))]
+                 (range [_ x s] (when (== x 0) (break)) (set! b (append b (conv byte x))))
+                 (conv string b)))]
+    (syscall/Uname (addr u))
+    (switch letter
+      (case [\s] (return (said (subslice (.-Sysname u) _ _))))
+      (case [\n] (return (said (subslice (.-Nodename u) _ _))))
+      (case [\r] (return (said (subslice (.-Release u) _ _))))
+      (case [\v] (return (said (subslice (.-Version u) _ _))))
+      (case [\m] (return (said (subslice (.-Machine u) _ _))))
+      (case [\o] (return "Linux")))
+    "unknown"))
+(go/func uname ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [^{:tag (slice string)} out (zero (slice string))]
+    (range [_ letter (conv (slice byte) "snrvmpio")]
+      (when (or (and (.Has c letter) (not (.Has c \a))) (and (.Has c \a) (!= letter \p) (!= letter \i)) (and (== letter \s) (== (len (.-given c)) 0)))
+        (set! out (append out (unameOf letter)))))
+    (.Say (.-Out c) (+ (strings/Join out " ") "\n"))
+    0))
+(go/func arch ^int [^{:tag (* Call)} c] (.Say (.-Out c) (+ (unameOf \m) "\n")) 0)
+
+(go/func nproc ^int [^{:tag (* Call)} c]
+  (let [n 0
+        ^{:tag (array 128 uint64)} mask (zero (array 128 uint64))]
+    (when (.Has c \a)
+      (let [(values names _) (look/Names "/sys/devices/system/cpu")]
+        (range [_ name names] (when (and (> (len name) 3) (strings/HasPrefix name "cpu") (== (digits (subslice name 3)) (- (len name) 3))) (inc! n)))))
+    (when (== n 0)
+      (let [(values bytes _ _) (syscall/RawSyscall syscall/SYS_SCHED_GETAFFINITY 0 (conv uintptr (* 8 (len mask))) (conv uintptr (conv unsafe/Pointer (addr mask))))]
+        (range [i word mask] (when (< (* 8 i) (conv int bytes)) (while (!= word 0) (set! word (bit-and word (- word 1))) (inc! n))))))
+    (when (.Has c \i)
+      (let [(values less ok) (.whole c (.Last c \i "") 0 0x7fffffff)]
+        (when (not ok) (return 1))
+        (set! n - less)))
+    (.Say (.-Out c) (+ (strconv/Itoa (max n 1)) "\n"))
+    0))
+
+(go/func uptime ^int [^{:tag (* Call)} c]
+  (let [(values text err) (look/Text "/proc/uptime")
+        (values loads _) (look/Text "/proc/loadavg")
+        now (time/Now)
+        (values whole _ _) (strings/Cut text ".")
+        (values up ok) (tenfold whole)
+        zone (zoneNow)]
+    (when (or (!= err nil) (not ok)) (return (.fail c (+ "/proc/uptime: " (reason err)))))
+    (when (.Has c \s)
+      (.Say (.-Out c) (+ (stamp "%F %T" (.at zone (- (.Unix now) up)) 0) "\n"))
+      (return 0))
+    (let [f (strings/Fields loads)
+          (values days hours minutes) (values (/ up 86400) (% (/ up 3600) 24) (% (/ up 60) 60))]
+      (.Say (.-Out c) (+ " " (stamp "%T" (.at zone (.Unix now)) 0) " up "))
+      (when (> days 0)
+        (.Say (.-Out c) (+ (decimal days) " day"))
+        (when (> days 1) (.Byte (.-Out c) \s))
+        (.Say (.-Out c) ", "))
+      (if (> hours 0) (.Say (.-Out c) (+ (padded (decimal hours) 2) ":" (zeroed minutes 2))) (.Say (.-Out c) (+ (decimal minutes) " min")))
+      (.Say (.-Out c) ",  0 users,  load average: ") ; musl keeps no list of who is there
+      (when (> (len f) 2) (.Say (.-Out c) (strings/Join (subslice f _ 3) ", ")))
+      (.Byte (.-Out c) \newline)
+      0)))
+
+(go/func free ^int [^{:tag (* Call)} c]
+  (let [(values text err) (look/Text "/proc/meminfo")
+        has (make (map string int64))
+        how (conv byte 0)]
+    (range [_ a (.-Args c)] ; what is no option of its own is only told by how free is called
+      (when (== a "--") (break))
+      (when (strings/HasPrefix a "-")
+        (range [_ letter (conv (slice byte) (subslice a 1))]
+          (when (< (strings/IndexByte "bkmgh" letter) 0) (return (.wrong c "")))
+          (when (== how 0) (set! how letter)))))
+    (when (!= err nil) (return (.fail c (+ "/proc/meminfo: " (reason err)))))
+    (range [line (strings/Lines text)]
+      (let [f (strings/Fields line)]
+        (when (> (len f) 1) (let [(values n _) (tenfold (aget f 1))] (set! (aget has (aget f 0)) n)))))
+    (let [row (fn [^string name ^{:tag (slice int64)} all]
+                (.Say (.-Out c) (behind name 7))
+                (range [i n all]
+                  (let [s ""]
+                    (switch how
+                      (case [\b] (set! s (decimal (* n 1024))))
+                      (case [\m] (set! s (decimal (/ n 1024))))
+                      (case [\g] (set! s (decimal (/ n 1048576))))
+                      (case [\h] (set! s (human (* n 1024))))
+                      (default (set! s (decimal n))))
+                    (when (> i 0) (.Byte (.-Out c) \space))
+                    (if (== i 0) (.Say (.-Out c) (padded s 12)) (.Say (.-Out c) (padded s 11)))))
+                (.Byte (.-Out c) \newline))
+          (values total rest) (values (aget has "MemTotal:") (aget has "MemFree:"))
+          kept (+ (aget has "Buffers:") (aget has "Cached:") (aget has "SReclaimable:"))
+          swap (aget has "SwapTotal:")]
+      (.Say (.-Out c) "              total        used        free      shared  buff/cache   available\n")
+      (row "Mem:" (lit (slice int64) total (- total rest kept) rest (aget has "Shmem:") kept (aget has "MemAvailable:")))
+      (row "Swap:" (lit (slice int64) swap (- swap (aget has "SwapFree:")) (aget has "SwapFree:")))
+      0)))
+
+(go/func hostname ^int [^{:tag (* Call)} c]
+  (when (or (.Has c \F) (> (len (.-Args c)) 0)) (return (.fail c "the name is only shown here, never set")))
+  (let [name (unameOf \n)
+        ^{:tag (slice string)} places (zero (slice string))
+        full ""]
+    (when (or (.Has c \f) (.Has c \d) (.Has c \i))
+      (let [(values text _) (look/Text "/etc/hosts")]
+        (range [line (strings/Lines text)]
+          (let [(values said _ _) (strings/Cut line "#")
+                f (strings/Fields said)]
+            (range [i word f]
+              (when (and (> i 0) (== word name) (strings/Contains (aget f 0) ".") (not (strings/Contains (aget f 0) ":")))
+                (set! places (append places (aget f 0)))
+                (when (== full "") (set! full (aget f 1)))
+                (break))))))
+      (when (== full "") (return (.fail c (+ name ": /etc/hosts has no address for it"))))
+      (set! name full))
+    (let [(values first behindIt dotted) (strings/Cut name ".")]
+      (cond (.Has c \f) (.Say (.-Out c) (+ name "\n"))
+            (.Has c \s) (.Say (.-Out c) (+ first "\n"))
+            (.Has c \d) (when dotted (.Say (.-Out c) (+ behindIt "\n")))
+            (.Has c \i) (.Say (.-Out c) (+ (strings/Join places " ") "\n"))
+            :else (.Say (.-Out c) (+ name "\n"))))
+    0))
+
+;; ---- where: which, pwd, tty
+(go/func runs "runs says whether the place is a file that may be run.\n" ^bool [^string at]
+  (let [(values row err) (look/File at true)]
+    (and (== err nil) (== (look/Kind (aget row look/Mode)) \-) (== (syscall/Access at 1) nil))))
+(go/func which ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (let [(values path there) (syscall/Getenv "PATH")]
+    (when (not there) (set! path "/sbin:/usr/sbin:/bin:/usr/bin"))
+    (range [_ name (.-Args c)]
+      (let [found false]
+        (if (strings/Contains name "/")
+          (when (runs name) (set! found true) (.Say (.-Out c) (+ name "\n")))
+          (range [_ at (strings/Split path ":")]
+            (when (!= at "") (set! at + "/"))
+            (when (and (!= name "") (runs (+ at name)))
+              (set! found true)
+              (.Say (.-Out c) (+ at name "\n"))
+              (when (not (.Has c \a)) (break)))))
+        (when (not found) (set! (.-status c) 1))))
+    0))
+(go/func pwd ^int [^{:tag (* Call)} c]
+  (let [(values at err) (syscall/Getwd)]
+    (when (!= err nil) (return (.fail c (+ "getcwd: " (reason err)))))
+    (.Say (.-Out c) (+ at "\n"))
+    0))
+(go/func tty ^int [^{:tag (* Call)} c]
+  (when (> (len (.-Args c)) 0) (.complain c "ignoring all arguments"))
+  (set! (.-status c) 0)
+  (let [^{:tag (array 16 uint64)} state (zero (array 16 uint64))
+        fd (.-fd (.-In c))]
+    (when (>= fd 0)
+      (let [(values _ _ err) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr fd) syscall/TCGETS (conv uintptr (conv unsafe/Pointer (addr state))))
+            (values name e) (look/Target (+ "/proc/self/fd/" (strconv/Itoa fd)))]
+        (when (and (== err 0) (== e nil)) (.Say (.-Out c) (+ name "\n")) (return 0))))
+    (.Say (.-Out c) "not a tty\n")
+    1))

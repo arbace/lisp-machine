@@ -1,0 +1,26 @@
+# The ID registers of an Apple M2 Max as Hypervisor.framework shows them to a guest: shown by the framework on an M2 Max, macOS 26.7.1 (the guest `idregs` of
+# Arbace's tools/mac-first, 31 December 2026). For the processor in software (-idregs, in the form of Arbace's test/asm/a64m/idregs-*.txt), so that a guest sees
+# here the processor that it will see there. "shown" is the framework's value where ours differs: a64i lacks what the field promises, and would be silent or
+# wrong; what went stands behind it by its bit. A field that stays and that a64i lacks ends the run by name when it is used: pages of 16 KiB.
+s3_0_c0_c0_0 610f0000	# midr_el1
+s3_0_c0_c0_5 80000000	# mpidr_el1: as set by the monitor
+s3_0_c0_c0_6 0	# revidr_el1
+s3_0_c0_c4_0 1101000000110011	# id_aa64pfr0_el1: shown 1101000010110011; 28 RAS (its registers: disr_el1, erridr_el1, ...)
+s3_0_c0_c4_1 0	# id_aa64pfr1_el1: shown 1; 0 BTI
+s3_0_c0_c4_4 0	# id_aa64zfr0_el1
+s3_0_c0_c5_0 10305006	# id_aa64dfr0_el1
+s3_0_c0_c5_1 0	# id_aa64dfr1_el1
+s3_0_c0_c5_4 0	# id_aa64afr0_el1
+s3_0_c0_c5_5 0	# id_aa64afr1_el1
+s3_0_c0_c6_0 21100110212120	# id_aa64isar0_el1: shown 221100110212120; 56 tlbi of a range and of the outer domain
+s3_0_c0_c6_1 1100211000	# id_aa64isar1_el1: shown 111110211402; 0 dc cvap and cvadp, 8 and 28 pointer authentication, 40 cfp, dvp and cpp, 44 BF16
+s3_0_c0_c6_2 0	# id_aa64isar2_el1
+s3_0_c0_c7_0 10000f100002	# id_aa64mmfr0_el1: 40 bits, 4 and 16 KiB, an ASID of 8 bits
+s3_0_c0_c7_1 11110000	# id_aa64mmfr1_el1: shown 11212000; 12 the tables' bits that TCR_EL1 can switch off, 20 at s1e1rp and s1e1wp (PAN itself stays)
+s3_0_c0_c7_2 1000100000001	# id_aa64mmfr2_el1: shown 1001001100001011; 4 UAO, 12 IESB, 36 a program's read of these registers told as a trap, 60 E0PD
+s3_1_c0_c0_1 81000023	# clidr_el1
+s3_3_c0_c0_1 8444c004	# ctr_el0
+s3_3_c0_c0_7 4	# dczid_el0
+s3_3_c14_c0_0 16e3600	# cntfrq_el0: 24 MHz
+# Not shown there, for it wasn't asked yet: aidr_el1, which Linux reads. Zero is ours, not the Mac's. ccsidr_el1 is left out: a read of it ends the run by name.
+s3_1_c0_c0_7 0

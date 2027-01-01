@@ -6,7 +6,7 @@ A kernel linked at the prompt is booted inside the machine and compared, and ano
 
 The kernels, by the names the scripts use: **the machine's kernel**, `b4` by gcc and `b4-own` by Arbace's own tools (`plan/OWN.md`); **the kernel with sockets**, `b4c`; **the smallest kernel**, `k0`; **Alpine's configuration**, `alp`.
 The machine's kernel is meant where no other is named, and what was measured before 2026-12-29 was measured on gcc's build of it. The disk holds one executable, Arbace's stage 0, as
-`/arbace`, our own first program (`init/first.c`), and files of Arbace: `/init.ae` (`init/user.ae`), `/prompt.ae`, the terminal, `/words.ae`, `/editor.ae` and others (below).
+`/arbace`, our own first program (`init/first.c`), and files of Arbace: `/init.ae` (`init/user.ae`), `/prompt.ae`, the terminal, `/look.ae`, `/words.ae`, `/editor.ae` and others (below).
 
 ## See it
 
@@ -99,7 +99,7 @@ script is killed, and refuses in one line where it can't set it (no terminal, or
 
 ## The everyday words, and an editor
 
-`(help)` lists them, `(help "ls")` tells all of one. They are Arbace's functions (`init/words.ae`); a list is a vector of maps, which the prompt draws as a table: `(ls)` to look at,
+`(help)` lists them, `(help "ls")` tells all of one. They are Arbace's functions (`init/words.ae`; what the kernel tells of files, disks and processes is found by `init/look.ae`, the same forms that `cmd/`'s `ls`, `df` and `ps` look with); a list is a vector of maps, which the prompt draws as a table: `(ls)` to look at,
 `(map :name (ls))` to go on with. They read what the kernel documents, `/proc`, `/sys` and the system calls; no other system's tool or its text was looked at for them.
 
 | | |
@@ -108,6 +108,7 @@ script is killed, and refuses in one line where it can't set it (no terminal, or
 | editing | `edit` |
 | what runs | `ps` `stop` `mem` `run` `reaped` |
 | the machine | `machine` `now` `uptime` `messages` `mounts` `kernel` `keep` `halt` |
+| Alpine's commands | `commands`: loads the ninety that are written anew in forms, and prints their names by kind. Then `(commands/sort "-n" "/file")` gives the text; the first of a kind takes some seconds ([COMMANDS.md](COMMANDS.md)). They refuse no more than Alpine's do, `rm` among them |
 
 **The editor**, `(edit "/twice.ae")` (`init/editor.ae`), takes the whole screen. In a text of Arbace's, brackets and quotes come and go in pairs, the partner of the one at the cursor is
 marked, a new line is indented; **Ctrl-R evaluates the form at the cursor, Ctrl-T the whole one about it**, and the answer stands below. Ctrl-S saves, Ctrl-Q leaves, Ctrl-O shows all keys.
@@ -131,7 +132,7 @@ The names above, the keys, `(edit)` without a name, a list as a table and the mo
 
 ## What is on the disk, and what stays
 
-ext2, 16 MiB, `/first`, `/init.ae`, `/words.ae`, `/editor.ae` and the empty places of proc, sysfs, devtmpfs, tmpfs and of the executable. **The executable has a disk of its own**, which nobody writes: `/first` (`init/first.c`, 9 KB by our own back end and linker) mounts it at `/exe`, puts `/exe/arbace` at `/arbace` and becomes it. Before, each of the three images held it whole, 2.5 GB together; now it is there once. The monitor holds the disk in memory: what is written at the prompt is
+ext2, 16 MiB, `/first`, `/init.ae`, `/look.ae`, `/words.ae`, `/editor.ae` and the empty places of proc, sysfs, devtmpfs, tmpfs and of the executable. **The executable has a disk of its own**, which nobody writes: `/first` (`init/first.c`, 9 KB by our own back end and linker) mounts it at `/exe`, puts `/exe/arbace` at `/arbace` and becomes it. Before, each of the three images held it whole, 2.5 GB together; now it is there once. The monitor holds the disk in memory: what is written at the prompt is
 gone at the end. So every boot starts from the same
 bytes, but for one:
 
@@ -145,7 +146,7 @@ bytes, but for one:
   `(keep)` says that. The whole image, 16 MiB, is written each time: 0.2 to 0.6 s on this host, as it was busy, so there is no journal and the file's form is what it was.
 - **One machine at a time.** The monitor itself holds the lock, so it lasts as long as the machine does, also when the script is killed. The second is refused by name.
 - **An older disk.** Its label holds the number of its form, `demo-kept-1`; another number, another disk, a cut or a faulty one is refused by name and left as it is. A disk of an older image works: the
-  machine's own files on it (`first`, `init.ae`, `words.ae`, `editor.ae`) are made the present ones. One that you changed, told by its date, stays and is named; `bin/boot-user kept-renew` puts the machine's in its
+  machine's own files on it (`first`, `init.ae`, `look.ae`, `words.ae`, `editor.ae`) are made the present ones. One that you changed, told by its date, stays and is named; `bin/boot-user kept-renew` puts the machine's in its
   place and yours beside it, `words.ae.yours`. That is also the way out when such a change stops the machine from starting; the script says so.
 - **Nothing recorded sees it.** Every other step boots an image made from the repository.
 

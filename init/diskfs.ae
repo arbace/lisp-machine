@@ -371,7 +371,7 @@
     (catch Exception e (if (::fault (ex-data e)) [(.getMessage e)] (throw e)))))
 
 ;; ---------------------------------------------------------------- a file put into a disk that is there
-;; What the machine does to the user's disk (kept-renew): a file of the root directory replaced or added. Only the first superblock and descriptors are
+;; What the machine does to the user's disk (kept-renew): a file replaced or added, a directory added. Only the first superblock and descriptors are
 ;; written, as Linux does.
 (defn- bump! "Adds BY to the number of SIZE bytes at AT of the file." [^RandomAccessFile f at size by]
   (let [b (bytes-at f at size), x (disk/le b)]
@@ -434,10 +434,10 @@
 
 (defn- room "What an entry of the name NAME takes." ^long [^String name] (* 4 (quot (+ 8 (alength (disk/utf8 name)) 3) 4)))
 
-(defn- entry-bytes [d ^bytes block at len ino ^String name]
+(defn- entry-bytes [d ^bytes block at len ino ^String name type]
   (let [x (disk/le block), nm (disk/utf8 name)]
     (.putInt x (int at) (unchecked-int ino)) (.putShort x (int (+ at 4)) (unchecked-short len))
-    (.put x (int (+ at 6)) (unchecked-byte (alength nm))) (.put x (int (+ at 7)) (unchecked-byte (if (pos? (bit-and (long (:incompat (:super d))) 2)) 1 0)))
+    (.put x (int (+ at 6)) (unchecked-byte (alength nm))) (.put x (int (+ at 7)) (unchecked-byte (if (pos? (bit-and (long (:incompat (:super d))) 2)) (disk/entry-types type) 0)))
     (System/arraycopy nm 0 block (+ (long at) 8) (alength nm))))
 
 (defn- write-block! [d b ^bytes bytes]
@@ -457,7 +457,7 @@
                (write-block! d b block)
                (:ino e))))))
 
-(defn- add-entry! "The name NAME for the inode INO into the directory of the inode DIR, in the first room there is, else in a block more." [d dir name ino]
+(defn- add-entry! "The name NAME for the inode INO, a TYPE, into the directory of the inode DIR, in the first room there is, else in a block more." [d dir name ino type]
   (let [n (inode d dir), bs (long (:bs (:shape d))), need (room name)
         {:keys [data indirect]} (blocks-of d n)]
     (or (first (for [b data
@@ -466,7 +466,7 @@
                      :when e]
                  (let [used (if (zero? (long (:ino e))) 0 (room (:name e)))]
                    (when (pos? used) (.putShort (disk/le block) (int (+ (long (:at e)) 4)) (unchecked-short used)))
-                   (entry-bytes d block (+ (long (:at e)) used) (- (long (:len e)) used) ino name)
+                   (entry-bytes d block (+ (long (:at e)) used) (- (long (:len e)) used) ino name type)
                    (write-block! d b block)
                    true)))
         (let [k (quot (long (:size n)) bs), p (quot bs 4)
@@ -481,20 +481,40 @@
                                  (.putInt (disk/le x) (int (* 4 (- k 12))) (unchecked-int new))
                                  (write-block! d ind x)
                                  (if (pos? old) 1 (do (patch-inode! d dir [88 4 ind]) 2))))]
-          (entry-bytes d block 0 bs ino name)
+          (entry-bytes d block 0 bs ino name type)
           (write-block! d new block)
           (patch-inode! d dir [4 4 (* bs (inc k))] [28 4 (+ (long (:sectors n)) (* (long more) (quot bs 512)))])
           true))
     (patch-inode! d dir [32 4 (bit-and-not (long (:flags n)) 0x1000)])))  ; an index of names, if it had one, holds no more
 
+(defn- place-of "The inode of the directory that PATH lies in, which must be there, and its last name." [d path]
+  (let [path (str path), i (.lastIndexOf path "/"), name (subs path (inc i))
+        _ (when-not (and (= \/ (first path)) (not (#{"" "." ".."} name)) (<= (alength (disk/utf8 name)) 255)) (fault "no name for a file: " path))
+        in (lookup d (subs path 0 i))]
+    (when-not (= :dir (:type in)) (fault "no directory for " path))
+    [(:ino in) name]))
+
+(defn mkdir!
+  "Makes the directory PATH of the disk D, opened to be changed: empty, root's, mode 0755, at time 0."
+  [d path]
+  (let [[dir name] (place-of d path), _ (when (lookup d path) (fault path " is there already"))
+        {:keys [shape]} d, bs (long (:bs shape))
+        [g i] (take! d :inodes 10), ino (inc (+ (* (long g) (long (:ipg shape))) (long i)))
+        [b] (#'disk/dir-blocks bs [["." ino :dir] [".." dir :dir]] 1)
+        {:keys [roots blocks]} (#'disk/map-blocks shape (:file d) (fn [] (let [n (take-block! d)] (write-block! d n b) n)) 1)]
+    (write-inode! d ino (#'disk/inode-bytes {:node {:type :dir :mode 0755 :uid 0 :gid 0 :mtime 0} :links 2 :roots roots :size bs :blocks blocks} shape 0))
+    (add-entry! d dir name ino :dir)
+    (patch-inode! d dir [26 2 (inc (long (:links (inode d dir))))])                                   ; its .. names the one above
+    (bump! (:file d) (+ (* (inc (long (:first shape))) bs) (* 32 (long g)) 16) 2 1)                   ; the group has a directory more
+    ino))
+
 (defn put!
-  "Makes /NAME of the disk D, opened to be changed, a file of the bytes B and the mode MODE, at time 0, in place of the file of that name."
+  "Makes the file PATH of the disk D, opened to be changed, in a directory that is there, of the bytes B and the mode MODE, at time 0, in place of the file of that name."
   [d path ^bytes b mode]
-  (let [name (subs (str path) 1)
-        _ (when-not (and (= \/ (first (str path))) (not= "" name) (neg? (.indexOf name "/")) (<= (alength (disk/utf8 name)) 255)) (fault "no name of the root directory: " path))
+  (let [[dir name] (place-of d path)
         old (lookup d path)]
     (when (and old (not= :file (:type old))) (fault path " is no file"))
-    (when old (unlink! d (remove-entry! d 2 name)))
+    (when old (unlink! d (remove-entry! d dir name)))
     (let [{:keys [shape]} d, bs (long (:bs shape))
           [g i] (take! d :inodes 10)
           ino (inc (+ (* (long g) (long (:ipg shape))) (long i)))
@@ -502,5 +522,5 @@
       (#'disk/fill! shape (:file d) (:data taken) (alength b) (fn [emit] (emit b 0 (alength b))))
       (write-inode! d ino (#'disk/inode-bytes {:node {:type :file :mode mode :uid 0 :gid 0 :mtime 0} :links 1 :roots (:roots taken) :size (alength b) :blocks (:blocks taken)}
                                              shape 0))
-      (add-entry! d 2 name ino)
+      (add-entry! d dir name ino :file)
       ino)))

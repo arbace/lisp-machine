@@ -39,7 +39,7 @@ user=> (trust)
 :mozilla
 user=> (why #(fetch "https://web.test/"))
 :verify
-user=> (import '(java.net InetAddress InetSocketAddress Socket))
+user=> (import '(java.util Arrays) '(java.net InetAddress InetSocketAddress Socket))
 java.net.Socket
 user=> (defn to [host port] (doto (Socket.) (.setSoTimeout 20000) (.connect (InetSocketAddress. (InetAddress/getByName host) (int port)) 20000)))
 #'user/to
@@ -51,7 +51,7 @@ user=> (def sent (let [b (byte-array 300000)] (dotimes [i (alength b)] (aset-byt
 #'user/sent
 user=> (defn all [c] (.readAllBytes (.getInputStream c)))
 #'user/all
-user=> (defn echo [] (with-open [c (to "echo.test" 7)] (future (.write (.getOutputStream c) sent) (.shutdownOutput c)) (java.util.Arrays/equals (all c) sent))user=> tream c) sent) (.shutdownOutput c)) (java.util.Arrays/equals (all c) sent)))[K[83C
+user=> (defn echo [] (with-open [c (to "echo.test" 7)] (future (.write (.getOutputStream c) sent) (.shutdownOutput c)) (Arrays/equals (all c) sent)))
 #'user/echo
 user=> (echo)
 true

@@ -1,0 +1,146 @@
+(in-ns 'go.lispm.text)
+(go/file "part.go" :imports [[bytes "bytes"] [syscall "syscall"]])
+
+(go/func older "older turns an old spelling, one of the SIGNS and a number, into -n: only the first word may be one.\n"
+  [^{:tag (* Call)} c ^string signs]
+  (when (> (len (.-Args c)) 0)
+    (let [a (aget (.-Args c) 0)]
+      (when (and (> (len a) 1) (>= (bytes/IndexByte (conv (slice byte) signs) (aget a 0)) 0) (> (digits (subslice a 1)) 0))
+        (when (== (aget a 0) \-) (set! a (subslice a 1)))
+        (set! (.-Args c) (append (lit (slice string) (+ "-n" a)) (spread (subslice (.-Args c) 1))))))))
+
+(go/type part "Which part is asked for.\n" (struct ^int n ^bool bytes ^bool turned ^bool named)) ; turned: counted from the other end; named: with the file's name above
+
+(go/method part "part reads the options; TURN is the sign that turns the count around.\n" [^{:tag (* Call)} c ^byte turn] :results [^part p ^bool ok]
+  (set! (values (.-n p) (.-named p)) (values 10 (> (len (.-Args c)) 1)))
+  (range [_ o (.-given c)]
+    (switch (.-letter o)
+      (case [\q] (set! (.-named p) false))
+      (case [\v] (set! (.-named p) true))
+      (case [\n \c]
+        (let [v (.-value o)]
+          (set! (.-bytes p) (or (.-bytes p) (== (.-letter o) \c)))
+          (set! (.-turned p) (and (!= v "") (== (aget v 0) turn)))
+          (when (and (!= v "") (or (.-turned p) (and (== turn \+) (== (aget v 0) \-)))) (set! v (subslice v 1)))
+          (set! (values (.-n p) ok) (.counted c v))
+          (when (not ok) (return))))))
+  (return p true))
+
+(go/func head ^int [^{:tag (* Call)} c]
+  (let [(values p ok) (.part c \-)]
+    (when (not ok) (return (.-Bad c)))
+    (let [parted (fn [^{:tag (* In)} in ^int i]
+                   (when (.-named p)
+                     (when (> i 0) (.Byte (.-Out c) \newline))
+                     (.Say (.-Out c) (+ "==> " (.-Name in) " <==\n")))
+                   (cond (.-turned p) (allBut in (.-Out c) p)
+                         (.-bytes p) (for [left (.-n p)] (> left 0) _
+                                       (let [piece (.Piece in)]
+                                         (when (== (len piece) 0) (break))
+                                         (set! piece (subslice piece _ (min left (len piece))))
+                                         (.Write (.-Out c) piece)
+                                         (set! left - (len piece))))
+                         :else (for [left (.-n p)] (> left 0) (dec! left)
+                                 (let [(values line ended ok) (.Line in \newline)]
+                                   (when (not ok) (break))
+                                   (.Write (.-Out c) line)
+                                   (when ended (.Byte (.-Out c) \newline))))))]
+      (.each c parted)
+      0)))
+
+(go/func allBut "allBut writes everything but the last n: what is read stays until as much has come behind it.\n" [^{:tag (* In)} in ^{:tag (* Out)} out ^part p]
+  (while true
+    (let [there (subslice (.-buf in) (.-at in) (.-end in))
+          keep (- (len there) (tailOf there p))]
+      (.Write out (subslice there _ (- (len there) keep)))
+      (set! (.-at in) + (- (len there) keep))
+      (when (not (.more in)) (break))))
+  (let [there (.Piece in)]
+    (.Write out (subslice there _ (tailOf there p)))))
+
+(go/func tailOf "tailOf is where in B its last n bytes or lines begin; a last line may lack its end.\n" ^int [^{:tag (slice byte)} b ^part p]
+  (when (.-bytes p) (return (max 0 (- (len b) (.-n p)))))
+  (when (== (.-n p) 0) (return (len b)))
+  (let [at (len b)]
+    (when (and (> at 0) (== (aget b (- at 1)) \newline)) (dec! at))
+    (for [left (.-n p)] (> left 0) (dec! left)
+      (set! at (bytes/LastIndexByte (subslice b _ at) \newline))
+      (when (< at 0) (return 0)))
+    (+ at 1)))
+
+(go/func tail ^int [^{:tag (* Call)} c]
+  (let [(values p ok) (.part c \+)
+        ^{:tag (slice (* In))} ins (zero (slice (* In)))]
+    (when (not ok) (return (.-Bad c)))
+    (let [(values pause fine) (.counted c (.Last c \s "1"))]
+      (when (not fine) (return (.-Bad c)))
+      (let [names (.-Args c)]
+        (when (== (len names) 0) (set! names (lit (slice string) "-")))
+        (range [_ name names]
+          (let [(values in err) (.open c name)]
+            (when (!= err nil) (.closed c name err) (continue))
+            (when (and (== name "-") (> (len (.-Args c)) 0)) (set! (.-Name in) "-"))
+            (set! ins (append ins in))))
+        (when (== (len ins) 0) (return (.fail c "no files")))
+        (when (and (== (len ins) 1) (not (.Has c \v))) (set! (.-named p) false))
+        (range [i in ins]
+          (when (.-named p) (title c i in))
+          (if (.-turned p) (fromOn in (.-Out c) p) (lastOf in (.-Out c) p))
+          (.unread c in))
+        (when (or (.Has c \f) (.Has c \F)) (follow c ins (.-named p) (.Has c \F) pause))
+        0))))
+(go/func title [^{:tag (* Call)} c ^int i ^{:tag (* In)} in]
+  (when (> i 0) (.Byte (.-Out c) \newline))
+  (.Say (.-Out c) (+ "==> " (.-Name in) " <==\n")))
+
+(go/func fromOn "fromOn writes from the nth byte or line on; the first is 1, and 0 means it too.\n" [^{:tag (* In)} in ^{:tag (* Out)} out ^part p]
+  (for [left (- (.-n p) 1)] (> left 0) _
+    (if (.-bytes p)
+      (let [piece (.Piece in)]
+        (when (== (len piece) 0) (return))
+        (let [n (min left (len piece))]
+          (set! left - n)
+          (set! (.-at in) - (- (len piece) n))))
+      (do (when [(values _ _ ok) (.Line in \newline)] (not ok) (return))
+          (dec! left))))
+  (pass in out))
+
+(go/func lastOf "lastOf writes the last n. Of a long file only the end is read, twice as much each time it doesn't suffice; else what can't be asked for any more is dropped as it goes by.\n"
+  [^{:tag (* In)} in ^{:tag (* Out)} out ^part p]
+  (let [^syscall/Stat_t s (zero syscall/Stat_t)]
+    (when (and (> (.-fd in) 0) (== (syscall/Fstat (.-fd in) (addr s)) nil) (== (bit-and (.-Mode s) syscall/S_IFMT) syscall/S_IFREG))
+      (for [size full] (< (conv int64 size) (.-Size s)) (set! size * 2)
+        (syscall/Seek (.-fd in) (- (.-Size s) (conv int64 size)) 0)
+        (while (and (< (- (.-end in) (.-at in)) size) (.more in)))
+        (let [there (.Piece in)
+              at (tailOf there p)]
+          (when (> at 0) (.Write out (subslice there at)) (pass in out) (return))))
+      (syscall/Seek (.-fd in) 0 0)
+      (set! (.-over in) false)))
+  (while (.more in)
+    (when (>= (- (.-end in) (.-at in)) (/ (len (.-buf in)) 2)) (set! (.-at in) + (tailOf (subslice (.-buf in) (.-at in) (.-end in)) p))))
+  (let [there (.Piece in)]
+    (.Write out (subslice there (tailOf there p)))))
+
+(go/func follow "follow writes what the files grow by, looking every PAUSE seconds, for ever. By its NAME a file is opened again when another has taken its place.\n"
+  [^{:tag (* Call)} c ^{:tag (slice (* In))} ins ^bool named ^bool name ^int pause]
+  (let [front (- (len ins) 1)] ; whose name was written last
+    (while (== (.-Err (.-Out c)) nil)
+      (.Flush (.-Out c))
+      (let [wait (syscall/NsecToTimespec (* (conv int64 pause) 1000000000))] (syscall/Nanosleep (addr wait) nil))
+      (range [i in ins]
+        (when (and name (> (.-fd in) 0))
+          (let [(values ^syscall/Stat_t now ^syscall/Stat_t then) (zero syscall/Stat_t)]
+            (syscall/Fstat (.-fd in) (addr then))
+            (when (and (== (syscall/Stat (.-Name in) (addr now)) nil) (or (!= (.-Ino now) (.-Ino then)) (!= (.-Dev now) (.-Dev then))))
+              (let [(values anew err) (.open c (.-Name in))]
+                (when (== err nil)
+                  (.Say (.-Err c) (+ "tail: " (.-Name in) " has been replaced; following end of new file\n")) (.Flush (.-Err c))
+                  (.Close in)
+                  (set! @in @anew))))))
+        (set! (.-over in) false)
+        (while true
+          (let [piece (.Piece in)]
+            (when (== (len piece) 0) (break))
+            (when (and named (!= front i)) (title c 1 in) (set! front i))
+            (.Write (.-Out c) piece)))))))

@@ -1,0 +1,433 @@
+(in-ns 'go.lispm.text)
+(go/file "alter.go" :doc "What makes names and takes them away, and what changes the modes, owners and times of files: mkdir rmdir rm mktemp chmod chown touch.\n"
+  :imports [[rand "math/rand/v2"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [look "lispm/look"]])
+
+(go/const working -100) ; in the place of an open directory: names are read from where we are
+
+;; ---- questions
+(go/method agreed "agreed asks at the error output and reads a line; whether it begins with a y.\n" ^bool [^{:tag (* Call)} c ^string question]
+  (.Flush (.-Out c))
+  (.Say (.-Err c) (+ (.-Name c) ": " question "? "))
+  (.Flush (.-Err c))
+  (let [(values line _ _) (.Line (.-In c) \newline)
+        answer (strings/TrimLeft (conv string line) " \t")]
+    (or (strings/HasPrefix answer "y") (strings/HasPrefix answer "Y"))))
+(go/method personal "personal says whether a person sits at the input: then what is guarded against writing is asked about.\n" ^bool [^{:tag (* Call)} c]
+  (> (.columns (addr (lit Out :fd (.-fd (.-In c))))) -1))
+(go/func guarded "guarded says whether a file is there that we may not write.\n" ^bool [^string path]
+  (let [err (syscall/Access path 2)] (and (!= err nil) (!= err syscall/ENOENT))))
+
+;; ---- modes
+(go/func remoded
+  "remoded is MODE as WORDS change it, 755 or u+x,go=r, and false when they say nothing of the kind. Where a clause names nobody, MASK, the bits a new file goes without, holds back. An = clears first, so that =u finds nothing to copy, as Alpine's.\n"
+  [^string words ^int64 mode ^int64 mask ^bool folder] :results [int64 bool]
+  (when (and (!= words "") (== (strings/Trim words "01234567") ""))
+    (let [v (conv int64 0)]
+      (range [_ d (conv (slice byte) words)]
+        (set! v (bit-or (* v 8) (conv int64 (- d \0))))
+        (when (> v 07777) (return 0 false)))
+      (return v true)))
+  (range [_ clause (strings/Split words ",")]
+    (when (== clause "") (continue))
+    (let [signs (strings/TrimLeft clause "ugoa")
+          whose (conv int64 0)]
+      (when (== signs "") (return 0 false))
+      (range [_ who (conv (slice byte) (strings/TrimSuffix clause signs))]
+        (switch who
+          (case [\u] (set! whose bit-or 04700))
+          (case [\g] (set! whose bit-or 02070))
+          (case [\o] (set! whose bit-or 0007))
+          (case [\a] (set! whose 07777))))
+      (let [reach whose]
+        (when (== whose 0) (set! whose 07777) (set! reach (bit-and-not 07777 mask)))
+        (while (!= signs "")
+          (let [sign (aget signs 0)
+                rest (strings/TrimLeft (subslice signs 1) "rwxXstugo") ; what one sign goes on to
+                named (strings/TrimSuffix (subslice signs 1) rest)
+                bits (conv int64 0)]
+            (set! signs rest)
+            (when (== (strings/IndexByte "+-=" sign) -1) (return 0 false))
+            (when (== sign \=) (set! mode bit-and-not whose))
+            (range [_ name (conv (slice byte) named)]
+              (switch name
+                (case [\r] (set! bits bit-or 0444))
+                (case [\w] (set! bits bit-or 0222))
+                (case [\x] (set! bits bit-or 0111))
+                (case [\X] (when (or folder (!= (bit-and mode 0111) 0)) (set! bits bit-or 0111)))
+                (case [\s] (set! bits bit-or 06000))
+                (case [\t] (set! bits bit-or 01000))
+                (default ; the bits another has, and nothing beside them
+                  (when (> (len named) 1) (return 0 false))
+                  (set! bits (* (bit-and (>> mode (conv uint (* 3 (strings/IndexByte "ogu" name)))) 7) 0111)))))
+            (if (== sign \-) (set! mode bit-and-not (bit-and bits reach)) (set! mode bit-or (bit-and bits reach))))))))
+  (return mode true))
+(go/func heldBack "heldBack is the mask of this process: the bits a new file goes without.\n" ^int64 []
+  (let [mask (syscall/Umask 0)]
+    (syscall/Umask mask)
+    (conv int64 mask)))
+
+(go/func chmod ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)] ; -w and -rwx are modes, though they look like options: the first such word is taken out before the options are read
+    (range [i a args]
+      (when (or (== a "--") (not (strings/HasPrefix a "-"))) (break))
+      (when (and (> (len a) 1) (== (strings/IndexByte "-Rcvf" (aget a 1)) -1))
+        (set! (.-Args c) (append (append (lit (slice string)) (spread (subslice args _ i))) (spread (subslice args (+ i 1)))))
+        (when (not (.options c "Rcvf")) (return (.-Bad c)))
+        (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+        (return (.chmod c a (.-Args c))))))
+  (when (not (.options c "Rcvf")) (return (.-Bad c)))
+  (when (< (len (.-Args c)) 2) (return (.wrong c "")))
+  (.chmod c (aget (.-Args c) 0) (subslice (.-Args c) 1)))
+(go/method chmod ^int [^{:tag (* Call)} c ^string words ^{:tag (slice string)} places]
+  (let [mask (heldBack)]
+    (range [_ place places] (when (not (.remode c place words mask true)) (break)))
+    0))
+(go/method remode "remode changes the mode at a place, then of what is in it. A link among those is left out; one that is an operand stands for what it leads to, but is not gone into. False when WORDS are no mode.\n"
+  ^bool [^{:tag (* Call)} c ^string place ^string words ^int64 mask ^bool operand]
+  (let [(values f err) (look/File place false)]
+    (when (!= err nil) (.closed c place err) (return true))
+    (let [kind (look/Kind (aget f look/Mode))]
+      (when (== kind \l)
+        (when (not operand) (return true))
+        (set! (values f err) (look/File place true)))
+      (when (== err nil)
+        (let [before (bit-and (aget f look/Mode) 07777)
+              (values mode ok) (remoded words before mask (== (look/Kind (aget f look/Mode)) \d))]
+          (when (not ok) (.complain c (+ "invalid mode '" words "'")) (return false))
+          (set! err (syscall/Chmod place (conv uint32 mode)))
+          (when (and (== err nil) (or (.Has c \v) (and (.Has c \c) (!= mode before))))
+            (.Say (.-Out c) (+ "mode of '" place "' changed to " (octalOf mode) " (" (subslice (rights mode) 1) ")\n")))))
+      (when (!= err nil)
+        (if (.Has c \f) (set! (.-status c) (.-Bad c)) (.closed c place err)))
+      (when (and (== kind \d) (.Has c \R))
+        (let [(values names err) (look/Names place)]
+          (when (!= err nil) (.closed c place err))
+          (range [_ name names] (when (not (.remode c (within place name) words mask false)) (return false)))))
+      true)))
+(go/func octalOf "octalOf is a mode in four digits.\n" ^string [^int64 mode]
+  (subslice (strconv/FormatInt (+ mode 010000) 8) 1))
+
+;; ---- names made and taken away
+(go/func mkdir ^int [^{:tag (* Call)} c]
+  (let [mask (heldBack)
+        (values mode ok) (remoded (.Last c \m "") 0777 mask false)]
+    (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+    (when (not ok) (return (.fail c (+ "invalid mode '" (.Last c \m "") "'"))))
+    (range [_ place (.-Args c)]
+      (cond (.Has c \p) (when (not (.parents c place mask (.Has c \v))) (continue))
+            (or (== place ".") (== place "/")) (continue))
+      (if (.Has c \m) (.folder c place mode (.Has c \p) true (.Has c \v)) (.folder c place 0777 (.Has c \p) false (.Has c \v))))
+    0))
+(go/method parents "parents makes the directories a place is in, those that lack; whatever the mask, we can go on in them.\n" ^bool [^{:tag (* Call)} c ^string place ^int64 mask ^bool told]
+  (syscall/Umask (conv int (bit-and-not mask 0300)))
+  (defer (syscall/Umask (conv int mask)))
+  (let [last (strings/LastIndexByte (trimmed place) \/)]
+    (for [i 1] (<= i last) (inc! i)
+      (when (and (== (aget place i) \/) (!= (aget place (+ i 1)) \/)) ; as far as the last of several slashes
+        (when (not (.folder c (subslice place _ (+ i 1)) 0777 true false told)) (return false)))))
+  true)
+(go/method folder "folder makes one directory. MAY: one that is there will do. EXACT: with this mode whatever the mask; until then nobody else gets in.\n" ^bool [^{:tag (* Call)} c ^string place ^int64 mode ^bool may ^bool exact ^bool told]
+  (let [first mode]
+    (when exact (set! first (bit-and mode 0700)))
+    (let [err (syscall/Mkdir place (conv uint32 first))]
+      (when (and (== err syscall/EEXIST) may)
+        (let [(values f why) (look/File place true)]
+          (cond (!= why nil) (set! err why)
+                (== (look/Kind (aget f look/Mode)) \d) (return true))))
+      (when (and (== err nil) exact) (set! err (syscall/Chmod place (conv uint32 mode))))
+      (when (!= err nil) (.complain c (+ "can't create directory '" place "': " (reason err))) (return false))
+      (when told (.Say (.-Out c) (+ "created directory: '" place "'\n")))
+      true)))
+
+(go/func rmdir ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (range [_ place (.-Args c)]
+    (while true
+      (when (.Has c \v) (.Say (.-Out c) (+ "rmdir: removing directory, '" place "'\n")))
+      (let [err (syscall/Rmdir place)]
+        (when (!= err nil)
+          (when (not (and (.Has c \i) (or (== err syscall/ENOTEMPTY) (== err syscall/EEXIST)))) (.complain c (+ "'" place "': " (reason err))))
+          (break)))
+      (when (not (.Has c \p)) (break))
+      (set! place (trimmed place))
+      (let [n (strings/LastIndexByte place \/)]
+        (when (<= n 0) (break))
+        (set! place (trimmed (subslice place _ n))))
+      (when (== place ".") (break))))
+  0)
+
+(go/type remover "One run of rm: whether it asks about all, only about what is guarded, or not; nothing is said of what isn't there when it is forced.\n" (struct (* Call) ^bool inward ^bool asks ^bool careful ^bool forced))
+(go/func rm ^int [^{:tag (* Call)} c]
+  (let [r (addr (lit remover :Call c :inward (or (.Has c \r) (.Has c \R))))]
+    (range [_ o (.-given c)]
+      (cond (== (.-letter o) \i) (set! (values (.-asks r) (.-forced r)) (values true false))
+            (== (.-letter o) \f) (set! (values (.-asks r) (.-forced r)) (values false true))))
+    (when (and (== (len (.-Args c)) 0) (not (.-forced r))) (return (.wrong c "")))
+    (when (not (or (.-asks r) (.-forced r))) (set! (.-careful r) (.personal c)))
+    (range [_ place (.-Args c)]
+      (set! place (trimmed place))
+      (let [last (base place)]
+        (cond (or (== last ".") (== last "..")) (.complain c "can't remove '.' or '..'")
+              (and (== place "/") (.-inward r)) (.complain c "can't remove '/', the whole disk")
+              :else (.gone r working place place))))
+    0))
+(go/method gone
+  "gone takes away NAME, read from the directory open as AT, and all that is in it; PATH is how it is told. False when something stays that was to go. Directories are held open on the way: nobody can put a link in the place of one and lead us out.\n"
+  ^bool [^{:tag (* remover)} r ^int at ^string name ^string path]
+  (let [ask (or (.-asks r) (and (.-careful r) (guarded path)))
+        ^error err syscall/EISDIR]
+    (when (and ask (not (.-asks r))) ; a link may always go, whatever it leads to
+      (let [(values kind _) (kindAt at name)] (when (== kind \l) (set! ask false))))
+    (when (not ask)
+      (set! err (syscall/Unlinkat at name))
+      (when (== err nil) (.removed r "" path) (return true)))
+    (let [(values kind why) (kindAt at name)]
+      (cond (and (== why syscall/ENOENT) (.-forced r)) (return true)
+            (== why syscall/ENOENT) (return (.stays r "remove" path why))
+            (!= why nil) (return (.stays r "stat" path why)))
+      (when (!= kind \d)
+        (when ask
+          (when (not (.agreed r (+ "remove '" path "'"))) (return true))
+          (set! err (syscall/Unlinkat at name)))
+        (when (!= err nil) (return (.stays r "remove" path err)))
+        (.removed r "" path)
+        (return true)))
+    (when (not (.-inward r)) (.complain r (+ "'" path "' is a directory")) (return false))
+    (when (and ask (not (.agreed r (+ "descend into directory '" path "'")))) (return true))
+    (let [(values fd err) (syscall/Openat at name (bit-or syscall/O_RDONLY syscall/O_DIRECTORY syscall/O_NOFOLLOW syscall/O_CLOEXEC) 0)]
+      (when (!= err nil) (return (.stays r "open" path err)))
+      (let [(values names err) (look/Within fd)
+            empty (or (== err nil) (.stays r "read" path err))]
+        (range [_ inner names] (when (not (.gone r fd inner (within path inner))) (set! empty false)))
+        (syscall/Close fd)
+        (when (and (not empty) (not (.-asks r))) (return false))
+        (when (and ask (not (.agreed r (+ "remove directory '" path "'")))) (return true)) ; with -i asked even when something stayed, as Alpine's does
+        (when (not empty) (return false))))
+    (let [(values p err) (syscall/BytePtrFromString name)]
+      (when (== err nil)
+        (let [(values _ _ e) (syscall/Syscall syscall/SYS_UNLINKAT (conv uintptr at) (conv uintptr (conv unsafe/Pointer p)) 0x200)] ; AT_REMOVEDIR
+          (when (!= e 0) (set! err e))))
+      (when (!= err nil) (return (.stays r "remove" path err))))
+    (.removed r "directory: " path)
+    true))
+(go/method stays "stays tells what can't be done with a path; false, for it stays.\n" ^bool [^{:tag (* remover)} r ^string what ^string path ^error err]
+  (.complain r (+ "can't " what " '" path "': " (reason err)))
+  false)
+(go/method removed [^{:tag (* remover)} r ^string what ^string path]
+  (when (.Has r \v) (.Say (.-Out r) (+ "removed " what "'" path "'\n"))))
+(go/func kindAt "kindAt is what NAME in the directory open as AT is, itself and not what it leads to.\n" [^int at ^string name] :results [byte error]
+  (let [(values fd err) (syscall/Openat at name (bit-or 010000000 syscall/O_NOFOLLOW syscall/O_CLOEXEC) 0) ; O_PATH: nothing is read, so no right to read is asked for
+        s (lit syscall/Stat_t)]
+    (when (!= err nil) (return 0 err))
+    (defer (syscall/Close fd))
+    (set! err (syscall/Fstat fd (addr s)))
+    (return (look/Kind (conv int64 (.-Mode s))) err)))
+
+(go/func mktemp ^int [^{:tag (* Call)} c]
+  (let [template "tmp.XXXXXX"
+        room (.Last c \p "")
+        ^error err nil]
+    (when (> (len (.-Args c)) 1) (return (.wrong c "")))
+    (when (or (== room "\u0000") (and (not (.Has c \p)) (or (.Has c \t) (== (len (.-Args c)) 0))))
+      (let [(values named _) (syscall/Getenv "TMPDIR")] (set! room named))
+      (when (== room "") (set! room "/tmp")))
+    (when (== (len (.-Args c)) 1) (set! template (aget (.-Args c) 0)))
+    (cond (== room "") (do)
+          (strings/HasPrefix template "/") (set! template (+ (strings/TrimSuffix room "/") template))
+          :else (set! template (within room template)))
+    (let [(values stem ok) (strings/CutSuffix template "XXXXXX")]
+      (when (not ok) (set! err syscall/EINVAL))
+      (while (== err nil)
+        (let [name (make (slice byte) 6)]
+          (range [i name] (set! (aget name i) (aget "ABCDEFGHIJKLMNOPabcdefghijklmnop" (rand/IntN 32))))
+          (set! template (+ stem (conv string name))))
+        (cond (.Has c \u) (let [(values _ gone) (look/File template false)] (cond (== gone nil) (set! err syscall/EEXIST) (!= gone syscall/ENOENT) (set! err gone)))
+              (.Has c \d) (set! err (syscall/Mkdir template 0700))
+              :else (let [(values fd e) (syscall/Open template (bit-or syscall/O_RDWR syscall/O_CREAT syscall/O_EXCL syscall/O_CLOEXEC) 0600)]
+                      (set! err e)
+                      (when (== e nil) (syscall/Close fd))))
+        (when (== err nil) (.Say (.-Out c) (+ template "\n")) (return 0))
+        (when (== err syscall/EEXIST) (set! err nil))))
+    (when (.Has c \q) (return (.-Bad c)))
+    (.fail c (+ ": " (reason err)))))
+
+;; ---- owners
+(go/type ownership "One run of chown: the numbers of the new user and group, -1 for as it is.\n" (struct (* Call) ^int64 user ^int64 group))
+(go/func numbered "numbered is the number of NAME in /etc/passwd or /etc/group, or NAME read as a number; and what stands behind it, a user's own group.\n" [^string name ^string file] :results [^int64 id ^int64 more ^bool ok]
+  (let [(values text _) (look/Text file)
+        (values v err) (strconv/ParseUint name 10 32)
+        number (and (== err nil) (< v 4294967295) (!= (aget name 0) \+))]
+    (range [line (strings/Lines text)]
+      (let [f (strings/Split (strings/TrimSuffix line "\n") ":")]
+        (when (and (> (len f) 3) (or (== (aget f 0) name) (and number (== (aget f 2) name))))
+          (let [(values own err) (strconv/ParseInt (aget f 2) 10 64)
+                (values group _) (strconv/ParseInt (aget f 3) 10 64)]
+            (when (== err nil) (return own group true))))))
+    (return (conv int64 v) -1 number)))
+(go/func chown ^int [^{:tag (* Call)} c]
+  (when (< (len (.-Args c)) 2) (return (.wrong c "")))
+  (let [to (aget (.-Args c) 0)
+        o (addr (lit ownership :Call c :user -1 :group -1))
+        (values user group both) (strings/Cut to ":")
+        ok true
+        own (conv int64 -1)]
+    (when (or (not both) (!= user "")) (set! (values (.-user o) own ok) (numbered user "/etc/passwd")))
+    (when (and ok both)
+      (if (and (== group "") (!= user "")) (set! (.-group o) own)
+        (set! (values (.-group o) _ ok) (numbered group "/etc/group"))))
+    (when (not ok)
+      (cond (not both) (return (.fail c (+ "unknown user " to)))
+            (== user "") (return (.fail c (+ "unknown group " group)))
+            :else (return (.fail c (+ "unknown user/group " (strings/TrimSuffix to ":"))))))
+    (range [_ place (subslice (.-Args c) 1)] (.reown o place true))
+    0))
+(go/method reown
+  "reown gives a place its new owner, but first what is in it. With -R a link is itself changed, unless -H (for an operand) or -L follows it; under those a link met on the way is followed for its owner, by -L gone into.\n"
+  [^{:tag (* ownership)} o ^string place ^bool operand]
+  (let [inward (.Has o \R)
+        follows (or (.Has o \L) (.Has o \H))
+        change syscall/Chown
+        (values f err) (look/File place (or (.Has o \L) (and operand (.Has o \H)) (not (or inward (.Has o \h)))))]
+    (when (!= err nil)
+      (let [(values _ gone) (look/File place false)] ; a link is there, but not what it leads to: that is a failure like another
+        (if (and (.Has o \f) (not follows) (== gone nil)) (set! (.-status o) (.-Bad o)) (.closed o place err)))
+      (return))
+    (when (or (.Has o \h) (and inward (not follows))) (set! change syscall/Lchown))
+    (when (and inward (== (look/Kind (aget f look/Mode)) \d))
+      (let [(values names err) (look/Names place)]
+        (when (!= err nil) (.closed o place err) (return))
+        (range [_ name names] (.reown o (within place name) false))))
+    (set! err (change place (conv int (.-user o)) (conv int (.-group o))))
+    (when (!= err nil)
+      (if (.Has o \f) (set! (.-status o) (.-Bad o)) (.closed o place err))
+      (return))
+    (let [(values user group) (values (.-user o) (.-group o))]
+      (when (== user -1) (set! user (aget f look/User)))
+      (when (== group -1) (set! group (aget f look/Group)))
+      (when (or (.Has o \v) (and (.Has o \c) (or (!= user (aget f look/User)) (!= group (aget f look/Group)))))
+        (.Say (.-Out o) (+ "changed ownership of '" place "' to " (decimal user) ":" (decimal group) "\n"))))))
+
+;; ---- times
+(go/const now 0x3fffffff) ; UTIME_NOW and UTIME_OMIT, in the place of the nanoseconds
+(go/const asItWas 0x3ffffffe)
+(go/func timed "timed gives a place its times, of reading and of writing; or a link itself.\n" ^error [^string place ^{:tag (* (array 2 syscall/Timespec))} times ^bool itself]
+  (let [(values p err) (syscall/BytePtrFromString place)
+        at working
+        how 0]
+    (when (!= err nil) (return err))
+    (when itself (set! how 0x100)) ; AT_SYMLINK_NOFOLLOW
+    (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr at) (conv uintptr (conv unsafe/Pointer p)) (conv uintptr (conv unsafe/Pointer times)) (conv uintptr how) 0 0)]
+      (when (!= e 0) (return e))
+      nil)))
+(go/func touch ^int [^{:tag (* Call)} c]
+  (let [times (lit (array 2 syscall/Timespec) (lit _ :Nsec now) (lit _ :Nsec now))
+        said ""]
+    (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+    (range [_ o (.-given c)] (when (or (== (.-letter o) \d) (== (.-letter o) \t)) (set! said (.-value o))))
+    (when (.Has c \r)
+      (let [like (.Last c \r "")
+            (values f err) (look/File like true)]
+        (when (!= err nil) (return (.fail c (+ "can't stat '" like "': " (reason err)))))
+        (set! (aget times 0) (lit syscall/Timespec :Sec (aget f look/Read) :Nsec (aget f look/ReadNano)))
+        (set! (aget times 1) (lit syscall/Timespec :Sec (aget f look/Written) :Nsec (aget f look/WrittenNano)))))
+    (when (or (.Has c \d) (.Has c \t))
+      (let [(values sec ok) (moment said (.In (time/Now) (zone)))]
+        (when (not ok) (return (.fail c (+ "invalid date '" said "'"))))
+        (set! (values (aget times 0) (aget times 1)) (values (lit syscall/Timespec :Sec sec) (lit syscall/Timespec :Sec sec)))))
+    (let [other times]
+      (when (!= (.Has c \a) (.Has c \m))
+        (if (.Has c \a) (set! (.-Nsec (aget times 1)) asItWas) (set! (.-Nsec (aget times 0)) asItWas)))
+      (range [_ place (.-Args c)]
+        (let [err (timed place (addr times) (.Has c \h))]
+          (when (== err syscall/ENOENT)
+            (when (.Has c \c) (continue))
+            (let [(values fd e) (syscall/Open place (bit-or syscall/O_RDWR syscall/O_CREAT syscall/O_CLOEXEC) 0666)]
+              (set! err e)
+              (when (== e nil)
+                (syscall/Close fd)
+                (when (!= other (lit (array 2 syscall/Timespec) (lit _ :Nsec now) (lit _ :Nsec now))) (set! err (timed place (addr times) false))))))
+          (when (!= err nil) (.closed c place err)))))
+    0))
+
+(go/type date (struct ^int year ^int month ^int day ^int hour ^int minute ^int second ^int east)) ; east: how many seconds its zone is ahead, when it says so
+(go/func moment
+  "moment is the second that TEXT names, as touch takes it: @N, the digits of [[[[[YY]YY]MM]DD]hh]mm[.ss], or one of the shapes below. What is left out is as it is NOW, but for the seconds behind digits, 0.\n"
+  [^string text ^time/Time now] :results [int64 bool]
+  (let [d (lit date (.Year now) (conv int (.Month now)) (.Day now) (.Hour now) (.Minute now) (.Second now) 0)
+        (values digits seconds dot) (strings/Cut text ".")
+        n (len digits)]
+    (when (strings/HasPrefix text "@")
+      (let [(values v err) (strconv/ParseInt (subslice text 1) 10 64)]
+        (return v (and (== err nil) (!= (aget text 1) \+)))))
+    (when (and (>= n 2) (<= n 12) (== (% n 2) 0) (== (strings/Trim digits "0123456789") "") (or (not dot) (.fits (addr (lit date)) "s" seconds)))
+      (set! (.-second d) 0)
+      (when dot (.fits (addr d) "s" seconds))
+      (let [^{:tag (array 6 int)} pairs (zero (array 6 int))] ; from the last to the first
+        (range [i pairs]
+          (when (<= (* 2 (+ i 1)) n) (set! (values (aget pairs i) _) (strconv/Atoi (subslice digits (- n (* 2 i) 2) (- n (* 2 i)))))))
+        (when (or (> (aget pairs 0) 59) (> (aget pairs 1) 23) (> (aget pairs 2) 31) (> (aget pairs 3) 12)) (return 0 false))
+        (set! (.-minute d) (aget pairs 0))
+        (when (>= n 4) (set! (.-hour d) (aget pairs 1)))
+        (when (>= n 6) (set! (.-day d) (aget pairs 2)))
+        (when (>= n 8) (set! (.-month d) (aget pairs 3)))
+        (when (>= n 10) (set! (.-year d) (+ (* 100 (aget pairs 5)) (aget pairs 4))))
+        (when (== n 10) (while (< (.-year d) (- (.Year now) 49)) (set! (.-year d) + 100)))) ; two digits: the nearest such year
+      (return (.unix (addr d) (.Location now)) true))
+    (range [_ shape (lit (slice string) "h:m:s" "h:m" "M.D-h:m:s" "M.D-h:m" "Y.M.D-h:m:s" "Y.M.D-h:m" "N D h:m:s Y" "Y-M-D h:m:s" "Y-M-D h:m" "Y-M-D h" "Y-M-D")]
+      (let [e d]
+        (when (.fits (addr e) shape text) (return (.unix (addr e) (.Location now)) true))))
+    (range [_ shape (lit (slice string) "Y-M-D h:m:s z" "Y-M-D h:m z")]
+      (let [e d]
+        (when (.fits (addr e) shape text) (return (- (.unix (addr e) time/UTC) (conv int64 (.-east e))) true))))
+    (return 0 false)))
+(go/method fits
+  "fits reads TEXT as SHAPE says: Y M D h m s a number, N a month's name, z a zone as +0130, a blank any blanks or none, all else itself. False when it is something else.\n"
+  ^bool [^{:tag (* date)} d ^string shape ^string text]
+  (range [_ want (conv (slice byte) shape)]
+    (let [sign 1
+          wide 2
+          v 0
+          n 0]
+      (switch want
+        (case [\space] (set! text (strings/TrimLeft text " \t\n\u000b\f\r")) (continue))
+        (case [\: \. \-]
+          (when (or (== text "") (!= (aget text 0) want)) (return false))
+          (set! text (subslice text 1))
+          (continue))
+        (case [\N]
+          (let [word (- (len text) (len (strings/TrimLeft (strings/ToLower text) "abcdefghijklmnopqrstuvwxyz")))]
+            (for [m time/January] (<= m time/December) (inc! m)
+              (let [name (.String m)]
+                (when (or (strings/EqualFold (subslice text _ word) name) (strings/EqualFold (subslice text _ word) (subslice name _ 3))) (set! v (conv int m)))))
+            (when (== v 0) (return false))
+            (set! (.-month d) v)
+            (set! text (subslice text word))
+            (continue)))
+        (case [\Y \z]
+          (set! wide 4)
+          (cond (or (strings/HasPrefix text "+") (strings/HasPrefix text "-")) (do (when (== (aget text 0) \-) (set! sign -1)) (set! text (subslice text 1)))
+                (== want \z) (return false))))
+      (while (and (< n wide) (< n (len text)) (>= (aget text n) \0) (<= (aget text n) \9))
+        (set! v (+ (* v 10) (conv int (- (aget text n) \0))))
+        (inc! n))
+      (when (== n 0) (return false))
+      (set! text (subslice text n))
+      (switch want
+        (case [\Y] (set! (.-year d) (* sign v)))
+        (case [\M] (when (or (< v 1) (> v 12)) (return false)) (set! (.-month d) v))
+        (case [\D] (when (or (< v 1) (> v 31)) (return false)) (set! (.-day d) v))
+        (case [\h] (when (> v 23) (return false)) (set! (.-hour d) v))
+        (case [\m] (when (> v 59) (return false)) (set! (.-minute d) v))
+        (case [\s] (when (> v 60) (return false)) (set! (.-second d) v))
+        (case [\z] (when (!= n 4) (return false)) (set! (.-east d) (* sign 60 (+ (* 60 (/ v 100)) (% v 100))))))))
+  (== text ""))
+(go/method unix "unix is the second a date is in a zone. A time that comes twice there, or never, when the clocks are changed, is taken by the clock that is ahead.\n" ^int64 [^{:tag (* date)} d ^{:tag (* time/Location)} at]
+  (let [wall (.Unix (time/Date (.-year d) (conv time/Month (.-month d)) (.-day d) (.-hour d) (.-minute d) (.-second d) 0 time/UTC))
+        ahead (fn ^int64 [^int64 t] (let [(values _ s) (.Zone (.In (time/Unix t 0) at))] (conv int64 s)))
+        a (- wall (ahead (- wall 86400))) ; by the clock of the day before, and of the day after
+        b (- wall (ahead (+ wall 86400)))
+        aFits (== (+ a (ahead a)) wall)
+        bFits (== (+ b (ahead b)) wall)]
+    (cond (and aFits (not bFits)) (return a)
+          (and bFits (not aFits)) (return b))
+    (min a b)))

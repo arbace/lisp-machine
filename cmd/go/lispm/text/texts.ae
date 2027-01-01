@@ -1,0 +1,396 @@
+(in-ns 'go.lispm.text)
+(go/file "texts.go" :doc "Commands that read lines and bytes: cmp comm expand unexpand fold nl paste rev tac shuf split.\n"
+  :imports [[bytes "bytes"] [math "math"] [rand "math/rand/v2"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [utf8 "unicode/utf8"]])
+
+(go/method whole "whole reads an option's value, a number from LEAST to MOST; one that is none is told.\n" [^{:tag (* Call)} c ^string s ^int least ^int most] :results [^int n ^bool ok]
+  (let [bits 63]
+    (when (< most (<< 1 32)) (set! bits 32)) ; as on Alpine: a number of 33 bits is none there
+    (let [(values v err) (strconv/ParseUint s 10 bits)]
+    (cond (or (!= err nil) (!= (digits s) (len s))) (.fail c (+ "invalid number '" s "'"))
+          (or (< (conv int v) least) (> (conv int v) most)) (.fail c (+ "number " s " is not in " (strconv/Itoa least) ".." (strconv/Itoa most) " range"))
+          :else (return (conv int v) true))
+      (return 0 false))))
+(go/method keep "keep writes a line, and its end if it had one.\n" [^{:tag (* Out)} o ^{:tag (slice byte)} line ^bool ended]
+  (.Write o line)
+  (when ended (.Byte o \newline)))
+(go/method blanks "blanks writes N of the byte C.\n" [^{:tag (* Out)} o ^byte c ^int n] (for [] (> n 0) (dec! n) (.Byte o c)))
+
+;; ---- cmp, comm
+(go/func cmpOf ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        silent (.Has c \s)
+        all (.Has c \l)
+        left math/MaxInt
+        ^{:tag (array 2 int)} skip (zero (array 2 int))
+        ^{:tag (array 2 (* In))} ins (zero (array 2 (* In)))]
+    (when (or (== (len names) 0) (> (len names) 4) (and silent all)) (return (.wrong c "")))
+    (when (.Has c \n)
+      (let [(values n ok) (.whole c (.Last c \n "") 0 math/MaxInt)] (when (not ok) (return 1)) (set! left n)))
+    (when (== (len names) 1) (set! names (append names "-")))
+    (range [i s (subslice names 2)]
+      (let [(values n ok) (.counted c s)] (when (not ok) (return 1)) (set! (aget skip i) n)))
+    (range [i name (subslice names _ 2)]
+      (let [(values in err) (.open c name)]
+        (when (!= err nil) (when (not silent) (.complain c (+ name ": " (reason err)))) (return 2))
+        (set! (aget ins i) in)))
+    (when (== (aget ins 0) (aget ins 1)) (return 0))
+    (range [i in ins] (for [n (aget skip i)] (> n 0) _ (let [k (min n (len (.look in)))] (when (== k 0) (break)) (set! (.-at in) + k) (set! n - k))))
+    (let [(values a b at line differ) (values (aget ins 0) (aget ins 1) 1 1 0)]
+      (while (> left 0)
+        (let [(values x y) (values (.look a) (.look b))
+              n (min (len x) (len y) left)]
+          (when (== n 0)
+            (range [i in ins]
+              (when (!= (.-Err in) nil) (when (not silent) (.complain c (+ (aget names i) ": " (reason (.-Err in))))) (return 2)))
+            (when (!= (len x) (len y))
+              (set! differ 1)
+              (when (> (len x) 0) (set! names (subslice names 1)))
+              (when (not silent) (.Flush (.-Out c)) (.Say (.-Err c) (+ "cmp: EOF on " (aget names 0) "\n"))))
+            (break))
+          (set! (values x y) (values (subslice x _ n) (subslice y _ n)))
+          (when (not (bytes/Equal x y))
+            (set! differ 1)
+            (when silent (break))
+            (range [i v x]
+              (when (== v (aget y i)) (continue))
+              (when (not all)
+                (set! line + (bytes/Count (subslice x _ i) (lit (slice byte) \newline)))
+                (.Say (.-Out c) (+ (aget names 0) " " (aget names 1) " differ: byte " (strconv/Itoa (+ at i)) ", line " (strconv/Itoa line) "\n"))
+                (return 1))
+              (.Say (.-Out c) (+ (strconv/Itoa (+ at i)) " " (padded (strconv/FormatUint (conv uint64 v) 8) 3) " " (padded (strconv/FormatUint (conv uint64 (aget y i)) 8) 3) "\n"))))
+          (when (not all) (set! line + (bytes/Count x (lit (slice byte) \newline))))
+          (set! (.-at a) + n)
+          (set! (.-at b) + n)
+          (set! at + n)
+          (set! left - n)))
+      differ)))
+(go/method look "look is what is there and stays to be read, read when nothing is; empty at the end.\n" ^{:tag (slice byte)} [^{:tag (* In)} in]
+  (when (== (.-at in) (.-end in)) (.more in))
+  (subslice (.-buf in) (.-at in) (.-end in)))
+
+(go/func comm ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 2) (return (.wrong c "")))
+  (let [^{:tag (array 2 (* In))} ins (zero (array 2 (* In)))
+        ^{:tag (array 2 (slice byte))} lines (zero (array 2 (slice byte)))
+        ^{:tag (array 2 bool)} there (zero (array 2 bool))
+        (values second both) (values "\t" "\t\t")
+        next (fn [^int i]
+               (let [(values line _ ok) (.Line (aget ins i) \newline)]
+                 (set! (aget lines i) (append (subslice (aget lines i) _ 0) (spread line))) ; its own: both may read one stream
+                 (set! (aget there i) ok)))]
+    (when (.Has c \1) (set! (values second both) (values "" "\t")))
+    (when (.Has c \2) (set! both (subslice both 1)))
+    (range [i name (.-Args c)]
+      (let [(values in err) (.open c name)]
+        (when (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+        (set! (aget ins i) in)))
+    (next 0)
+    (next 1)
+    (while (or (aget there 0) (aget there 1))
+      (let [order (bytes/Compare (aget lines 0) (aget lines 1))]
+        (cond (not (aget there 0)) (set! order 1) (not (aget there 1)) (set! order -1))
+        (cond (< order 0) (do (when (not (.Has c \1)) (.keep (.-Out c) (aget lines 0) true)) (next 0))
+              (> order 0) (do (when (not (.Has c \2)) (.Say (.-Out c) second) (.keep (.-Out c) (aget lines 1) true)) (next 1))
+              :else (do (when (not (.Has c \3)) (.Say (.-Out c) both) (.keep (.-Out c) (aget lines 0) true)) (next 0) (next 1)))))
+    (range [_ in ins] (.unread c in))
+    0))
+
+;; ---- expand, unexpand, fold, nl, paste, rev, tac
+(go/func wideness "wideness is how many columns the characters of B take; what is no character takes one a byte.\n" ^int [^{:tag (slice byte)} b]
+  (let [n 0]
+    (range [_ v b] (when (>= v 128) (set! n -1) (break)))
+    (when (== n 0) (return (len b)))
+    (set! n 0)
+    (while (> (len b) 0)
+      (let [(values r k) (utf8/DecodeRune b)]
+        (if (== k 1) (inc! n) (set! n + (breadth r)))
+        (set! b (subslice b k))))
+    n))
+(go/func expand ^int [^{:tag (* Call)} c]
+  (let [(values stop ok) (.whole c (.Last c \t "8") 1 4294967295)
+        first (.Has c \i)
+        tab (lit (slice byte) \tab)]
+    (when (not ok) (return 1))
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (while true
+          (let [(values line ended ok) (.Line in \newline)
+                column 0]
+            (when (not ok) (break))
+            (while true
+              (let [n (bytes/Index line tab)]
+                (when (or (< n 0) (and first (> (len (bytes/TrimLeft (subslice line _ n) " ")) 0))) (break))
+                (.Write (.-Out c) (subslice line _ n))
+                (set! column + (wideness (subslice line _ n)))
+                (.blanks (.-Out c) \space (- stop (% column stop)))
+                (set! column 0)
+                (set! line (subslice line (+ n 1)))))
+            (.keep (.-Out c) line ended)))))
+    0))
+(go/func unexpand ^int [^{:tag (* Call)} c]
+  (let [(values stop ok) (.whole c (.Last c \t "8") 1 4294967295)
+        all (and (or (.Has c \a) (.Has c \t)) (not (.Has c \f)))]
+    (when (not ok) (return 1))
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (while true
+          (let [(values line ended ok) (.Line in \newline)
+                (values from column) (values 0 0)] ; column: from the last stop on
+            (when (not ok) (break))
+            (while (< from (len line))
+              (let [(values at gap) (values from 0)]
+                (while (and (< at (len line)) (or (== (aget line at) \space) (== (aget line at) \tab)))
+                  (if (== (aget line at) \space) (do (inc! column) (inc! gap))
+                    (do (set! column + (- stop (% column stop))) (set! gap 0)))
+                  (inc! at))
+                (when (>= column stop)
+                  (.blanks (.-Out c) \tab (/ column stop))
+                  (set! column (% column stop))
+                  (set! gap column))
+                (.blanks (.-Out c) \space gap)
+                (when (and (not all) (> at 0)) (set! from at) (break)) ; as on Alpine: also the first blanks behind the first word
+                (set! from at)
+                (while (and (< at (len line)) (!= (aget line at) \space) (!= (aget line at) \tab)) (inc! at))
+                (.Write (.-Out c) (subslice line from at))
+                (set! column (% (+ column (wideness (subslice line from at))) stop))
+                (set! from at)))
+            (.keep (.-Out c) (subslice line from) ended)))))
+    0))
+(go/func fold ^int [^{:tag (* Call)} c]
+  (let [(values width ok) (.whole c (.Last c \w "80") 1 10000)
+        (values bare atBlanks) (values (.Has c \b) (.Has c \s))]
+    (when (not ok) (return 1))
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (while true
+          (let [(values line ended ok) (.Line in \newline)
+                (values from at column blank) (values 0 0 0 -1)] ; blank: behind the last one since from
+            (when (not ok) (break))
+            (while (< at (len line))
+              (let [(values b next) (values (aget line at) (+ column 1))]
+                (when (not bare)
+                  (cond (== b \tab) (set! next (+ column (- 8 (% column 8))))
+                        (== b \backspace) (set! next (max 0 (- column 1)))
+                        (== b \return) (set! next 0)
+                        (== (bit-and b 0xc0) 0x80) (set! next column))) ; within a character
+                (when (and (> next width) (> at from))
+                  (when (and atBlanks (> blank from)) (set! at blank))
+                  (.keep (.-Out c) (subslice line from at) true)
+                  (set! (values from column blank) (values at 0 -1))
+                  (continue))
+                (set! column next)
+                (inc! at)
+                (when (or (== b \space) (== b \tab)) (set! blank at))))
+            (.keep (.-Out c) (subslice line from) ended)))))
+    0))
+(go/func nl ^int [^{:tag (* Call)} c]
+  (let [between (.Last c \s "\t")
+        style (.Last c \b "t")
+        ^{:tag (array 3 int)} numbers (zero (array 3 int)) ; the width, the step, the first
+        text (make (slice byte) 0 32)]
+    (range [i letter (lit (slice byte) \w \i \v)]
+      (let [(values n ok) (.whole c (.Last c letter (aget (lit (array 3 string) "6" "1" "1") i)) 0 2147483647)]
+        (when (not ok) (return 1))
+        (set! (aget numbers i) n)))
+    (let [n (aget numbers 2)]
+      (.each c
+        (fn [^{:tag (* In)} in ^int _]
+          (while true
+            (let [(values line _ ok) (.Line in \newline)]
+              (when (not ok) (break))
+              (if (and (!= style "") (or (== (aget style 0) \a) (and (== (aget style 0) \t) (> (len line) 0))))
+                (do (set! text (strconv/AppendInt (subslice text _ 0) (conv int64 n) 10))
+                    (.blanks (.-Out c) \space (- (aget numbers 0) (len text)))
+                    (.Write (.-Out c) text)
+                    (.Say (.-Out c) between)
+                    (set! n + (aget numbers 1)))
+                (.blanks (.-Out c) \space (+ (aget numbers 0) (len between))))
+              (.keep (.-Out c) line true))))))
+    0))
+(go/func paste ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        given (.Last c \d "\\t")
+        ^{:tag (slice int)} between (zero (slice int)) ; bytes; -1: nothing
+        ^{:tag (slice (* In))} ins (zero (slice (* In)))]
+    (when (== given "") (return (.fail c "-d '' is not supported")))
+    (while (!= given "")
+      (cond (strings/HasPrefix given "\\0") (do (set! between (append between -1)) (set! given (subslice given 2)))
+            (== (aget given 0) \\) (let [(values b n) (escape given false)] (set! between (append between (conv int b))) (set! given (subslice given n)))
+            :else (do (set! between (append between (conv int (aget given 0)))) (set! given (subslice given 1)))))
+    (when (== (len names) 0) (set! names (lit (slice string) "-")))
+    (range [_ name names]
+      (let [(values in err) (.open c name)]
+        (when (!= err nil) (return (.fail c (+ name ": " (reason err)))))
+        (set! ins (append ins in))))
+    (let [part (fn [^int i] (let [b (aget between (% i (len between)))] (when (>= b 0) (.Byte (.-Out c) (conv byte b)))))]
+      (if (.Has c \s)
+        (range [_ in ins]
+          (let [n 0]
+            (while true
+              (let [(values line _ ok) (.Line in \newline)]
+                (when (not ok) (break))
+                (when (> n 0) (part (- n 1)))
+                (.Write (.-Out c) line)
+                (inc! n)))
+            (when (> n 0) (.Byte (.-Out c) \newline))))
+        (while true
+          (let [some false] ; whether one of the files had a line; what stands before the first of them is written with it
+            (range [i in ins]
+              (let [(values line _ ok) (.Line in \newline)]
+                (when (and ok (not some))
+                  (set! some true)
+                  (for [k 0] (< k i) (inc! k) (part k)))
+                (when some
+                  (.Write (.-Out c) line)
+                  (when (< i (- (len ins) 1)) (part i)))))
+            (when (not some) (break))
+            (.Byte (.-Out c) \newline)))))
+    (range [_ in ins] (.unread c in))
+    0))
+(go/func rev ^int [^{:tag (* Call)} c]
+  (let [^{:tag (slice byte)} turned (zero (slice byte))]
+    (.each c
+      (fn [^{:tag (* In)} in ^int _]
+        (while true
+          (let [(values line ended ok) (.Line in \newline)
+                n (len line)]
+            (when (not ok) (break))
+            (when (not (utf8/Valid line)) (.keep (.-Out c) line ended) (continue)) ; as on Alpine
+            (when (< (len turned) n) (set! turned (make (slice byte) (* 2 n))))
+            (let [at n]
+              (for [i 0] (< i n) _
+                (let [k 1]
+                  (when (>= (aget line i) 128) (set! (values _ k) (utf8/DecodeRune (subslice line i))))
+                  (set! at - k)
+                  (if (== k 1) (set! (aget turned at) (aget line i)) (copy (subslice turned at) (subslice line i (+ i k))))
+                  (set! i + k))))
+            (.keep (.-Out c) (subslice turned _ n) ended)))))
+    0))
+(go/func tac ^int [^{:tag (* Call)} c]
+  (.each c
+    (fn [^{:tag (* In)} in ^int _]
+      (let [all (.Rest in)
+            end (len all)]
+        (while (> end 0)
+          (let [from (+ 1 (bytes/LastIndexByte (subslice all _ (- end 1)) \newline))]
+            (.Write (.-Out c) (subslice all from end))
+            (set! end from))))))
+  0)
+
+;; ---- shuf, split
+(go/func shuf ^int [^{:tag (* Call)} c]
+  (let [(values words texts reach) (values (.Has c \e) (.Has c \i) (.Last c \i ""))
+        end (conv byte \newline)
+        ^{:tag (slice string)} lines (zero (slice string))
+        (values ^uint64 from ^uint64 size) (values 0 0)
+        most math/MaxInt
+        name (.Last c \o "")]
+    (when (or (and words texts) (and texts (> (len (.-Args c)) 0)) (and (not words) (> (len (.-Args c)) 1))) (return (.wrong c "")))
+    (when (.Has c \z) (set! end 0))
+    (when (.Has c \n)
+      (let [(values n ok) (.whole c (.Last c \n "") 0 math/MaxInt)] (when (not ok) (return 1)) (set! most n)))
+    (cond
+      words (set! lines (.-Args c))
+      texts
+      (let [(values a b dash) (strings/Cut reach "-")
+            ^{:tag (array 2 uint64)} ends (zero (array 2 uint64))]
+        (when (not dash) (return (.fail c (+ "bad range '" reach "'"))))
+        (range [i s (lit (array 2 string) a b)]
+          (let [(values v err) (strconv/ParseUint s 10 64)]
+            (when (!= err nil) (return (.fail c (+ "invalid number '" s "'"))))
+            (set! (aget ends i) v)))
+        (when (> (aget ends 0) (aget ends 1)) (return (.fail c (+ "bad range '" reach "'"))))
+        (set! from (aget ends 0))
+        (set! size (- (aget ends 1) from))
+        (inc! size)
+        (when (== size 0) (return (.fail c (+ "bad range '" reach "'")))))
+      :else
+      (do
+        (when (== (len (.-Args c)) 0) (set! (.-Args c) (lit (slice string) "-")))
+        (let [(values in err) (.open c (aget (.-Args c) 0))]
+          (when (!= err nil) (return (.fail c (+ (aget (.-Args c) 0) ": " (reason err)))))
+          (let [all (.Rest in)
+                s (conv string all)]
+            (.unread c in)
+            (when (.Has c \z) (set! s (strings/ReplaceAll s "\u0000" "\n"))) ; as on Alpine: a line's end is one there too
+            (when (and (!= s "") (!= (aget s (- (len s) 1)) \newline)) (set! s + "\n"))
+            (when (!= s "") (set! lines (strings/Split (subslice s _ (- (len s) 1)) "\n")))))))
+    (when (!= name "")
+      (let [(values fd err) (create name)]
+        (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+        (.Flush (.-Out c))
+        (set! (.-fd (.-Out c)) fd)))
+    (if texts ; the first of a mixture that is only thought of: moved holds what no longer stands at its place
+      (let [moved (make (map uint64 uint64))]
+        (for [i (conv uint64 0)] (and (< i size) (< i (conv uint64 most)) (== (.-Err (.-Out c)) nil)) (inc! i)
+          (let [k (+ i (rand/Uint64N (- size i)))
+                (values v there) (aget moved k)
+                (values w here) (aget moved i)]
+            (when (not there) (set! v k))
+            (when (not here) (set! w i))
+            (set! (aget moved k) w)
+            (delete moved i)
+            (.Say (.-Out c) (strconv/FormatUint (+ from v) 10))
+            (.Byte (.-Out c) end))))
+      (for [i 0] (and (< i (len lines)) (< i most)) (inc! i)
+        (let [k (+ i (rand/IntN (- (len lines) i)))]
+          (set! (values (aget lines i) (aget lines k)) (values (aget lines k) (aget lines i)))
+          (.Say (.-Out c) (aget lines i))
+          (.Byte (.-Out c) end))))
+    0))
+
+(go/func split ^int [^{:tag (* Call)} c]
+  (let [(values names prefix size times byBytes) (values (.-Args c) "x" (.Last c \l "1000") 1 (.Has c \b))
+        (values places ok) (.whole c (.Last c \a "2") 0 math/MaxInt)
+        (values left n) (values 0 0)
+        ^{:tag (* Out)} to (zero (* Out))
+        ^{:tag (slice byte)} ending (zero (slice byte))]
+    (when (> (len names) 2) (return (.wrong c "")))
+    (when (not ok) (return 1))
+    (when byBytes
+      (set! size (.Last c \b ""))
+      (cond (strings/HasSuffix size "k") (set! times 1024) (strings/HasSuffix size "m") (set! times (<< 1 20))))
+    (let [text size]
+      (when (> times 1) (set! text (subslice size _ (- (len size) 1))))
+      (let [(values v err) (strconv/ParseUint text 10 40)]
+        (when (or (!= err nil) (and byBytes (== v 0))) (return (.fail c (+ "invalid number '" size "'"))))
+        (set! n (* (conv int v) times))))
+    (when (== (len names) 0) (set! names (lit (slice string) "-")))
+    (when (== (len names) 2) (set! prefix (aget names 1)))
+    (when (> (+ (- (len prefix) (+ 1 (strings/LastIndexByte prefix \/))) places) 255) (return (.fail c "suffix too long")))
+    (let [(values in err) (.open c (aget names 0))
+          over false]
+      (when (!= err nil) (return (.fail c (+ "can't open '" (aget names 0) "': " (reason err)))))
+      (while true
+        (let [b (.look in)]
+          (when (== (len b) 0) (break))
+          (when (== left 0) ; the next piece
+            (cond over (return (.fail c "suffixes exhausted"))
+                  (== ending nil) (set! ending (bytes/Repeat (lit (slice byte) \a) places))
+                  :else
+                  (let [i (- places 1)]
+                    (while (and (>= i 0) (== (aget ending i) \z)) (set! (aget ending i) \a) (dec! i))
+                    (when (< i 0) (return (.fail c "suffixes exhausted")))
+                    (inc! (aget ending i))))
+            (let [name (+ prefix (conv string ending))
+                  (values fd err) (create name)]
+              (when (!= err nil) (return (.fail c (+ "can't open '" name "': " (reason err)))))
+              (when (!= to nil) (syscall/Close (.-fd to)))
+              (set! to (To fd)))
+            (set! left n))
+          (let [k (len b)]
+            (if byBytes (do (set! k (min k left)) (set! left - k))
+              (let [at 0]
+                (while (< at k)
+                  (let [i (bytes/IndexByte (subslice b at) \newline)]
+                    (when (< i 0) (break))
+                    (set! at + (+ i 1))
+                    (dec! left)
+                    (when (== left 0) (set! k at))))))
+            (.Write to (subslice b _ k))
+            (when (== left 0) (.Flush to) (set! over (== places 0)))
+            (when (!= (.-Err to) nil) (return (.fail c (+ "write error: " (reason (.-Err to))))))
+            (set! (.-at in) + k))))
+      (when (!= to nil) (.Flush to) (when (!= (.-Err to) nil) (return (.fail c (+ "write error: " (reason (.-Err to)))))))
+      (.unread c in)
+      0)))

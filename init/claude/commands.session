@@ -1,0 +1,29 @@
+# Alpine's commands in Arbace's forms on this disk (plan/COMMANDS.md), no network: each of the eighty-nine by its name and as `busybox NAME`; what bash, busybox's sh, git's scripts, curl and Arbace's prompt make of them. A line that begins with FAULT: fails the session
+all="[ [[ arch base64 basename cal cat chmod chown cksum cmp comm cp cut date df diff dirname du echo egrep env expand expr factor false fgrep fold free grep groups hd head hexdump hostname id ln ls md5sum mkdir mktemp mv nl nproc od paste printenv printf ps pwd readlink realpath rev rm rmdir sed seq sha1sum sha256sum sha384sum sha3sum sha512sum shuf sleep sort split stat strings sum tac tail tee test touch tr true tty uname unexpand uniq uptime usleep uudecode uuencode wc which whoami xxd yes"; echo "$PATH"
+for c in $all; do [ "$(type -P $c)" = /usr/lib/lispm/bin/$c ] && [ "$(sh -c "which $c")" = /usr/lib/lispm/bin/$c ] || echo "FAULT: $c is $(type -P $c)"; done; [ "$(type -P find)" = /usr/bin/find ] || echo "FAULT: find is $(type -P find)"; which ls; ls -l /usr/lib/lispm/bin | sed -n '2,4p'
+n=0; both() { a=$(cd /etc; eval "env $1" 2>&1; echo "status $?"); b=$(cd /etc; eval "busybox $1" 2>&1; echo "status $?"); n=$((n + 1)); [ "$a" = "$b" ] && echo "$1: the same, $(echo "$a" | wc -l) lines" || printf '%s\n' "FAULT: $1:" "$a" "FAULT: busybox:" "$b"; }
+both 'basename /usr/lib/x.so .so'; both 'cat passwd nosuch'; both 'cut -d: -f1,7 passwd'; both 'df -h /'; both 'dirname /usr/lib/x'; both 'du -k /usr/share'; both 'echo -e "a\tb"'
+both 'head -n 2 passwd group'; both 'ls -la /etc /bin'; both 'od -A x -t x1 hostname'; both 'printf "%05d %s\n" 7 x'; both 'ps -o pid,user,args | grep "^ *$$ "'; both 'seq 3 -1 1'; both 'sort -t: -k3 -n passwd'
+both 'stat -c "%n %a %U %s %Y" passwd shadow'; both 'tail -c 9 group'; both 'tee < hosts'; both 'tr a-z A-Z < hostname'; both 'uniq -c group'; both 'wc passwd group'; both 'grep -n root passwd group nosuch'; both 'egrep -c "^(root|lisp):" passwd'; both 'fgrep -v x: passwd'; both 'sed -n "s/^\([^:]*\):.*/\1/p" passwd'; both 'readlink -f /etc/os-release'; both 'realpath /etc/../usr/lib nosuch'
+both true; both false; both '[ a = b ]'; both '[[ a = a ]]'; both 'test -d /etc'; both 'expr 6 "*" 7'; both 'factor 5040 97'; both 'sleep 0.1'; both 'usleep 1000'; both 'yes a | head -n 3'
+both 'cmp passwd group'; both 'comm passwd group'; both 'diff passwd group'; both 'expand hosts'; both 'unexpand -a hosts'; both 'fold -w 20 passwd'; both 'nl passwd'; both 'paste passwd group'; both 'rev passwd'; both 'tac passwd'; both 'shuf -i 7-7'; both 'strings passwd'; both 'xxd hostname'; both 'hexdump -C passwd'; both 'hd hosts'
+both id; both 'id root'; both groups; both whoami; both 'env -i A=1 env'; both 'printenv HOME'; both 'uname -a'; both arch; both nproc; both 'uptime | wc -l'; both 'free | wc -l'; both 'which busybox nosuch'; both pwd; both tty; both 'date -u +%F'; both 'cal 2 2024'; both hostname
+for c in md5sum sha1sum sha256sum sha512sum sha3sum cksum sum base64; do both "$c passwd"; done; both 'uuencode passwd x'; busybox uuencode /etc/passwd x > ~/uu; both 'uudecode -o - /home/lisp/uu'; rm ~/uu; sha384sum /etc/hostname | cut -c97-
+# those that change files: each in a new folder of its own with the same few files, once by its name and once as `busybox NAME`; what they say and what is left are compared
+left() { for p in env busybox; do d=$(command busybox mktemp -d ~/left.XXXXXX); (cd "$d" && mkdir -p s/t && echo one > a && echo two > b && echo in > s/t/f && ln -s a l && eval "$p $1" 2>&1; echo "status $?"; find . | sort | while IFS= read -r f; do echo "$f $(busybox stat -c '%A %h %U:%G' "$f") $(readlink "$f") $([ ! -f "$f" ] || busybox cat "$f")"; done) > ~/left.$p; busybox rm -r "${d:?}"; done; n=$((n + 1)); cmp -s ~/left.env ~/left.busybox && echo "$1: the same, $(wc -l < ~/left.env) lines" || { echo "FAULT: $1:"; diff ~/left.busybox ~/left.env; }; rm ~/left.env ~/left.busybox; }
+left 'cp -av s n'; left 'mv -v a b s'; left 'rm -rv s l'; left 'mkdir -pm 700 x/y'; left 'rmdir s/t s'; left 'ln -sv a n'; left 'chmod -Rv go-rwx s'; left 'chown -v lisp a b'; left 'sed -i s/o/0/g a b l'; left 'touch -d 2020-01-02 n'; left 'mktemp -p nosuch'; left 'split -b 2 a'; echo "$n commands"
+for c in echo printf ls; do echo "$c: $(type -t $c) in bash, $(sh -c "type $c") in busybox's sh"; done
+bash --help | head -1; curl --help | head -1; git --help | head -1; git --version
+# git's own shell scripts, which call these by name
+git init -q a 2> /dev/null; cd a; git config --global user.name lisp; git config --global user.email lisp@lispm; for i in 1 2 3; do echo $i > f; git add f; git commit -qm "c$i"; done; git clone -q . ../b; git -c protocol.file.allow=always submodule add -q ../b sub 2>&1 | tail -1; git submodule status | cut -c42-; git bisect start HEAD HEAD~2 > /dev/null; git bisect run sh -c '[ $(cat f) -lt 3 ]' | grep -c 'first .bad. commit$'; cd
+arbace -e '(+ 40 2)'
+arbace
+#keys "user=> " "(sh \"which sort; ls -d /etc/passwd\")\r"
+#keys "user=> " "(count (ls \"/etc\"))\r"
+#keys "user=> " "(commands)\r"
+#keys "user=> " "(time (count (commands/grep \"-c\" \"root\" \"/etc/passwd\")))\r"
+#keys "user=> " "(time (commands/grep \"-n\" \"^root\" \"/etc/passwd\"))\r"
+#keys "user=> " "(halt)\r"
+echo typed-1
+ls -la /home/lisp | sed 's/  */ /g' | cut -d' ' -f1,3,4,9
+exit

@@ -1,0 +1,191 @@
+;; The judge of the commands that tell of the machine, ls stat du df ps (plan/COMMANDS.md), for test/commands-test. arbace test/commands-look.ae make DIR SEED N writes DIR/plant, the script that makes a tree of
+;; files, DIR/root, an invented small system with a /proc of its own (processes, mounts, users), and the cases, those by hand and N random ones for each command, with the scripts that run them;
+;; judge DIR [faults] compares. Both programs look at the same files. Of df and stat -f, whose numbers move while others use the disk, Alpine's is asked before and after ours: where its
+;; two answers are one, ours must be that; else, and where the file system is one that moved in this run, ours must have the same words and as wide lines, and each number within a twentieth.
+;; terminals DIR WHO PROGRAM USER: the cases at a terminal.
+;; prompt DIR, started in DIR/tree: the same commands at the prompt (init/commands.ae).
+(ns commands-look (:require [arbace.string :as str] [go.syscall]) (:import (java.io File) (java.util Random)))
+(def here (.getParent (File. ^String *file*)))
+(def ^Random chance (Random. 1))
+(defn n< [n] (.nextInt chance (int n)))
+(defn one [xs] (nth xs (n< (count xs))))
+(defn some-of [n xs] (vec (repeatedly (n< (inc n)) #(one xs))))
+(defn raw [f] (let [g (File. (str f))] (if (.exists g) (String. (java.nio.file.Files/readAllBytes (.toPath g)) "ISO-8859-1") "")))
+(defn write! [f s] (.mkdirs (.getParentFile (File. (str f)))) (with-open [o (java.io.FileOutputStream. (File. (str f)))] (.write o (.getBytes ^String s "ISO-8859-1"))))
+(defn utf [s] (String. (.getBytes ^String s "UTF-8") "ISO-8859-1"))
+(defn quoted [s] (str "'" (str/replace s "'" "'\\''") "'"))
+
+;; ---- the tree: names, kinds, modes, sizes, times that matter
+(def ages {"now" 0 "minute" 60 "day" 86400 "half" 15760000 "older" 15780000 "soon" -600 "later" -1200 "next" -40000000 "old" 200000000 "first" 1798000000})
+(def sizes [0 1 1023 1024 1075 1076 9999 10188 10189 10240 10291 10292 102349 1023487 1047552 1048575 1048576 1100000 1572864 104857600 10737418240 1099511627775 1099511627776])
+(def odd-names (map utf ["file9" "file10" "file010" "a.b.c" "a.c" "zz." "B" "b" "with space" "aé.x" "ünï" "日本語" "q\u001b\u007fx" "tab\tnl\nx" "-l" "x~" "v1.10" "v1.9" "v1.09" "it's"]))
+(def plant
+  (str "set -e\nmkdir -p names/dir.d times sizes modes links d/e/f d/empty d/.hidden shut wide one\n"
+       (apply str (for [n odd-names] (str "echo " (count n) " > " (quoted (str "names/" n)) "\n")))
+       "echo x > names/.dot; ln -s dir.d names/ld; echo x > \"names/$(printf 'bad\\377y')\"\n"
+       (apply str (for [[n ago] (sort ages)] (str "echo x > times/" n "; touch -d @$((NOW - " ago ")) times/" n "\n")))
+       "ln -s now times/link; touch -h -d @$((NOW - 100000000)) times/link; touch -a -d @$((NOW - 5000000)) times/day; mkdir times/dir; touch -d @$((NOW - 3000)) times/dir\n"
+       (apply str (for [n sizes] (str "truncate -s " n " sizes/s" n "\n")))
+       (apply str (for [k [1 3 9 10 100 1100 1500]] (str "head -c " (* 1024 k) " /dev/zero > sizes/full" k "\n")))
+       (apply str (for [m ["000" "644" "755" "4755" "2755" "1777" "4644" "2644" "1666" "7777" "001"]] (str "echo x > modes/f" m "; chmod " m " modes/f" m "; mkdir modes/d" m "; chmod " (if (#{"000" "001"} m) "755" m) " modes/d" m "\n")))
+       "mkfifo links/pipe; echo 12 > links/a; ln links/a links/hard; ln links/a d/hard; ln -s a links/toa; ln -s ../d links/tod; ln -s nowhere links/broken; ln -s links/toa links/far; ln -s pipe links/topipe; ln -s /dev/null links/null; ln -s loop links/loop\n"
+       "echo 1 > d/e/f/x; echo 2 > d/e/y; head -c 20000 /dev/zero > d/e/f/big; ln -s ../../names d/e/names; echo h > d/.hidden/h; echo h > d/.h; echo 1 > shut/x; echo one > one/file\n"
+       "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do echo $i > wide/n$i; done; echo x > wide/a_rather_long_name_of_a_file; chmod 000 shut\n"
+       "busybox fsync sizes/* d/e/f/big\n")) ; written out now: a file system may count a file's blocks otherwise once it has a place for them
+
+;; ---- the invented system
+(defn stat-line [{:keys [pid name state parent group session tty user kernel nice threads begun memory pages] :or {name "p" state "S" parent 1 tty 0 user 0 kernel 0 nice 0 threads 1 begun 100 memory 0 pages 0}}]
+  (str pid " (" name ") " state " " parent " " (or group pid) " " (or session pid) " " tty " -1 4194560 1 2 3 4 " user " " kernel " 7 8 20 " nice " " threads " 0 " begun " " memory " " pages " 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"))
+(def processes
+  (concat
+   [{:pid 1 :name "init" :parent 0 :words "/sbin/init\u0000" :user 100 :kernel 250 :memory 1683456 :pages 268} {:pid 2 :name "kthreadd" :parent 0 :group 0 :session 0} {:pid 3 :name "kworker/0:0H-ev" :state "I" :parent 2 :group 0 :session 0 :nice -20}
+    {:pid 10 :name "sh" :words "-sh\u0000" :tty 0x8803 :user 6100 :owner 1000 :memory 1073741824 :pages 5000} {:pid 11 :name "script.sh" :words "/bin/sh\u0000./script.sh\u0000a b\u0000" :user 360000 :kernel 100 :owner 1 :pages 786432}
+    {:pid 12 :name "a) (b" :words "x\ny\t\u0001z\u0000" :state "R" :nice 5 :user 10800000 :owner 1 :begun-as 1000 :tty 0x401} {:pid 13 :name "zomb" :state "Z" :user 25920000}
+    {:pid 99999 :name "long_name_of_15" :words (str "/usr/bin/long_name_of_15_chars_and_more\u0000--opt\u0000" (apply str (repeat 300 "w")) "\u0000") :state "D" :owner 4242 :memory 123456789 :tty 0x500 :user 36000000}
+    {:pid 1234567 :name "main" :words "/usr/bin/thr\u0000" :state "T" :threads 3 :tasks [[1234568 "worker"] [1234569 "main"]]} {:pid 123456 :name "six" :words "six\u0000"} {:pid 4194303 :name "y" :words "y /z\u0000"}
+    {:pid 14 :name "empty" :words "\u0000\u0000"} {:pid 15 :name "busybox" :words "sleep\u00005\u0000"} {:pid 16 :name (utf "é") :words (utf "/x/é ü\u0000")} {:pid 17 :name "foo" :words "/bin/foo --x"}
+    {:pid 18 :name "login" :words "login -- user   \u0000\u0000\u0000"} {:pid 19 :name "y" :words "/q /y\u0000"} {:pid 20 :name "" :words "q\u0000"} {:pid 21 :name "sp ace" :words "sp ace\u0000"} {:pid 22 :name "-dash" :words "-dash\u0000"} {:pid 23 :name "y" :words "x/y/\u0000"}]
+   (map-indexed (fn [i k] {:pid (+ 100 i) :name (str "k" k) :memory (* 1024 k) :pages k})
+                [1 9999 10000 10100 10189 10239 10240 10291 10752 99999 102399 102400 1023487 1023488 1023999 1024000 1047552 1048575 1048576 10433331 10485759 10485760 104857600 1072693248 1073741824 10737418240 1099511627776])
+   (map-indexed (fn [i t] {:pid (+ 200 i) :name (str "t" t) :user (* 100 t) :ago t}) [0 59 60 599 600 3599 3600 35999 36000 86399 86400 863999 864000 8639999 8640000 86400000 863999999])
+   (map-indexed (fn [i t] {:pid (+ 300 i) :name "y" :tty t}) [0x8800 0x188ff 0x40100001 0x4ff])))
+(def mounts "/dev/a / ext4 rw 0 0\n/dev/a_quite_long_device_name_here /mnt/a ext4 rw 0 0\nrootfs / rootfs rw 0 0\nx\\040y /mnt/with\\040space tmpfs rw 0 0\n/dev/b /mnt/none ext4 rw 0 0\n12345678901234567890 /mnt/a a_long_type rw 0 0\n123456789012345678901 /mnt/a another_long_type rw 0 0\n")
+(defn root! [root up]
+  (write! (str root "/etc/passwd") "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\nalonguserName:x:1000:1000::/:/bin/sh\nu:x:1:1::/:/bin/sh\nagain:x:1:1::/:/bin/sh\n")
+  (write! (str root "/etc/group") "root:x:0:root\nnobody:x:65534:\nalonggroupName:x:1000:\ng:x:1:\n")
+  (write! (str root "/proc/mounts") mounts)
+  (doseq [d ["bin" "lib" "mnt/a" "mnt/with space" "owned"]] (.mkdirs (File. (str root "/" d))))
+  (doseq [p processes, [task name] (concat [[nil (:name p)] [(:pid p) (:name p)]] (:tasks p))]
+    (let [at (str root "/proc/" (:pid p) (when task (str "/task/" task))) begun (if (:ago p) (max 0 (- (* 100 up) (* 100 (:ago p)))) 100) o (:owner p 0) b (:begun-as p o)]
+      (write! (str at "/stat") (stat-line (assoc p :pid (or task (:pid p)) :name (or name "") :begun begun)))
+      (write! (str at "/cmdline") (:words p ""))
+      (write! (str at "/status") (str "Name:\t" name "\nPid:\t" (or task (:pid p)) "\nUid:\t" b "\t" o "\t" o "\t" o "\nGid:\t" b "\t" o "\t" o "\t" o "\n")))))
+(def owners "What only root can give away: the processes to their owners, and a few files." 
+  (str (apply str (for [{:keys [pid owner]} processes :when owner] (str "chown -R " owner ":" owner " root/proc/" pid "\n")))
+       "echo x > root/owned/long; chown 1000:1000 root/owned/long; echo x > root/owned/none; chown 4242:4243 root/owned/none; echo x > root/owned/short; chown 1:1 root/owned/short\n"))
+
+;; ---- the twins: Alpine's du -H follows every link, not only the ones named; what is wanted it says itself when it is asked, without -H, for what those lead to
+(defn twin [place words]
+  (let [[cmd & args] words option? #(str/starts-with? % "-")]
+    (when (and (= "tree" place) (= "du" cmd) (= "H" (last (re-seq #"[HL]" (str/join (filter option? args))))))
+      (cons cmd (remove #{"-"} (map #(if (option? %) (str/replace % #"[HL]" "") (get {"links/tod" "links/tod/." "links/toa" "links/a" "links/broken" "links/broken/"} % %)) args))))))
+(defn untwined [s] (reduce (fn [s [from to]] (str/replace s from to)) s [["links/tod/./" "links/tod/"] ["links/tod/.\n" "links/tod\n"] ["links/toa\n" "links/a\n"] ["links/broken/:" "links/broken:"]]))
+
+;; ---- the cases: [PLACE WORD...], PLACE where they are asked: the tree, a terminal of so many columns in the tree, the host (what is asked there moves), the invented system
+(def made
+  (concat
+   (for [args [[] ["."] ["names"] ["-a" "d"] ["-A" "d"] ["-aA" "d"] ["-Aa" "d"] ["d" "one" "links/a"] ["-R" "d"] ["-aR" "d"] ["-LR" "d"] ["-l"] ["-l" "names"] ["-l" "times"] ["-lc" "times"] ["-lu" "times"] ["-l" "sizes"] ["-lh" "sizes"] ["-s" "sizes"] ["-sh" "sizes"]
+               ["-l" "modes"] ["-lF" "modes"] ["-F" "modes"] ["-l" "links"] ["-lF" "links"] ["-lp" "links"] ["-F" "links"] ["-p" "links"] ["-L" "links"] ["-lL" "links"] ["-LF" "links"] ["-i" "links"] ["-is" "links"] ["-ln" "links"] ["-g" "links"] ["-gn" "links"] ["-d"] ["-ld"] ["-d" "d" "links/tod"] ["-ld" "links/tod"]
+               ["-dF" "links/tod"] ["-dp" "links/tod"] ["links/tod"] ["-l" "links/tod"] ["-F" "links/tod"] ["-H" "links/tod"] ["-lH" "links/tod"] ["-lH" "links/toa"] ["-LdF" "links/tod"] ["links/broken"] ["-l" "links/broken"] ["-L" "links/broken"] ["-H" "links/broken"] ["links/loop"] ["-l" "links/loop"] ["-L" "links/loop"]
+               ["-C" "names"] ["-x" "names"] ["-Cq" "names"] ["-q" "names"] ["-C" "wide"] ["-x" "wide"] ["-w" "40" "-C" "wide"] ["-w40" "-x" "wide"] ["-Cw0" "wide"] ["-Cw1" "wide"] ["-CF" "names"] ["-Ci" "names"] ["-Cs" "names"] ["-Csh" "sizes"] ["-Cis" "wide"] ["-CF" "modes"] ["-CFw30" "modes"] ["-C" "one"] ["-C" "d/empty"]
+               ["-t" "times"] ["-tr" "times"] ["-tu" "times"] ["-tc" "times"] ["-u" "times"] ["-c" "times"] ["-uX" "names"] ["-S" "sizes"] ["-rS" "sizes"] ["-X" "names"] ["-v" "names"] ["-vX" "names"] ["-Xv" "names"] ["-tS" "times"] ["-St" "times"] ["-uv" "times"] ["-uX" "times"] ["-uS" "times"] ["-ult" "times"] ["-uCl" "times"] ["-luC" "times"]
+               ["-l1" "one"] ["-1l" "one"] ["-lC" "one"] ["-Cl" "one"] ["-x1" "wide"] ["-1x" "wide"] ["-nC" "one"] ["-Cn" "one"] ["-gx" "one"]
+               ["--full-time" "times"] ["--full" "times/old"] ["--full-time" "-C" "times"] ["--group-directories-first" "names"] ["--group-directories-first" "-r" "names"] ["--group-directories-first" "-Lt" "links"] ["--color" "links"] ["--color=always" "-l" "links"] ["--color=always" "-CF" "modes"] ["--color=always" "-lF" "names"]
+               ["--color=never" "one"] ["--color=auto" "one"] ["--color=yes" "one"] ["--color=foo" "one"] ["--color=" "one"] ["--c" "one"] ["--foo"] ["--full-time=x"] ["-e"] ["-w"] ["-w" "x"] ["-w" "-1"] ["-w" "0x20" "wide"] ["-w" ""] ["-T" "3" "one"] ["-k" "one"] ["--" "-l"] ["one" "-l"]
+               ["nofile"] ["nofile" "one"] ["one/file/"] ["one/file/x"] [""] ["shut"] ["-l" "shut"] ["-R" "shut" "one"] ["-ld" "shut"] ["d/" "one//"] ["-R" "d/"] ["-l" "/dev/null"] ["-lh" "/dev/null" "one"] ["-iC" "/dev/null" "one/file"] ["-R" "links/tod"] ["-RH" "links/tod"] ["-LH" "links"] ["-HL" "links"] ["-L" "--color=always" "links"] ["-lL" "--color=always" "links"] ["-lH" "--color=always" "links/toa"]]]
+     (into ["tree" "ls"] args))
+   (for [args [[] ["one/file"] ["d"] ["links/toa" "links/tod"] ["-L" "links/toa"] ["links/pipe" "/dev/null" "modes/f4755" "sizes/s0" "modes/d1777"] ["nofile"] ["nofile" "one"] ["-t" "one/file" "links/toa"] ["links/broken"] ["-L" "links/broken"] ["one/file/"] ["-c" "%n|%N|%F|%s|%b|%B|%o" "links/toa" "links/pipe" "sizes/s0" "sizes/full3"]
+               ["-c" "%a|%A|%f|%h|%i|%d|%D|%t|%T|%u|%U|%g|%G" "one/file" "/dev/null" "modes/f7777" "modes/f4644"] ["-c" "%x|%X|%y|%Y|%z|%Z" "times/old" "times/first"] ["-c" "%5s|%-5s|%05s|%.3s|%10s|%-+5a|%#a|%#f|%+s|% s|%05a|%.3F|%.9i|%5q|%m|%%|%5%|%-010s|%5n|%.1n" "one/file"] ["-c" "%40.4N|%.4N|%40N" "links/toa" "one/file"] ["-c" "%007n|%-012u|%007.4u|%#07.4x|%0-7a" "one/file"]
+               ["-c" "%5"  "one/file"] ["-c" "100%" "one"] ["-c" "" "one"] ["-c" "a\\tb" "one"] ["-c" "%10N|" "links/toa"] ["-c"] ["-l" "one"] ["-tc" "%n" "one"] ["-c" "%s" "nofile" "one/file"] ["-"]]]
+     (into ["tree" "stat"] args))
+   (for [args [[] ["d"] ["-a" "d"] ["-s" "d" "d/e"] ["-c" "d" "d/e"] ["-h" "sizes"] ["-ah" "sizes"] ["-am" "sizes"] ["-ab" "sizes"] ["-abm" "sizes"] ["-abh" "sizes"] ["-abk" "sizes"] ["-d" "0" "d"] ["-d1" "d"] ["-d" "1" "-a" "d"] ["-l" "d"] ["-al" "d" "links"] ["-a" "d" "links"] ["-aL" "d"] ["-aL" "links"] ["-H" "links/tod"] ["links/tod"]
+               ["-x" "d"] ["nofile" "d"] ["nofile"] ["-c" "nofile"] ["-sd1" "d"] ["-d2" "-s" "d"] ["-as" "d"] ["-H" "links/broken" "links/tod"] ["-LH" "d"] ["-HL" "d"] ["-LaH" "links/tod"] ["links/a" "links/hard"] ["links/a" "links/a"] ["one/file" "one/file"] ["d/e" "d"] ["-hm" "d"] ["-mh" "d"] ["-kh" "d"] ["-d" "x" "d"] ["-d" "-1" "d"] ["-Z"] ["/dev/null" "links/pipe"] ["-sc" "sizes/full3" "sizes/full9"] ["shut"] ["-a" "shut" "d"] ["d/"] ["d//e"] ["-s"]]]
+     (into ["tree" "du"] args))
+   (for [[cols & args] [[40 "ls" "names"] [80 "ls" "wide"] [40 "ls" "--color=never" "names"] [60 "ls" "--color=never" "names" "links"] [40 "ls" "-1" "names"] [40 "ls" "-l" "one"] [40 "ls" "-w" "60" "wide"] [40 "ls" "--color=auto" "links"] [48 "ls" "links"] [40 "ls" "links"] [30 "ls" "-x" "--color=never" "names"] [40 "ls" "--color=never" "-lF" "names"]]] (into [cols] args))
+   (for [args [[] ["-a"] ["-k"] ["-h"] ["-m"] ["-P"] ["-Ph"] ["-T"] ["-hT"] ["-i"] ["-ih"] ["-iP"] ["-iT"] ["-t" "tmpfs"] ["-t" "nothing"] ["-B" "512"] ["-B" "4k"] ["-B" "1536"] ["-B" "1KB"] ["-B" "1MiB" "."] ["-B" "010" "."] ["/"] ["/dev" "/proc"] ["-m" "/dev" "/boot/efi"] ["-a" "-t" "proc"] ["-PT" "/dev"] ["nofile" "/dev"] ["/dev/null"] ["-km" "/dev"] ["-mk" "/dev"] ["-hm" "/dev"]]]
+     (into ["host" "df"] args))
+   [["host" "stat" "-f" "."] ["host" "stat" "-f" "/dev" "/proc" "/sys"] ["host" "stat" "-ft" "."] ["host" "stat" "-fc" "%a|%b|%c|%d|%f|%i|%l|%n|%s|%S|%t|%T|%-9s|%x" "/dev" "."] ["host" "stat" "-fc" "%T" "/proc" "/sys" "/dev" "/run" "/dev/pts" "/sys/fs/cgroup" "/" "/boot/efi"] ["host" "stat" "-f" "nofile"]]
+   (for [args [[] ["-T"] ["-P"] ["-PT"] ["-h"] ["-a"] ["/mnt/a" "/mnt/with space" "/"] ["-T" "/mnt/a"] ["/dev/b"] ["-aP"] ["-i"] ["-iT"] ["-t" "a_long_type"] ["-t" "ext4" "-t" "tmpfs"] ["-B" "0"] ["-B" "x"] ["-B" "1T"] ["-B" "-1"] ["-B" ""] ["-Z"]]] (into ["root" "df"] args))
+   (for [args [[] ["-T"] ["-o" "pid,ppid,user,ruser,group,rgroup,comm,args"] ["-o" "pid,tty,vsz,rss,stat,nice,time,etime,sid,pgid"] ["-To" "pid,comm,args,stat"] ["-o" "pid=,comm="] ["-o" "pid=A B,comm=longer than column,user"] ["-o" "user=x,ppid=yyyyyyyyyyyy"] ["-o" "pid,,comm"] ["-o" ""] ["-o" "comm args"] ["-o" "args,pid"]
+               ["-o" "="] ["foo" "bar"] ["-o" "PID"] ["-o" "pid=X=Y,comm"] ["-o" "pid" "-o" "comm"] ["-o"] ["-x"] ["-o" "vsz"] ["-o" "tty,comm"] ["-o" "time=ABCDEFGHIJ,vsz=Q,etime=E,tty=T,stat=S,rss=RRRRRRRR,comm=c,nice=n,pid"] ["-o" "pid=ab,sid=abcd,pgid"]]] (into ["root" "ps"] args))
+   (for [args [["ls" "-l" "/owned"] ["ls" "-ln" "/owned"] ["ls" "-lg" "/owned"] ["ls" "-lh" "/owned"] ["stat" "/owned/long" "/owned/none" "/owned/short"] ["stat" "-c" "%U|%G|%8U|%.3G" "/owned/long" "/owned/none" "/owned/short"]]] (into ["root"] args))))
+(def places ["." "names" "times" "sizes" "modes" "links" "d" "d/e" "wide" "one" "one/file" "links/a" "links/tod" "links/toa" "links/broken" "links/pipe" "names/file9" "sizes/s1076" "sizes/full1100" "shut" "nofile" "modes/f4755" "d/empty" "times/dir"])
+(defn letters [n s] (let [p (some-of n (seq s))] (if (empty? p) [] (if (zero? (n< 2)) [(str "-" (apply str p))] (mapv #(str "-" %) p)))))
+(def columns ["pid" "ppid" "pgid" "sid" "user" "group" "ruser" "rgroup" "comm" "tty" "vsz" "rss" "stat" "nice" "time" "etime"])
+;; Numbers of seven digits in columns made for five: with Alpine's ps two such columns are asked for at most, and no narrower heading.
+(def random
+  {"ls" #(into ["tree" "ls"] (concat (letters 5 "1AaCxdLHRFplinshrSXvctugq") (one [[] [] [] ["-w" (str (n< 130))] ["--full-time"] ["--group-directories-first"] ["--color=always"]]) (some-of 3 places)))
+   "stat" #(into ["tree" "stat"] (concat (one [[] ["-t"] ["-L"] ["-c" (apply str (repeatedly (inc (n< 5)) (fn [] (str "%" (apply str (some-of 2 (seq "-0"))) (one ["" "" "7" "12"]) (one ["" "" "" ".4"]) (one (seq "aAbBdDfFghinNosTtuUxXyYzZ")) (one ["|" " " ""])))))]]) (conj (some-of 2 places) (one places))))
+   "du" #(into ["tree" "du"] (concat (letters 4 "aHLclsxhmkb") (one [[] [] ["-d" (str (n< 4))]]) (some-of 3 places)))
+   "df" #(into ["host" "df"] (concat (letters 3 "PkmhTai") (one [[] [] ["-B" (one ["512" "1k" "3M" "1G" "1000" "1MB"])] ["-t" (one ["tmpfs" "ext4" "proc"])]]) (some-of 2 ["/" "/dev" "/run" "/boot/efi" "." "/proc" "/dev/shm" "nofile"])))
+   "ps" (fn []
+          (let [id? #{"pid" "ppid" "pgid" "sid"} ks (repeatedly (inc (n< 6)) #(one columns))]
+            (into ["root" "ps"] (concat (one [[] [] ["-T"]])
+                                        ["-o" (str/join "," (for [k (concat (take 2 (filter id? ks)) (remove id? ks))] (str k (one ["" "" "" "=" (if (id? k) "=number" "=x") "=a long heading"]))))]))))})
+
+(let [[what dir & more] *command-line-args*
+      cases-of #(read-string (raw (str dir "/look.cases")))]
+  (case what
+    "make" (let [[seed n] (map parse-long more)
+                 _ (.setSeed chance seed)
+                 cases (vec (concat made (for [k (sort (keys random)) _ (range n)] ((random k)))))
+                 up (long (Double/parseDouble (first (str/split (slurp "/proc/uptime") #" "))))
+                 lines (fn [f] (apply str (map-indexed (fn [i [place & words]] (when (f place) (let [ask (fn [n words] (str "r " n " " (str/join " " (map (comp quoted utf) words)) "\n")) t (twin place words)] (str (ask i words) (when t (ask (str "t" i) t)))))) cases)))]
+             (write! (str dir "/plant") plant)
+             (root! (str dir "/root") up)
+             (write! (str dir "/owners") owners)
+             (write! (str dir "/look.cases") (pr-str cases))
+             ;; WHOSE: the program; TO: where its answers go
+             (write! (str dir "/look.tree") (str "r() { n=$1; shift; timeout -s KILL 10 $WHOSE \"$@\" > \"$TO/$n.o\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; }\n" (lines #{"tree" "host"})))
+             (write! (str dir "/look.root") (str "r() { n=$1; shift; timeout -s KILL 10 chroot --userspec=65534:65534 --groups= root /bin/$WHOSE \"$@\" > \"$TO/$n.o\" 2> \"$TO/$n.e\"; echo $? > \"$TO/$n.s\"; }\n" (lines #{"root"})))
+             (println (count cases) "cases of ls, stat, du, df and ps," (count made) "of them made by hand"))
+    ;; at a terminal so many columns wide (init/pty.ae), as ordinary a user as the other cases are asked by
+    "terminals" (let [[who program user] more _ (load-file (str here "/../init/pty.ae")) z "\u0000" user (parse-long user)]
+                  (doseq [[i [place & words]] (map-indexed vector (cases-of)) :when (number? place)]
+                    (let [[our its] (seq ((resolve 'go.terminal/Open) 24 place))
+                          pid ((resolve 'go.terminal/StartAs) its (str/join z (cons program words)) (str "LC_ALL=C.UTF-8" z "PATH=/usr/bin:/bin") (str dir "/tree") user user)
+                          _ (go.syscall/Close its)
+                          out (loop [s "" n 0] (let [h ((resolve 'go.terminal/Hear) our)] (cond (or (= h "\u0100") (> n 500)) s (= h "") (do (Thread/sleep 10) (recur s (inc n))) :else (recur (str s h) 0))))]
+                      (go.syscall/Close our)
+                      (write! (str dir "/" who "/" i ".o") out) (write! (str dir "/" who "/" i ".e") "") (write! (str dir "/" who "/" i ".s") (if (pos? pid) "0" "not begun")))))
+    "judge" (let [until (fn [mark s] (let [i (.indexOf ^String s ^String mark)] (if (neg? i) s (str (subs s 0 i) "<help>"))))
+                  gave (fn [who i mark] (when (.exists (File. (str dir "/" who "/" i ".s"))) {:out (raw (str dir "/" who "/" i ".o")) :err (until mark (raw (str dir "/" who "/" i ".e"))) :status (str/trim (raw (str dir "/" who "/" i ".s")))}))
+                  number (fn [w] (when-let [[_ d u] (re-matches #"(\d+(?:\.\d+)?)([KMGT%]?)" w)] [(parse-double d) u]))
+                  seconds (fn [w] (when-let [[_ a u b] (re-matches #"(\d+)([:hd])(\d\d)" w)] (let [[p q] ({":" [60 1] "h" [3600 60] "d" [86400 3600]} u)] (+ (* p (parse-long a)) (* q (parse-long b))))))
+                  place-of #(last (str/split % #"\s+")) ; a line of df ends with it
+                  cases (cases-of) disk? (fn [words] (or (= "df" (first words)) (and (= "stat" (first words)) (some #(re-find #"^-[a-z]*f" %) words))))
+                  ;; the file systems that others used while this ran: those whose line is another one when Alpine's is asked again
+                  moving (set (for [[i [place & words]] (map-indexed vector cases) :when (= "df" (first words)) [p r] (map vector (str/split-lines (raw (str dir "/look-theirs/" i ".o"))) (str/split-lines (raw (str dir "/look-again/" i ".o")))) :when (not= p r)] (place-of p)))
+                  ;; ours beside Alpine's before and after: a time that a process has run lies between the two, a number of a file system that is used is within a twentieth of the first
+                  near? (fn [words before ours after]
+                          (let [w #(str/split % #"[\s|]+") [xs ys zs] (map str/split-lines [before ours after])]
+                            (and (= (map count xs) (map count ys)) (= (count xs) (count zs))
+                                 (every? (fn [[a b c]]
+                                           (let [[x y z] (map w [a b c]) used (and (disk? words) (seq moving) (or (= "stat" (first words)) (moving (place-of a))))]
+                                             (and (= (count x) (count y) (count z))
+                                                  (every? (fn [[p q r]] (or (= p q) (= r q)
+                                                                            (if-let [t (seconds q)] (and (seconds p) (seconds r) (<= (seconds p) t (seconds r)))
+                                                                              (let [[m u] (number p) [n v] (number q)] (and used m n (= u v) (<= (abs (- m n)) (max 1.0 (* 0.05 m))))))))
+                                                          (map vector x y z)))))
+                                         (map vector xs ys zs)))))
+                  judged (for [[i [place & words]] (map-indexed vector (cases-of)) :let [theirs (gave "look-theirs" i "BusyBox v")] :when theirs]
+                           (let [again (gave "look-again" i "BusyBox v") ours (gave "look-ours" i "Usage: ")]
+                             {:i i :place place :words words :theirs theirs :ours ours
+                              :twin (gave "look-theirs" (str "t" i) "BusyBox v") :moved (or (not= theirs again) (and (disk? words) (not= theirs ours)))
+                              :ok (or (= theirs ours) (= again ours) (and ours again (or (disk? words) (not= theirs again)) (= (dissoc theirs :out) (dissoc ours :out)) (near? words (:out theirs) (:out ours) (:out again))))}))
+                  known (:look (load-file (str here "/commands-known-look.ae")))
+                  judged (doall (for [j judged] (if (:ok j) j (if-let [k (some #(when ((:when %) j) (:name %)) known)] (assoc j :ok true :meant k) j))))
+                  faults (remove :ok judged) short #(let [s (pr-str %)] (if (> (count s) 700) (str (subs s 0 700) "...") s))]
+              (doseq [{:keys [i place words theirs ours]} (take 40 faults)]
+                (println "DIFFERENT" i (str "(" place ")") (pr-str words))
+                (doseq [k [:out :err :status] :when (not= (k theirs) (k ours))]
+                  (let [cut (fn [a b] (let [n (count (take-while true? (map = a b)))] (if (> n 300) (subs a (- n 100)) a)))] (println "   Alpine's" k (short (cut (k theirs) (k ours)))) (println "   ours    " k (short (cut (k ours) (k theirs)))))))
+              (doseq [[cmd js] (sort-by key (group-by (comp first :words) judged))]
+                (println (format "%-9s %5d cases: %d as Alpine's, %d different as meant, %d of numbers that moved, %d faults" cmd (count js) (count (filter #(and (:ok %) (not (:meant %)) (not (:moved %))) js)) (count (filter :meant js)) (count (filter #(and (:ok %) (not (:meant %)) (:moved %)) js)) (count (remove :ok js)))))
+              (doseq [k known] (println (format "meant: %5d %s" (count (filter #(= (:name k) (:meant %)) judged)) (:name k))))
+              (when-not (some #(= "root" (:place %)) judged) (println "not judged, for it needs root: ps, and df's lines, in the invented system"))
+              (let [missed (remove (set (map (comp first :words) faults)) (keys random)) ok (if (= "faults" (first more)) (empty? missed) (empty? faults))]
+                (println (if ok "ok:" "FAIL:")
+                         (if (= "faults" (first more)) (str "control: a fault planted in each of " (count random) " commands that look" (if ok ", each told" (str "; not told: " (str/join " " missed))))
+                             (str (- (count judged) (count faults)) " of " (count judged) " cases of the commands that look as Alpine's, or different as meant")))
+                (System/exit (if ok 0 1))))
+    "prompt" (let [_ (load-file (str here "/../init/commands.ae")) run (resolve 'commands/run) plain? (fn [s] (every? #(< (int %) 128) s))
+                   tried (for [[i [place & words]] (map-indexed vector (cases-of)) :when (= "tree" place)
+                               :let [ours (map #(raw (str dir "/look-ours/" i %)) [".o" ".e" ".s"])]
+                               :when (and (every? plain? ours) (not-any? #{"shut"} words) (not (str/includes? (apply str ours) "Permission denied")))
+                               :let [{:keys [out err status]} (run (first words) (rest words) "")]]
+                           (when (not= [out err (str status)] [(first ours) (second ours) (str/trim (last ours))])
+                             (println "DIFFERENT in the prompt" i (pr-str words) "\n   program" (pr-str ours) "\n   prompt " (pr-str [out err status])) :fault))
+                   n (count tried) faults (count (filter some? tried))]
+               (println (if (and (zero? faults) (< 150 n)) "ok:" "FAIL:") (- n faults) "of" n "cases of ls, stat and du: the prompt's as the program's")
+               (System/exit (if (and (zero? faults) (< 150 n)) 0 1)))))

@@ -1,0 +1,174 @@
+;; The cases made by hand, for test/commands.ae: what the command reads (it is also the file "in"), then the words of each command. A character stands for a byte.
+[["a b\nB  c\n\n\tq\n10\n9\n1K\n-3\n"
+ ["cat" "-n" "nonl" "in"] ["cat" "-b" "in"] ["cat" "nofile" "in"] ["cat" "d"] ["cat" "-z"] ["cat" "-e" "in"] ["cat" "-" "nonl"] ["cat" "-vn" "in"] ["head" "-n" "2" "in" "nonl"]
+ ["head" "-2" "in"] ["head" "-c" "3"] ["head" "-n" "-2"] ["head" "-c" "-3"] ["head" "-q" "-n1" "in" "nonl"] ["head" "-v" "-n1"] ["head" "nofile" "in"] ["head" "-n" "x"] ["head" "-n"]
+ ["head" "d"] ["head" "-n" "0" "in" "nonl"] ["head" "-1c" "in"] ["head" "-n1b"] ["head" "-n" "1z"] ["tail" "-n" "2" "in" "nonl"] ["tail" "-2" "in"] ["tail" "+7"] ["tail" "-n" "+7"]
+ ["tail" "-c" "3"] ["tail" "-c" "+30"] ["tail" "-q" "-n1" "in" "nonl"] ["tail" "-v" "-n1"] ["tail" "nofile" "in"] ["tail" "-n" "x"] ["tail" "d"] ["tail" "-n" "0" "in"]
+ ["tail" "empty" "in"] ["tail" "-n" "+0"] ["tail" "-3c"] ["wc"] ["wc" "in" "nonl"] ["wc" "-l" "in"] ["wc" "-lc" "in" "nonl"] ["wc" "-L" "in"] ["wc" "-m" "in"] ["wc" "nofile" "in"]
+ ["wc" "d"] ["wc" "-x"] ["wc" "-cl"] ["wc" "-"] ["wc" "-clwmL" "in"] ["wc" "-w"]]
+ ["b 2 x\na 10 y\nB 1 z\na 10 y\n  c 3\n\nA 2\n1K\n3M\n2G\n-5\n+4\n0x10\nMar\njan\n1.10\n1.9\n1.2.3\n1e2\n"
+ ["sort" "-nd" "minus"] ["sort"] ["sort" "-r"] ["sort" "-n"] ["sort" "-g"] ["sort" "-h"] ["sort" "-M"] ["sort" "-V"] ["sort" "-f"] ["sort" "-u"] ["sort" "-fu"] ["sort" "-nu"] ["sort" "-k2"] ["sort" "-k2n"]
+ ["sort" "-k2,2"] ["sort" "-k2,2nr" "-k1,1"] ["sort" "-s" "-k2,2"] ["sort" "-t" " " "-k" "2"] ["sort" "-b"] ["sort" "-d"] ["sort" "-i"] ["sort" "nonl" "in"] ["sort" "nofile" "in"]
+ ["sort" "d"] ["sort" "-c"] ["sort" "-c" "nonl"] ["sort" "-z"] ["sort" "-o" "w" "nonl"] ["sort" "-k0"] ["sort" "-kx"] ["sort" "-k1.x"] ["sort" "-t" "ab"] ["sort" "-t" ""]
+ ["sort" "-x"] ["sort" "-k" "1,1z"] ["sort" "-k" "2.2,2.3"] ["sort" "-m" "nonl"] ["sort" "-T" "." "nonl"] ["sort" "-S" "1" "nonl"] ["sort" "-k"] ["sort" "-k1b"] ["sort" "-k" "1.2"]
+ ["sort" "-k1.1.1"] ["sort" "-rn"] ["sort" "-rs" "-k2,2"] ["sort" "-cu"] ["sort" "-C"] ["sort" "-o" "nodir/x" "nonl"] ["sort" "-k1,0"] ["sort" "-t" "\\0"]]
+ ["a\na\nA\nb x 1\nc x 1\nd  x 2\n\n\nz"
+ ["uniq"] ["uniq" "-c"] ["uniq" "-d"] ["uniq" "-u"] ["uniq" "-i"] ["uniq" "-i" "fold"] ["uniq" "-ci"] ["uniq" "-du"] ["uniq" "-f1"] ["uniq" "-f" "1" "-c"] ["uniq" "-s1"] ["uniq" "-w1"] ["uniq" "-w0"]
+ ["uniq" "-z"] ["uniq" "in" "w"] ["uniq" "nofile"] ["uniq" "in" "d"] ["uniq" "a" "b" "c"] ["uniq" "-f" "x"] ["uniq" "-x"] ["uniq" "-"] ["uniq" "-f1" "-s1" "-w1"] ["uniq" "-1"]
+ ["uniq" "+1"] ["uniq" "d"] ["uniq" "-D"] ["uniq" "-f-1"]]
+ ["a:b:c\tq:d\nno delim\n:x::\n\tt u\n  sp  ace x\nlast:one"
+ ["cut" "-d:" "-f2"] ["cut" "-f1"] ["cut" "-d:" "-f1,3"] ["cut" "-d:" "-f3,1"] ["cut" "-d:" "-f2-"] ["cut" "-d:" "-f-2"] ["cut" "-d:" "-f1-2,2-3"] ["cut" "-d:" "-sf2"]
+ ["cut" "-c1-3"] ["cut" "-c2"] ["cut" "-b2,1"] ["cut" "-c-2,4-"] ["cut" "-d:" "-f2" "--output-delimiter=XY"] ["cut" "-d:" "-f1,2" "--output-delimiter=XY"]
+ ["cut" "-d:" "-f1,2" "-O" "XY"] ["cut" "-d:" "-O" "XY" "-f1,2"] ["cut" "-F2"] ["cut" "-F1,2"] ["cut" "-F" "2" "-s"] ["cut" "-d" " " "-F1,2"] ["cut" "-d" "[ :]" "-F" "1,3"]
+ ["cut" "-Df3,1" "-d:"] ["cut" "-D" "-f3,1" "-d:"] ["cut" "-D" "-c3,1"] ["cut"] ["cut" "-f"] ["cut" "-f0"] ["cut" "-f" "x"] ["cut" "-f" "2-1"] ["cut" "-f1" "-c1"]
+ ["cut" "-d" "ab" "-f1"] ["cut" "-d" "" "-f1"] ["cut" "-c1" "-d:"] ["cut" "-c1" "-s"] ["cut" "-f" "-"] ["cut" "-f" ""] ["cut" "-f1,"] ["cut" "-d:" "-f2" "nofile" "in"]
+ ["cut" "-d:" "-f1" "d"] ["cut" "-d:" "-f2" "in" "in"] ["cut" "-n" "-b1"] ["cut" "-x"] ["cut" "-c" "3-3,5"] ["cut" "-c1,3" "--output-delimiter=_"] ["cut" "-c1-2,3" "-O" "_"]
+ ["cut" "-d" "\n" "-f1"] ["cut" "-d" "\n" "-f1,3"] ["cut" "-D" "-d:" "-f9"] ["cut" "-f1--2"] ["cut" "-f1-2-3"] ["cut" "-b99"] ["cut" "-d:" "-s" "-F2"] ["cut" "-d:" "-f9"]
+ ["cut" "-d:" "-f1" "-"]]
+ ["Hello World 123\naabbcc\\n\t[x]-y\n\u0000z\u00ff"
+ ["tr" "a-z" "A-Z"] ["tr" "[:lower:]" "[:upper:]"] ["tr" "-d" "l"] ["tr" "-s" "ab"] ["tr" "-s" "a-z" "X"] ["tr" "-ds" "a" "b"] ["tr" "-c" "a-z" "."] ["tr" "-cd" "a-z"]
+ ["tr" "-cs" "a-z" "\\n"] ["tr" "abc" "x"] ["tr" "abc" "xy"] ["tr" "\\n" ","] ["tr" "\\101-\\132" "x"] ["tr" "[a-c]" "[x-z]"] ["tr" "a"] ["tr"] ["tr" "-d"] ["tr" "a" "b" "c"]
+ ["tr" "-d" "a" "b"] ["tr" "z-a" "x"] ["tr" "a" ""] ["tr" "" "x"] ["tr" "[:digit:]" "#"] ["tr" "[:foo:]" "x"] ["tr" "[=a=]" "x"] ["tr" "[a*3]" "x"] ["tr" "lo" "[x*]"]
+ ["tr" "-x" "a" "b"] ["tr" "-C" "a-z" "."] ["tr" "-t" "abc" "x"] ["tr" "\\\\" "/"] ["tr" "\\a\\b\\f\\v\\r\\t" "Q"] ["tr" "a-" "xy"] ["tr" "--" "-y" "ab"] ["tr" "[:space:]" "_"]
+ ["tr" "\\0" "N"] ["tr" "\\777" "x"] ["tr" "\\8" "x"] ["tr" "[:alnum:][:punct:]" "x"] ["tr" "-s" "[:lower:]"] ["tr" "-s" "[:lower:]" "[:upper:]"] ["tr" "-d" "[:upper:]"]
+ ["tr" "[a" "xy"] ["tr" "[:lower" "q"] ["tr" "[:upper:]" "[:lower:]"] ["tr" "-cs" "[:alnum:]" "[\\n*]"] ["tr" "\\x41" "q"] ["tr" "-sd" "a"] ["tr" "-s"] ["tr" "a-" "q"]
+ ["tr" "[:cntrl:]" "?"] ["tr" "[:blank:]" "b"] ["tr" "[:graph:]" "g"] ["tr" "[:print:]" "p"] ["tr" "[:xdigit:]" "h"] ["tr" "[:alpha:]" "a"] ["tr" "-c" "a" "b"] ["tr" "\\e" "q"]
+ ["tr" "a-c-e" "1-9"] ["tee" "w" "w2"] ["tee" "-a" "w"] ["tee" "-a" "w" "w"] ["od" "-w4" "zeros" "in3"  "zeros"] ["od" "-w4" "zeros" "seven"] ["od" "-N0" "nofile"] ["tee" "d" "w"] ["tee" "nodir/x"] ["tee" "-"] ["tee" "-i" "w"] ["tee" "-x"] ["tee"] ["tee" "-p"] ["seq" "3"] ["seq" "4" ".8" "16"] ["seq" "2" "5"]
+ ["seq" "1" "2" "9"] ["seq" "5" "1"] ["seq" "5" "-2" "1"] ["seq" "1" "0.5" "3"] ["seq" "-w" "8" "11"] ["seq" "-s" "," "3"] ["seq" "-w" "1" "0.5" "3"] ["seq" "x"] ["seq"]
+ ["seq" "1" "2" "3" "4"] ["seq" "-3"] ["seq" "-w" "-2" "2"] ["seq" "1e1"] ["seq" "1.0" "3"] ["seq" "0.1" "0.1" "0.5"] ["seq" "-s"] ["seq" "1" "x" "3"] ["seq" "0x3"]
+ ["seq" "-f" "%g" "3"] ["seq" "1" ".25" "2"] ["seq" "-5" "-3"] ["seq" "-w" "-5" "5" "10"] ["seq" "10" "-5" "-5"] ["seq" "1" "1e0" "3"] ["seq" "+3"] ["seq" "2.50" "3.5"]
+ ["seq" "3" "1"] ["seq" "-1" "1"] ["seq" "-s" "ab" "-w" "9" "11"] ["seq" "-x" "3"] ["seq" "1" "-1" "-2"] ["seq" "--" "2"] ["seq" "inf_"] ["seq" "1.5"] ["seq" "-w" "1.5" "3"]
+ ["seq" "99999" "100001"] ["seq" "999999" "1000001"] ["seq" "1000000" "1000002"] ["seq" "123456789" "123456790"] ["seq" "0" ".1" ".3"] ["seq" "1" "1" "1"] ["seq" " 3"] ["seq" "3x"]
+ ["seq" "-s" "\\n" "2"] ["seq" "-s" "" "3"] ["seq" "1.123456789" "1.2"]]
+ [""
+ ["seq" " 3"] ["seq" "3x"] ["seq" "-s" "\\n" "2"] ["seq" "-s" "" "3"] ["seq" "1.123456789" "1.2"] ["seq" "1e-3" "1e-3" "3e-3"] ["seq" "1.5e1" "16"] ["seq" "0" "1" "1e1"] ["seq" ""]
+ ["seq" "nan"] ["seq" "1" ".5e0" "2"] ["seq" "-w" "-1.5" ".5" "1"] ["seq" "--" "-3" "-1"] ["seq" "-1"] ["seq" "-0" "1"] ["seq" "0x10" "0x12"] ["seq" "-s"] ["seq" "3" "-s" ","]
+ ["seq" "1.10" "1" "3"] ["seq" "1." "2"] ["basename" "/a/b/c.txt"] ["basename" "/a/b/c.txt" ".txt"] ["basename" "a/"] ["basename" "/"] ["basename" "//"] ["basename" ""]
+ ["basename" ".txt" ".txt"] ["basename"] ["basename" "a" "b" "c"] ["basename" "-a" "x/y" "z/w"] ["basename" "-s" ".c" "a.c" "b/c.c"] ["basename" "-a"] ["basename" "-as.c" "a.c"]
+ ["basename" "-x"] ["basename" "a//b//"] ["basename" "x" ""] ["basename" "--" "-a"] ["basename" "/a/b/" "b"] ["basename" "ab" "b"] ["basename" "c.txt/" ".txt"]
+ ["basename" "-a" "/" ""] ["basename" "a" "-s"] ["basename" "-s"] ["dirname" "/a/b/c"] ["dirname" "a"] ["dirname" "/"] ["dirname" "//"] ["dirname" "a/"] ["dirname" "/a"]
+ ["dirname" ""] ["dirname"] ["dirname" "a" "b"] ["dirname" "a//b"] ["dirname" "--" "-a"] ["dirname" "-x"] ["dirname" "//a"] ["dirname" "a/b//"] ["dirname" "///a//b///"]
+ ["dirname" ".."] ["dirname" "-z" "a"] ["echo" "a" "b"] ["echo" "-n" "a"] ["echo" "-e" "a\\tb\\n"] ["echo" "-e" "a\\cb" "c"] ["echo" "-E" "a\\t"] ["echo" "-en" "x\\0101\\x41\\e"]
+ ["echo" "-nx" "a"] ["echo" "--" "a"] ["echo"] ["echo" "-n"] ["echo" "-e" "\\101\\1\\0"] ["echo" "-e" "\\x4"] ["echo" "-e" "\\xg"] ["echo" "-e" "\\\\"] ["echo" "-e" "a\\"]
+ ["echo" "-neE" "a\\t"] ["echo" "-" "a"] ["echo" "-e" "\\q\\\""] ["echo" "-n" "-e" "a\\n" "-n"] ["echo" "-e" "\\0777"] ["echo" "-e" "\\400"] ["echo" "-e" "\\u41"]
+ ["echo" "-e" "\\x414"] ["echo" "-e" "\\08"] ["printf" "a\\n"] ["printf" "%s\\n" "a" "b"] ["printf" "%d %s\\n" "1" "a" "2"] ["printf" "%d\\n" "x"]
+ ["printf" "%d\\n" "0x10" "010" "'a" "\"b" "+5" "-3" " 7" "1.5" "1e2" ""] ["printf" "%x %X %o %u\\n" "255" "255" "8" "-1"] ["printf" "%5d|%-5d|%05d|%+d|% d\\n" "1" "2" "3" "4" "5"]
+ ["printf" "%.3f %e %g %G %E\\n" "1.5" "1.5" "1.5" "1e10" "2"] ["printf" "%a\\n" "1"] ["printf" "%c%c\\n" "abc" "def"] ["printf" "%b\\n" "a\\tb\\101\\0101\\x41"]
+ ["printf" "%b|x" "a\\cb"] ["printf" "%%\\n"] ["printf" "%5s|%-5s|%.2s|%*d|%-*d|%.*f\\n" "ab" "cd" "efg" "5" "1" "5" "2" "2" "3.14159"] ["printf" "a\\cb"] ["printf" "%q\\n" "a b"]
+ ["printf" "%z\\n"] ["printf" "%"] ["printf"] ["printf" "x" "a" "b"] ["printf" "%s"] ["printf" "%d"] ["printf" "%s %d|\\n" "a"] ["printf" "\\x41\\101\\0101\\n"]
+ ["printf" "%i\\n" "12"] ["printf" "%#x %#o\\n" "255" "8"] ["printf" "%s\\n" ""] ["printf" "%5%\\n"] ["printf" "%ld %lld %hd\\n" "1" "2" "3"] ["printf" "%f\\n" "x"]
+ ["printf" "%f\\n" "0x1p3" "inf" "nan" "-inf"] ["printf" "%d\\n" "9223372036854775807" "9223372036854775808" "-9223372036854775808" "18446744073709551616"]
+ ["printf" "%u\\n" "18446744073709551615" "18446744073709551616"] ["printf" "--" "a%s\\n" "b"] ["printf" "-x"] ["printf" "%s %s\\n" "1" "2" "3"]
+ ["printf" "%.0f %.10g\\n" "2.5" "0.1"] ["printf" "%d" "3abc"] ["printf" "%5c|\\n" "a"] ["printf" "%-5c|\\n" "a"] ["printf" "%.1d|%.5d\\n" "7" "7"] ["printf" "%'d\\n" "1234567"]
+ ["printf" "%s\\n" "--" "a"] ["printf" "\\a\\b\\f\\v\\r\\e\\\\\\\"\\q\\n"] ["printf" "%*s|\\n" "-5" "a"] ["printf" "%*s|\\n" "x" "a"] ["printf" "%b\\n" "\\0"]
+ ["printf" "%10.3b|\\n" "abcdef"] ["printf" "\\0"] ["printf" "%d %d\\n" "1" "x" "3"] ["printf" "%.s|\\n" "abc"] ["printf" "%+5.1f|%-8.2e|\\n" "1.25" "1.25"] ["printf" "%c" ""]
+ ["printf" "%s%c%s\\n" "a" "" "b"] ["printf" "%0-5d|\\n" "3"] ["printf" "%d\\n" "'"] ["printf" "%d\\n" "'ab"] ["printf" "%x\\n" "-1"] ["printf" "%d\\n" "0b11"]
+ ["printf" "%05s|\\n" "a"] ["printf" "% s|\\n" "a"] ["printf" "\\u0041\\n"] ["printf" "a%"] ["printf" "%l\\n" "3"] ["printf" "%5.3d|\\n" "5"] ["printf" "%s\\n" "a\\nb"]
+ ["printf" "\\8"] ["printf" "%d\\n" "-0"] ["printf" "%e\\n" "0"] ["printf" "%g\\n" "100000" "1000000" "0.0001" "0.00001"] ["printf" "%d "] ["printf" "abc%dxyz\\n"]
+ ["printf" "%d%%\\n" "5"]]
+ ["Hello\n\t\u0000\u0001\u007f\u0080\u00ff w\u00c3\u00b6rld abcdefg\n\\0123456789"
+ ["od"] ["od" "-b"] ["od" "-c"] ["od" "-d"] ["od" "-x"] ["od" "-o"] ["od" "-a"] ["od" "-h"] ["od" "-i"] ["od" "-l"] ["od" "-s"] ["od" "-f"] ["od" "-v"] ["od" "-B"] ["od" "-D"]
+ ["od" "-e"] ["od" "-F"] ["od" "-H"] ["od" "-I"] ["od" "-L"] ["od" "-O"] ["od" "-X"] ["od" "-t" "a"] ["od" "-t" "c"] ["od" "-t" "d"] ["od" "-t" "d1"] ["od" "-t" "d2"]
+ ["od" "-t" "d4"] ["od" "-t" "d8"] ["od" "-t" "dC"] ["od" "-t" "dS"] ["od" "-t" "dI"] ["od" "-t" "dL"] ["od" "-t" "o1"] ["od" "-t" "o2"] ["od" "-t" "o4"] ["od" "-t" "o8"]
+ ["od" "-t" "u1"] ["od" "-t" "u2"] ["od" "-t" "u4"] ["od" "-t" "u8"] ["od" "-t" "x1"] ["od" "-t" "x2"] ["od" "-t" "x4"] ["od" "-t" "x8"] ["od" "-t" "f4"] ["od" "-t" "f8"]
+ ["od" "-t" "fF"] ["od" "-t" "fD"] ["od" "-t" "fL"] ["od" "-t" "x1z"] ["od" "-t" "cz"] ["od" "-t" "x"] ["od" "-t" "a1"] ["od" "-t" "c1"] ["od" "-t" "q"] ["od" "-t" "d3"]
+ ["od" "-t" "x1x2"] ["od" "-t" "f"] ["od" "-t" "d16"] ["od" "-t" "zeros"] ["od" "-An"] ["od" "-Ad"] ["od" "-Ax"] ["od" "-Ao"] ["od" "-Aq"] ["od" "-A"] ["od" "-N" "5"]
+ ["od" "-N" "5" "-c"] ["od" "-j" "3"] ["od" "-j" "3" "-c"] ["od" "-j" "300"] ["od" "-w8"] ["od" "-w" "8"] ["od" "-w3"] ["od" "-w"] ["od" "-w5" "-tx1"] ["od" "-v" "-c"]
+ ["od" "-tx1" "-tc"] ["od" "-bc"] ["od" "-cx"] ["od" "-tx1" "-An"] ["od" "-S" "4"] ["od" "-S" "4" "-An"] ["od" "-S" "x"] ["od" "-N" "x"] ["od" "-j" "x"] ["od" "-j" "0x5" "-c"]
+ ["od" "-j" "010" "-c"] ["od" "-N" "1b"] ["od" "-j" "1k"] ["od" "-N" "0"] ["od" "-w0"] ["od" "-w7" "-tx2"] ["od" "-t"] ["od" "-y"] ["od" "-tx1" "-Ax"] ["od" "--help"]
+ ["od" "-w12" "-tx4"] ["od" "-tx1x2"] ["od" "-tx1c"] ["od" "-tax1"] ["od" "-A" "dx"] ["od" "-j1b"] ["od" "-to1" "-td4"] ["od" "zeros"] ["od" "-v" "zeros"] ["od" "-c" "in" "in3"]
+ ["od" "nofile"] ["od" "nofile" "in3"] ["od" "d"] ["od" "in3" "-c"] ["od" "-c" "in3" "in3"] ["od" "-N" "4" "in3" "in3"] ["od" "-j" "4" "in3" "in3"] ["od" "-j" "7" "in3" "in3"]
+ ["od" "-tx1" "-w4" "zeros"] ["od" "-An" "-tx1" "zeros"] ["od" "-c" "+5"] ["od" "in3" "+2"] ["od" "in3" "1"] ["od" "-An" "in3"]]
+ ["a\n\n\nb\tc\n\u0001\u007f\u0080\u009f\u00a0\u00ff\n"
+ ["cat" "-n" "nonl"] ["cat" "-n" "nonl" "in"] ["cat" "-vb" "in"] ["cat" "-vn" "nonl" "in"] ["cat" "-b" "nonl" "nonl"] ["cat" "-v" "in"] ["cat" "-t" "in"] ["cat" "-et" "in"]
+ ["cat" "-nb" "in"] ["cat" "-be" "in"] ["cat" "--"] ["cat" "--foo"] ["cat" "-n" "--" "in"] ["cat" "in" "-n"] ["cat" "nonl" "nonl"] ["cat" "-v" "nonl" "nonl"]
+ ["cat" "-vn" "nonl" "nonl"] ["cat" "-n" "nofile"] ["cat" "-n" "d" "in"] ["cat" "-v" "d" "in"] ["cat" "d" "nonl"] ["cut" "--output-d=X" "-c1"]
+ ["cut" "--output-delimiter" "X" "-c1,2"] ["cut" "--outp"] ["cut" "--foo"] ["cut" "--n"] ["head" "--lines" "3"] ["head" "-"] ["head" "-" "nonl"] ["tail" "-" "nonl"] ["head" "-5n"]
+ ["head" "-n" "2" "-c" "3"] ["head" "-c" "3" "-n" "2"] ["head" "-n" "-0"] ["head" "-c" "1k"] ["head" "-n" "1kb"] ["head" "-n" "1M"] ["head" "-n" "1K"] ["head" "-n" "1w"]
+ ["head" "-n" " 1"] ["head" "-n" "+1"] ["head" "-n" "0x2"] ["head" "-n" "99999999999999999999"] ["head" "-2" "-1"] ["head" "-2q" "in" "nonl"] ["head" "-q2" "in" "nonl"]
+ ["head" "-n1" "-n2"] ["head" "-n2" "--"] ["head" "-vq" "nonl"] ["head" "-qv" "nonl"] ["head" "-n" "-1b"] ["head" "-n" "--1"] ["head" "nonl" "d" "nonl"]
+ ["head" "-n1" "nonl" "nonl" "nofile"] ["tail" "-n" "-2"] ["tail" "-c" "-2"] ["tail" "-c" "1b"] ["tail" "-n" "+2" "in" "nonl"] ["tail" "+2" "in"] ["tail" "+2" "in" "nonl"]
+ ["tail" "-2" "in" "nonl"] ["tail" "-n" "1k"] ["tail" "-n" " 2"] ["tail" "+2c"] ["tail" "+x"] ["tail" "-c" "+2" "nonl"] ["tail" "-c0" "in"] ["tail" "-c+0" "nonl"]
+ ["tail" "-c+1" "nonl"] ["tail" "nonl" "-n1"] ["tail" "-n1" "d" "in"] ["tail" "-1" "-q" "in" "nonl"] ["tail" "-vn1" "nonl"] ["tail" "-n1" "nofile" "nofile2"] ["tail" "-n" "-"]
+ ["tail" "-n" "+"] ["tail" "-s" "1" "nonl"] ["tail" "-s" "x" "nonl"] ["tail" "-n1" "nonl" "nofile" "in"] ["tail" "-n1" "nofile" "nonl" "in"] ["tail" "-c3" "in" "nonl"]
+ ["wc" "-lL" "in"] ["wc" "nonl" "nofile"] ["wc" "-" "in"] ["wc" "-m" "in"] ["wc" "-mc" "in"] ["wc" "-L" "nonl"] ["wc" "-l" "nofile"] ["wc" "-lw" "d" "in"] ["wc" "-cl" "nonl" "nonl"]]
+ ["a b\n"
+ ["cat" "--foo"] ["cat" "--"] ["head" "--foo"] ["head" "--"] ["tail" "--foo"] ["tail" "--"] ["wc" "--foo"] ["wc" "--"] ["sort" "--foo"] ["sort" "--"] ["uniq" "--foo"] ["uniq" "--"]
+ ["cut" "--foo"] ["cut" "--"] ["tr" "--foo"] ["tr" "--"] ["tee" "--foo"] ["tee" "--"] ["seq" "--foo"] ["seq" "--"] ["basename" "--foo"] ["basename" "--"] ["dirname" "--foo"]
+ ["dirname" "--"] ["printf" "--foo"] ["printf" "--"] ["echo" "--foo"] ["echo" "--"] ["od" "--foo"] ["od" "--"]]
+ ["\u0001"
+ ["wc" "-wLmc"]]
+ ["a\u0001b c"
+ ["wc" "-wLmc"]]
+ ["\u00c3\u00a9 \u00c3\u00bc"
+ ["wc" "-wLmc"]]
+ ["\u00ff"
+ ["wc" "-wLmc"]]
+ ["\t\t"
+ ["wc" "-wLmc"]]
+ ["x\u000cy"
+ ["wc" "-wLmc"]]
+ ["x\u000dy"
+ ["wc" "-wLmc"]]
+ ["\u00e6\u0097\u00a5\u00e6\u009c\u00ac"
+ ["wc" "-wLmc"]]
+ ["ab\u0008c"
+ ["wc" "-wLmc"]]
+ ["a\u000bb"
+ ["wc" "-wLmc"]]
+ ["\u00c3"
+ ["wc" "-wLmc"]]
+ ["."
+ ["wc" "-wLmc"]]
+ ["\u0001 \u0001"
+ ["wc" "-wLmc"]]
+ ["\u00c3\u00a9"
+ ["wc" "-wLmc"]]
+ ["\u00c2\u00a0"
+ ["wc" "-wLmc"]]
+ ["\u00c2\u0085"
+ ["wc" "-wLmc"]]
+ ["\u00e2\u0080\u00a8x"
+ ["wc" "-wLmc"]]
+ ["a\u00c2\u00a0b"
+ ["wc" "-wLmc"]]
+ ["\u00f0\u009f\u0098\u0080"
+ ["wc" "-wLmc"]]
+ ["\u00cd\u00ae"
+ ["wc" "-wLmc"]]
+ ["ab\u000dc"
+ ["wc" "-wLmc"]]
+ ["a\tb\u000ccd"
+ ["wc" "-wLmc"]]
+ ["a\u00c3\u00a9\u00c3\u00bcb\u00e6\u0097\u00a5\u00e6\u009c\u00acc\nx\u00ffyz\n"
+ ["cut" "-c2"] ["cut" "-c2-3"] ["cut" "-c1,3" "-O" "_"] ["cut" "-d" "\u00c3\u00a9" "-f1"] ["tr" "\u00c3\u00a9" "e"] ["cut" "-b2"]]
+ ["2000K\n1M\n1T\n1P\n1E\n1024K\n5\n1Ki\n0.5M\n1k\n1KB\n-1K\n-2K\n1 K\n100\n1X\nK\n1Z\n1R\n"
+ ["sort" "-h"] ["sort" "-hs"]]
+ ["a 2\na 1\nb 1\n"
+ ["sort" "-c" "-k1,1"] ["sort" "-c" "-s" "-k1,1"]]
+ ["a 2\na 2\nb 1\n"
+ ["sort" "-c"] ["sort" "-cu"]]
+ ["a 1\na 2\n"
+ ["sort" "-c" "-k1,1" "-u"] ["sort" "-c" "-r"]]
+ ["  b\n a\nab\n a b\n"
+ ["sort" "-k1b,1"] ["sort" "-k1,1b"] ["sort" "-b" "-k1,1"] ["sort" "-bk1,1.2"] ["sort" "-k1.2b,1.3"] ["sort" "-k1n,1r"] ["sort" "-r" "-k1,1b"] ["sort" "-f" "-k1,1"] ["sort" "-bs"]]
+ ["x a\tb\nx c d\n x\n"
+ ["sort" "-t" "\t" "-k2"] ["sort" "-k3"] ["sort" "-k" "2,2" "-k" "1,1r"]]
+ ["a\u0000c\na\u0000b\n"
+ ["sort"] ["sort" "-u"] ["uniq" "-c"] ["cut" "-c1-3"] ["sort" "-z"] ["sort" "-zr"] ["head" "-n1"] ["cat" "-n"] ["cut" "-f1"] ["tail" "-n1"]]
+ ["a\u0000a\u0000b"
+ ["sort" "-zu"] ["sort" "-z"] ["uniq" "-zc"]]
+ ["nan\ninf\n1\n-inf\nx\n"
+ ["sort" "-g"] ["sort" "-n"] ["sort" "-h"]]
+ ["b_1\nB-2\nb 3\nba\nB^\n[\n"
+ ["sort" "-f"] ["sort" "-d"] ["sort" "-df"] ["sort" "-i"]]
+ ["jan 2\nJANUARY\nFeb\n  mar\ndecember\nde\nfoo\n\n"
+ ["sort" "-M"] ["sort" "-Mr"] ["sort" "-Mu"]]
+ ["000\n00\n01\n010\n09\n0\n1\n9\n10\na1b\na01b\na10b\na2b\na-1\na1\n1.0\n1.0.1\n1.00\n"
+ ["sort" "-V"] ["sort" "-Vu"]]
+ ["hello\u0000ab\u0000wx\tyz\n\u0000last wor\u0001d\u0000end"
+ ["od" "-S3"] ["od" "-S" "3" "-An"] ["od" "-S" "3" "-Ax"] ["od" "-S" "1" "-N" "9"] ["od" "-S" "3" "-j" "2"] ["od" "-S3" "-Ad"] ["od" "-S"] ["od" "-S" "0"]]
+ ["\u0000\u0000\u0000\u0000\u0000\u0000\u0080?\u0000\u0000\u00c0\u007f\u0000\u0000\u0000\u0080\u0000\u0000\u0000\u0000\u0000\u0000\u00f0?\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0080\u0000\u0000\u0000\u0000\u0000\u0000\u00f0\u007fUUUUUU\u00d5?"
+ ["od" "-tf4"] ["od" "-tf8"] ["od" "-tf4z"] ["od" "-tf5"] ["od" "-tdF"] ["od" "-taz"] ["od" "-An" "-tcz"] ["od" "-w"] ["od" "-bw4"] ["od" "-N" "3" "-tx2z"] ["od" "-tcz" "-tx1"]
+ ["od" "-N" "x1"] ["od" "-j" "1kb"] ["od" "-N" "1K"] ["od" "-N" "1m"] ["od" "-N" "0x10"] ["od" "-N" "-1"] ["od" "-N" "1B" "-An"] ["od" "-N" "010" "-An"]
+ ["od" "-w4" "-N" "8" "-An" "-v"] ["od" "-i" "-N" "4" "-tx1"] ["od" "-xc" "-N" "3"] ["od" "-A" "n"] ["od" "-t" "x1 "] ["od" "-t" ""] ["od" "-An" "-tx1" "-tc"] ["printf" "%.1F" "2"] ["sort" "-k1,1.2" "nums"]]]

@@ -1,0 +1,77 @@
+;; What test/commands-small.ae draws for each command: words, options and files by chance, of kinds that matter to it.
+(in-ns 'commands-small)
+(defn text-of "N lines, each one of the lines given; the last one's end may be missing." [n lines] (let [t (apply str (many n #(str (one lines) "\n")))] (if (and (seq t) (zero? (n< 5))) (subs t 0 (dec (count t))) t)))
+(def near ["a" "b" "c" "" "a b" "a  b" "A" " a" "b " "x" "y" "z" "\tq" "e"])
+(defn edited "A text near T: lines are taken out, put in, changed and moved." [t]
+  (reduce (fn [ls _] (let [i (n< (inc (count ls))) [x y] (split-at i ls)]
+                       (vec (case (n< 5) 0 (concat x (drop (inc (n< 3)) y)) 1 (concat x (many (inc (n< 3)) #(one near)) y) 2 (concat x [(one near)] (rest y)) 3 (concat y x) 4 (concat x (take 3 x) y)))))
+          (vec (re-seq #"[^\n]*\n" t)) (range (inc (n< 6)))))
+(def sixty "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+(defn sixty-text "Base64, lines of any length, sometimes with what is no letter of it, and mostly with the = that it needs." []
+  (let [n (n< 200) body (apply str (many n #(one sixty)))
+        ends (if (zero? (n< 5)) "" (case (int (mod n 4)) 0 "" 1 "" 2 "==" 3 "="))]
+    (str (str/join (map (fn [c] (str c (if (zero? (n< 30)) (one ["\n" "\n" " " "!" "\u0000" "\u00e4" "-"]) ""))) body)) ends "\n")))
+(defn uu-text "What uuencode writes, some lines too short or too long by a few letters." []
+  (let [line (fn [] (let [n (one [45 45 (n< 46) (n< 64)]) k (+ (* 4 (quot (+ n 2) 3)) (one [0 0 0 0 0 0 -1 -2 1 3]))] (str (if (zero? n) "`" (char (+ 32 n))) (apply str (many (max 0 k) #(char (+ 33 (n< 64))))) "\n")))]
+    (str "begin 644 x\n" (apply str (many (n< 6) line)) (one ["`\nend\n" "`\nend\n" "`\nend\n" "end" "`\n" " \nend\n"]))))
+(defn drawn-files "S0 to S9: base64, V0 to V9: uuencoded; D0 to D39: pairs of texts near each other, of few lines that come again and again; B0 to B9: any bytes, some again and again." []
+  (merge (let [t (text-of 3000 ["a" "b" "c" "" "d"])] {"E0" t "E1" (apply str (mapcat #(case (int (n< 9)) 0 [] 1 [% "c\n"] 2 ["a\n"] [%]) (re-seq #"[^\n]*\n" t)))}) ; so many like lines that the bound on what is tried shows
+         (into {} (mapcat (fn [i] (let [t (text-of (n< (one [4 12 40 200])) (if (zero? (n< 3)) (many 40 #(str (n< 60))) near))] [[(str "D" (* 2 i)) t] [(str "D" (inc (* 2 i))) (apply str (edited t))]])) (range 20)))
+         (into {} (for [i (range 10)] [(str "S" i) (sixty-text)]))
+         (into {} (for [i (range 10)] [(str "V" i) (uu-text)]))
+         (into {} (for [i (range 10)] [(str "B" i) (let [some (many (one [1 2 256]) #(char (n< 256)))] (apply str (many (n< 120) #(one some))))]))
+         (into {} (for [i (range 6)] [(str "T" i) (apply str (many (n< 200) #(one [" " " " "\t" "a" "b" "word" "\n" "  " "        " "\u00c3\u00a4" "\u00e4" "." "\b"])))]))))
+(defn a-pair [] (let [i (* 2 (n< 20))] (if (zero? (n< 2)) [(str "D" i) (str "D" (inc i))] [(str "D" (inc i)) (str "D" i)])))
+(defn bytes-file [] (str "B" (n< 10)))
+(defn text-file [] (one [(str "T" (n< 6)) (str "T" (n< 6)) (str "D" (n< 40)) (bytes-file) "l" "u"]))
+(defn a-unit "A unit of a hexdump format." []
+  (str (one ["" "" "2/1 " "1/1 " "4/1 " "2/2 " "1/2 " "1/4 " "3 " "/1 "]) "\"" (one ["" " " "x" ":"]) "%" (one ["" "" "" "3" "05" "-4" "6.3" ".2" "+" "#"]) (one ["x" "x" "d" "o" "u" "c" "X" "i" "_c" "_p" "_u" "_ax" "_ad" "_ao" "_Ax"]) (one ["" " " "," "|" "  " "\\n"]) "\""))
+(defn a-number [& more] (str (one (concat ["0" "1" "2" "3" "5" "8" "17" "100"] more))))
+(def small ["0" "1" "2" "-1" "3" "10" "007" "+4" "" " 5" "9223372036854775807" "-9223372036854775808" "99999999999999999999" "a" "b" "ab" "a b"])
+(defn a-test [n] (many n #(one ["(" ")" "!" "-a" "-o" "=" "!=" "-eq" "-lt" "-n" "-z" "-f" "-e" "in" "a" "" "1" "x" "2" "a" "<" ")" "("])))
+(defn an-expression [n]
+  (if (zero? n) (one [[(one small)] [(one small)] [(one small)] ["length" (one small)] ["quote" (one ["length" "(" "+"])] ["index" "abc" (one small)] ["substr" "abcdef" (one small) (one small)] [(one small) ":" (one ["a" ".*" "\\(.\\)" "[a-b]*" "a\\(b\\)*" "x\\(y\\)" "" "1" ".\\(.*\\)"])]])
+    (let [l (an-expression (n< n)) r (an-expression (n< n)) all (concat l [(one ["+" "-" "*" "/" "%" "<" "<=" "=" "!=" ">" ">=" "|" "&" ":"])] r)] (if (zero? (n< 3)) (concat ["("] all [")"]) all))))
+(def drawn
+  {"test" #(hash-map :words (a-test (n< 7)))
+   "[" #(hash-map :words (conj (a-test (n< 6)) "]"))
+   "expr" #(hash-map :words (let [e (vec (an-expression (n< 4)))] (if (zero? (n< 6)) (assoc e (n< (count e)) (one ["(" ")" "+" "length" "" ":"])) e)))
+   "date" #(let [zone (one ["Europe/Vienna" "America/New_York" "America/St_Johns" "Asia/Kolkata" "Australia/Lord_Howe" "Europe/Dublin" "Africa/Casablanca" "Pacific/Apia" "Asia/Tehran" "America/Sao_Paulo" "Antarctica/Troll" "UTC" "Etc/GMT+5" "CET-1CEST,M3.5.0,M10.5.0/3" "NZST-12NZDT,M9.5.0,M4.1.0/3" "EST5EDT" "AAA0BBB,J60,J300" "AAA0BBB,59,300/1:30" "AAA3BBB,M10.1.0,M2.3.0" "<+0330>-3:30" "ABC-1:23:45" "IST-1GMT0,M10.5.0,M3.5.0/1" "MET"])
+                 second (one [(n< 2000000000) (+ (* 86400 365 (n< 400)) (n< 86400)) (* 1800 (n< 1200000))]) two (fn [n] (format "%02d" (n< n)))
+                 day (str (one [(+ 1900 (n< 250)) (+ 1970 (n< 70)) (n< 10000)]) "-" (inc (n< 12)) "-" (inc (n< 31))) clock (str (n< 24) ":" (two 60))
+                 text (one [(str "@" second) (str "@" second) day (str day " " clock) (str day " " clock ":" (two 60)) clock (str (inc (n< 12)) "." (inc (n< 31)) "-" clock) (str (two 12) (two 32) (two 24) (two 60)) (str (two 100) (two 12) (two 32) (two 24) (two 60))])]
+             {:env (str "TZ='" zone "'")
+              :words (concat (maybe 9 "-u") ["-d" text]
+                             (one [[] ["+%F %T %Z %z %s"] ["-R"] [(str "-I" (one ["" "s" "h" "m" "n"]))]
+                                   [(str "+" (str/join "|" (many (inc (n< 6)) (fn [] (str "%" (one ["" "" "" "-" "_" "0" "+" "5" "+6" "012" "_3" "E" "O"]) (one (map str "aAbBcCdDeFgGhHIjmMnprRsStTuUVwWxXyYzZ%")))))))]]))})
+   "cal" #(hash-map :words (concat (letters 1 "jm") (one [[(str (inc (n< 12))) (str (inc (n< 2400)))] [(str (inc (n< 12))) (str (+ 1745 (n< 15)))] [(str (inc (n< 9999)))]])))
+   "base64" #(if (zero? (n< 2)) {:words (concat (maybe 2 "-w" (str (n< 90))) [(one [(bytes-file) (text-file)])])}
+                {:words ["-d" (one ["S0" "S1" "S2" "S3" "S4" "S5" "S6" "S7" "S8" "S9"])]})
+   "uuencode" #(hash-map :words (concat (maybe 2 "-m") [(one [(bytes-file) (text-file)]) "x"]))
+   "uudecode" #(hash-map :words ["-o" "-" (one ["V0" "V1" "V2" "V3" "V4" "V5" "V6" "V7" "V8" "V9"])])
+   "cksum" #(hash-map :words (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)]))))
+   "sum" #(hash-map :words (concat (maybe 2 "-s") (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)])))))
+   "md5sum" #(hash-map :words (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)]))))
+   "sha1sum" #(hash-map :words (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)]))))
+   "sha256sum" #(hash-map :words (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)]))))
+   "sha512sum" #(hash-map :words (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)]))))
+   "sha3sum" #(hash-map :words (concat ["-a" (one ["224" "256" "384" "512"])] (many (inc (n< 3)) (fn [] (one [(bytes-file) (text-file)])))))
+   "factor" #(hash-map :words (many (inc (n< 2)) (fn [] (Long/toUnsignedString (unsigned-bit-shift-right (.nextLong chance) (n< 63))))))
+   "sleep" #(hash-map :words (many (inc (n< 2)) (fn [] (str (one ["0" "0." ".0" "0.001" ".001" "00" "" "0.0.0" "." "x" "-" "0x" "0.1.1"]) (one ["" "" "s" "m" "x" " " "sm" "S"])))))
+   "cmp" #(hash-map :words (concat (letters 1 "ls") (maybe 3 "-n" (a-number)) (a-pair) (maybe 3 (a-number)) ))
+   "comm" #(hash-map :words (concat (letters 2 "123") (a-pair)))
+   "expand" #(hash-map :words (concat (letters 1 "i") (maybe 2 "-t" (a-number "4" "x")) [(text-file)]))
+   "unexpand" #(hash-map :words (concat (letters 2 "af") (maybe 2 "-t" (a-number "4")) [(text-file)]))
+   "fold" #(hash-map :words (concat (letters 2 "bs") ["-w" (a-number "4" "20" "40")] [(text-file)]))
+   "nl" #(hash-map :words (concat (maybe 2 "-b" (one ["a" "t" "n" "x"])) (maybe 3 "-i" (a-number)) (maybe 3 "-v" (a-number)) (maybe 3 "-w" (a-number)) (maybe 3 "-s" (one ["" ":" "abc"])) [(text-file)]))
+   "paste" #(hash-map :words (concat (letters 1 "s") (maybe 2 "-d" (one [":" ":," "\\n:" "\\0-" "\\\\" "abc"])) (many (inc (n< 4)) text-file)))
+   "rev" #(hash-map :words [(text-file)])
+   "tac" #(hash-map :words (many (inc (n< 2)) text-file))
+   "shuf" #(hash-map :words (concat (letters 1 "z") (maybe 3 "-n" (a-number)) [(text-file)]))
+   "split" #(hash-map :box true :words (concat (one [["-l" (a-number)] ["-b" (a-number "50")] ["-b" (a-number "50")]]) (maybe 3 "-a" (one ["1" "2" "3"])) [(str "../" (one [(text-file) (text-file) "h" "nn"]))] (maybe 3 (one ["p" "z." "y"]))))
+   "which" #(hash-map :env (str "PATH=" (str/join ":" (many (inc (n< 4)) (fn [] (one ["/bin" "/usr/bin" "sub" "" "." "/etc" "/nowhere" "/bin/"]))))) :words (concat (maybe 2 "-a") (many (inc (n< 3)) (fn [] (one ["ls" "run" "sh" "a" "sub/run" "nosuch" "/bin/cat"])))))
+   "env" #(hash-map :words (concat ["-i"] (maybe 3 "-0") (many (n< 5) (fn [] (str (one ["A" "B" "AB" ""]) (one ["=" "=" "" "=="]) (one ["" "x" "y z"])))) (maybe 3 "sh" "-c" "echo $A-$B-$AB")))
+   "strings" #(hash-map :words (concat (letters 2 "fo") (maybe 2 "-n" (one ["1" "2" "3"])) (maybe 3 "-t" (one ["o" "d" "x"])) (many (inc (n< 2)) (fn [] (one [(bytes-file) (text-file)])))))
+   "xxd" #(hash-map :words (concat (letters 1 "pi") (maybe 2 "-g" (a-number)) (maybe 2 "-c" (a-number)) (maybe 3 "-s" (a-number)) (maybe 3 "-l" (a-number)) [(bytes-file)]))
+   "diff" #(hash-map :words (concat (letters 3 "bwiBdtTsqa") (maybe 2 (str "-U" (a-number))) (a-pair)))
+   "hexdump" #(hash-map :words (concat (if (zero? (n< 3)) (letters 2 "bcdoxCv") (concat (maybe 3 "-v") (mapcat (fn [_] ["-e" (str/join " " (many (inc (n< 3)) a-unit))]) (range (inc (n< 2)))))) (maybe 4 "-n" (a-number)) (maybe 4 "-s" (a-number)) [(bytes-file)] (maybe 5 (bytes-file))))})

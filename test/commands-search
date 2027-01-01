@@ -1,0 +1,51 @@
+#!/bin/bash
+# test/commands-search [--random N [SEED]] [--controls] [--time]: grep (egrep, fgrep), sed and find of cmd/ beside the busybox installed here (plan/COMMANDS.md, test/commands-search.ae): the cases made by hand and N random ones for each command (default 400).
+# Both run in a folder of the test's own as an ordinary user, 65534 when this is started by root. --controls: with a fault planted in each command, which must be told. The default also asks the prompt's commands (init/commands.ae) the cases that name no file. --time: how long both take.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=400 seed=1 want=default
+case ${1:-} in
+  --random) n=${2:?--random N} seed=${3:-1} want= ;;
+  --controls) want=faults ;;
+  --time) want=time ;;
+  '') ;;
+  *) echo "commands-search: $1: no such word" >&2; exit 2 ;;
+esac
+[ -x /bin/busybox ] || { echo "commands-search: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-search.XXXXXX"); trap 'chmod -R u+rwX "${w:?}"; rm -rf "${w:?}"' EXIT
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" search
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=$("$repo/bin/commands" --build); fi
+if [ "$want" = time ]; then # the best of three, in ms, over 2 MB of text and a folder of 3000 files; theirs and ours
+  "$exe" "$repo/test/commands.ae" text "$w/text" 2000000; t=$w/text
+  mkdir "$w/tree"; for i in $(seq 60); do mkdir "$w/tree/$i"; for k in $(seq 50); do head -n $((k * 3)) "$t" > "$w/tree/$i/$k.txt"; done; done
+  best() { local b= t i; for i in 1 2 3; do t=$EPOCHREALTIME; "$@" > "$w/out" || true; t=$(((${EPOCHREALTIME/./} - ${t/./}))); [ -n "$b" ] && [ "$b" -le "$t" ] || b=$t; done; echo "$b"; }
+  say() { local n=$1 a b; shift; a=$(best "${@//@/busybox}"); mv "$w/out" "$w/theirs"; b=$(best "${@//@/$ours}"); cmp -s "$w/out" "$w/theirs" || n="$n (not alike)"
+    printf '%-34s busybox %8.2f ms   ours %8.2f ms   %5.2f times\n' "$n" "$(awk "BEGIN{print $a/1000}")" "$(awk "BEGIN{print $b/1000}")" "$(awk "BEGIN{print $b/$a}")"; }
+  while IFS=$'\t' read -r -a words; do say "${words[*]}" @ "${words[@]}" "$t"; done < <(sed 's/  */\t/g' <<< $'grep foobar\ngrep -c foo\ngrep -v foo\ngrep -n abc\ngrep -i FOO\ngrep -F v1.10\ngrep -w foo\ngrep -x [0-9]*\ngrep -o [0-9][0-9]*$\ngrep [0-9]:[a-z]*\ngrep -E (foo|bar).*[0-9]{4}$\ngrep -E ^(a|b)+$\ngrep \\(o\\)\\1\ngrep -A1 v1.10')
+  say "grep foo (one line)" @ grep foo "$w/tree/1/1.txt"
+  say "grep -r foo (3000 files)" @ grep -r foo "$w/tree"
+  while IFS=$'\t' read -r -a words; do say "${words[*]}" @ "${words[@]}" "$t"; done < <(sed 's/  */\t/g' <<< $'sed s/foo/bar/\nsed s/o/0/g\nsed -n /foo/p\nsed /foo/d\nsed -n $p\nsed 5q\nsed -E s/([a-z]+)[^a-z]+([a-z]+)/\\2_\\1/\nsed s/[0-9][0-9]*/<&>/g\nsed y/abc/xyz/\nsed -n $!{h;d};H;x;p\nsed $!N;P;D\nsed /foo/,/bar/s/^/#/\nsed G')
+  say "sed s/a/b/ (one line)" @ sed s/a/b/ "$w/tree/1/1.txt"
+  while IFS=$'\t' read -r -a words; do say "find ${words[*]} (3000 files)" @ find "$w/tree" "${words[@]}"; done < <(sed 's/  */\t/g' <<< $'-print\n-name 1*.txt\n-type f -size +4\n-type d\n-mtime -1 -newer /etc/passwd\n-regex .*/1[0-9]/.*\n-type f -exec cat {} +\n-name 7.txt -exec true {} ;')
+  say "find (50 files)" @ find "$w/tree/1"
+  exit 0
+fi
+as=(); [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
+t=$w/trial; mkdir "$t"; "$exe" "$repo/test/commands-search.ae" make "$t" "$seed" "$n"
+cp "$ours" "$t/commands"
+(cd "$t/files" && ln -s ../one d/link && mkdir -p l round shut && ln -s ../d l/to && ln -s nowhere l/lost && ln -s . round/round && echo foo > round/z && echo foo > unread && echo foo > l/z)
+[ "$(id -u)" != 0 ] || chown -R 65534:65534 "$t"
+chmod 0 "$t/files/shut" "$t/files/unread"
+one() { mkdir "$t/$1"; [ "$(id -u)" != 0 ] || chown 65534:65534 "$t/$1"
+  (cd "$t/files" && env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 WHOSE="$2" TO="$1" "${as[@]}" /bin/busybox sh ../script); }
+one theirs /bin/busybox
+one ours commands
+bad=0
+"$exe" "$repo/test/commands-search.ae" judge "$t" $want || bad=1
+[ "$want" != default ] || "$exe" "$repo/test/commands-search.ae" prompt "$t" || bad=1
+exit $bad

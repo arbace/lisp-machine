@@ -1,0 +1,171 @@
+(in-ns 'go.lispm.text)
+(go/file "printf.go" :imports [[bytes "bytes"] [math "math"] [strconv "strconv"] [strings "strings"]])
+
+(go/func echo "echo takes its options itself: only words of n, e and E are any.\n" ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)
+        (values bare read) (values false false)]
+    (while (and (> (len args) 0) (> (len (aget args 0)) 1) (== (aget (aget args 0) 0) \-) (== (strings/Trim (subslice (aget args 0) 1) "neE") ""))
+      (when (strings/Contains (aget args 0) "n") (set! bare true))
+      (when (strings/Contains (aget args 0) "e") (set! read true))
+      (set! args (subslice args 1)))
+    (let [text (strings/Join args " ")
+          more true]
+      (if read
+        (let [(values b on) (Unescape text)] (set! more on) (.Write (.-Out c) b))
+        (.Say (.-Out c) text))
+      (when (and more (not bare)) (.Byte (.-Out c) \newline))
+      0)))
+
+(go/type shape "What stands between a % and its letter.\n"
+  (struct ^bool left ^bool plus ^bool space ^bool other ^bool zeros ^int width ^int places)) ; places: -1 when none are given
+
+(go/method wide "wide writes a value as wide as is asked: zeros go between its sign, or 0x, and its digits.\n" [^shape s ^{:tag (* Out)} out ^string sign ^string digits]
+  (let [gap (- (.-width s) (len sign) (len digits))
+        fill (fn [^byte b ^bool now] (when now (for [n gap] (> n 0) (dec! n) (.Byte out b))))]
+    (fill \space (not (or (.-left s) (.-zeros s))))
+    (.Say out sign)
+    (fill \0 (and (.-zeros s) (not (.-left s))))
+    (.Say out digits)
+    (fill \space (.-left s))))
+(go/method sign ^string [^shape s ^bool negative]
+  (cond negative (return "-") (.-plus s) (return "+") (.-space s) (return " "))
+  "")
+
+(go/method whole "whole writes the integer V, of 64 bits, as C's LETTER says.\n" [^shape s ^{:tag (* Out)} out ^byte letter ^uint64 v]
+  (let [before "" digits ""]
+    (switch letter
+      (case [\d \i] (let [negative (< (conv int64 v) 0)]
+                      (set! before (.sign s negative))
+                      (when negative (set! v (- v)))
+                      (set! digits (strconv/FormatUint v 10))))
+      (case [\u] (set! digits (strconv/FormatUint v 10)))
+      (case [\o] (set! digits (strconv/FormatUint v 8)) (when (and (.-other s) (!= v 0)) (set! digits (+ "0" digits))))
+      (default (set! digits (strconv/FormatUint v 16))
+               (when (and (.-other s) (!= v 0)) (set! before "0x"))
+               (when (== letter \X) (set! (values before digits) (values (strings/ToUpper before) (strings/ToUpper digits))))))
+    (when (>= (.-places s) 0)
+      (set! (.-zeros s) false)
+      (cond (and (== (.-places s) 0) (== v 0) (not (and (.-other s) (== letter \o)))) (set! digits "")
+            :else (set! digits (+ (strings/Repeat "0" (max 0 (- (.-places s) (len digits)))) digits))))
+    (.wide s out before digits)))
+
+(go/method float "float writes V as C's LETTER says.\n" [^shape s ^{:tag (* Out)} out ^byte letter ^float64 v]
+  (let [small (bit-or letter 0x20)
+        places (.-places s)
+        before (.sign s (math/Signbit v))
+        text ""]
+    (set! v (math/Abs v))
+    (when (< places 0) (set! places 6))
+    (cond
+      (math/IsInf v 0) (do (set! text "inf") (set! (.-zeros s) false))
+      (math/IsNaN v) (do (set! text "nan") (set! (.-zeros s) false))
+      (== small \g)
+      (do
+        (set! places (max places 1))
+        (let [(values _ power _) (strings/Cut (strconv/FormatFloat v \e (- places 1) 64) "e")
+              (values e _) (strconv/Atoi power)
+              kind (conv byte \e)
+              behind (- places 1)]
+          (when (and (>= e -4) (< e places)) (set! (values kind behind) (values \f (- places 1 e))))
+          (set! text (strconv/FormatFloat v kind behind 64))
+          (when (not (.-other s))
+            (let [(values digits ending) (values text "")]
+              (when (== kind \e) (set! (values digits ending) (values (subslice text _ (strings/IndexByte text \e)) (subslice text (strings/IndexByte text \e)))))
+              (when (strings/Contains digits ".") (set! digits (strings/TrimRight (strings/TrimRight digits "0") ".")))
+              (set! text (+ digits ending))))))
+      :else (set! text (strconv/FormatFloat v small places 64)))
+    (when (and (.-other s) (not (strings/Contains text ".")) (< v math/MaxFloat64)) ; a point even with nothing behind it
+      (let [(values digits _ _) (strings/Cut text "e")]
+        (set! text (+ digits "." (subslice text (len digits))))))
+    (when (< letter \a) (set! text (strings/ToUpper text)))
+    (.wide s out before text)))
+
+(go/type printer (struct (* Call) ^{:tag (slice string)} left)) ; the arguments not used yet
+(go/method next ^string [^{:tag (* printer)} p]
+  (when (== (len (.-left p)) 0) (return ""))
+  (let [a (aget (.-left p) 0)] (set! (.-left p) (subslice (.-left p) 1)) a))
+(go/method no [^{:tag (* printer)} p ^string a] (.complain p (+ "invalid number '" a "'")))
+(go/method integer "integer reads an argument as C does, 12 0x1f 017; behind a quote stands a character, whose number is meant.\n" ^uint64 [^{:tag (* printer)} p ^string a ^bool signed]
+  (when (and (!= a "") (or (== (aget a 0) \') (== (aget a 0) \")))
+    (when (== (len a) 1) (return 0))
+    (return (conv uint64 (aget a 1))))
+  (let [t (strings/TrimLeft a " \t\n\u000b\f\r")
+        negative (strings/HasPrefix t "-")
+        base 10
+        size 64]
+    (when (and (!= t "") (or negative (== (aget t 0) \+))) (set! t (subslice t 1)))
+    (cond (or (strings/HasPrefix t "0x") (strings/HasPrefix t "0X")) (set! (values t base) (values (subslice t 2) 16))
+          (and (> (len t) 1) (== (aget t 0) \0)) (set! base 8))
+    (let [(values v err) (strconv/ParseUint t base size)]
+      (when (or (!= err nil) (and signed (> v math/MaxInt64) (not (and negative (== v (<< 1 63))))))
+        (.no p a)
+        (return 0))
+      (when negative (return (- v)))
+      v)))
+(go/method real ^float64 [^{:tag (* printer)} p ^string a]
+  (let [(values v n) (leading a)]
+    (when (and (!= a "") (or (== (aget a 0) \') (== (aget a 0) \"))) (return (conv float64 (.integer p a true))))
+    (when (or (== n 0) (!= n (len a))) (.no p a) (return 0))
+    v))
+
+(go/method once "once writes the format one time; false when it is to end there.\n" ^bool [^{:tag (* printer)} p ^string format]
+  (let [out (.-Out p)
+        f format]
+    (while (!= f "")
+      (cond
+        (strings/HasPrefix f "\\c") (return false)
+        (== (aget f 0) \\)
+        (let [(values b n) (escape f false)] (.Byte out b) (set! f (subslice f n)))
+        (strings/HasPrefix f "%%") (do (.Byte out \%) (set! f (subslice f 2)))
+        (!= (aget f 0) \%) (do (.Byte out (aget f 0)) (set! f (subslice f 1)))
+        :else
+        (let [s (lit shape :places -1)
+              k 1
+              number (fn ^int []
+                       (when (and (< k (len f)) (== (aget f k) \*)) (inc! k) (return (conv int (.integer p (.next p) true))))
+                       (let [n (digits (subslice f k))
+                             (values v _) (strconv/Atoi (subslice f k (+ k n)))]
+                         (set! k + n)
+                         v))
+              flags true]
+          (while (and flags (< k (len f)))
+            (switch (aget f k)
+              (case [\-] (set! (.-left s) true))
+              (case [\+] (set! (.-plus s) true))
+              (case [\space] (set! (.-space s) true))
+              (case [\#] (set! (.-other s) true))
+              (case [\0] (set! (.-zeros s) true))
+              (default (set! flags false) (dec! k)))
+            (inc! k))
+          (set! (.-width s) (number))
+          (when (< (.-width s) 0) (set! (values (.-left s) (.-width s)) (values true (- (.-width s)))))
+          (when (and (< k (len f)) (== (aget f k) \.)) (inc! k) (set! (.-places s) (number)))
+          (while (and (< k (len f)) (bytes/ContainsRune (conv (slice byte) "hlLqjzt") (conv rune (aget f k)))) (inc! k))
+          (when (== k (len f)) (.complain p (+ f ": invalid format")) (return false))
+          (let [letter (aget f k)]
+            (switch letter
+              (case [\d \i \u \o \x \X] (.whole s out letter (.integer p (.next p) (or (== letter \d) (== letter \i)))))
+              (case [\e \E \f \F \g \G] (.float s out letter (.real p (.next p))))
+              (case [\c] (let [a (.next p)] (if (== a "") (set! a "\u0000") (set! a (subslice a _ 1))) (set! (.-zeros s) false) (.wide s out "" a)))
+              (case [\s] (let [a (.next p)]
+                           (when (and (>= (.-places s) 0) (< (.-places s) (len a))) (set! a (subslice a _ (.-places s))))
+                           (set! (.-zeros s) false)
+                           (.wide s out "" a)))
+              (case [\b] (set! (.-zeros s) false)
+                          (let [(values b more) (Unescape (.next p))]
+                           (when (and (>= (.-places s) 0) (< (.-places s) (len b))) (set! b (subslice b _ (.-places s))))
+                           (.wide s out "" (conv string b))
+                           (when (not more) (return false))))
+              (default (.complain p (+ f ": invalid format")) (return false))))
+          (set! f (subslice f (+ k 1))))))
+    true))
+
+(go/func printf "printf writes the format again as long as arguments are left that it uses.\n" ^int [^{:tag (* Call)} c]
+  (let [p (addr (lit printer :Call c :left (.-Args c)))]
+    (when (and (> (len (.-left p)) 0) (== (aget (.-left p) 0) "--")) (.next p))
+    (when (== (len (.-left p)) 0) (return (.wrong c "")))
+    (let [format (.next p)]
+      (while true
+        (let [n (len (.-left p))]
+          (when (or (not (.once p format)) (== (len (.-left p)) 0) (== (len (.-left p)) n)) (break))))
+      0)))

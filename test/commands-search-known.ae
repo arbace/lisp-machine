@@ -1,0 +1,20 @@
+;; Where grep differs from busybox on purpose, each with its reason. :when sees the case and what busybox and ours gave; (:right c) asks the slow grep of test/commands-search.ae whether ours is what it must be. A class that no case meets any
+;; more is told, unless it is :rare.
+(let [has (fn [c & letters] (some (set letters) (:letters c)))
+      right (fn [c] ((:right c)))
+      reads (fn [c & files] (or (some (set files) (:args c)) (some #{(:in c)} files)))
+      grep? (fn [c] (#{"grep" "egrep" "fgrep"} (:cmd c)))]
+  [{:name "grep -m 0: no line is asked; busybox asks the first"
+    :when (fn [c a b] (and (grep? c) (or (= 0 (get (:numbers c) "m")) (some #{"0" "-m0"} (:args c))) (if (:java c) (right c) (= "" (str/replace (:out b) #"^(0|t1)\n" "")))))}
+   {:name "grep -R: a link that leads to a directory above is told and not followed; busybox goes round until the kernel refuses"
+    :when (fn [c a b] (and (grep? c) (some #{"-R"} (:args c)) (str/includes? (:err a) "Symbolic link loop") (str/includes? (:err b) "Symbolic link loop") (str/starts-with? (:out a) (:out b))))}
+   {:name "grep: a byte that belongs to no character is one by itself; the C library's search ends there and finds nothing"
+    :when (fn [c a b] (and (grep? c) (reads c "bad") (or (= ["foo"] (:args c)) (right c))))}
+   {:name "grep: a zero byte is a byte of the line, not its end"
+    :when (fn [c a b] (and (grep? c) (reads c "zeros") (or (= ["foo"] (:args c)) (right c))))}
+   {:name "grep -w: any place where the expression fits with no letter beside it, not only the first match"
+    :when (fn [c a b] (and (grep? c) (has c \w) (right c)))}
+   {:name "grep -o: of all expressions the match that begins first, of those the longest, as it stands in the line; the rest of a line isn't taken for its beginning"
+    :when (fn [c a b] (and (grep? c) (has c \o) (right c)))}
+   {:name "grep -Fi: any case, also beyond ASCII"
+    :when (fn [c a b] (or (and (= "accents" (:in c)) (= "\u00c3\u00a9a\n\u00c3\u0089\n" (:out b))) (and (grep? c) (has c \i) (or (has c \F) (= "fgrep" (:cmd c))) (right c))))}])

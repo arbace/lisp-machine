@@ -4,8 +4,9 @@
 ;;   - mounts, reboots, the root held still, the network's lo and the card's address stand in init/user.ae alone, behind the same question; a server (init/web.ae) refuses first too;
 ;;   - the words that make a kernel at the prompt write only where a kernel was started for /init.ae: init/klink.ae in its first program, init/relink.ae in a process which that program
 ;;     started. The two questions stand there word for word, and each word that writes asks first;
-;;   - a program of init/ calls what amd64's Linux and arm64's both have, by name: a name of amd64 alone ends in a panic there, a bare number is another call. init/load.ae and init/kexload.ae have
-;;     amd64's numbers, and are its alone;
+;;   - a program of init/ calls what amd64's Linux and arm64's both have, by name: a name of amd64 alone ends in a panic there, a bare number is another call (176, amd64's delete_module, is
+;;     arm64's getgid: it would say that all went well). init/kexload.ae, whose segments are laid for x86-64, refuses any other machine before it defines anything;
+;;   - what is arm64's alone, vmm/arm64/first/ in the initramfs and vmm/arm64/prompt/init.ae, mounts and ends the machine; the first does nothing but as process 1;
 ;;   - no script here does more with the two files than lay them on a guest's disk, and none loads a module into the kernel it runs on.
 ;; The controls: the same faults planted, each of which must be told.
 (load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
@@ -57,16 +58,21 @@
 (defn- listens-first? "Whether a program with a server asks nothing of the machine before it listens: its first form behind the name of its space must refuse." [text]
   (let [question (str/index-of text (str "(when-not " started-for-init)), end (str/index-of text "(System/exit 2))"), server (str/index-of text "(ServerSocket.")]
     (not (and question end server (< question end server) (re-matches #"(?s)\s*\(ns web .*\)\s*" (subs text 0 question))))))
+(def own-names "The calls of each of the two files that load, by name." {"kexload.ae" #{"SYS_KEXEC_LOAD"} "load.ae" #{"SYS_INIT_MODULE" "SYS_DELETE_MODULE"}})
+(def arm64s "What stands in arm64's guest alone." #{"vmm/arm64/first/go/first.ae" "vmm/arm64/prompt/init.ae" "vmm/arm64/mac3/init.ae"})
 (defn- program-faults [path text]
-  (let [nm (file-name path), text (code text), called (filter numbers (map second (re-seq #"Syscall6? (?:\(conv uintptr )?(\d+)" text)))]
+  (let [nm (file-name path), text (code text), called (filter numbers (map second (re-seq #"Syscall6? (?:\(conv uintptr )?(\d+)" text)))
+        by-name (re-find #"SYS_(?:KEXEC_LOAD|INIT_MODULE|DELETE_MODULE)\b" text)]
     (concat
       (if (#{"kexload.ae" "load.ae"} nm)
-        [(when-not (str/starts-with? (str/triml text) refusal) (str nm " does not refuse in its first form")) (when (empty? called) (str nm ": no system call found: this test reads it wrongly"))]
+        [(when-not (str/starts-with? (str/triml text) refusal) (str nm " does not refuse in its first form")) (when-not by-name (str nm ": no system call found: this test reads it wrongly"))
+         (when (and (= nm "kexload.ae") (not (re-find #"\n\(when-not \(= \"amd64\" \(System/getProperty \"os\.arch\"\)\)\s*\n  \(throw [^\n]*\n\(ns go\.kex " text))) "kexload.ae does not refuse a machine other than x86-64")]
         [(when (seq called) (str nm " makes system call " (str/join ", " called)))])
-      (when (not= nm "user.ae") (for [what [names still-or-flags] :let [found (re-find what text)] :when found] (str nm ": " found)))
-      (when (and (str/starts-with? path "init/") (not (#{"kexload.ae" "load.ae"} nm)))
-        [(when-let [found (re-find amd64s text)] (str nm ": " found ", which arm64 has not")) (when-let [found (re-find #"Syscall6? (?:\(conv uintptr )?\d+" text)] (str nm ": " found ", a call by amd64's number"))])
-      [(when (and (has? text "ServerSocket.") (listens-first? text)) (str nm " listens and does not refuse first"))])))
+      (when-not (or (= nm "user.ae") (arm64s path)) (for [what [names still-or-flags] :let [found (first (remove (get own-names nm #{}) (re-seq what text)))] :when found] (str nm ": " found)))
+      (when (or (str/starts-with? path "init/") (arm64s path))
+        [(when-let [found (re-find amd64s text)] (str nm ": " found ", which arm64 has not")) (when-let [found (re-find #"Syscall6? (?:\(conv uintptr )?\d+" text)] (str nm ": " found ", a call by its number"))])
+      [(when (and (= nm "first.ae") (not (has? text "(go/func main []\n  (when (!= (os/Getpid) 1)\n    (os/Exit 1))\n"))) "first.ae does not ask first whether it is process 1")
+       (when (and (has? text "ServerSocket.") (listens-first? text)) (str nm " listens and does not refuse first"))])))
 
 (defn- user-faults "init/user.ae: whether each thing it does to a machine stands behind first?, and what that asks." [text]
   (let [text (code text), once? #(= 1 (times text %))]
@@ -110,6 +116,10 @@
    ["the call elsewhere" "init/kexec.ae" "(ns kexec " "(go/func K [] (syscall/Syscall6 246 0 0 0 0 0 0))\n(ns kexec "]
    ["a call that arm64 has not" "init/prompt.ae" "syscall/SYS_PPOLL" "syscall/SYS_POLL"]
    ["a call by its number" "init/pty.ae" "syscall/SYS_PPOLL" "271"]
+   ["a module given up by amd64's number" "init/load.ae" "syscall/SYS_DELETE_MODULE" "176"]
+   ["another kernel on another machine" "init/kexload.ae" "(when-not (= \"amd64\" " "(when-not (string? "]
+   ["arm64's first program on any host" "vmm/arm64/first/go/first.ae" "(!= (os/Getpid) 1)" "(== (os/Getpid) 0)"]
+   ["arm64's first program by a number" "vmm/arm64/first/go/first.ae" "syscall/SYS_FINIT_MODULE" "273"]
    ["a mount elsewhere" "init/words.ae" "(ns " "(sc/Mount \"\" \"/\" \"\" 33 \"\")\n(ns "]
    ["a reboot unasked" "init/user.ae" "(when-not first? " "(when-not true "]
    ["process 1 enough for user.ae" "init/user.ae" "(= 1 (sc/Getpid)) (or" "(= 1 (sc/Getpid)) #_(or"]

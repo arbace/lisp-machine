@@ -102,16 +102,17 @@ each change, and the program is told as on any terminal (SIGWINCH). A guest that
 
 ## A disk made by an earlier version
 
-The disk stays, the scripts change. So the first root in memory brings this repository's own files with it, fourteen that a machine needs beside Alpine's (`bin/boot-claude`, `ours`), and `init/claude/update` compares them by their digests with the disk's, once at each start, before anything of the disk runs:
+The disk stays, the scripts change. So the first root in memory brings this repository's own files with it, sixteen that a machine needs beside Alpine's (`bin/boot-claude`, `ours`), and `init/claude/update` compares them by their digests with the disk's, once at each start, before anything of the disk runs:
 
 - All as they should be: nothing is said, nothing is written.
 - Missing, or a version that `init/claude/older` lists: the new ones are written beside their places, read back, and only when all are there each is renamed into its place. One line says so. The one that was replaced stays as `NAME.before-` and the first eight digits of its own digest (the version of 31 December wrote `NAME.before-0101`).
 - Anything else in one of those places, one line more by hand for instance: none of the newer files is put on the disk, for they belong together; one line names the file, and the machine starts as it did. What was changed or added elsewhere on the disk doesn't matter to it, and stays.
+- Alpine's commands in Arbace's forms come with them ([COMMANDS.md](COMMANDS.md)): their program has its version in its name, and of the links to it only those that are missing or lead to another version of ours are made anew.
 - Right before the first write, and again before the first rename: the file system must be mounted for writing, marked clean, and without an error that the kernel has counted. If not, or if there is no room, nothing is changed and one line says why.
 
 Nothing under `/home` is looked at, no account, no password. A start that is broken off leaves at each place the old file or the new one, whole; the next one does the rest. An earlier checkout starts the same disk before and after.
 A disk that is in use is refused before anything is written: every monitor holds its disk's file by a lock. What a person's machine leaves beside its disk is now `claude.img.run.log` and the like, apart from an earlier checkout's `claude.img.log`.
-Whoever changes one of the fourteen files adds the digest of the version before to `init/claude/older`. An earlier checkout, started on a disk that a later one has updated, says that it doesn't know the files, changes nothing, and starts.
+Whoever changes one of the sixteen files adds the digest of the version before to `init/claude/older`. `test/older-disk-test`, a line of `bin/check`, demands it for every version in `init/claude/published`; before a publication `test/older-disk-test --line NAME >> init/claude/published` adds the new one's line, and `--published` says whether that was done. An earlier checkout, started on a disk that a later one has updated, says that it doesn't know the files, changes nothing, and starts.
 
 Tried on 2026-12-31 on disks made for it by earlier checkouts, without a network: see the commit. A person's own disk is in no trial.
 

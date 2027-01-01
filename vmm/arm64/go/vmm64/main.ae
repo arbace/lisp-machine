@@ -1,0 +1,186 @@
+;; vmm64 [-on soft | hvf] [-mem MIB] [-cmdline S] [-initrd FILE] [-idregs FILE] [-real] [-lenient] [-clock N] [-timeout D] [-session FILE [-prompt TEXT] | -tty] [-disk FILE [-disk-ro] | -disk-file FILE | -disk-layers TOP] [-disk2 FILE] [-net inside] IMAGE: an arm64 kernel, an Image or an ELF file, on the
+;; processor in software (soft.ae), or on macOS with -on hvf in hardware (hvf.ae), with the devices of QEMU's `virt`: the serial line on stdout, one line on stderr. Without -timeout a minute is the limit, with -tty there is none. Status 0 when the guest switched
+;; its machine off, or asked for a restart, which ends it here as with kdvmm (a line says so); 1 when it ended otherwise, a panic's restart among it, 124 at the timeout, 5 when a guest ended well on a disk that lasts and a flush had failed or the last one does (a line says which). The time jumps over wfi, and so a run is the same each time; -real: it sleeps.
+;; -session: FILE's lines are typed, each at the prompt (session.ae, one of the files shared with kdvmm), and stderr has a line more: when each was. -tty: what comes on stdin is typed; Ctrl-] ends the machine.
+;; -disk FILE: a disk, /dev/vda to a Linux with virtio's modules, read whole and never written back; -disk-file and -disk-layers: one that lasts; -disk2: a second, only read; -net inside: a network
+;; card with an invented outside (devices.ae; disk.ae, store.ae and inside.ae of kdvmm). With a card the machine sleeps by the clock, as with -real.
+;; -clock N: the date at the start, in seconds since 1970, which 0 is; without it a fixed one, 23 December 2026, and this host's own in a machine that sleeps by the clock.
+;; -loose: a system register that neither the processor nor the monitor has reads as 0 and is counted in the report. A run that doesn't end by the machine's
+;; power-off leaves the processor's registers on stderr, with -kinds each run the exits by their kinds (hvf).
+;; vmm64 -on hvf -ask NAME: a question to the framework, and what it answers (ask.ae), twelve seconds at most.
+(in-ns 'go.vmm64)
+
+(go/file "main.go"
+  :imports [[flag "flag"] [fmt "fmt"] [os "os"] [atomic "sync/atomic"] [time "time"] [board "arbace/a64m/board"]])
+
+;; What the files shared with kdvmm take from their program (plan/MONITOR.md): the time of the start, and fail.
+(go/var ^time/Time started)
+
+(go/func fail "fail ends the program before there is a guest.\n" [^string format & ^{:tag (slice any)} a]
+  (fmt/Fprintf os/Stderr (+ "vmm64: " format "\n") (spread a))
+  (os/Exit 2))
+
+(go/func contents ^{:tag (slice byte)} [^string name]
+  (when (== name "")
+    (return nil))
+  (let [(values b err) (os/ReadFile name)]
+    (when (!= err nil)
+      (fail "%v" err))
+    b))
+
+(go/func assemble
+  "assemble is a machine with the kernel in its memory, its processor at the entry.\n"
+  [^{:tag (func [Config] [VM error])} open ^{:tag (map uint32 uint64)} id ^int mib ^{:tag (slice byte)} image ^string cmdline ^{:tag (slice byte)} initrd ^uint64 clock ^bool real ^bool lenient
+   ^{:tag (func [^byte b])} out ^{:tag (func [] [byte bool])} in & ^{:tag (slice plug)} plugs] :results [(* monitor) error]
+  (let [(values mem room err) (newMemory (<< mib 20))]
+    (when (!= err nil)
+      (return nil err))
+    (let [m (newMonitor mem clock real out in (spread plugs))]
+      (set! err (.assemble m mem (lit Config :ID id :Lenient lenient) open image cmdline initrd))
+      (set! (values (.-room m) (.-id m)) (values room id))
+      (when (!= err nil)
+        (.close m)
+        (return nil err))
+      (return m nil))))
+
+(go/method assemble ^error [^{:tag (* monitor)} m ^{:tag (slice byte)} mem ^Config cfg ^{:tag (func [Config] [VM error])} open
+                            ^{:tag (slice byte)} image ^string cmdline ^{:tag (slice byte)} initrd]
+  (let [(values k err) (.LoadKernel (.-b m) image)]
+    (when (!= err nil)
+      (return err))
+    (let [(values tree _ err) (.Boot (.-b m) k cmdline initrd nil)]
+      (when (!= err nil)
+        (return err))
+      (let [(values v err) (open cfg)]
+        (when (!= err nil)
+          (return err))
+        (set! (.-vm m) v)
+        (when [err (.Map v mem board/Base)] (!= err nil)
+          (return err))
+        (let [(values p err) (.Processor v 0 m)]
+          (when (!= err nil)
+            (return err))
+          (set! (.-p m) p)
+          (set! (values (.-born m) _) (.Count p)) ; the framework's counter may be the Mac's own
+          (when [err (.Set p PC (.-Entry k))] (!= err nil)
+            (return err))
+          (return (.Set p 0 tree)))))))
+
+(go/func exits "exits tells the processor's exits by their kinds, where it counts them; from any goroutine.\n" [^{:tag (* monitor)} m]
+  (when [(values h ok) (assert (interface (Kinds ^{:tag (slice string)} [])) (.-p m))] ok
+    (range [_ l (.Kinds h)]
+      (fmt/Fprintln os/Stderr "vmm64: exit:" l))))
+
+(go/func main []
+  (let [mem (flag/Int "mem" 128 "")
+      cmdline (flag/String "cmdline" "console=ttyAMA0" "")
+      initrd (flag/String "initrd" "" "")
+      ids (flag/String "idregs" "" "")
+      real (flag/Bool "real" false "")
+      lenient (flag/Bool "lenient" false "")
+      clock (flag/Uint64 "clock" (<< 1 63) "") ; none given
+      limit (flag/Duration "timeout" 0 "")
+      script (flag/String "session" "" "")
+      prompt (flag/String "prompt" "user=> " "")
+      tty (flag/Bool "tty" false "")
+      on (flag/String "on" "soft" "") ; or hvf, which is all that a build for macOS has
+      loose (flag/Bool "loose" false "")
+      kinds (flag/Bool "kinds" false "")
+      question (flag/String "ask" "" "")
+      disk (flag/String "disk" "" "")
+      readOnly (flag/Bool "disk-ro" false "")
+      lasting (flag/String "disk-file" "" "")
+      layers (flag/String "disk-layers" "" "")
+      second (flag/String "disk2" "" "")
+      net (flag/String "net" "" "")
+      ^drives has (zero drives)
+      ^time/Time over (zero time/Time)
+      ^{:tag (atomic/Pointer monitor)} made (zero (atomic/Pointer monitor))
+      open softly
+      ^{:tag (map uint32 uint64)} id (zero (map uint32 uint64))
+      ^error err (zero error)
+      ^{:tag (* session)} typing (zero (* session))]
+    (set! (values started program) (values (time/Now) "vmm64"))
+    (flag/Parse)
+    (when (and (!= @question "") (== @on "hvf") (== (flag/NArg) 0))
+      (time/AfterFunc (* 12 time/Second) (fn []
+          (fmt/Println "NOT ANSWERED: the processor didn't come back")
+          (os/Exit 3)))
+      (when [err (ask @question os/Stdout)] (!= err nil)
+        (fail "%v" err))
+      (return))
+    (when (or (!= (flag/NArg) 1) (< @mem 4) (> @mem 3072) (and (!= @on "soft") (!= @on "hvf")) (== (== @ids "") (== @on "soft")))
+      (fail "[OPTION...] IMAGE: -on soft with -idregs FILE, or -on hvf without; -mem 4 to 3072 (all options: the head of main.ae). an initial disk stands in the memory twice for a moment: one of 170 MB takes -mem 576, 512 is too little"))
+    (if (== @on "hvf")
+      (set! open openHVF)
+      (do
+        (when (== softly nil)
+          (fail "this build has -on hvf alone"))
+        (set! (values id err) (readID (conv string (contents @ids))))))
+    (do
+      (when (!= err nil)
+        (fail "%v" err))
+      (when (!= @script "")
+        (set! (values typing err) (newSession @script @prompt))
+        (when (!= err nil)
+          (fail "%v" err)))
+      (when (and (== @limit 0) (not @tty))
+        (set! @limit time/Minute))
+      (when (== @limit 0)
+        (set! @limit (* 100000 time/Hour))) ; a person ends it
+      (when (== @clock (<< 1 63)) ; by the clock the date is this host's too: a certificate is judged by it
+        (set! @clock 1797984000)
+        (when (or @real @tty (== @on "hvf") (!= @net ""))
+          (set! @clock (conv uint64 (.Unix (time/Now))))))
+      ;; the limit counts from here, the memory's making among it; a processor that doesn't come back can't be asked for anything
+      (set! over (.Add (time/Now) @limit))
+      (time/AfterFunc (+ @limit (* 5 time/Second)) (fn []
+          (fmt/Fprintf os/Stderr "vmm64: %v are over, and the processor didn't come back in five seconds more\n" @limit)
+          (when [m (.Load (addr made))] (!= m nil)
+            (exits m))
+          (os/Exit 3)))
+      (let [(values m err) (assemble open id @mem (contents (flag/Arg 0)) @cmdline (contents @initrd) @clock (or @real @tty (== @on "hvf") (!= @net "")) @lenient nil nil
+            (spread (.plugs (addr has) @disk @readOnly @lasting @layers @second @net)))]
+        (when (!= err nil)
+          (fail "%v" err))
+        (set! (values (.-typing m) (.-shows m)) (values typing (fn ^bool [^byte b] (or @tty (== b \newline) (== @on "hvf"))))) ; there at once: the end may come without a word
+        (set! (.-loose m) @loose)
+        (.Store (addr made) m)
+        (time/AfterFunc (time/Until over) (.-stop m))
+        (when @tty
+          (go (typist m))
+          (go (windows m))) ; on macOS by the same call, with that system's own number and the same four halfwords (Go's syscall for darwin, by reading): no Mac has been asked. A terminal that gives no lines is passed over
+        (let [began (time/Now)
+            (values ended err) (.run m)
+            (values pc _) (.Get (.-p m) PC)
+            (values now _) (.Count (.-p m))
+            code 1]
+          (show m)
+          (cond (!= err nil)
+            (set! ended (.Error err))
+            (== ended "SYSTEM_OFF")
+            (set! code 0))
+          (when (or (== ended gone) (== ended again)) ; (a machine here starts once)
+            (set! code 0))
+          (when (and (!= err nil) (== ended "timeout"))
+            (set! code 124))
+          (fmt/Fprintf os/Stderr "vmm64: %s; pc %#x, %d ticks, asked %v, %v, of them %v asleep\n" ended pc now (.-asked m)
+            (.Round (time/Since began) time/Millisecond) (.Round (.-slept m) time/Millisecond))
+          (when (> (len (.-lost m)) 0)
+            (fmt/Fprintf os/Stderr "vmm64: system registers that nobody has: %v\n" (.-lost m)))
+          (.Lock (.-mu m)) ; (the wire's goroutines go on)
+          (set! code (.end (addr has) os/Stderr code))
+          (.Unlock (.-mu m))
+          (when (or @kinds (== code 1) (== code 124))
+            (exits m))
+          (when (or (== code 1) (== code 124))
+            (range [_ l (.state m)]
+              (fmt/Fprintln os/Stderr "vmm64:" l)))
+          (when [err (.close m)] (!= err nil)
+            (fmt/Fprintln os/Stderr "vmm64: at the end:" err))
+          (when (!= typing nil)
+            (let [^{:tag (slice time/Duration)} at (zero (slice time/Duration))]
+              (range [_ ms (.-at typing)]
+                (set! at (append at (* (conv time/Duration ms) time/Millisecond))))
+              (fmt/Fprintf os/Stderr "vmm64: typed at %v; %d lines left\n" at (len (.-lines typing)))))
+          (os/Exit code))))))

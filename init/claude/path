@@ -1,0 +1,6 @@
+# read once by the user's shell behind ~/.profile (etc/console; init/program.ae, where Arbace is the first program). A ~/.profile from before 1 January 2027 names no folder for the commands in Arbace's
+# forms, and it is the user's, not ours to change. So they get their place here, before Alpine's /usr/bin. A PATH that names the folder, wherever it does, stays as it is
+case :$PATH: in
+  *:/usr/lib/lispm/bin:*) ;;
+  *:/usr/bin:*) p=:$PATH:; p=${p%%:/usr/bin:*}:/usr/lib/lispm/bin:/usr/bin:${p#*:/usr/bin:}; p=${p#:}; PATH=${p%:}; unset p ;;
+esac

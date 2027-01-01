@@ -1,9 +1,11 @@
 #!/bin/bash
-# bin/check: the machine's checks, light (a minute or two; no build of a kernel, no network, no guest): each reads what is committed, with controls that must be refused, then a table.
+# bin/check [all]: the machine's checks, light (eight or ten minutes on a busy host, most of it the commands beside busybox; no build of a kernel, no network, no guest): each reads what is committed, with controls that must be refused, then a table.
+# all: also three rows that take many minutes: the small commands, how the prompt loads the commands, and the commands that change files, for which it takes root, to enter the jail they run in as an ordinary user.
 # Exit 0 when nothing fails. A check that can't run here is said to be skipped, and why. The sessions themselves run in guests: bin/boot-user.
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
+case ${1:-} in ''|all) ;; *) echo "check: $1: no such word" >&2; exit 2 ;; esac
 cd "$repo"
 # (the places alone: nothing here makes a store)
 LISPM_RESOLVE_ONLY=1 . "$repo/bin/lib/store.bash"
@@ -35,6 +37,7 @@ arbace_row "the monitor has no code by which anything could come in from a netwo
 arbace_row "the judge of what a monitor with a real outside asks of the kernel tells a sixth name, port 80, a private address, a refused place; planted, nothing connects" "$exe" bin/lib/net-calls.ae --controls
 arbace_row "what looks from the host at a machine with a network tells a socket, a listener, a peer without its line" bin/net-watch --controls
 row "the older init.ae of the kept disk's trials is the recorded one" test/older-user-test
+row "a disk of Claude's machine made by any version given out gets this one's files" test/older-disk-test
 arbace_row "ACPI's tables made by Arbace (vmm/acpi.ae) are the monitor's" test/acpi-test
 arbace_row "the smallest kernel by gcc: the pins and the records agree" bin/judge-boot --records
 arbace_row "the judge's controls: crossed, a mutant, a changed byte, wrong numbers, another path" bin/judge-boot --controls
@@ -44,6 +47,20 @@ arbace_row "the machine's own kernel, nothing foreign on the way: each file's ma
 if (LISPM_RESOLVE_ONLY=; TMPDIR=$logs/tmp LISPM_STORE=$logs/store; . "$repo/bin/lib/store.bash"; lispm_disktools && lispm_cc) > "$logs/pins" 2>&1; then
   row "the first program of those boots, its archive and its disk come out of these files" env -u LISPM_RESOLVE_ONLY test/first-program-test
 else skip "the first program of those boots made again" "$(tail -1 "$logs/pins")"; fi
+if [ -x "$exe" ] && [ -x "$LISPM_GO" ] && [ -x /bin/busybox ]; then
+  row "Go's runtime is another one in the small commands alone, and only find starts a program, by a function that is tried by itself" test/commands-runtime-test
+  row "Alpine's commands in Arbace's forms behave as the busybox installed here, beside it and at the prompt; what differs is listed" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-test
+  row "grep, sed and find behave as the busybox installed here; what differs is listed, and for grep right by a slow one of the test's own" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-search
+  row "a program is started and waited for by the small commands as by the busybox installed here" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-start
+  row "the commands' regular expressions answer as the C library's own; what differs is listed" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/regex-test
+  if [ "${1:-}" = all ]; then
+    row "the small commands, true to uudecode, behave as the busybox installed here, beside it and at the prompt; what differs is listed" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-small
+    row "the prompt's commands load at their first use, once, and say which file is wrong; each with a planted fault" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-load-test
+  else skip "the small commands, true to uudecode, beside the busybox installed here; the prompt's commands at their first use" "ten minutes: bin/check all"; fi
+  if [ "${1:-}" != all ]; then skip "Alpine's commands that change files, in Arbace's forms" "several minutes, as root: bin/check all"
+  elif [ "$(id -u)" = 0 ]; then row "Alpine's commands that change files, in Arbace's forms, leave the disk as the busybox installed here does; each case in a jail, as an ordinary user" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/commands-files-test
+  else skip "Alpine's commands that change files, in Arbace's forms" "it takes root to enter the jail in which they run as an ordinary user"; fi
+else skip "Alpine's commands in Arbace's forms" "no Arbace built at $ARBACE (ARBACE_EXE names another), no Go at $LISPM_GO, or no /bin/busybox"; fi
 rm -rf "$logs/store"
 arbace_row "the numbers of README.md are the records'" bin/numbers --check
 arbace_row "a changed number of README.md is told" bin/numbers --controls

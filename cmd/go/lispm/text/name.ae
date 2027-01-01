@@ -1,0 +1,35 @@
+(in-ns 'go.lispm.text)
+(go/file "name.go" :imports [[strings "strings"]])
+
+(go/func trimmed "trimmed is PATH without the slashes at its end; of slashes alone one stays.\n" ^string [^string path]
+  (while (and (> (len path) 1) (strings/HasSuffix path "/")) (set! path (subslice path _ (- (len path) 1))))
+  path)
+(go/func base "base is the last name in PATH.\n" ^string [^string path]
+  (set! path (trimmed path))
+  (when (== path "/") (return path))
+  (subslice path (+ (strings/LastIndexByte path \/) 1)))
+
+(go/func basename ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        ending (.Last c \s "")]
+    (when (== (len names) 0) (return (.wrong c "")))
+    (when (and (not (.Has c \a)) (not (.Has c \s)))
+      (when (> (len names) 2) (return (.wrong c "")))
+      (when (== (len names) 2) (set! (values names ending) (values (subslice names _ 1) (aget names 1)))))
+    (range [_ name names]
+      (set! name (base name))
+      (when (!= name ending) (set! name (strings/TrimSuffix name ending)))
+      (.Say (.-Out c) (+ name "\n")))
+    0))
+
+(go/func dirname ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)]
+    (when (and (> (len args) 0) (== (aget args 0) "--")) (set! args (subslice args 1)))
+    (when (!= (len args) 1) (return (.wrong c "")))
+    (let [path (trimmed (aget args 0))
+          n (strings/LastIndexByte path \/)]
+      (cond (== path "/") (do)
+            (< n 0) (set! path ".")
+            :else (set! path (trimmed (subslice path _ (+ n 1)))))
+      (.Say (.-Out c) (+ path "\n"))
+      0)))

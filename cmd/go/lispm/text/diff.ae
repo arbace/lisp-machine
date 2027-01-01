@@ -1,0 +1,291 @@
+(in-ns 'go.lispm.text)
+(go/file "diff.go" :doc "What differs between two files or two folders, in the unified form. The method is that of J. W. Hunt and M. D. McIlroy (An Algorithm for Differential File Comparison, 1976). Two choices in rows, the order in which better ends take the places of others and the bound on how many are tried, follow BSD's diffreg.c, known from memory; nothing is copied.\n"
+  :imports [[bytes "bytes"] [look "lispm/look"] [math "math"] [slices "slices"] [strconv "strconv"] [strings "strings"]])
+
+(go/type side "One of the two files, by lines; a line has its end with it.\n" (struct ^string name ^{:tag (slice byte)} all ^{:tag (slice (slice byte))} lines))
+(go/type change "Lines FROM to TO of the first stand where the second has FROM2 to TO2; the first line is 0, TO is behind the last.\n" (struct ^int from ^int to ^int from2 ^int to2))
+(go/type differ (struct (* Call) ^int context ^{:tag (slice string)} given ^{:tag (array 2 string)} labels ^bool within)) ; labels: what stands above the hunks, given or the names; within: folders are compared
+
+(go/func linesOf ^{:tag (slice (slice byte))} [^{:tag (slice byte)} b]
+  (let [lines (make (slice (slice byte)) 0 (+ 1 (bytes/Count b (lit (slice byte) \newline))))]
+    (while (> (len b) 0)
+      (let [n (+ 1 (bytes/IndexByte b \newline))]
+        (when (== n 0) (set! n (len b)))
+        (set! lines (append lines (subslice b _ n)))
+        (set! b (subslice b n))))
+    lines))
+
+(go/method bare "bare is a line as it counts in the comparison: with -b blanks are one blank and none at the end, with -w there are none, with -i no capitals.\n"
+  ^{:tag (slice byte)} [^{:tag (* differ)} d ^{:tag (slice byte)} line ^{:tag (slice byte)} into]
+  (set! into (subslice into _ 0))
+  (let [(values some none low gap) (values (.Has d \b) (.Has d \w) (.Has d \i) false)]
+    (when (not (or some none low)) (return line))
+    (range [_ v line]
+      (when (and (or some none) (blank v)) (set! gap true) (continue))
+      (when (and gap (not none)) (set! into (append into \space)))
+      (set! gap false)
+      (when (and low (>= v \A) (<= v \Z)) (set! v + 32))
+      (set! into (append into v))))
+  into)
+
+(go/type step "A pair of lines that are alike, and the one before it in the row of them that is being made.\n" (struct ^int32 one ^int32 two ^int32 before))
+(go/func rows
+  "rows finds which lines stay: for each of the first file's the number of its like in the second, or 0; the first line is 1. It is the way of Hunt and McIlroy (Bell Laboratories, Computing Science Technical Report 41, 1976): line after line of the first file, for each length the row of that length which ends earliest in the second. More than MOST better ends for one line aren't looked for.\n"
+  ^{:tag (slice int32)} [^{:tag (slice int32)} a ^{:tag (slice int32)} b ^int classes ^int most]
+  (let [first (make (slice int32) (+ classes 1)) ; of each class the first line in b, and behind each line the next of its class
+        next (make (slice int32) (+ (len b) 1))
+        ends (make (slice int32) 1 256) ; where the best row of each length ends, and its last step
+        last (make (slice int32) 1 256)
+        steps (make (slice step) 1 256)
+        stay (make (slice int32) (+ (len a) 1))]
+    (for [y (len b)] (> y 0) (dec! y)
+      (let [class (aget b (- y 1))]
+        (set! (aget next y) (aget first class))
+        (set! (aget first class) (conv int32 y))))
+    (range [i class a]
+      (let [(values held at tries) (values (conv int32 0) 0 0)] ; held: the step that stood at the length AT before this line
+        (for [y (aget first class)] (!= y 0) (set! y (aget next y))
+          (when (<= y (.-two (aget steps held))) (continue))
+          (let [(values n there) (slices/BinarySearch ends y)
+                before held]
+            (when there (continue))
+            (when (!= n (+ at 1)) (set! before (aget last (- n 1))))
+            (set! steps (append steps (lit step (conv int32 (+ i 1)) y before)))
+            (let [new (conv int32 (- (len steps) 1))]
+              (when (== n (len ends))
+                (set! ends (append ends y))
+                (set! last (append last new))
+                (break))
+              (set! (values held at) (values (aget last n) n))
+              (set! (values (aget ends n) (aget last n)) (values y new))
+              (inc! tries)
+              (when (>= tries most) (break)))))))
+    (for [s (aget steps (aget last (- (len last) 1)))] (!= (.-one s) 0) (set! s (aget steps (.-before s)))
+      (set! (aget stay (.-one s)) (.-two s)))
+    stay))
+
+(go/method changes "changes compares the lines; none when the files are alike.\n" ^{:tag (slice change)} [^{:tag (* differ)} d ^{:tag (* side)} a ^{:tag (* side)} b]
+  (let [^{:tag (array 2 (slice byte))} hold (zero (array 2 (slice byte)))
+        plain (not (or (.Has d \b) (.Has d \w) (.Has d \i)))
+        alike (fn ^bool [^{:tag (slice byte)} x ^{:tag (slice byte)} y]
+                (when plain (return (bytes/Equal x y)))
+                (set! (aget hold 0) (.bare d x (aget hold 0)))
+                (set! (aget hold 1) (.bare d y (aget hold 1)))
+                (bytes/Equal (aget hold 0) (aget hold 1)))
+        (values x y before) (values (.-lines a) (.-lines b) 0)
+        ^{:tag (slice change)} all (zero (slice change))]
+    (while (and (< before (len x)) (< before (len y)) (alike (aget x before) (aget y before))) (inc! before))
+    (set! (values x y) (values (subslice x before) (subslice y before)))
+    (while (and (> (len x) 0) (> (len y) 0) (alike (aget x (- (len x) 1)) (aget y (- (len y) 1))))
+      (set! (values x y) (values (subslice x _ (- (len x) 1)) (subslice y _ (- (len y) 1)))))
+    (when (and (== (len x) 0) (== (len y) 0)) (return nil))
+    (when (or (== (len x) 0) (== (len y) 0)) (return (append all (lit change before (+ before (len x)) before (+ before (len y))))))
+    (let [classes (make (map string int32) (len x))
+          number (fn ^{:tag (slice int32)} [^{:tag (slice (slice byte))} lines ^bool all]
+                   (let [numbers (make (slice int32) (len lines))
+                         ^{:tag (slice byte)} into (zero (slice byte))]
+                     (range [i line lines]
+                       (when (not plain) (set! into (.bare d line into)) (set! line into))
+                       (let [(values class there) (aget classes (conv string line))]
+                         (when (and all (not there))
+                           (set! class (conv int32 (+ (len classes) 1)))
+                           (set! (aget classes (conv string line)) class))
+                         (set! (aget numbers i) class)))
+                     numbers))
+          one (number x true)
+          two (number y false) ; class 0: what the first doesn't have
+          most (max 256 (conv int (math/Sqrt (conv float64 (len x)))))]
+      (when (.Has d \d) (set! most math/MaxInt))
+      (let [stay (rows one two (len classes) most)
+            (values from from2) (values 0 0)]
+        (for [i 1] (<= i (+ (len x) 1)) (inc! i)
+          (let [j (+ (len y) 1)]
+            (when (<= i (len x)) (set! j (conv int (aget stay i))) (when (== j 0) (continue)))
+            (when (or (> (- i 1) from) (> (- j 1) from2))
+              (set! all (append all (lit change (+ before from) (+ before (- i 1)) (+ before from2) (+ before (- j 1))))))
+            (set! (values from from2) (values i j))))))
+    all))
+
+(go/method line "line writes a line behind its sign.\n" [^{:tag (* differ)} d ^byte sign ^{:tag (slice byte)} line]
+  (let [out (.-Out d)]
+    (.Byte out sign)
+    (when (.Has d \T) (.Byte out \tab))
+    (if (and (.Has d \t) (>= (bytes/IndexByte line \tab) 0))
+      (let [column 0]
+        (range [_ v line]
+          (if (== v \tab) (let [n (- 8 (% column 8))] (.blanks out \space n) (set! column + n))
+            (do (.Byte out v) (inc! column)))))
+      (.Write out line))
+    (when (!= (aget line (- (len line) 1)) \newline) (.Say out "\n\\ No newline at end of file\n"))))
+
+(go/method hunks "hunks writes the changes, those near each other together; whether there was one to write.\n" ^bool [^{:tag (* differ)} d ^{:tag (* side)} a ^{:tag (* side)} b ^{:tag (slice change)} all]
+  (let [some false
+        span (fn ^string [^int from ^int n]
+               (cond (== n 0) (return (+ (strconv/Itoa from) ",0")) (== n 1) (return (strconv/Itoa (+ from 1))))
+               (+ (strconv/Itoa (+ from 1)) "," (strconv/Itoa n)))
+        empty (fn ^bool [^{:tag (slice (slice byte))} lines]
+                (range [_ line lines] (when (!= (aget line 0) \newline) (return false)))
+                true)]
+    (while (> (len all) 0)
+      (let [n 1]
+        (while (and (< n (len all)) (<= (- (.-from (aget all n)) (.-to (aget all (- n 1)))) (* 2 (.-context d)))) (inc! n))
+        (let [group (subslice all _ n)
+              (values first last) (values (aget group 0) (aget group (- n 1)))
+              from (max 0 (- (.-from first) (.-context d)))
+              to (min (len (.-lines a)) (+ (.-to last) (.-context d)))
+              (values from2 to2) (values (- (.-from2 first) (- (.-from first) from)) (+ (.-to2 last) (- to (.-to last))))]
+          (set! all (subslice all n))
+          (when (and (.Has d \B)
+                     (not (slices/ContainsFunc group (fn ^bool [^change x] (return (not (and (empty (subslice (.-lines a) (.-from x) (.-to x))) (empty (subslice (.-lines b) (.-from2 x) (.-to2 x))))))))))
+            (continue))
+          (when (.Has d \q) (return true))
+          (when (not some)
+            (.Say (.-Out d) (+ "--- " (aget (.-labels d) 0) "\n+++ " (aget (.-labels d) 1) "\n")))
+          (set! some true)
+          (.Say (.-Out d) (+ "@@ -" (span from (- to from)) " +" (span from2 (- to2 from2)) " @@\n"))
+          (range [_ x group]
+            (range [_ line (subslice (.-lines a) from (.-from x))] (.line d \space line))
+            (range [_ line (subslice (.-lines a) (.-from x) (.-to x))] (.line d \- line))
+            (range [_ line (subslice (.-lines b) (.-from2 x) (.-to2 x))] (.line d \+ line))
+            (set! from (.-to x)))
+          (range [_ line (subslice (.-lines a) from to)] (.line d \space line)))))
+    some))
+
+(go/method files "files compares two files; an empty path is one that isn't there, which counts as empty. NAMES are told.\n" [^{:tag (* differ)} d ^{:tag (array 2 string)} paths ^{:tag (array 2 string)} names]
+  (let [^{:tag (array 2 side)} sides (zero (array 2 side))
+        (values a b) (values (addr (aget sides 0)) (addr (aget sides 1)))
+        tell (fn [^string what] (.Say (.-Out d) (+ "Files " (aget names 0) " and " (aget names 1) " " what "\n")))]
+    (set! (.-labels d) names)
+    (range [i path paths]
+      (when (and (== path "") (.-within d)) (set! (aget (.-labels d) i) "/dev/null"))
+      (when (< i (len (.-given d))) (set! (aget (.-labels d) i) (aget (.-given d) i)))
+      (when (== path "") (continue))
+      (let [(values in err) (.open d path)]
+        (when (!= err nil) (.complain d (+ "can't open '" path "': " (reason err))) (return))
+        (set! (.-all (aget sides i)) (.Rest in))
+        (.Close in)
+        (when (!= (.-Err in) nil) (.complain d (+ path ": " (reason (.-Err in)))) (return))))
+    (let [n (min (len (.-all a)) (len (.-all b))) ; as on Alpine: a zero byte counts as far as both files go
+          (values alike binary) (values (bytes/Equal (.-all a) (.-all b)) (and (not (.Has d \a)) (>= (max (bytes/IndexByte (subslice (.-all a) _ n) 0) (bytes/IndexByte (subslice (.-all b) _ n) 0)) 0)))]
+      (when (and (not alike) (not binary))
+        (set! (values (.-lines a) (.-lines b)) (values (linesOf (.-all a)) (linesOf (.-all b))))
+        (set! alike (not (.hunks d a b (.changes d a b)))))
+      (when (not alike) (set! (.-status d) (max (.-status d) 1)))
+      (cond (and (not alike) (or binary (.Has d \q))) (tell "differ")
+            (and alike (.Has d \s)) (tell "are identical")))))
+
+(go/type entry "What a folder holds: its path from the folder on, its mode, its place in the order, and whether it is a link that isn't followed.\n" (struct ^string path ^int64 mode ^string place ^bool link))
+(go/method listing "listing is what ROOT holds in its folder AT, with -r also what is below; what a link leads to counts, unless --no-dereference is given.\n"
+  ^{:tag (slice entry)} [^{:tag (* differ)} d ^string root ^string at ^{:tag (slice entry)} all]
+  (let [(values names err) (look/Names (within root at))]
+    (when (!= err nil) (.complain d (+ (within root at) ": " (reason err))))
+    (slices/Sort names)
+    (range [_ name names]
+      (let [path (+ at name)
+            (values row err) (look/File (within root path) true)]
+        (when (and (!= err nil) (.Has d \P)) (set! (values row err) (look/File (within root path) false)))
+        (when (!= err nil) (.complain d (+ (within root path) ": " (reason err))) (continue))
+        (let [mode (aget row look/Mode)
+              link false]
+          (when (.Has d \P)
+            (let [(values own _) (look/File (within root path) false)] (set! link (and (!= own nil) (== (look/Kind (aget own look/Mode)) \l)))))
+          (if (== (look/Kind mode) \d)
+            (do
+              (if (.Has d \r) (set! all (append all (lit entry path mode (+ path "/") link))) (set! all (append all (lit entry path mode path link))))
+              (when (and (.Has d \r) (not link)) (set! all (.listing d root (+ path "/") all))))
+            (set! all (append all (lit entry path mode path link)))))))
+    all))
+(go/func kindIn "kindIn is a file's kind there; a link that leads nowhere is to be opened like a file, which tells of it.\n" ^byte [^int64 mode]
+  (let [kind (look/Kind mode)]
+    (when (== kind \l) (return \-))
+    kind))
+(go/method folders "folders compares what two folders hold.\n" [^{:tag (* differ)} d ^string one ^string two]
+  (let [roots (lit (array 2 string) one two)
+        ^{:tag (array 2 (slice entry))} lists (zero (array 2 (slice entry)))
+        ^{:tag (array 2 (map string int64))} modes (zero (array 2 (map string int64)))
+        start (.Last d \S "")
+        (values new below) (values (.Has d \N) (.Has d \r))]
+    (set! (.-within d) true)
+    (range [i root roots]
+      (set! (aget lists i) (.listing d root "" nil))
+      (slices/SortFunc (aget lists i) (fn ^int [^entry a ^entry b] (return (strings/Compare (.-place a) (.-place b)))))
+      (set! (aget modes i) (make (map string int64)))
+      (range [_ e (aget lists i)] (set! (aget (aget modes i) (.-path e)) (.-mode e))))
+    (while (> (+ (len (aget lists 0)) (len (aget lists 1))) 0)
+      (let [i 0 ; which of the two comes first
+            both false]
+        (cond (== (len (aget lists 0)) 0) (set! i 1)
+              (> (len (aget lists 1)) 0)
+              (let [order (strings/Compare (.-place (aget (aget lists 0) 0)) (.-place (aget (aget lists 1) 0)))]
+                (set! both (== order 0))
+                (when (> order 0) (set! i 1))))
+        (let [e (aget (aget lists i) 0)
+              path (.-path e)
+              kind (kindIn (.-mode e))
+              (values other there) (aget (aget modes (- 1 i)) path)
+              at (lit (array 2 string) (within one path) (within two path))
+              root (aget roots i)
+              up (+ 1 (strings/LastIndexByte path \/))]
+          (set! (aget lists i) (subslice (aget lists i) 1))
+          (when both (set! (aget lists 1) (subslice (aget lists 1) 1)))
+          (when (< path start) (continue))
+          (when (and there below new (!= (== (look/Kind other) \d) (== kind \d))) (set! there false)) ; the folder's files are told then, and the file
+          (when (and there (!= (== (look/Kind other) \d) (== kind \d))) ; a folder here, there none
+            (when (== i 0)
+              (.Say (.-Out d) (+ "File " (aget at 0) " is a " (kindOf (.-mode e) 1) " while file " (aget at 1) " is a " (kindOf other 1) "\n"))
+              (set! (.-status d) (max (.-status d) 1)))
+            (continue))
+          (when (and (not there) (not new))
+            (let [(values _ known) (aget (aget modes (- 1 i)) (strings/TrimSuffix (subslice path _ up) "/"))]
+              (when (or (== up 0) known) ; else its folder has been told
+                (.Say (.-Out d) (+ "Only in " root ": " path "\n"))
+                (set! (.-status d) (max (.-status d) 1))))
+            (continue))
+          (when (== kind \d)
+            (when (or (not below) (.-link e)) (.Say (.-Out d) (+ "Common subdirectories: " (aget at 0) " and " (aget at 1) "\n")))
+            (continue))
+          (let [odd -1]
+            (cond (!= kind \-) (set! odd i) (and there (!= (kindIn other) \-)) (set! odd (- 1 i)))
+            (when (>= odd 0) (.Say (.-Out d) (+ "File " (aget at odd) " is not a regular file or directory and was skipped\n")) (continue)))
+          (let [paths at]
+            (when (not there) (set! (aget paths (- 1 i)) ""))
+            (.files d paths at)))))))
+
+(go/func diff ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        d (addr (lit differ :Call c :context 3))
+        ^{:tag (array 2 string)} paths (zero (array 2 string))
+        ^{:tag (array 2 (slice int64))} rows (zero (array 2 (slice int64)))
+        folder (fn ^bool [^int i] (and (!= (aget rows i) nil) (== (look/Kind (aget (aget rows i) look/Mode)) \d)))]
+    (range [_ o (.-given c)]
+      (switch (.-letter o)
+        (case [\U]
+          (let [(values n ok) (.whole c (.-value o) 0 math/MaxInt)]
+            (when (or (not ok) (> n math/MaxInt32)) (when ok (.fail c (+ "invalid number '" (.-value o) "'"))) (return 1))
+            (set! (.-context d) n)))
+        (case [\L]
+          (when (== (len (.-given d)) 2) (set! (.-given d) (subslice (.-given d) _ 1)))
+          (set! (.-given d) (append (.-given d) (.-value o))))))
+    (when (!= (len names) 2) (return (.wrong c "")))
+    (range [i name names]
+      (set! (aget paths i) name)
+      (when (== name "-") (continue))
+      (let [(values row err) (look/File name true)]
+        (if (== err nil) (set! (aget rows i) row)
+          (if (.Has c \N) (set! (aget paths i) "") (do (.complain c (+ "can't stat '" name "': " (reason err))) (return 2))))))
+    (when (and (== (aget names 0) "-") (== (aget names 1) "-")) (return 0))
+    (cond (or (and (== (aget names 0) "-") (folder 1)) (and (== (aget names 1) "-") (folder 0))) (return (.fail c "can't compare stdin to a directory"))
+          (and (folder 0) (folder 1)) (do (when (not (oneFile (aget rows 0) (aget rows 1))) (.folders d (aget names 0) (aget names 1))) (return 0)))
+    (range [i name names] ; a file beside a folder: the one of its name in there
+      (when (folder i)
+        (set! (aget paths i) (within name (base (aget names (- 1 i)))))
+        (set! (aget names i) (aget paths i))
+        (let [(values row err) (look/File (aget paths i) true)]
+          (when (!= err nil) (return (.fail c (+ "can't stat '" (aget paths i) "': " (reason err)))))
+          (set! (aget rows i) row))
+        (break)))
+    (when (or (and (== (aget paths 0) "") (== (aget paths 1) "")) (oneFile (aget rows 0) (aget rows 1))) (return 0))
+    (.files d paths (lit (array 2 string) (aget names 0) (aget names 1)))
+    0))
+(go/func oneFile "oneFile says whether two rows are of one file.\n" ^bool [^{:tag (slice int64)} a ^{:tag (slice int64)} b]
+  (and (!= a nil) (!= b nil) (== (aget a look/Number) (aget b look/Number)) (== (aget a look/On) (aget b look/On))))

@@ -1,0 +1,76 @@
+;; The binding of hvf.ae on macOS: three functions of libSystem, bound by the linker as crypto/x509/internal/macos and golang.org/x/sys/unix bind theirs, without
+;; cgo; everything else is looked up by its name while the program runs, so that a name that this macOS lacks is a line and not a program that doesn't start.
+;; From Arbace's tools/mac-first/call_darwin_arm64.go and .s, which ran on a Mac. The three jumps are assembly, hvflib_darwin_arm64.s beside this file.
+(in-ns 'go.vmm64)
+
+(go/file "hvflib_darwin_arm64.go"
+  :imports [[runtime "runtime"] [sync "sync"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/directive "//go:cgo_import_dynamic libc_dlopen dlopen \"/usr/lib/libSystem.B.dylib\"")
+(go/directive "//go:cgo_import_dynamic libc_dlsym dlsym \"/usr/lib/libSystem.B.dylib\"")
+(go/directive "//go:cgo_import_dynamic libc_dlerror dlerror \"/usr/lib/libSystem.B.dylib\"")
+
+(go/var [^uintptr dlopenAddr])
+(go/var [^uintptr dlsymAddr])
+(go/var [^uintptr dlerrorAddr])
+
+(go/func ^:extern ^{:go/linkname "syscall6X syscall.syscall6X"} syscall6X
+  "syscall6X calls a C function on the thread's own stack, with the scheduler told that it may take long.\n"
+  [^uintptr fn ^uintptr a1 ^uintptr a2 ^uintptr a3 ^uintptr a4 ^uintptr a5 ^uintptr a6] :results [^uintptr r1 ^uintptr r2 ^syscall/Errno err])
+
+(go/const hvPath "/System/Library/Frameworks/Hypervisor.framework/Hypervisor")
+
+(go/type library (struct
+    ^uintptr handle
+    ^sync/Mutex lock ; a kick comes from a goroutine of its own
+    ^{:tag (map string uintptr)} found
+    ^{:tag (array 128 byte)} text)) ; a C string for dlopen and dlsym: part of a package's variable, so it stays where it is
+
+(go/var lib (lit library :found (lit (map string uintptr))))
+
+(go/func init [] (set! apple (addr lib)))
+
+(go/method cstr ^uintptr [^{:tag (* library)} l ^string s]
+  (when (>= (len s) (len (.-text l)))
+    (panic (+ "a name too long: " s)))
+  (clear (subslice (.-text l)))
+  (copy (subslice (.-text l)) s)
+  (address (addr (aget (.-text l) 0))))
+
+(go/method open ^string [^{:tag (* library)} l]
+  (runtime/LockOSThread) ; dlerror is a thread's own
+  (defer (runtime/UnlockOSThread))
+  (.Lock (.-lock l))
+  (defer (.Unlock (.-lock l)))
+  (set! (values (.-handle l) _ _) (syscall6X dlopenAddr (.cstr l hvPath) 2 0 0 0 0)) ; RTLD_NOW
+  (when (!= (.-handle l) 0)
+    (return ""))
+  (let [why "it says nothing"]
+    (when [(values a _ _) (syscall6X dlerrorAddr 0 0 0 0 0 0)] (!= a 0)
+      (let [^{:tag (slice byte)} b (zero (slice byte))]
+        (for [q @(conv (* unsafe/Pointer) (conv unsafe/Pointer (addr a)))] (and (< (len b) 1000) (!= @(conv (* byte) q) 0)) (set! q (unsafe/Add q 1))
+          (set! b (append b @(conv (* byte) q))))
+        (set! why (conv string b))))
+    (+ "dlopen of " hvPath ": " why)))
+
+(go/method name "name is a function's address, 0 when there is none: the framework's, else any library's that is loaded.\n" ^uintptr [^{:tag (* library)} l ^string s]
+  (.Lock (.-lock l))
+  (defer (.Unlock (.-lock l)))
+  (let [(values a ok) (aget (.-found l) s)]
+    (when (not ok)
+      (set! (values a _ _) (syscall6X dlsymAddr (.-handle l) (.cstr l s) 0 0 0 0))
+      (when (== a 0)
+        (set! (values a _ _) (syscall6X dlsymAddr (bit-not (conv uintptr 1)) (.cstr l s) 0 0 0 0))) ; RTLD_DEFAULT, -2
+      (aset (.-found l) s a))
+    a))
+
+(go/method has ^bool [^{:tag (* library)} l ^string s] (!= (.name l s) 0))
+
+(go/method call ^uint64 [^{:tag (* library)} l ^string s & ^{:tag (slice uintptr)} a]
+  (let [^{:tag (array 6 uintptr)} v (zero (array 6 uintptr))
+      f (.name l s)]
+    (when (or (> (len a) (len v)) (== f 0))
+      (panic (+ "no function, or too many arguments: " s)))
+    (copy (subslice v) a)
+    (let [(values r _ _) (syscall6X f (aget v 0) (aget v 1) (aget v 2) (aget v 3) (aget v 4) (aget v 5))]
+      (return (conv uint64 r)))))

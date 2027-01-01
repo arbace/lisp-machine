@@ -151,7 +151,7 @@
 (defn- told? "Is the fault told?" [[_ file from to]]
   (in-a-directory
     (fn [copy]
-      (doseq [f ["words.ae" "editor.ae" "prompt.ae" "program.ae" "pty.ae"]] (host/copy! (str init "/" f) (str copy "/" f)))
+      (doseq [f ["look.ae" "words.ae" "editor.ae" "prompt.ae" "program.ae" "pty.ae"]] (host/copy! (str init "/" f) (str copy "/" f)))
       (let [text (host/text (str copy "/" file)), [before behind & more] (str/split text (re-pattern (java.util.regex.Pattern/quote from)) -1)]
         (when (or (nil? behind) more) (host/die (str "user-prompt: init/" file " hasn't once: " from)))
         (host/write! (str copy "/" file) (str before to behind)))

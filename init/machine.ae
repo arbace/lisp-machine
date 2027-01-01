@@ -45,8 +45,16 @@
 (def exe-disk-of {:block-size 4096 :inodes 16 :label "arbace" :uuid (uuid-of 8) :hash-seed (uuid-of 9)})
 
 (def root-files "The machine's own files in the disk's root, each by the name it has in init/; bin/boot-user has the same list."
-  (into [["init.ae" "user.ae"]] (map #(vector % %)) ["words.ae" "editor.ae" "prompt.ae" "serve.ae" "net.ae" "web.ae"]))
-(defn- of-repo "Where user-tree finds them on the host." [repo first] {:first first :files (into {} (for [[n f] root-files] [n (str repo "/init/" f)]))})
+  (into [["init.ae" "user.ae"]] (map #(vector % %)) ["look.ae" "words.ae" "editor.ae" "prompt.ae" "serve.ae" "net.ae" "web.ae"]))
+(def command-places "Where the commands' forms lie below /commands, and which files of a place are meant where not all are; bin/commands --forms has the same." [["" ["look.ae" "regex.ae"]] ["regex/"] ["text/"]])
+(defn- command-files "What the prompt's word (commands) loads, [NAME FILE]..., NAME as on a disk: the file MAIN, and the forms, which are in AT." [main at]
+  (into [["commands/commands.ae" main]]
+        (for [[d fs] command-places, f (or fs (sort (filter #(str/ends-with? % ".ae") (.list (File. (str at d))))))] [(str "commands/" d f) (str at d f)])))
+(defn repo-commands "Those of the repository REPO." [repo] (command-files (str repo "/init/commands.ae") (str repo "/cmd/go/lispm/")))
+(defn nested "A directory's entries of FILES, [NAME FILE]..., a name with / in it in directories." [files]
+  (into {} (for [[top fs] (group-by (fn [[^String n]] (first (.split n "/" 2))) files)]
+             [top (if (= top (ffirst fs)) (disk/host-file (second (first fs))) (disk/dir (nested (for [[n f] fs] [(subs n (inc (count top))) f]))))])))
+(defn- of-repo "Where user-tree finds them on the host." [repo first] {:first first :files (into (repo-commands repo) (for [[n f] root-files] [n (str repo "/init/" f)]))})
 
 (defn user-tree
   "The machine's disk: our first program, the files of Arbace, the empty places of proc, sysfs, devtmpfs, tmpfs and of the executable. All root's, at
@@ -54,7 +62,7 @@
   [{:keys [first files]} more]
   (disk/dir (merge {"arbace" (disk/bytes-file (byte-array 0))
                     "first" (disk/host-file first :mode 0755)}
-                   (into {} (for [[n f] files] [n (disk/host-file f)]))
+                   (nested files)
                    (into {} (for [d ["proc" "sys" "dev" "tmp" "exe"]] [d (disk/dir {})]))
                    more)))
 
@@ -68,7 +76,7 @@
 (defn next-disk
   "Makes at OUT the disk of another machine like this one, from this one's own files: the same bytes as the host's `image` makes. At a machine's prompt."
   [out]
-  (write-disk out (user-tree {:first "/first" :files (into {} (for [[n] root-files] [n (str "/" n)]))} {}) user-disk)
+  (write-disk out (user-tree {:first "/first" :files (into (command-files "/commands/commands.ae" "/commands/") (for [[n] root-files] [n (str "/" n)]))} {}) user-disk)
   (let [faults (diskfs/check out)]
     (when (seq faults) (die "the disk made has faults: " (str/join "; " faults)))
     {:disk out :bytes (.length (File. (str out))) :sha256 (let [m (java.security.MessageDigest/getInstance "SHA-256")]
@@ -160,13 +168,16 @@
 (defn- monitor
   "The monitor built of this checkout's vmm/ (bin/kdvmm --build makes it), found by its sources' digest as that script names it."
   []
-  (let [{:keys [repo store go]} @places
+  (let [{:keys [repo store go arbace]} @places
         version (.getCanonicalPath (File. (str go "/../../VERSION")))
         _ (when-not (exists? version) (die "machine: no Go toolchain at " go))
         gov (first (str/split-lines (slurp version)))
-        files (cons "go.mod" (disk/by-bytes (filter #(str/ends-with? % ".go") (.list (File. (str repo "/vmm"))))))
-        of (fn [f] (str (sha256 (Files/readAllBytes (path (str repo "/vmm/" f)))) "  " f "\n"))
-        key (sha256 (disk/utf8 (str (apply str (map of files)) gov "\n")))
+        line (fn [dir f] (str (sha256 (Files/readAllBytes (path (str dir "/" f)))) "  " f "\n"))
+        forms (fn [dir at] (for [n (.list (File. (str dir "/" at))) :when (str/ends-with? n ".ae")] (str at "/" n)))
+        vmm (str repo "/vmm"), repr (str arbace "/arbace/repr")
+        inner (for [^String n (.list (File. (str vmm "/go"))) :when (.isDirectory (File. (str vmm "/go/" n)))] (str "go/" n))
+        files (cons "go.mod" (disk/by-bytes (remove #(str/includes? % "_test") (mapcat #(forms vmm %) (cons "go" inner)))))
+        key (sha256 (disk/utf8 (str (apply str (map #(line vmm %) files)) (apply str (map #(line repr %) (disk/by-bytes (forms repr "go")))) gov "\n")))
         exe (str store "/vmm-bin/kdvmm-" (subs key 0 16))]
     (when-not (exists? exe) (die "machine: the monitor of these sources isn't built (" exe "): bin/kdvmm --build, which is Go's work"))
     exe))
@@ -324,11 +335,17 @@
   "The machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their time is the image's, 0); with ALL,
   those too, the user's as NAME.yours."
   [all]
-  (let [{:keys [dir kept]} @places
-        t (str dir "/renew"), copy (str t "/disk")]
+  (let [{:keys [dir kept repo]} @places
+        t (str dir "/renew"), copy (str t "/disk")
+        forms (map first (repo-commands repo)), folders ["/commands" "/commands/regex" "/commands/text"]]
     (mkdirs t)
     (copy! kept copy)
-    (let [done (diskfs/with-disk [image (str dir "/prompt.img")]
+    (let [there (diskfs/with-disk [d copy] (into {} (for [f folders] [f (:type (diskfs/lookup d f))])))
+          free? (every? #(contains? #{nil :dir} %) (vals there)) ; else a file of the user's has the folder's name
+          _ (when-not free? (say "boot-user: your disk has a file of its own by the name /commands: the machine's folder of that name, and the word (commands), are left out"))
+          _ (doseq [f folders :when (and free? (nil? (there f)))] (diskfs/with-disk [d copy true] (diskfs/mkdir! d f)))
+          files (concat kept-files (when free? (for [f forms] [f 0644])))
+          done (diskfs/with-disk [image (str dir "/prompt.img")]
                  (reduce (fn [[new left] [f mode]]
                            (let [want (diskfs/file-bytes image (str "/" f))
                                  [there old date] (diskfs/with-disk [d copy] (let [n (diskfs/lookup d (str "/" f))] [(some? n) (when (= :file (:type n)) (diskfs/content d n)) (:mtime n)]))
@@ -341,8 +358,9 @@
                                              (diskfs/with-disk [d copy true] (diskfs/put! d (str "/" f) want mode))
                                              (when-not (java.util.Arrays/equals ^bytes (diskfs/with-disk [d copy] (diskfs/file-bytes d (str "/" f))) ^bytes want) (cant))
                                              [(conj new f) left]))))
-                         [[] []] kept-files))
-          [new left] done]
+                         [[] []] files))
+          [new left] done
+          new (distinct (map #(if (str/starts-with? % "commands/") "/commands" %) new))]
       (when (seq new)
         (when-let [why (kept-why copy)] (die "boot-user: your disk with the machine's new files: " why "; it stays as it was: " kept))
         (copy! copy (str kept ".new"))

@@ -1,0 +1,12 @@
+;; Regular expressions, POSIX's basic and extended ones, with the meaning they have on Alpine (plan/COMMANDS.md).
+;;
+;; regex/tre.ae is derived from TRE as musl 1.2.6 has it (https://musl.libc.org, src/regex/regcomp.c, regexec.c, tre.h; the texts of the errors from regerror.c), read and then written anew in Arbace's forms:
+;;   Copyright (c) 2001-2009 Ville Laurikari <vl@iki.fi>, all rights reserved; under the two-clause BSD licence. regerror.c and musl's own changes are under musl's MIT licence. Both texts, and what they cover, are in LICENSE.md.
+;; The other files (class, table, automaton, pattern) are the machine's own; the table was made by asking musl's functions.
+(ns go.lispm.regex (:require [arbace.go :as go]))
+(go/package regex :path "lispm/regex" :files ["tre.go" "class.go" "table.go" "automaton.go" "pattern.go"])
+(load "regex/tre")
+(load "regex/class")
+(load "regex/table")
+(load "regex/automaton")
+(load "regex/pattern")

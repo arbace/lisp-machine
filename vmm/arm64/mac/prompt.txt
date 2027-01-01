@@ -1,0 +1,21 @@
+Arbace VERSION is process 1
+user=> (+ 1 2)
+3
+user=> (defn hello [who] (str "Hello, " who "!"))
+#'user/hello
+user=> (hello "arm64")
+"Hello, arm64!"
+user=> (spit "/note" "a line of my own")
+nil
+user=> (slurp "/note")
+"a line of my own"
+user=> (subs (slurp "/proc/version") 0 13)
+"Linux version"
+user=> (/ 1 0)
+Execution error (ArithmeticException) at user/evalN (init.ae:1).
+Divide by zero
+user=> (time (reduce + (map #(* % %) (range 1000000))))
+"Elapsed time: T msecs"
+333332833333500000
+user=> (halt)
+init: the end

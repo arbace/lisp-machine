@@ -52,10 +52,16 @@
 ;; ---- forms, speed and prompt
 (defn- code? "Whether a file counts as code: no page, record, pin or configuration." [path]
   (not (or (re-find #"^(ref/|results/|pin/|plan/|\.git)" path) (re-find #"\.(md|edn|txt|mod)$" path))))
-(defn- forms "How much of this repository's code is Arbace's forms, in bytes." []
-  (let [sizes (for [path (str/split (host/out-of {:in host/repo} "git" "ls-files" "-z") #"\x00") :let [f (host/file (here path))] :when (and (code? path) (.isFile f))] [(.length f) (boolean (re-find #"\.(ae|session)$" path))])
-        all (reduce + (map first sizes))]
-    (str (host/decimals 1 (/ (* 100.0 (reduce + (map first (filter second sizes)))) all)) " % of the " (with-commas all) " bytes")))
+(defn- first-of "The first line of the file PATH that begins with a parenthesis, but for its namespace's; of a session, the first line that is typed." [path]
+  (first (if (str/ends-with? path ".session") (remove #(or (str/blank? %) (re-find #"^[#;]" %)) (host/lines (text path)))
+             (filter #(re-find #"^\((?!ns\b|in-ns\b|set! )" %) (host/lines (text path))))))
+(defn- kind "What the code of the file PATH is: :lisp, Arbace's own; :other, forms that hold another language's program (the first of them is go/file, go/package or c/...); nil, no forms: shell, C, a session typed at a shell." [path]
+  (cond (str/ends-with? path ".session") (when (str/starts-with? (str (first-of path)) "(") :lisp)
+        (str/ends-with? path ".ae") (if (re-find #"^\((go|c)/" (str (first-of path))) :other :lisp)))
+(defn- forms "How much of this repository's code is forms, and how much of it Arbace's own Lisp, in bytes. A link is counted where it leads." []
+  (let [sizes (for [path (str/split (host/out-of {:in host/repo} "git" "ls-files" "-z") #"\x00") :let [f (host/file (here path))] :when (and (code? path) (.isFile f) (not (java.nio.file.Files/isSymbolicLink (.toPath f))))] [(.length f) (kind path)])
+        all (reduce + (map first sizes)), share (fn [of?] (host/decimals 1 (/ (* 100.0 (reduce + (map first (filter (comp of? second) sizes)))) all)))]
+    (str (share some?) " % of the " (with-commas all) " bytes of this repository's code are forms; " (share #{:lisp}) " % are Arbace's own Lisp, the other forms hold programs in Go")))
 
 (defn- typed "[LINE MS] of the short lines typed at the prompt of KERNEL, the middle one of each line's times; (run ...) starts a program and is none of them." [kernel]
   (let [times (for [[k _ _ line ms] (cells "results/speed/prompt-1229.tsv") :when (and (= k kernel) (str/starts-with? line "(") (not (str/starts-with? line "(run ")))] [line (parse-double ms)]), by-line (group-by first times)]
@@ -78,7 +84,7 @@
 
 (defn- next-digit "The first digit of S as another one." [s] (str/replace-first s #"\d" #(str (mod (inc (parse-long %)) 10))))
 (def changes "[WHAT, the block, what is made of it]"
-  [["a digit changed" "today" next-digit] ["a row gone" "today" #(str/replace % #"\| files of that build.*\n" "")] ["another share of forms" "forms" #(str/replace-first % #"\S+" "100.0")]
+  [["a digit changed" "today" next-digit] ["a row gone" "today" #(str/replace % #"\| files of that build.*\n" "")] ["another share of forms" "forms" #(str/replace-first % #"\S+" "100.0")] ["another share of Lisp" "forms" #(str/replace % #"[0-9.]+ % are Arbace's" "100.0 % are Arbace's")]
    ["another speed" "speed" #(str/replace-first % #"\d\.\d\d times" "1.00 times")] ["another prompt" "prompt" #(str "0.00" (subs % 4))]])
 (defn- controls [page]
   (let [right (written page), refused? (fn [page] (try (written page) false (catch Exception e (if (:told (ex-data e)) true (throw e)))))
@@ -86,8 +92,8 @@
         told (concat (for [[what block change] changes :let [changed (in-block right block change)]] (tell (and (not= changed right) (= right (written changed))) what))
                      (for [block ["today" "forms" "speed" "prompt"]] (tell (refused? (str/replace right (mark block) "")) (str "the mark of " block " gone"))))
         n (count (filter true? told))]
-    (host/say (str "numbers: controls: " n " of 9 told"))
-    (if (= n 9) 0 1)))
+    (host/say (str "numbers: controls: " n " of 10 told"))
+    (if (= n 10) 0 1)))
 
 (defn- answered "What is asked for by ARGS, done; the status." [args]
   (let [page (text "README.md")]

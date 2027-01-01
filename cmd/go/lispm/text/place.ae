@@ -1,0 +1,386 @@
+(in-ns 'go.lispm.text)
+(go/file "place.go" :doc "What brings files to other places and says where places lead: cp mv ln readlink realpath.\n"
+  :imports [[strings "strings"] [syscall "syscall"] [look "lispm/look"]])
+
+;; ---- where to
+(go/func isFolder "isFolder says whether a place is a directory, or a link to one.\n" ^bool [^string place]
+  (let [(values f err) (look/File place true)] (and (== err nil) (== (look/Kind (aget f look/Mode)) \d))))
+(go/func exists ^bool [^string place] (let [(values _ err) (look/File place true)] (== err nil)))
+(go/func is "is says whether two rows are of the same file.\n" ^bool [^{:tag (slice int64)} a ^{:tag (slice int64)} b]
+  (and (== (aget a look/Number) (aget b look/Number)) (== (aget a look/On) (aget b look/On))))
+(go/method last "last is the last given of the options LETTERS, 0 when none is.\n" ^byte [^{:tag (* Call)} c ^string letters]
+  (let [found (conv byte 0)]
+    (range [_ o (.-given c)] (when (>= (strings/IndexByte letters (.-letter o)) 0) (set! found (.-letter o))))
+    found))
+(go/method pairs
+  "pairs does F with each operand and where it is to go: the last operand names that place, or the directory that is to hold them all; -t names the directory, -T says that it is none. A single operand is also to go into TO, though that is no directory, when HELD says so: that it can't is told then. The status when the command was called wrongly.\n"
+  ^int [^{:tag (* Call)} c ^bool single ^{:tag (func [^string from ^string to] [bool])} held ^{:tag (func [^string from ^string to])} f]
+  (let [names (.-Args c)
+        to ""
+        into (.Has c \t)]
+    (if into (set! to (.Last c \t ""))
+      (do (when (< (len names) 2) (return (.wrong c "")))
+          (set! to (aget names (- (len names) 1)))
+          (set! names (subslice names _ (- (len names) 1)))
+          (cond (and single (> (len names) 1)) (return (.wrong c ""))
+                (not single) (set! into (or (> (len names) 1) (isFolder to) (held (aget names 0) to))))))
+    (when (== (len names) 0) (return (.wrong c "")))
+    (range [_ from names]
+      (if into (do (set! from (trimmed from)) (f from (within to (base from)))) (f from to)))
+    0))
+
+;; ---- cp
+(go/type identity "What tells one file from all others: its number and the device it is on.\n" (struct ^int64 on ^int64 number))
+(go/func fileOf ^identity [^{:tag (slice int64)} f] (lit identity (aget f look/On) (aget f look/Number)))
+(go/type copier "One run of cp, or of mv to another file system.\n"
+  (struct (* Call)
+          ^bool inward                               ; also what is in directories
+          ^byte follows                              ; which links are read as what they lead to: L all, H those that are operands, 0 none
+          ^byte how                                  ; l and s make links in the place of copies
+          ^bool keep                                 ; owner, mode and times too
+          ^bool same                                 ; two names of one file stay two names of one file
+          ^byte there                                ; what to do where something is: i ask, n nothing, 0 replace it
+          ^bool newer ^bool told ^bool clone         ; only what is newer; -v; --reflink=always
+          ^{:tag (map identity bool)} made               ; the directories copied to: one met on the way is not copied into itself
+          ^{:tag (map identity string)} done             ; where a file of several names was copied to
+          ^bool several                              ; more than one operand: a file of one name may be met twice
+          ^bool moving                               ; mv: the first name of a file may be gone when the second comes
+          ^{:tag (slice byte)} buf
+          ^int64 mask))
+
+(go/func cp ^int [^{:tag (* Call)} c]
+  (let [k (addr (lit copier :Call c :several (> (len (.-Args c)) 1) :inward (!= (.last c "raR") 0) :keep (!= (.last c "pa") 0) :newer (.Has c \u) :told (.Has c \v) :mask (heldBack) :there (.last c "in")))
+        clone (.Last c \C "")]
+    (when (or (and (.Has c \l) (.Has c \s)) (and (!= clone "") (!= clone "always") (!= clone "auto"))) (return (.wrong c "")))
+    (set! (.-clone k) (== clone "always"))
+    (set! (.-how k) (.last c "ls"))
+    (cond (.Has c \L) (set! (.-follows k) \L)
+          (.Has c \H) (set! (.-follows k) \H)
+          (and (not (.-inward k)) (== (.last c "dP") 0)) (set! (.-follows k) \L))
+    (set! (.-same k) (and (!= (.-follows k) \L) (or (.-inward k) (.Has c \d))))
+    (when (not (.Has c \A)) (let [names (.-Args c)
+            single (.Has c \T)
+            followed (or (== (.-follows k) \L) (and (== (.-follows k) \H) (not (.-inward k)) (== (.last c "dP") 0)))]
+        (when (and (not (.Has c \t)) (== (len names) 2)) ; what is wrong with the two names themselves comes before all
+          (let [(values _ err) (look/File (aget names 0) followed) ; -H counts only later
+                (values _ why) (look/File (aget names 1) (not single))]
+            (cond (and (!= err nil) (!= err syscall/ENOENT)) (do (.cant c (+ "stat '" (aget names 0) "'") err) (return (.-Bad c)))
+                  (and (!= why nil) (!= why syscall/ENOENT)) (do (.cant c (+ "stat '" (aget names 1) "'") why) (return (.-Bad c))))))
+        (return (.pairs c (and single (not (.Has c \t))) (fn ^bool [^string from ^string to]
+                                    (let [(values f err) (look/File from followed)]
+                                      (and (== err nil) (== (look/Kind (aget f look/Mode)) \d) (or (not (.-inward k)) (exists to))))) (fn [^string from ^string to] (.top k from to))))))
+    ;; --parents: a file goes to the place below the directory that its whole name says
+    (let [names (.-Args c)
+          to (.Last c \t "")]
+      (when (not (.Has c \t))
+        (when (< (len names) 2) (return (.wrong c "")))
+        (set! (values to names) (values (aget names (- (len names) 1)) (subslice names _ (- (len names) 1))))
+        (when (not (isFolder to)) (return (.fail c "with --parents, the destination must be a directory"))))
+      (when (== (len names) 0) (return (.wrong c "")))
+      (range [_ from names]
+        (let [whole (within to (strings/TrimLeft from "/"))]
+          (when (.parents c whole (.-mask k) false) (.top k from whole))))
+      0)))
+(go/method top "top copies an operand.\n" [^{:tag (* copier)} k ^string from ^string to]
+  (let [(values t err) (look/File to false)
+        (values f none) (look/File from (!= (.-follows k) 0))]
+    (when (and (.Has k \T) (not (.Has k \t)) (== err nil) (or (== none syscall/ENOENT) (and (== none nil) (!= (look/Kind (aget f look/Mode)) \d))) (== (look/Kind (aget t look/Mode)) \d)) (.complain k (+ "'" to "' is a directory")) (return)))
+  (.copy k from to true))
+
+(go/method copy
+  "copy makes TO what FROM is; false when it, or something in it, wasn't. What is at TO goes only when FROM can be read, and then a new file takes the name: other names of the old one keep what it held.\n"
+  ^bool [^{:tag (* copier)} k ^string from ^string to ^bool operand]
+  (let [(values f err) (look/File from (or (== (.-follows k) \L) (and operand (== (.-follows k) \H))))
+        (values t absent) (look/File to false)
+        kind (conv byte 0)]
+    (when (and (!= err nil) (== (.-how k) 0)) (return (.cant k (+ "stat '" from "'") err)))
+    (when (and (== err nil) (!= absent nil) (!= absent syscall/ENOENT)) (return (.cant k (+ "stat '" to "'") absent)))
+    (when (== err nil)
+      (set! kind (look/Kind (aget f look/Mode)))
+      (when (and (== absent nil) (is f t)) (.complain k (+ "'" from "' and '" to "' are the same file")) (return false)))
+    (when (and (== absent nil) (== err nil) (== (.-there k) \n)) (return true))
+    (when (== kind \d) (return (.folder k from to f t)))
+    (when (== absent nil)
+      (cond (and (.-newer k) (== err nil) (not (younger f t))) (return true)
+            (== (.-there k) \i)
+            (do (when (and (== err nil) (== kind \-) (== (.-how k) 0)) ; nobody is asked about a file that can't be read
+                  (let [(values in err) (syscall/Open from (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+                    (when (!= err nil) (return (.cant k (+ "open '" from "'") err)))
+                    (syscall/Close in)))
+                (when (not (.agreed k (+ "overwrite '" to "'"))) (return true)))))
+    (when (and (.-same k) (== err nil) (or (> (aget f look/Links) 1) (.-several k)))
+      (let [(values first again) (aget (.-done k) (fileOf f))]
+        (when (and again (.-moving k) (== (aget f look/Links) 1)) ; its number may be another file's by now: that one has another size or time
+          (let [(values made none) (look/File first false)]
+            (set! again (and (== none nil) (== (aget made look/Size) (aget f look/Size)) (not (younger made f)) (not (younger f made))))))
+        (when again
+          (when (== absent nil) ; the same file named twice: it is there already
+            (let [(values made none) (look/File first false)] (when (and (== none nil) (is made t)) (return true))))
+          (return (.place k "create link '" to "" (== absent nil) false (fn ^error [] (syscall/Link first to)))))))
+    (let [ok true
+          there (== absent nil)]
+      (cond (== (.-how k) \l) (set! ok (.place k "create link '" to "" there true (fn ^error [] (syscall/Link from to))))
+            (== (.-how k) \s) (set! ok (.place k "create link '" to "" there true (fn ^error [] (syscall/Symlink from to))))
+            (== kind \l) (set! ok (.link k from to f there))
+            (or (== kind \-) (not (.-inward k))) (set! ok (.content k from to f there))
+            :else (do (set! ok (.place k "create '" to "" there false (fn ^error [] (syscall/Mknod to (conv uint32 (bit-and (aget f look/Mode) (bit-not 06000))) (conv int (aget f look/Device))))))
+                      (when (and ok (.-keep k)) (.kept k to f -1))))
+      (when (and ok (== (.-how k) 0))
+        (when (.-told k) (.Say (.-Out k) (+ "'" from "' -> '" to "'\n")))
+        (when (and (.-same k) (or (> (aget f look/Links) 1) (.-several k)))
+          (when (== (.-done k) nil) (set! (.-done k) (make (map identity string))))
+          (set! (aget (.-done k) (fileOf f)) to)))
+      ok)))
+
+(go/func younger "younger says whether A was written after B.\n" ^bool [^{:tag (slice int64)} a ^{:tag (slice int64)} b]
+  (or (> (aget a look/Written) (aget b look/Written)) (and (== (aget a look/Written) (aget b look/Written)) (> (aget a look/WrittenNano) (aget b look/WrittenNano)))))
+(go/method cant "cant tells what can't be done; false.\n" ^bool [^{:tag (* Call)} c ^string what ^error err]
+  (.complain c (+ "can't " what ": " (reason err)))
+  false)
+(go/method place
+  "place has GIVE put TO something new. What is THERE is taken away when it is in the way; when that can't be, it stays and is told. WHAT and MORE stand before and behind TO when nothing can be made. ASKS: then -i asks as if something were there, as Alpine's does.\n"
+  ^bool [^{:tag (* copier)} k ^string what ^string to ^string more ^bool there ^bool asks ^{:tag (func [] [error])} give]
+  (when there
+    (let [err (give)]
+      (when (== err nil) (return true))
+      (when (!= (syscall/Unlink to) nil) (return (.cant k (+ "create '" to "'") err)))))
+  (let [err (give)]
+    (cond (== err nil) (return true)
+          (and asks (not there) (== (.-there k) \i) (not (.agreed k (+ "overwrite '" to "'")))) (return false)
+          (and (not there) (== what "create link '")) (set! what "create '"))
+    (.cant k (+ what to "'" more) err)))
+(go/method link "link makes TO a link that leads where the link FROM does.\n" ^bool [^{:tag (* copier)} k ^string from ^string to ^{:tag (slice int64)} f ^bool there]
+  (let [(values text err) (look/Target from)]
+    (when (!= err nil) (return (.cant k (+ "read link '" from "'") err)))
+    (when (not (.place k "create symlink '" to (+ " to '" text "'") there false (fn ^error [] (syscall/Symlink text to)))) (return false))
+    (when (.-keep k) (.owned k to (syscall/Lchown to (conv int (aget f look/User)) (conv int (aget f look/Group)))))
+    true))
+(go/method content "content copies what a file holds. When that ends too soon, TO keeps what was written so far.\n" ^bool [^{:tag (* copier)} k ^string from ^string to ^{:tag (slice int64)} f ^bool there]
+  (let [(values in err) (syscall/Open from (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)
+        out -1
+        what "create '"
+        ok true]
+    (when (!= err nil) (return (.cant k (+ "open '" from "'") err)))
+    (defer (syscall/Close in))
+    (when there (set! what "open '")) ; what was in the way is gone by then: it may have been a link on the way to TO itself
+    (set! ok (.place k what to "" there true
+                     (fn ^error []
+                       (let [(values fd err) (syscall/Open to (bit-or syscall/O_WRONLY syscall/O_CREAT syscall/O_EXCL syscall/O_CLOEXEC) (conv uint32 (bit-and (aget f look/Mode) 07777)))]
+                         (set! out fd)
+                         (return err)))))
+    (when (or (not ok) (< out 0)) (return ok))
+    (when (.Has k \C)
+      (let [(values _ _ e) (syscall/Syscall syscall/SYS_IOCTL (conv uintptr out) 0x40049409 (conv uintptr in))] ; FICLONE
+        (when (and (!= e 0) (.-clone k))
+          (syscall/Close out)
+          (.complain k (+ "failed to clone '" to "' from '" from "': " (reason e)))
+          (return false))
+        (when (== e 0) (syscall/Seek in 0 2))))
+    (when (== (.-buf k) nil) (set! (.-buf k) (make (slice byte) (* 2 full))))
+    (while true
+      (let [(values n err) (read in (.-buf k))]
+        (when (!= err nil) (.complain k (+ "read error: " (reason err))))
+        (when (<= n 0) (break))
+        (set! err (writeAll out (subslice (.-buf k) _ n)))
+        (when (!= err nil) (.complain k (+ "write error: " (reason err))) (break))))
+    (when (.-keep k) (.kept k to f out))
+    (let [err (syscall/Close out)] (when (!= err nil) (.complain k (+ "write error: " (reason err)))))
+    true))
+(go/method owned "owned tells, when ERR says so, that TO couldn't be given its owner; that is no failure.\n" ^bool [^{:tag (* copier)} k ^string to ^error err]
+  (when (!= err nil)
+    (let [status (.-status k)]
+      (.complain k (+ "can't preserve ownership of '" to "': " (reason err)))
+      (set! (.-status k) status)))
+  (== err nil))
+(go/method kept "kept gives TO, open as FD unless that is -1, the owner, mode and times F tells of; one who can't be made its owner leaves no program that runs as somebody else.\n" [^{:tag (* copier)} k ^string to ^{:tag (slice int64)} f ^int fd]
+  (let [mode (conv uint32 (bit-and (aget f look/Mode) 07777))
+        (values user group) (values (conv int (aget f look/User)) (conv int (aget f look/Group)))
+        times (lit (array 2 syscall/Timespec) (lit _ :Sec (aget f look/Read) :Nsec (aget f look/ReadNano)) (lit _ :Sec (aget f look/Written) :Nsec (aget f look/WrittenNano)))
+        ^error err nil]
+    (if (< fd 0) (set! err (syscall/Lchown to user group)) (set! err (syscall/Fchown fd user group)))
+    (when (not (.owned k to err)) (set! mode bit-and 01777))
+    (if (< fd 0) (set! err (syscall/Chmod to mode)) (set! err (syscall/Fchmod fd mode)))
+    (when (!= err nil) (.cant k (+ "preserve permissions of '" to "'") err))
+    (set! err (timed to (addr times) true))
+    (when (!= err nil) (.cant k (+ "preserve times of '" to "'") err))))
+(go/method folder "folder copies a directory. A new one has all rights for us until all is in it, and then those of the old; one that was there keeps its own.\n" ^bool [^{:tag (* copier)} k ^string from ^string to ^{:tag (slice int64)} f ^{:tag (slice int64)} t]
+  (let [mode (bit-and-not (bit-and (aget f look/Mode) 07777) (.-mask k))
+        whole true]
+    (cond (not (.-inward k)) (do (.complain k (+ "omitting directory '" from "'")) (return false))
+          (aget (.-made k) (fileOf f)) (do (.complain k (+ "recursion detected, omitting directory '" from "'")) (return false))
+          (and (!= t nil) (!= (look/Kind (aget t look/Mode)) \d)) (do (.complain k (+ "target '" to "' is not a directory")) (return false)))
+    (when (== t nil)
+      (syscall/Umask (conv int (bit-and-not (.-mask k) 0700)))
+      (let [err (syscall/Mkdir to (conv uint32 (bit-or (bit-and mode 0777) 0700)))]
+        (syscall/Umask (conv int (.-mask k)))
+        (when (!= err nil) (return (.cant k (+ "create directory '" to "'") err)))))
+    (let [(values at err) (look/File to true)]
+      (when (== (.-made k) nil) (set! (.-made k) (make (map identity bool))))
+      (when (== err nil) (set! (aget (.-made k) (fileOf at)) true)))
+    (let [(values names err) (look/Names from)]
+      (range [_ name names] (when (not (.copy k (within from name) (within to name) false)) (set! whole false)))
+      (cond (!= err nil) (set! whole (.cant k (+ "open '" from "'") err))
+            (and (== t nil) (not (.-keep k)))
+            (let [err (syscall/Chmod to (conv uint32 mode))] (when (!= err nil) (set! whole (.cant k (+ "preserve permissions of '" to "'") err))))))
+    (when (.-keep k) (.kept k to f -1))
+    (when (.-told k) (.Say (.-Out k) (+ "'" from "' -> '" to "'\n")))
+    whole))
+
+;; ---- mv
+(go/func mv ^int [^{:tag (* Call)} c]
+  (let [policy (.last c "fin")
+        careful (and (== policy 0) (.personal c))
+        k (addr (lit copier :Call c :inward true :keep true :same true :several true :moving true :mask (heldBack)))] ; for another file system
+    (when (and (.Has c \T) (.Has c \t)) (return (.wrong c "")))
+    (.pairs c (.Has c \T) (fn ^bool [^string from ^string to] false)
+            (fn [^string from ^string to]
+              (let [(values t err) (look/File to true)
+                    ^error why nil]
+                (when (and (!= err nil) (!= err syscall/ENOENT)) (.cant c (+ "stat '" to "'") err) (return))
+                (when (== err nil)
+                  (when (and (.Has c \T) (== (look/Kind (aget t look/Mode)) \d))
+                    (let [(values f err) (look/File from true)]
+                      (when (and (== err nil) (!= (look/Kind (aget f look/Mode)) \d)) (.complain c (+ "'" to "' is a directory")) (return))))
+                  (when (== policy \n) (return))
+                  (when (and (or (== policy \i) (and careful (guarded to))) (not (.agreed c (+ "overwrite '" to "'")))) (return)))
+                (set! why (syscall/Rename from to))
+                (cond (== why syscall/EXDEV) (when (not (.across k from to)) (return))
+                      (!= why nil) (do (.cant c (+ "rename '" from "'") why) (return)))
+                (when (.Has c \v) (.Say (.-Out c) (+ "'" from "' -> '" to "'\n"))))))))
+(go/method across
+  "across moves to another file system: what is at TO goes, all is copied, and only when the copy is whole goes FROM. Until then both are there, and what was at TO is lost.\n"
+  ^bool [^{:tag (* copier)} k ^string from ^string to]
+  (let [c (.-Call k)
+        (values f err) (look/File from false)
+        (values t absent) (look/File to false)]
+    (when (!= err nil) (return (.cant c (+ "rename '" from "'") err)))
+    (when (== absent nil)
+      (let [kind (look/Kind (aget f look/Mode))]
+        (when (is f t) (.complain c (+ "'" from "' and '" to "' are the same file")) (return false)) ; one place mounted twice: what would go is the file itself
+        (when (== (look/Kind (aget t look/Mode)) \d) (return (.cant c (+ "remove '" to "'") syscall/EISDIR)))
+        (when (== kind \d) (.complain c "can't overwrite non-directory with directory") (return false))
+        (when (== kind \-) ; what can't be read costs nothing
+          (let [(values in err) (syscall/Open from (bit-or syscall/O_RDONLY syscall/O_CLOEXEC) 0)]
+            (when (!= err nil) (return (.cant c (+ "open '" from "'") err)))
+            (syscall/Close in)))
+        (let [err (syscall/Unlink to)] (when (!= err nil) (return (.cant c (+ "remove '" to "'") err))))))
+    (let [before (.-status c)]
+      (set! (.-status c) 0)
+      (.copy k from to false)
+      (let [failed (!= (.-status c) 0)]
+        (set! (.-status c) (max before (.-status c)))
+        (when failed (return false)))
+      (.gone (addr (lit remover :Call (addr (lit Call :Command (.-Command c) :In (.-In c) :Out (.-Out c) :Err (.-Err c))) :inward true :forced true)) working (trimmed from) (trimmed from)))))
+
+;; ---- ln
+(go/func room_ "room_ is the directory PATH is in, and its name there.\n" [^string path] :results [string string]
+  (let [name (base path)
+        at (strings/TrimSuffix (trimmed path) name)]
+    (when (== at "") (set! at "."))
+    (return at name)))
+(go/func sameName "sameName says whether two paths are one name in one directory: when one goes, the other does.\n" ^bool [^string a ^string b]
+  (let [(values at one) (room_ a)
+        (values by other) (room_ b)
+        (values f err) (look/File at true)
+        (values g why) (look/File by true)]
+    (and (== one other) (== err nil) (== why nil) (is f g))))
+(go/func ln ^int [^{:tag (* Call)} c]
+  (let [names (.-Args c)
+        soft (.Has c \s)
+        ending (.Last c \S "~")
+        at "."]
+    (cond (== (len names) 0) (return (.wrong c ""))
+          (and (.Has c \T) (> (len names) 2)) (return (.fail c "-T accepts 2 args max"))
+          (== (len names) 1) (set! at (base (aget names 0)))
+          :else (do (set! at (aget names (- (len names) 1)))
+                    (set! names (subslice names _ (- (len names) 1)))))
+    (range [_ from names]
+      (let [to at
+            ^error err nil]
+        (when (not (.Has c \T)) ; asked each time, for the link before may have made a directory of it
+          (let [(values f err) (look/File at (not (.Has c \n)))]
+            (when (and (== err nil) (== (look/Kind (aget f look/Mode)) \d)) (set! to (within at (base from))))))
+        (let [(values t absent) (look/File to false)]
+          (when (and (== absent nil) (.Has c \T) (== (look/Kind (aget t look/Mode)) \d)) (.complain c (+ "'" to "' is a directory")) (continue))
+          (when (not soft)
+            (let [(values _ err) (look/File from false)]
+              (when (!= err nil) (.closed c from err) (continue))))
+          (when (== absent nil)
+            (when (and (or (.Has c \f) (.Has c \b)) (own from to soft)) (.complain c (+ "'" from "' and '" to "' are the same file")) (continue)))
+          (when (.Has c \b)
+            (set! err (syscall/Rename to (+ to ending)))
+            (when (and (!= err nil) (!= err syscall/ENOENT)) (.closed c to err) (continue)))
+          (when (.Has c \v) (.Say (.-Out c) (+ "'" to "' -> '" from "'\n")))
+          (when (and (== absent nil) (.Has c \f)) (syscall/Unlink to))
+          (if soft (set! err (syscall/Symlink from to)) (set! err (syscall/Link from to)))
+          (when (!= err nil) (.closed c to err)))))
+    0))
+(go/func own "own says whether the name TO, which is to make way for a link to FROM, is what FROM names. A soft link is read from its own directory; one that leads nowhere from there was meant from here.\n" ^bool [^string from ^string to ^bool soft]
+  (when (not soft) (return (sameName from to)))
+  (let [there from]
+    (when (not (strings/HasPrefix from "/"))
+      (let [(values at _) (room_ to)] (set! there (within at from))))
+    (when (sameName there to) (return true))
+    (let [(values _ err) (look/File there false)] (and (!= err nil) (sameName from to)))))
+
+;; ---- where a place leads
+(go/func readlink ^int [^{:tag (* Call)} c]
+  (when (!= (len (.-Args c)) 1) (return (.wrong c "")))
+  (let [name (aget (.-Args c) 0)
+        (values text err) (look/Target name)]
+    (if (.Has c \f) (set! (values text err) (whole name))
+      (when (and (!= err nil) (.Has c \v))
+        (let [why (reason err)]
+          (when (== err syscall/EINVAL) (set! why "not a symlink"))
+          (.complain c (+ name ": cannot read link: " why)))))
+    (when (!= err nil) (return (.-Bad c)))
+    (when (not (.Has c \n)) (set! text + "\n"))
+    (.Say (.-Out c) text)
+    0))
+(go/func realpath ^int [^{:tag (* Call)} c]
+  (when (== (len (.-Args c)) 0) (return (.wrong c "")))
+  (range [_ name (.-Args c)]
+    (let [(values path err) (whole name)]
+      (if (== err nil) (.Say (.-Out c) (+ path "\n")) (.closed c name err))))
+  0)
+(go/func whole
+  "whole is the path from / to what NAME leads to, without links, . and .. on it. Only the last name may be of nothing that is there, and as Alpine has it: not when NAME is that name alone; and when NAME ends in a link of that kind and a /, it is the path to the link.\n"
+  [^string name] :results [string error]
+  (let [path ""
+        rest name
+        links 0
+        held ""] ; the last name, when it was a link with a / behind it
+    (when (== name "") (return "" syscall/ENOENT))
+    (when (not (strings/HasPrefix name "/"))
+      (let [(values here err) (syscall/Getwd)]
+        (when (!= err nil) (return "" err))
+        (set! path (strings/TrimSuffix here "/"))))
+    (while (!= rest "")
+      (let [(values part more slash) (strings/Cut rest "/")]
+        (set! rest more)
+        (cond (or (== part "") (== part ".")) (continue)
+              (== part "..") (do (let [(values _ err) (look/File (+ path "/..") false)] (when (!= err nil) (return "" err))) ; from where we may not look there is no way up either
+                                  (set! path (subslice path _ (max 0 (strings/LastIndexByte path \/)))) (continue)))
+        (let [next (+ path "/" part)
+              (values f err) (look/File next false)]
+          (when (!= err nil)
+            (when (and (== err syscall/ENOENT) (== (strings/Trim rest "/") "") (or (> links 0) (strings/Contains (trimmed name) "/")))
+              (when (== held "") (return next nil))
+              (when (strings/Contains (trimmed name) "/") (return held nil)))
+            (return "" err))
+          (switch (look/Kind (aget f look/Mode))
+            (case [\l]
+              (inc! links)
+              (when (> links 40) (return "" syscall/ELOOP))
+              (let [(values to err) (look/Target next)]
+                (when (!= err nil) (return "" err))
+                (when (and slash (== held "") (== (strings/Trim rest "/") "")) (set! held next))
+                (when (strings/HasPrefix to "/") (set! path ""))
+                (when slash (set! to + "/"))
+                (set! rest (+ to rest))))
+            (case [\d] (set! path next))
+            (default
+              (when slash (return "" syscall/ENOTDIR))
+              (set! path next))))))
+    (when (== path "") (set! path "/"))
+    (return path nil)))

@@ -1,0 +1,65 @@
+;; Where the commands that change files differ from busybox on purpose, each with its reason. :when sees a case and what busybox and ours gave (:out :err :status :tree). A class that no case meets any more is told, unless it is :rare.
+(let [but (fn [a b & ks] (= (apply dissoc a ks) (apply dissoc b ks)))
+      named (fn [s] (let [u (String. (.getBytes ^String s "ISO-8859-1") "UTF-8")] (if (str/includes? u "\ufffd") (str "\"" (apply str (map #(if (< 127 (int %)) (format "\\x%02x" (int %)) (str %)) s)) "\"") (pr-str u)))) ; a name as the tree has it
+      without (fn [s re] (str/replace (or s "") re ""))
+      unread (fn [a b] (and (= "1" (:status a)) (not= (:err a) (:err b)) ; ours tells of directories it can't read, each by a line that busybox's lacks
+                            (let [ls #(vec (re-seq #"(?s).+?\n(?=cp: |$)" (:err %))) more (remove (set (ls a)) (ls b))] (and (= (ls a) (remove (set more) (ls b))) (every? #(re-find #"(?s)^cp: can't open '.*': Permission denied\n$" %) more)))))]
+  [{:name "rm: a directory that can't be read, so that what is in it stays, is told; busybox says nothing, only its status does"
+    :when (fn [c a b] (and (= "rm" (:cmd c)) (but a b :err :out) (= "1" (:status b)) (not= (:err a) (:err b)) (= (:err a) (without (:err b) #"(?s)rm: can't open '((?!rm: can't).)*?': Permission denied\n"))
+                           (= (:out b) (without (:out a) #"removed directory: '[^']*'\n") (without (:out b) #"removed directory: '[^']*'\n"))))}
+   {:name "rm: -v tells only of directories that are gone; busybox also of one that stays because something in it did"
+    :when (fn [c a b] (and (= "rm" (:cmd c)) (but a b :out :err) (= "1" (:status b))
+                           (let [told (fn [r] (map second (re-seq #"(?s)removed directory: '(.*?)'\n" (:out r)))) stays (remove (set (told b)) (told a))]
+                             (and (seq stays) (= (without (:out a) #"(?s)removed directory: '(.*?)'\n") (without (:out b) #"(?s)removed directory: '(.*?)'\n")) (every? (set (told a)) (told b))
+                                  (every? (fn [d] (some #(str/starts-with? % (str (named d) " d ")) (:tree b))) stays)
+                                  (= (:err a) (without (:err b) #"(?s)rm: can't open '((?!rm: can't).)*?': Permission denied\n"))))))}
+   {:name "touch: the second before 1970 is a time as any other; busybox takes the C library's -1 for a mistake"
+    :when (fn [c a b] (and (= "touch" (:cmd c)) (some #{"1969-12-31 23:59:59" "@-1"} (:args c)) (str/starts-with? (:err a) "touch: invalid date ") (= ["" "" "0"] ((juxt :out :err :status) b)) (some #(str/includes? % " written=-1.0 read=-1.0 ") (:tree b))))}
+   {:name "chown: a directory whose owner can't be changed is told once, with -f not at all; busybox tells it a second time, even then"
+    :when (fn [c a b] (and (= "chown" (:cmd c)) (some #(re-find #"^-[a-zA-Z]*R" %) (:args c)) (but a b :err) (= "1" (:status b)) (not= (:err a) (:err b))
+                           (let [ls #(vec (re-seq #"(?s)chown: .*?\n(?=chown: |$)" (:err %))) last-name #(re-find #"(?s)[^/]*$" %) dirs (set (for [[kind place] (:tree c) :when (= "dir" kind)] (last-name place)))
+                                 dir? (fn [l] (when-let [[_ at] (re-matches #"(?s)chown: (.*): Operation not permitted\n" l)] (or (str/ends-with? at "/") (dirs (last-name at)))))]
+                             (if (some #(re-find #"^-[a-zA-Z]*f" %) (:args c)) (and (= "" (:err b)) (every? dir? (ls a)))
+                                 (= (ls b) (vec (mapcat (fn [same] (if (dir? (first same)) (take (quot (inc (count same)) 2) same) same)) (partition-by identity (ls a)))))))))}
+   {:name "chown: a number too large for a user is none; busybox cuts it, and 4294967296 is 0, root"
+    :when (fn [c a b] (and (= "chown" (:cmd c)) (= "chown: unknown user 4294967296\n" (:err b)) (some #{"4294967296"} (:args c))))}
+   {:name "ln: -f and -b don't take the very name away that a link is to be made to, for then the file would be gone"
+    :when (fn [c a b] (and (= "ln" (:cmd c)) (= "1" (:status b))
+                           (let [ls #(vec (re-seq #"(?s)ln: .*?\n(?=ln: |$)" (:err %))) refused (fn [l] (re-matches #"(?s)ln: '(.*)' and '(.*)' are the same file\n" l)) before (take-while (complement refused) (ls b)) last-name #(re-find #"(?s)[^/]*(?=/*$)" %)]
+                             (and (some refused (ls b)) (= before (take (count before) (ls a))) (every? (set (str/split-lines (:out a))) (remove #{""} (str/split-lines (:out b))))
+                                  (every? (fn [[_ to at]] (let [nm (last-name at)] ; the same name, and it is there still, unless a later operand took its place in both
+                                                            (and (= (last-name to) nm) (or (= (:tree a) (:tree b)) (some #(re-find (re-pattern (str "^\"([^\"]*/)?" (java.util.regex.Pattern/quote (subs (named nm) 1)) " ")) %) (:tree b))))))
+                                          (keep refused (ls b)))))))}
+   {:name "ln -b: what can't be kept under its second name stays as it is" :rare true
+    :when (fn [c a b] (and (= "ln" (:cmd c)) (= ["" "0" "1"] [(:err a) (:status a) (:status b)]) (some #(re-find #"^-([a-zA-Z]*S.*/|S$)" %) (:args c)) (re-matches #"(?s)ln: .*: File exists\n" (:err b))))}
+   {:name "readlink -f, realpath: a link that leads to what isn't there is read from its own directory; busybox reads it from the one we are in"
+    :when (fn [c a b] (and (#{"readlink" "realpath"} (:cmd c)) (= (:tree a) (:tree b))
+                           (let [lines #(vec (re-seq #"(?s).+?(?:\n(?=/t/|$)|$)" (:out %))) [xs ys] (map lines [a b]) more (vec (remove (set xs) ys)) end (if (some #(re-matches #"-[a-z]*n[a-z]*" %) (:args c)) "" "\n")
+                                 plain (fn [path] (str "/" (str/join "/" (reduce (fn [at part] (cond (#{"" "."} part) at (= ".." part) (if (seq at) (pop at) at) :else (conj at part))) [] (str/split path #"/")))))
+                                 meant (set (for [[kind place text] (:tree c) :when (and (= "link" kind) (str/includes? place "/") (not (str/starts-with? text "/")))] (str (plain (str (:home c) "/" (subs place 0 (.lastIndexOf ^String place "/")) "/" text)) end)))]
+                             (and (seq more) (every? meant more) (every? #(str/ends-with? % end) ys) (<= (count (remove (set ys) xs)) (count more))))))}
+   {:name "cp, mv to another file system: with -p and -a the copy has its times to the nanosecond, and that of reading is its own; busybox gives both the whole seconds of that of writing. (A directory that can't be read is told, too: the next)"
+    :when (fn [c a b] (let [time #"(?s) written=(-?[0-9]+)[.]([0-9]+) read=(-?[0-9]+)[.]([0-9]+)"
+                            fits (fn [x y] (or (= x y) (and (str/includes? x " written=new read=new") (= x (str/replace y #" written=new read=\S+" " written=new read=new"))) (let [[_ w wn r rn] (re-find time x) [_ v vn q qn] (re-find time y)]
+                                                         (and w v (= w r v) (= "0" wn rn) (= q (str (+ 5 (parse-long v)))) (= vn qn) (= (str/replace x time "") (str/replace y time ""))))))]
+                        (and (= "cp" (:cmd c)) (= [(:out a) (:status a)] [(:out b) (:status b)]) (not= (:tree a) (:tree b)) (= (count (:tree a)) (count (:tree b))) (every? true? (map fits (:tree a) (:tree b)))
+                             (or (= (:err a) (:err b)) (unread a b)))))}
+   {:name "cp: a directory that can't be read, so that the copy lacks what is in it, is told; busybox says nothing, only its status does"
+    :when (fn [c a b] (and (= "cp" (:cmd c)) (but a b :err) (unread a b)))}
+   {:name "cp -u: what is newer within the same second is copied; busybox compares whole seconds and leaves the old"
+    :when (fn [c a b] (and (= "cp" (:cmd c)) (= ["-u" "s2" "s1"] (:args c)) (but a b :tree) (= ["" "" "0"] ((juxt :out :err :status) b)) (some #(str/ends-with? % " size=1 \"2\"") (filter #(str/starts-with? % "\"s1\"") (:tree b)))))}
+   {:name "cp --parents: a file is replaced as without it, when its copy can be written, and nothing more is told; busybox takes --parents for --remove-destination, tells of removing, and removes it even for a file that can't be read"
+    :when (fn [c a b] (and (= "cp" (:cmd c)) (some #{"--parents"} (:args c))
+                           (or (and (but a b :out) (not= (:out a) (:out b)) (= (:out b) (without (:out a) #"(?s)removed '((?!removed ').)*?'\n")))
+                               (and (but a b :tree) (str/includes? (:err b) "cp: can't open '") (every? (set (map #(re-find #"(?s)^\S+" %) (:tree b))) (map #(re-find #"(?s)^\S+" %) (:tree a)))))))}
+   {:name "cp -r, -d: a file named twice is copied once and stays"
+    :when (fn [c a b] (let [line #"(?s)cp: can't create link '((?!cp: can't).)*?': No such file or directory\n"]
+                        (or (and (= "cp" (:cmd c)) (but a b :err) (not= (:err a) (:err b)) ; the second is told as the first
+                                 (let [told #(re-seq #"(?s)cp: .*?\n(?=cp: |$)" (:err %)) differ (remove (partial apply =) (map vector (told a) (told b)))]
+                                   (and (= (count (told a)) (count (told b))) (every? (fn [[x y]] (and (re-find #"(?s)cp: can't create '((?!cp: can't).)*': No such file or directory\n$" x) (re-find #"(?s)cp: can't (open|create) '((?!cp: can't).)*': Permission denied\n$" y))) differ))))
+                            (and (= "cp" (:cmd c)) (= "1" (:status a)) (re-find line (:err a)) (= (without (:err a) line) (:err b)) (< (count (:tree a)) (count (:tree b)))
+                             (every? (set (map #(re-find #"(?s)^\S+" %) (:tree b))) (map #(re-find #"(?s)^\S+" %) (:tree a)))))))}
+   {:name "mv: -v tells only of what was moved; busybox also of what wasn't, for it failed or was to stay"
+    :when (fn [c a b] (and (= "mv" (:cmd c)) (but a b :out) (not= (:out a) (:out b))
+                           (let [said (fn [r] (vec (re-seq #"(?s)'((?!' -> ').)*?' -> '((?!' -> ').)*?'\n" (:out r)))) more (remove (set (said b)) (said a))]
+                             (and (seq more) (= (said b) (remove (set more) (said a))) (or (= "1" (:status a)) (some #{"-i" "-n" "-in" "-ni" "-vn" "-nv" "-iv" "-vi" "--interactive" "--no-clobber"} (:args c)) (some #(re-find #"^-[a-zA-Z]*[in]" %) (:args c)))))))}])

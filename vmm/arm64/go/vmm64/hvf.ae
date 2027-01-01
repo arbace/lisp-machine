@@ -1,0 +1,423 @@
+;; hvf is the processor in hardware: macOS's Hypervisor.framework on an Apple processor. Here is all but the binding: what is asked of the framework goes
+;; through `framework`, which hvflib_darwin_arm64.ae is on a Mac and the tests' stand-ins are elsewhere; what an exit says is read by functions that ask nobody
+;; (hvfread.ae). The functions' names, numbers and layouts are as Arbace's tools/mac-first has them, which ran on an M2 Max under macOS 26.7.1.
+;; The counter's one offset for all processors is from arbace-2026's box (box/go/arbace/box/hv/hvf_darwin.ae at f24b1345a3526401bb435204737429e77f9d41b3).
+;;
+;; Seen on macOS 26.7.1, M2 Max (ask.ae's questions, and a Linux with Arbace as process 1): hv_vcpus_exit is remembered when the processor isn't running; smc
+;; comes out with the program counter on it, hvc with it behind; a pending interrupt is gone after an exit, and so is said before each run; the timer's exit sets
+;; its mask, and it rings again only when that is cleared; an exit costs about a microsecond, a page's first touch one and a half, and no exit. That the mask is set
+;; is looked at all the same: another macOS could do otherwise, and the timer would then ring without end.
+(in-ns 'go.vmm64)
+
+(go/file "hvf.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [runtime "runtime"] [slices "slices"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+
+(go/type framework (interface
+    (open ^string []) ; "", or what was wrong
+    (has ^bool [^string name]) ; whether this macOS has a function of the name
+    (call ^uint64 [^string name & ^{:tag (slice uintptr)} a]))) ; what the function left in x0
+
+(go/var ^{:doc "apple is the framework where there is one.\n"} ^framework apple)
+
+(go/type exitInfo
+  "exitInfo is hv_vcpu_exit_t: the reason in 32 bits, then the exception's syndrome, virtual and physical address in 64 bits each.\n"
+  (struct
+    ^uint32 reason ^uint32 _
+    ^uint64 syndrome ^uint64 va ^uint64 pa))
+
+(go/const "The framework's numbers: hv_exit_reason_t, hv_reg_t's CPSR (X0 to X30 and PC are Reg's own), hv_memory_flags_t (read, write, execute).\n"
+  [exitCancelled 0] [exitException 1] [exitTimer 2]
+  [hvCPSR 34]
+  [hvRWX 7])
+
+(go/const "System registers by their encoding, which is hv_sys_reg_t's number.\n"
+  [^{:tag Reg} MPIDR 0xc005] [^{:tag Reg} SCTLR 0xc080] [^{:tag Reg} TTBR0 0xc100] [^{:tag Reg} TTBR1 0xc101] [^{:tag Reg} TCR 0xc102]
+  [^{:tag Reg} SPSR 0xc200] [^{:tag Reg} ELR 0xc201] [^{:tag Reg} SPEL0 0xc208] [^{:tag Reg} SPEL1 0xe208] [^{:tag Reg} ESR 0xc290] [^{:tag Reg} FAR 0xc300]
+  [^{:tag Reg} VBAR 0xc600] [^{:tag Reg} CNTPCT 0xdf01] [^{:tag Reg} CNTVCTL 0xdf19] [^{:tag Reg} CNTVCVAL 0xdf1a])
+
+(go/var hvErrors (lit (map uint32 string) [0xfae94001 "HV_ERROR"] [0xfae94002 "HV_BUSY"] [0xfae94003 "HV_BAD_ARGUMENT"] [0xfae94004 "HV_ILLEGAL_GUEST_STATE"]
+    [0xfae94005 "HV_NO_RESOURCES"] [0xfae94006 "HV_NO_DEVICE"] [0xfae94007 "HV_DENIED (is the program signed with the entitlement?)"] [0xfae9400f "HV_UNSUPPORTED"]))
+
+(go/type hvfVM (struct
+    ^framework fw
+    ^Config cfg
+    ^{:tag (slice byte)} mem ^uint64 base
+    ^uint64 offset ^bool counted ; the virtual counter's offset, the first processor's, which each other is given
+    ^{:tag (array 2 uint32)} ratio)) ; mach_timebase_info's: nanoseconds a tick, a fraction
+
+(go/type kind (struct ^int n ^string first))
+
+(go/type hvf (struct
+    ^{:tag (* hvfVM)} vm
+    ^Machine m
+    ^uint64 id
+    ^{:tag (* exitInfo)} exit ; the framework's memory
+    ^uint64 word ^uint8 flag ; where its answers go: a part of this value, which doesn't move
+    ^atomic/Bool kicked ^atomic/Bool closed
+    ^bool masked ; the timer has rung, and its fall is still to be told
+    ^string ended
+    ^sync/Mutex mu ^{:tag (map string (* kind))} seen)) ; under mu: the end's report may come from another goroutine
+
+(go/func address "address is where the C function finds or leaves something. X must be part of a value that lives as long.\n" :type-params [^any T] ^uintptr [^{:tag (* T)} x]
+  (conv uintptr (conv unsafe/Pointer x)))
+
+(go/method try "try calls a function that answers an hv_return_t: 32 bits, the rest of the register says nothing.\n" ^error [^{:tag (* hvfVM)} v ^string name & ^{:tag (slice uintptr)} a]
+  (when (not (.has (.-fw v) name))
+    (return (fmt/Errorf "%s: this macOS has no function of that name" name)))
+  (let [r (conv uint32 (.call (.-fw v) name (spread a)))]
+    (when (== r 0)
+      (return nil))
+    (let [n (aget hvErrors r)]
+      (when (== n "")
+        (set! n "(no name known for it)"))
+      (fmt/Errorf "%s%#x: %#x %s" name a r n))))
+
+(go/func openHVF [^Config cfg] :results [VM error]
+  (when (== apple nil)
+    (return nil (fmt/Errorf "a processor of Hypervisor.framework is there on macOS with an Apple processor alone")))
+  (when (.-EL2 cfg)
+    (return nil (fmt/Errorf "a start at EL2: not asked of the framework yet")))
+  (let [v (addr (lit hvfVM :fw apple :cfg cfg))]
+    (when [why (.open apple)] (!= why "")
+      (return nil (fmt/Errorf "%s" why)))
+    (.call apple "mach_timebase_info" (address (addr (.-ratio v))))
+    (when (or (== (aget (.-ratio v) 0) 0) (== (aget (.-ratio v) 1) 0))
+      (return nil (fmt/Errorf "mach_timebase_info says nothing")))
+    (when [err (.try v "hv_vm_create" 0)] (!= err nil)
+      (return nil err))
+    (return v nil)))
+
+;; ---- VM
+
+(go/method Map ^error [^{:tag (* hvfVM)} v ^{:tag (slice byte)} b ^uint64 addr]
+  (when (or (!= (.-mem v) nil) (== (len b) 0))
+    (return (fmt/Errorf "memory of %#x bytes at %#x: one piece" (len b) addr)))
+  (let [at (address (addr (aget b 0)))]
+    (when (!= (bit-and (bit-or addr (conv uint64 (len b)) (conv uint64 at)) 0x3fff) 0)
+      (return (fmt/Errorf "memory of %#x bytes at %#x, here at %#x: by 16 KiB" (len b) addr at)))
+    ;; the guest begins with its caches off and reads the memory itself: what stands in the host's caches goes there first
+    (range [_ n (lit (slice string) "sys_dcache_flush" "sys_icache_invalidate")]
+      (when (not (.has (.-fw v) n))
+        (return (fmt/Errorf "%s: this macOS has no function of that name" n)))
+      (.call (.-fw v) n at (conv uintptr (len b))))
+    (set! (values (.-mem v) (.-base v)) (values b addr))
+    (.try v "hv_vm_map" at (conv uintptr addr) (conv uintptr (len b)) hvRWX)))
+
+(go/method Processor [^{:tag (* hvfVM)} v ^int k ^Machine m] :results [^Processor p ^error err]
+  (runtime/LockOSThread) ; a processor belongs to the thread that made it
+  (let [s (addr (lit hvf :vm v :m m :seen (lit (map string (* kind)))))]
+    (when [(set! err (.try v "hv_vcpu_create" (address (addr (.-id s))) (address (addr (.-exit s))) 0))] (!= err nil)
+      (return nil err))
+    (when (== (.-exit s) nil)
+      (return nil (fmt/Errorf "hv_vcpu_create gave no place for the exits")))
+    (set! err (.begin s k))
+    (when (!= err nil)
+      (.Close s)
+      (return nil err))
+    (return s nil)))
+
+(go/method Close ^error [^{:tag (* hvfVM)} v] (.try v "hv_vm_destroy"))
+
+;; ---- Processor
+
+(go/method begin "begin is the processor as a reset leaves it at EL1: its own stack pointer, every interrupt masked, translation and caches off.\n"
+  ^error [^{:tag (* hvf)} s ^int k]
+  (for [r (conv Reg 0)] (<= r PC) (inc! r)
+    (when [err (.Set s r 0)] (!= err nil)
+      (return err)))
+  (range [_ c (lit (slice (struct ^Reg r ^uint64 v)) (lit _ PSTATE 0x3c5) (lit _ SCTLR 0x30d00800) (lit _ MPIDR (bit-or 0x80000000 (conv uint64 k))))]
+    (when [err (.Set s (.-r c) (.-v c))] (!= err nil)
+      (return err)))
+  (range [r want (.-ID (.-cfg (.-vm s)))]
+    (when (!= (conv Reg r) MPIDR)
+      (when [(values v err) (.Get s (conv Reg r))] (or (!= err nil) (!= v want))
+        (return (fmt/Errorf "the register %s is to be %#x: the framework's is %#x (%v)" (regName (conv Reg r)) want v err)))))
+  (when [err (.try (.-vm s) "hv_vcpu_set_vtimer_mask" (conv uintptr (.-id s)) 0)] (!= err nil)
+    (return err))
+  (when (.-counted (.-vm s))
+    (return (.try (.-vm s) "hv_vcpu_set_vtimer_offset" (conv uintptr (.-id s)) (conv uintptr (.-offset (.-vm s))))))
+  (when [err (.try (.-vm s) "hv_vcpu_get_vtimer_offset" (conv uintptr (.-id s)) (address (addr (.-word s))))] (!= err nil)
+    (return err))
+  (set! (values (.-offset (.-vm s)) (.-counted (.-vm s))) (values (.-word s) true))
+  nil)
+
+(go/func hvNumber "hvNumber is a register's number for hv_vcpu_get_reg, or false: then it is one of hv_vcpu_get_sys_reg's, by its encoding.\n" [^Reg r] :results [uintptr bool]
+  (cond (<= r PC)
+    (return (conv uintptr r) true)
+    (== r PSTATE)
+    (return hvCPSR true))
+  (return (conv uintptr r) false))
+
+(go/method Get [^{:tag (* hvf)} s ^Reg r] :results [uint64 error]
+  (let [(values n plain) (hvNumber r)
+      name "hv_vcpu_get_sys_reg"]
+    (when plain
+      (set! name "hv_vcpu_get_reg"))
+    (let [err (.try (.-vm s) name (conv uintptr (.-id s)) n (address (addr (.-word s))))]
+      (when (!= err nil)
+        (return 0 err))
+      (return (.-word s) nil))))
+
+(go/method Set ^error [^{:tag (* hvf)} s ^Reg r ^uint64 v]
+  (let [(values n plain) (hvNumber r)
+      name "hv_vcpu_set_sys_reg"]
+    (when plain
+      (set! name "hv_vcpu_set_reg"))
+    (.try (.-vm s) name (conv uintptr (.-id s)) n (conv uintptr v))))
+
+(go/method Run [^{:tag (* hvf)} s] :results [^string ended ^error err]
+  (while true
+    (when (!= (.-ended s) "")
+      (return (.-ended s) nil))
+    (when (.Swap (.-kicked s) false)
+      (return "" nil))
+    (when [(set! err (.settle s))] (!= err nil)
+      (return "" err))
+    (let [^uintptr up 0]
+      (when (.IRQ (.-m s))
+        (set! up 1))
+      ;; 0 is HV_INTERRUPT_TYPE_IRQ
+      (when [(set! err (.try (.-vm s) "hv_vcpu_set_pending_interrupt" (conv uintptr (.-id s)) 0 up))] (!= err nil)
+        (return "" err)))
+    (set! err (.try (.-vm s) "hv_vcpu_run" (conv uintptr (.-id s))))
+    (when (== err nil)
+      (set! err (.exited s @(.-exit s))))
+    (when (!= err nil)
+      (return "" err))))
+
+(go/method settle
+  "settle tells the timer's fall, which makes no exit: asked at each while its rise is the last that was told. Then it may ring again.\n"
+  ^error [^{:tag (* hvf)} s]
+  (when (not (.-masked s))
+    (return nil))
+  (let [(values rings _ _ err) (.timer s)]
+    (when (or (!= err nil) rings)
+      (return err))
+    (.Line (.-m s) 27 false)
+    (set! (.-masked s) false)
+    (.try (.-vm s) "hv_vcpu_set_vtimer_mask" (conv uintptr (.-id s)) 0)))
+
+(go/method timer "timer is the virtual timer: whether its interrupt is up, and the count at which it comes, if it is switched on.\n"
+  [^{:tag (* hvf)} s] :results [bool uint64 bool error] ; rings, at, armed
+  (let [(values ctl err) (.Get s CNTVCTL)]
+    (when (!= err nil)
+      (return false 0 false err))
+    (let [(values at err) (.Get s CNTVCVAL)
+        (values now _) (.Count s)
+        armed (== (bit-and ctl 3) 1)] ; ENABLE, and not IMASK
+      (return (and armed (>= now at)) at armed err))))
+
+(go/method note "note counts an exit by its kind, and keeps the first one's particulars.\n" [^{:tag (* hvf)} s ^string f & ^{:tag (slice any)} a]
+  (let [n (fmt/Sprintf f (spread a))
+      k (aget (.-seen s) n)] ; (only this goroutine writes)
+    (when (== k nil)
+      (let [(values pc _) (.Get s PC)
+          e (.-exit s)]
+        (set! k (addr (lit kind :first (fmt/Sprintf "reason %d, syndrome %#x, va %#x, pa %#x, pc %#x" (.-reason e) (.-syndrome e) (.-va e) (.-pa e) pc))))
+        (.Lock (.-mu s))
+        (aset (.-seen s) n k)
+        (.Unlock (.-mu s))))
+    (.Lock (.-mu s))
+    (inc! (.-n k))
+    (.Unlock (.-mu s))))
+
+(go/method Kinds "Kinds are the exits by kind, for a report.\n" ^{:tag (slice string)} [^{:tag (* hvf)} s]
+  (.Lock (.-mu s))
+  (defer (.Unlock (.-mu s)))
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [n k (.-seen s)]
+      (set! l (append l (fmt/Sprintf "%s: %d, the first: %s" n (.-n k) (.-first k)))))
+    (slices/Sort l)
+    l))
+
+(go/method also "also is the timer as the backend and the framework have it, for the report of a run that ended badly.\n" ^{:tag (slice string)} [^{:tag (* hvf)} s]
+  (let [err (.try (.-vm s) "hv_vcpu_get_vtimer_mask" (conv uintptr (.-id s)) (address (addr (.-flag s))))]
+    (lit (slice string) (fmt/Sprintf "the timer's rise is the last that was told: %v; the framework's mask %d (%v)" (.-masked s) (.-flag s) err))))
+
+(go/method exited ^error [^{:tag (* hvf)} s ^exitInfo e]
+  (switch (.-reason e)
+    (case [exitCancelled]
+      (.note s "cancelled"))
+    (case [exitException]
+      (when [err (.settle s)] (!= err nil)
+        (return err))
+      (return (.exception s e)))
+    (case [exitTimer] ; (its syndrome is the exit's before: not to be read)
+      (.note s "the timer rang")
+      (when [err (.try (.-vm s) "hv_vcpu_get_vtimer_mask" (conv uintptr (.-id s)) (address (addr (.-flag s))))] (or (!= err nil) (== (.-flag s) 0))
+        (.note s "the timer rang and wasn't masked by that (%v)" err)
+        (when [err (.try (.-vm s) "hv_vcpu_set_vtimer_mask" (conv uintptr (.-id s)) 1)] (!= err nil)
+          (return err)))
+      (set! (.-masked s) true)
+      (.Line (.-m s) 27 true))
+    (default
+      (return (fmt/Errorf "an exit for the reason %d, which isn't known" (.-reason e)))))
+  nil)
+
+(go/method skip "skip leaves the instruction behind.\n" ^error [^{:tag (* hvf)} s]
+  (let [(values pc err) (.Get s PC)]
+    (when (!= err nil)
+      (return err))
+    (.Set s PC (+ pc 4))))
+
+(go/method exception ^error [^{:tag (* hvf)} s ^exitInfo e]
+  (let [class (bit-and (>> (.-syndrome e) 26) 63)]
+    (switch class
+      (case [0x24]
+        (return (.abort s e)))
+      (case [0x18]
+        (return (.system s (.-syndrome e))))
+      (case [0x16 0x17]
+        (return (.firmware s (== class 0x17))))
+      (case [0x01]
+        (when (!= (bit-and (.-syndrome e) 1) 0) ; wfe: to wait for another processor's word, or for the event stream
+          (.note s "wfe")
+          (runtime/Gosched)
+          (return (.skip s)))
+        (when (!= (bit-and (.-syndrome e) 2) 0)
+          (return (fmt/Errorf "wfit, syndrome %#x: its limit isn't kept here" (.-syndrome e))))
+        (.note s "wfi")
+        (let [(values _ at armed err) (.timer s)]
+          (when (!= err nil)
+            (return err))
+          (.Wait (.-m s) at armed)
+          (return (.skip s)))))
+    (let [(values pc err) (.Get s PC)]
+      (when (!= err nil)
+        (return err))
+      (when (== class 0x20)
+        (return (fmt/Errorf "the guest runs at %#x, physical %#x, where nothing is" pc (.-pa e))))
+      (fmt/Errorf "an exception of class %#x, syndrome %#x, at %s" class (.-syndrome e) (.where s pc)))))
+
+(go/method abort "abort is a load or a store at an address without memory.\n" ^error [^{:tag (* hvf)} s ^exitInfo e]
+  (let [(values a ok) (readAbort (.-syndrome e))]
+    (when (not ok)
+      (let [(values pc err) (.Get s PC)]
+        (when (!= err nil)
+          (return err))
+        (when (!= (bit-and (.-syndrome e) (<< 1 7)) 0)
+          (return (fmt/Errorf "the processor's own walk of the guest's tables, for the address %#x, came to %#x, where nothing is; syndrome %#x, at %#x" (.-va e) (.-pa e) (.-syndrome e) pc)))
+        (when (!= (bit-and (.-syndrome e) (<< 1 8)) 0) ; a cache's maintenance there: nothing to be done
+          (.note s "a cache's maintenance at a device")
+          (return (.skip s)))
+        (return (fmt/Errorf "an access to %#x, physical %#x, syndrome %#x, by %s, which the processor doesn't describe" (.-va e) (.-pa e) (.-syndrome e) (.where s pc)))))
+    (if (.-write a)
+      (let [^uint64 v 0
+          ^error err (zero error)]
+        (.note s "a store to a device")
+        (when (< (.-reg a) PC)
+          (when [(set! (values v err) (.Get s (.-reg a)))] (!= err nil)
+            (return err)))
+        (.Store (.-m s) (.-pa e) (.-size a) (bit-and v (>> (bit-not (conv uint64 0)) (- 64 (* 8 (.-size a)))))))
+      (do
+        (.note s "a load from a device")
+        (let [v (.extend a (.Load (.-m s) (.-pa e) (.-size a)))]
+          (when (< (.-reg a) PC)
+            (when [err (.Set s (.-reg a) v)] (!= err nil)
+              (return err))))))
+    (.skip s)))
+
+(go/method system "system is mrs or msr of a register that the framework leaves to the monitor.\n" ^error [^{:tag (* hvf)} s ^uint64 syndrome]
+  (let [(values r rt read) (readSystem syndrome)
+      name (regName r)
+      ^uint64 v 0
+      ok false
+      ^error err (zero error)]
+    (if read
+      (do
+        (.note s "the system register %s, read" name)
+        (set! (values v ok) (.ReadReg (.-m s) r))
+        (when (not ok) ; perhaps the framework has it for the monitor, though not for the guest
+          (when [(values w e) (.Get s r)] (== e nil)
+            (.note s "the system register %s, read by the monitor for the guest" name)
+            (set! (values v ok) (values w true))))
+        (when (not ok)
+          (set! ok (.loses s r "read, as 0")))
+        (when (and ok (< rt PC))
+          (set! err (.Set s rt v))))
+      (do
+        (.note s "the system register %s, written" name)
+        (when (< rt PC)
+          (set! (values v err) (.Get s rt)))
+        (when (== err nil)
+          (set! ok (.WriteReg (.-m s) r v))
+          (when (and (not ok) (== (.Set s r v) nil))
+            (.note s "the system register %s, written by the monitor for the guest" name)
+            (set! ok true))
+          (when (not ok)
+            (set! ok (.loses s r (fmt/Sprintf "written %#x" v)))))))
+    (when (!= err nil)
+      (return err))
+    (when (not ok)
+      (let [(values pc _) (.Get s PC)]
+        (return (fmt/Errorf "the system register %s (syndrome %#x, %#x) at %#x: neither the framework nor the monitor has it" name syndrome v pc))))
+    (.skip s)))
+
+(go/method loses ^bool [^{:tag (* hvf)} s ^Reg r ^string how]
+  (let [(values l ok) (assert (interface (lose ^bool [^Reg r ^string how])) (.-m s))]
+    (and ok (.lose l r how))))
+
+(go/method firmware ^error [^{:tag (* hvf)} s ^bool smc]
+  (let [^{:tag (array 4 uint64)} x (zero (array 4 uint64))
+      name "hvc"]
+    (when smc
+      (set! name "smc"))
+    (range [i x]
+      (let [(values v err) (.Get s (conv Reg i))]
+        (when (!= err nil)
+          (return err))
+        (aset x i v)))
+    (.note s "%s %#x" name (aget x 0))
+    (let [^error err (zero error)]
+      (when smc ; on it still; behind hvc
+        (set! err (.skip s)))
+      (when (!= err nil)
+        (return err)))
+    (.Call (.-m s) smc (addr x))
+    (range [i v x]
+      (when [err (.Set s (conv Reg i) v)] (!= err nil)
+        (return err)))
+    nil))
+
+(go/method at "at is the instruction at a virtual address of the guest's.\n" [^{:tag (* hvf)} s ^uint64 va] :results [^uint32 w ^bool ok]
+  (let [^{:tag (array 4 uint64)} t (zero (array 4 uint64))]
+    (range [i r (lit (array 4 Reg) SCTLR TCR TTBR0 TTBR1)]
+      (let [(values v err) (.Get s r)]
+        (when (!= err nil)
+          (return 0 false))
+        (aset t i v)))
+    (let [entry (fn [^uint64 pa] :results [uint64 bool]
+            (let [o (- pa (.-base (.-vm s)))]
+              (when (or (>= o (conv uint64 (len (.-mem (.-vm s))))) (!= (bit-and pa 7) 0))
+                (return 0 false))
+              (return (.Uint64 binary/LittleEndian (subslice (.-mem (.-vm s)) o)) true)))
+        (values pa ok) (walk entry (aget t 0) (aget t 1) (aget t 2) (aget t 3) va)]
+      (when (not ok)
+        (return 0 false))
+      (let [(values d ok) (entry (bit-and-not pa 7))]
+        (return (conv uint32 (>> d (* 8 (bit-and pa 4)))) ok)))))
+
+(go/method where ^string [^{:tag (* hvf)} s ^uint64 pc]
+  (let [(values w ok) (.at s pc)]
+    (when (not ok)
+      (return (fmt/Sprintf "%#x (no instruction is to be read there)" pc)))
+    (fmt/Sprintf "the instruction %08x at %#x" w pc)))
+
+(go/method End [^{:tag (* hvf)} s ^string why] (set! (.-ended s) why))
+
+(go/method Kick
+  "Kick's flag is what counts: Run looks at it before the processor goes on. When it comes behind that look, the framework remembers it, and the run ends at once.\n"
+  [^{:tag (* hvf)} s]
+  (.Store (.-kicked s) true)
+  (when (not (.Load (.-closed s)))
+    (.call (.-fw (.-vm s)) "hv_vcpus_exit" (address (addr (.-id s))) 1)))
+
+(go/method Count "Count is the guest's CNTVCT_EL0: the host's counter less the offset.\n" [^{:tag (* hvf)} s] :results [^uint64 now ^uint64 hz]
+  (let [v (.-vm s)]
+    (return (- (.call (.-fw v) "mach_absolute_time") (.-offset v)) (/ (* 1000000000 (conv uint64 (aget (.-ratio v) 1))) (conv uint64 (aget (.-ratio v) 0))))))
+
+(go/method Close ^error [^{:tag (* hvf)} s]
+  (.Store (.-closed s) true)
+  (let [err (.try (.-vm s) "hv_vcpu_destroy" (conv uintptr (.-id s)))]
+    (runtime/UnlockOSThread)
+    err))

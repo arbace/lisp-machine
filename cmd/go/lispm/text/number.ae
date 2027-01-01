@@ -1,0 +1,66 @@
+(in-ns 'go.lispm.text)
+(go/file "number.go" :imports [[math "math"] [strconv "strconv"] [strings "strings"]])
+
+(go/func digits "digits is how many of S's first bytes are digits.\n" ^int [^string s]
+  (range [i c (conv (slice byte) s)] (when (or (< c \0) (> c \9)) (return i)))
+  (len s))
+
+(go/func count "count reads a number of things, 12, 3k: b is 512, k 1024, m 1024 times 1024.\n" [^string s] :results [int bool]
+  (let [n (digits s)
+        times 1]
+    (switch (subslice s n)
+      (case [""])
+      (case ["b"] (set! times 512))
+      (case ["k"] (set! times 1024))
+      (case ["m"] (set! times (<< 1 20)))
+      (default (return 0 false)))
+    (let [(values v err) (strconv/Atoi (subslice s _ n))]
+      (return (* v times) (and (== err nil) (<= v (/ math/MaxInt times)))))))
+
+(go/method counted "counted is count for an option's value, which is told when it is none.\n" [^{:tag (* Call)} c ^string s] :results [int bool]
+  (let [(values n ok) (count s)]
+    (when (not ok) (.fail c (+ "invalid number '" s "'")))
+    (return n ok)))
+
+(go/func blank ^bool [^byte c] (or (== c \space) (and (>= c \tab) (<= c \return))))
+
+(go/func leading
+  "leading reads the number S begins with, as C's strtod does: blanks, a sign, 1.5e3, 0x1f, inf, nan; and how many bytes that took, 0 when there is none.\n"
+  [^string s] :results [float64 int]
+  (let [i 0]
+    (while (and (< i (len s)) (blank (aget s i))) (inc! i))
+    (let [from i]
+      (when (and (< i (len s)) (or (== (aget s i) \-) (== (aget s i) \+))) (inc! i))
+      (let [t (subslice s i)
+            n 0
+            hex (and (> (len t) 2) (== (aget t 0) \0) (== (bit-or (aget t 1) 0x20) \x) (or (hexDigit (aget t 2)) (and (> (len t) 3) (== (aget t 2) \.) (hexDigit (aget t 3)))))
+            some false]
+        (when (== (len t) 0) (return 0 0))
+        (when (> (aget t 0) \9)
+          (cond (and (>= (len t) 8) (strings/EqualFold (subslice t _ 8) "infinity")) (set! n 8)
+                (and (>= (len t) 3) (or (strings/EqualFold (subslice t _ 3) "inf") (strings/EqualFold (subslice t _ 3) "nan"))) (set! n 3)
+                :else (return 0 0))
+          (let [(values v _) (strconv/ParseFloat (subslice t _ (min n 3)) 64)]
+            (when (== (aget s from) \-) (set! v (- v)))
+            (return v (+ i n))))
+        (when hex (set! n 2))
+        (while (and (< n (len t)) (or (and hex (hexDigit (aget t n))) (and (>= (aget t n) \0) (<= (aget t n) \9)))) (inc! n) (set! some true))
+        (when (and (< n (len t)) (== (aget t n) \.))
+          (inc! n)
+          (while (and (< n (len t)) (or (and hex (hexDigit (aget t n))) (and (>= (aget t n) \0) (<= (aget t n) \9)))) (inc! n) (set! some true)))
+        (when (not some) (return 0 0))
+        (let [ten true]
+          (when (< n (len t))
+            (let [mark (bit-or (aget t n) 0x20)
+                  k (+ n 1)]
+              (when (or (and hex (== mark \p)) (and (not hex) (== mark \e)))
+                (when (and (< k (len t)) (or (== (aget t k) \-) (== (aget t k) \+))) (inc! k))
+                (let [d (digits (subslice t k))] (when (> d 0) (set! n (+ k d)) (set! ten false))))))
+          (let [text (subslice s from (+ i n))]
+            (when (and hex ten) (set! text + "p0"))
+            (let [(values v _) (strconv/ParseFloat text 64)] ; too large: infinite, as strtod's
+              (return v (+ i n)))))))))
+(go/func hexDigit ^bool [^byte c] (or (and (>= c \0) (<= c \9)) (and (>= (bit-or c 0x20) \a) (<= (bit-or c 0x20) \f))))
+
+(go/func padded "padded is S with blanks before it, WIDTH wide.\n" ^string [^string s ^int width]
+  (+ (strings/Repeat " " (max 0 (- width (len s)))) s))

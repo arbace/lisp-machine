@@ -1,0 +1,8 @@
+;; What the arm64 monitor (vmm/arm64) has of Arbace, by a commit of Arbace's repository: the processor in software and the machine's devices, as Go forms, the
+;; small guests that judge both, and the ID registers they were judged with. bin/vmm64 takes them by `git archive`; nothing of them lies here.
+;; Neither commit is in Arbace's public repository yet (1 January 2027): until then bin/vmm64, bin/vmm64-mac and bin/vmm64-mac3 can't be built from a clone of it. bin/kdvmm, the monitor for x86-64, doesn't need them.
+{:commit "11db794847eb3d7c0636a4b4a2fd707306bf66bc"
+ :packages ["go/arbace/crt" "go/arbace/emu" "go/arbace/a64i" "go/arbace/a64m" "go/arbace/a64m/board"]
+ :guests ["test/asm/a64m"]
+ ;; the first program for a Mac, tools/mac-first: its signer, its reader of what was signed, its guest hello (bin/vmm64-mac)
+ :mac-first "d3e3d5e5c6fb0811844ed361506851e619541ffd"}

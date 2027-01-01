@@ -4,6 +4,7 @@
 (defn refused? [f] (try (f) false (catch java.io.IOException _ true)))
 (defn sh? [line & more] (zero? (apply sh line more)))
 (holds "a program reaches nothing it must not" (sh? "/usr/lib/lispm/reach"))
+(holds "the commands in Arbace's forms come first" (sh? "[ \"$(which ls sort | tr '\\n' ' ')\" = '/usr/lib/lispm/bin/ls /usr/lib/lispm/bin/sort ' ]"))
 (holds "the same as root does" (< 40 (sh "n=$(/usr/lib/lispm/reach); s=$?; echo \"$n\" | tail -1; exit $s" :as "root")))
 (do (sh "ln -s /etc/planted trap") (as-root (spit "/etc/planted" "whole\n")) (slurp "trap"))
 (holds "the prompt's hand isn't led by a link" (refused? #(spit "trap" "x")))

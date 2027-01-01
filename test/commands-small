@@ -1,0 +1,70 @@
+#!/bin/bash
+# test/commands-small [--random N [SEED]] [--controls] [--time]: the small commands of cmd/ (true to factor, cmp to hexdump, id to hostname, md5sum to uudecode) beside the busybox installed here (plan/COMMANDS.md, test/commands-small.ae):
+# the cases made by hand and N drawn ones for each command (default 60). Both run in a folder of the test's own as an ordinary user, 65534 when this is started by root. --controls: with a fault planted in each command
+# (test/commands-faults.ae), which must be told. The default also asks the prompt's commands (init/commands.ae) the cases that name no file, and how all of them end and wait (test/commands-manner). --time: how long both take. ONLY="NAME...": these alone.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace} n=60 seed=1 want=default
+case ${1:-} in
+  --random) n=${2:?--random N} seed=${3:-1} want= ;;
+  --controls) want=faults ;;
+  --time) want=time ;;
+  '') ;;
+  *) echo "commands-small: $1: no such word" >&2; exit 2 ;;
+esac
+[ -x /bin/busybox ] || { echo "commands-small: no /bin/busybox here to compare with" >&2; exit 1; }
+w=$(mktemp -d "$TMPDIR/commands-small.XXXXXX"); trap 'chmod -R u+rwX "${w:?}"; rm -rf "${w:?}"' EXIT
+planted=
+if [ "$want" = faults ]; then
+  mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
+  "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" small
+  planted=$("$exe" "$repo/test/commands-faults.ae" --names small)
+  ours=$(ARBACE=$ARBACE LISPM_STORE=$w/store "$w/faulty/bin/commands" --build)
+else ours=$("$repo/bin/commands" --build); fi
+if [ "$want" = time ]; then # the best of three, in ms, over 20 MB of text, never more than 200 MB on the disk; then the middle of 200 starts, taken in turn; theirs and ours
+  t=$w/text; "$exe" "$repo/test/commands.ae" text "$t" 20000000; t2=$w/text2; awk 'NR % 1000 == 7 {next} NR % 777 == 3 {print "new"} {print}' "$t" > "$t2"; mkdir "$w/split"
+  seq 1 30000 | awk '{print $1 * 1000003 * 7}' > "$w/numbers"
+  best() { local b= t i; for i in 1 2 3; do t=$EPOCHREALTIME; "$@" > "$w/out" 2> "$w/err" || true; t=$(((${EPOCHREALTIME/./} - ${t/./}))); [ -n "$b" ] && [ "$b" -le "$t" ] || b=$t; done; echo "$b"; }
+  say() { local n=$1 a b; shift; case " ${ONLY:-$2} " in *" $2 "*) ;; *) return 0 ;; esac; a=$(best "${@//@/busybox}"); theirs=$(busybox md5sum < "$w/out"); b=$(best "${@//@/$ours}"); [ "$(busybox md5sum < "$w/out")" = "$theirs" ] || n="$n (not alike)"
+    printf '%-34s busybox %9.2f ms   ours %9.2f ms   %5.2f times\n' "$n" "$(awk "BEGIN{print $a/1000}")" "$(awk "BEGIN{print $b/1000}")" "$(awk "BEGIN{print $b/$a}")"; }
+  cp "$t" "$w/other"; say cmp @ cmp "$t" "$w/other"; awk 'NR % 10 == 3 {$0 = toupper($0)} {print}' "$t" > "$w/other"; say "cmp -l" @ cmp -l "$t" "$w/other"
+  LC_ALL=C sort "$t" > "$w/other"; LC_ALL=C sort "$t2" > "$w/sorted2"; say comm @ comm "$w/other" "$w/sorted2"; rm "$w/sorted2"; say diff @ diff "$t" "$t2"; say "diff -b" @ diff -b "$t" "$t2"
+  for c in expand "unexpand -a" fold "fold -s" nl "paste -s" rev tac shuf strings xxd "xxd -p" hexdump "hexdump -C" "hexdump -c" md5sum sha1sum sha256sum sha512sum sha3sum cksum sum "sum -s" base64; do say "$c" @ $c "$t"; done
+  say "paste of two" @ paste "$t" "$t2"; say "split -l" @ split -l 1000 -a 4 "$t" "$w/split/x"; rm -r "$w/split"
+  busybox xxd "$t" > "$w/other"; say "xxd -r" @ xxd -r "$w/other"; busybox base64 "$t" > "$w/other"; say "base64 -d" @ base64 -d "$w/other"; say uuencode @ uuencode "$t" x; busybox uuencode "$t" x > "$w/other"; say uudecode @ uudecode -o - "$w/other"; say "factor of 30000 numbers" @ factor $(cat "$w/numbers")
+  middle() { for i in $(seq 200); do for p in busybox "$ours"; do a=$EPOCHREALTIME; "$p" "$@" > /dev/null || true; b=$EPOCHREALTIME; echo "$p $((${b/./} - ${a/./}))"; done; done | sort -k1,1 -k2,2n | awk -v b=busybox '{v[$1, ++n[$1]] = $2} END {for (k in n) if (k == b) x = v[k, int(n[k] / 2)]; else y = v[k, int(n[k] / 2)]; printf "busybox %9.2f ms   ours %9.2f ms   %5.2f times\n", x / 1000, y / 1000, y / x}'; }
+  while read -r -a words; do case " ${ONLY:-${words[0]}} " in *" ${words[0]} "*) printf 'one start: %-23s %s\n' "${words[*]}" "$(middle "${words[@]}")" ;; esac; done <<< $'true\nexpr 1 + 2\ntest a = a\nfactor 12\ncmp /etc/passwd /etc/passwd\ndiff /etc/passwd /etc/group\nxxd /etc/hostname\nid\nuname -a\nenv\ndate\ncal\nfree\nuptime\nwhich ls\nmd5sum /etc/hostname\nsha3sum /etc/hostname\nbase64 /etc/hostname'
+  exit 0
+fi
+as=(); [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
+t=$w/trial; mkdir "$t"; "$exe" "$repo/test/commands-small.ae" make "$t" "$seed" "$n"
+cp "$ours" "$t/commands"
+[ "$(id -u)" != 0 ] || chown -R 65534:65534 "$t"
+clean=(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 HOME=/ "${as[@]}")
+(cd "$t/files" && "${clean[@]}" /bin/busybox sh -e ../plant)
+one() { mkdir "$t/$1"; [ "$(id -u)" != 0 ] || chown 65534:65534 "$t/$1"
+  (cd "$t/files" && "${clean[@]}" /bin/busybox env WHOSE="$2" BOXED="$3" THIRD="${4:-}" TO="../$1" /bin/busybox sh ../script); }
+one theirs /bin/busybox /bin/busybox
+one ours ../commands ../../commands /bin/busybox
+bad=0
+if [ "$(id -u)" = 0 ] && [ "$want" != faults ]; then # who and where, by files of /etc that are made up, in a folder that is the root of both
+  r=$w/root; mkdir -p "$r/bin" "$r/lib" "$r/etc"; cp /bin/busybox "$ours" "$r/bin/"; cp /lib/ld-musl-*.so.1 "$r/lib/"; k=0 m=0 name=$(cat /proc/sys/kernel/hostname)
+  both() { local who=$1 in=$2 a b; shift 2; k=$((k + 1)); for p in busybox commands; do { chroot --userspec="$who" --groups="$in" "$r" "/bin/$p" "$@" 2> "$w/err" || echo "status $?"; cat "$w/err"; } > "$w/$p"; done
+    cmp -s "$w/busybox" "$w/commands" || { m=$((m + 1)); echo "DIFFERENT as $who with the groups $in: $*"; diff "$w/busybox" "$w/commands" || true; }; }
+  printf 'root:x:0:0:root:/root:/bin/sh\nann:x:1000:1000:Ann:/:/bin/sh\nbob:x:1001:1000::/:\nbob2:x:1001:1000::/:\neve:x:1002:77::/:\nbad line\nzed:x:zz:1::/:\n0:x:5:5::/:\n1000:x:7:7::/:\n' > "$r/etc/passwd"
+  printf 'root:x:0:root\nstaff:x:1000:ann,bob\nwheel:x:10:ann,ann\ndup:x:10:bob\nbig:x:4294967294:ann\nx:x:33:eve,bobby\nstaff2:x:1000:ann\n' > "$r/etc/group"
+  for c in id "id -G" "id -Gn" "id -u" "id -un" "id -gn" groups whoami; do for who in 1000:1000 1001:1000 1002:77 4444:4445; do for in in "" 0,10,33,33,1000 10,99; do both $who "$in" $c; done; done; done
+  for c in id "id -G" "id -Gn" "id -u" "id -un" "id -gn" "id -g" groups; do for n in ann bob bob2 eve zed 0 1000 7 bad; do both 0:0 "" $c $n; done; done
+  rm "$r/etc/passwd" "$r/etc/group"; for c in id "id -un" "id -Gn" whoami groups "id ann" "id 1000"; do both 1000:1000 5 $c; done
+  for hosts in "127.0.0.1 localhost\n10.0.0.1 $name.example.org $name\n10.0.0.2 $name other\n" "10.0.0.1 other.x $name # foo\n::1 $name\n10.0.0.3 $name\n" "10.0.0.1\t$name.a.b\t$name\n" "10.0.0.1 $name\n"; do printf "$hosts" > "$r/etc/hosts"
+    for c in "" -s -f -d -i -sf -sd -si -fi -di -fd -ids; do both 65534:65534 "" hostname $c; done; done
+  [ $m = 0 ] && echo "ok: $k questions of who and where, with files of /etc made up, answered as Alpine's" || { echo "FAIL: $m of $k questions of who and where"; bad=1; }
+  refused() { (cd "$t" && "${clean[@]}" ./commands "$@" > "$w/out" 2>&1) && return 1; grep -q 'only shown here, never set' "$w/out"; } # never asked of Alpine's: that would set them
+  refused date -s @0 && refused date 01010101 && refused date -u 1:2 && refused hostname x && refused hostname -F a && echo "ok: date and hostname set nothing" || { echo "FAIL: date or hostname was asked to set something and didn't refuse"; bad=1; }
+fi
+"$exe" "$repo/test/commands-small.ae" judge "$t" "$want" "$planted" || bad=1
+if [ "$want" = default ]; then "$repo/test/commands-manner" "$ours" --small || bad=1; "$repo/test/commands-manner" "$ours" --small --deaf || bad=1; fi
+[ "$want" != default ] || (cd "$t/files" && "$exe" "$repo/test/commands-small.ae" prompt "$t") || bad=1
+exit $bad

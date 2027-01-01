@@ -1,0 +1,4 @@
+;; The program of the commands: one file, called by many names (plan/COMMANDS.md).
+(ns go.lispm.commands (:require [arbace.go :as go]))
+(go/package main :path "lispm/commands" :files ["main.go"])
+(load "commands/main")

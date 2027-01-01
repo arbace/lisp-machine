@@ -1,0 +1,112 @@
+#!/bin/bash
+# bin/boot-user64 [DIR] STEP...: the machine for arm64 on a disk that lasts, by bin/vmm64, on its processor in Go, so slow: a minute to the prompt with an Arbace of 170 MB, eight with one of 930 MB.
+#   image    DIR/disk.img and DIR/first.cpio: the machine's disk, an ext4, and the initramfs that starts from it. On the disk: Arbace as /init, init/user.ae as /init.ae and the files that it loads
+#            (init/machine.ae's list), and ROOM MiB (256) beside. The file is sparse, and the same bytes from the same files each time.
+#   lasting  an image with a small prompt (vmm/arm64/prompt/init.ae) in place of the machine's own files, started three times (vmm/arm64/prompt/lasting-*.session). The first writes and is switched off with a file still open, which it tells. The
+#            second finds that, writes on, file after file, each flushed before it is named, one more never flushed, and is KILLED on the way. The third finds every file that was named, whole; the
+#            other is absent, or some first part of what was written. Then e2fsck finds no fault. Three controls. A host that loses its power is another matter: here it goes on, and has what the monitor
+#            wrote, flushed or not. So a flush that never reaches this host's disk isn't told here, but by test/net-mutants ("a flush that waits for nothing"). KILL=0.N: the kill so long after the twelfth file.
+#   outside  the machine's own files, a network card and an outside that is invented in the monitor (-net inside): bin/boot-user's session, init/outside.session, held to the same record,
+#            results/user/outside.txt, but for Arbace's version; bin/net-watch looks meanwhile: the machine must have no socket. Nothing leaves this host. INIT=DIR takes the machine's files from there.
+# VMM64_LINUX, VMM64_MODULES and VMM64_ARBACE as bin/vmm64 says; none of them is in git. DIR: the store's vmm64/user. MEM: MiB of memory (512; outside 1024). An image is removed after its step
+# (KEEP=1: not), but for image's. The journal is ours (init/journal.ae), its judge the host's e2fsck.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+case ${1:-} in image | lasting | outside | "") dir=$LISPM_STORE/vmm64/user ;; *) dir=$1; shift ;; esac
+die() { echo "boot-user64: $*" >&2; exit 1; }
+[ $# -gt 0 ] || die "image, lasting or outside"
+case $(uname -m) in x86_64) arch=amd64 ;; *) arch=arm64 ;; esac
+arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace} at=$repo/vmm/arm64 init=${INIT:-$repo/init}
+process1=${VMM64_ARBACE:-$ARBACE/target/seed/arm64/arbace}
+[ -f "${VMM64_LINUX:-}" ] || die "VMM64_LINUX names no Image"
+[ -x "$process1" ] || die "no Arbace for arm64 at $process1 (VMM64_ARBACE)"
+command -v e2fsck > /dev/null || die "no e2fsck here"
+mkdir -p "$dir"; img=$dir/disk.img pid=
+ended() { [ -z "$pid" ] || kill -9 "$pid" 2> /dev/null || true; [ -n "${KEEP:-}" ] || [ -n "${stays:-}" ] || rm -f "${dir:?}/disk.img"; }
+trap ended EXIT
+forms() { GOMEMLIMIT=${GOMEMLIMIT:-900MiB} "$arb" "$1"; }
+image() { # own | small
+  rm -f "${img:?}"; "$repo/bin/vmm64" --first "$dir/first.cpio"
+  cat > "$dir/image.ae" <<A
+(load-file "$repo/init/disk.ae")
+(load-file "$repo/init/diskfs.ae")
+(load-file "$repo/init/journal.ae")
+(load-file "$repo/init/machine.ae")
+(let [files (if (= "$1" "own") (for [[n f] machine/root-files] [n (str "$init/" f)]) [["init.ae" "$at/prompt/init.ae"]])]
+  (println (disk/make "$img" (disk/dir (into {"init" (disk/host-file "$process1" :mode 0755)}
+                                             (concat (machine/nested (concat files (when (= "$1" "own") (machine/repo-commands "$repo")))) (for [d ["proc" "sys" "dev" "tmp" "exe"]] [d (disk/dir {})]))))
+                      {:size $(( ($(stat -Lc %s "$process1") / 1048576 + 16 + ${ROOM:-256}) * 1048576 )) :block-size 4096 :inodes 4096 :label "arbace" :time 0})))
+(println (journal/lay! "$img"))
+A
+  forms "$dir/image.ae" > "$dir/image.txt" 2>&1 && whole "$img" image || { cat "$dir/image.txt" >&2; die "the image"; }
+}
+# machine NAME SESSION WORDS ARGS...: one start, its bytes in NAME.txt
+machine() {
+  local name=$1 session=$2 words=$3; shift 3
+  ${RUN:-} "$repo/bin/vmm64" -mem "$mem" -idregs "${VMM64_IDS:-$at/idregs-apple-m2max.txt}" -disk-file "$img" -initrd "$dir/first.cpio" -session "$session" -timeout "${TIMEOUT:-20m}" "$@" \
+    -cmdline "console=ttyAMA0 panic=-1 GOMEMLIMIT=$((mem * 6 / 10))MiB -- /init.ae $words" "$VMM64_LINUX" > "$dir/$name.txt" 2> "$dir/$name.err"
+}
+# said NAME: what was typed and answered from the first program's line on, without the kernel's lines, the times, the evaluator's numbers and Arbace's version
+said() {
+  tr -d '\r' < "$dir/$1.txt" | sed -n '/^\(init: process 1 is Arbace\|Arbace .* is process 1$\)/,$p' | grep -vE '^\[ *[0-9]+\.[0-9]+\] |^;; .* ms(;|,|$)' | plain || true
+}
+plain() { sed -e 's/^Arbace .* is process 1$/Arbace VERSION is process 1/' -e 's/^\(init: process 1 is Arbace\) [^ ,]*/\1 VERSION/' -e 's|\(at user/eval\)[0-9]*|\1|'; }
+whole() { e2fsck -fn "$1" > "$dir/$2.fsck" 2>&1; }
+in_use() { [ $(( $(od -An -tu1 -j 1120 -N 1 "$img") & 4 )) != 0 ]; } # whether the superblock says that the journal is to be read first
+recovered() { grep -a -q 'EXT4-fs (vda): recovery complete' "$dir/$1.txt"; } # NAME: the kernel's own word that it has read the journal
+held() { # NAME RECORD
+  said "$1" > "$dir/$1.said"
+  if [ -n "${RECORD:-}" ]; then cp "$dir/$1.said" "$2"; echo "recorded: $2"; return; fi
+  diff <(plain < "$2") "$dir/$1.said" || die "$1: the session isn't the recorded one"
+}
+lasting() {
+  local n i late p=$at/prompt
+  mem=${MEM:-512}; image small
+  machine lasting-1 "$p/lasting-1.session" "" || die "the first start: $dir/lasting-1.txt"
+  held lasting-1 "$p/lasting-1.txt"
+  in_use || die "the first start had a file open at its end, and its disk says nothing of it"
+  RUN=exec machine lasting-2 "$p/lasting-2.session" "" & pid=$!   # (the monitor itself, not a shell around it)
+  for ((i = 0; i < 9000; i++)); do
+    [ "$(grep -a -c '^kept [0-9]' "$dir/lasting-2.txt" 2> /dev/null || true)" -lt "${FILES:-12}" ] 2> /dev/null || break
+    kill -0 "$pid" 2> /dev/null || die "the second start ended by itself: $dir/lasting-2.err"
+    sleep 0.1
+  done
+  late=${KILL:-0.$((RANDOM % 10))}; sleep "$late"; kill -9 "$pid"; wait "$pid" 2> /dev/null || true; pid=
+  n=$(tr -d '\r' < "$dir/lasting-2.txt" | sed -n 's/^kept \([0-9][0-9]*\)$/\1/p' | tail -1)
+  [ "${n:-0}" -ge "${FILES:-12}" ] || die "the second start wrote no $FILES files: $dir/lasting-2.txt"
+  tr -d '\r' < "$dir/lasting-2.txt" | grep -A1 -F '(slurp "/note")' | grep -q '^"before"$' || die "the second start doesn't find what the first wrote"
+  in_use || die "the kill left a disk that wasn't in use"
+  echo "the kill: $late s after the file ${FILES:-12} was named (KILL=$late), the last named one $n"
+  sed "s/FILES/$n/" "$p/lasting-3.session" > "$dir/lasting-3.session"
+  machine lasting-3 "$dir/lasting-3.session" "" || die "the third start: $dir/lasting-3.txt"
+  sed -i "/^user=> /{s/(inc $n)/(inc FILES)/; s/(+ \([0-9]*\) $n)/(+ \1 FILES)/}" "$dir/lasting-3.txt"
+  held lasting-3 "$p/lasting-3.txt"
+  recovered lasting-3 || die "the third start: the kernel read no journal: $dir/lasting-3.txt"
+  ! in_use && whole "$img" lasting-3 || die "the third start left a disk with faults: $dir/lasting-3.fsck"
+  # the controls: a disk that nobody had in use has no journal to read; the judge of the disk tells a planted fault; the third session has its own, a file that isn't there
+  ! recovered lasting-1 || die "control: the first start reads a journal"
+  printf '\377\177' | dd of="$img" bs=1 seek=4108 conv=notrunc status=none; ! whole "$img" control || die "control: a group's count of free blocks that is wrong isn't told"
+  echo "boot-user64: ok: lasting: $n files named before the kill, all there after it; the disk is sound; 3 of 3 controls told"
+}
+outside() {
+  local st=0; mem=${MEM:-1024}
+  # (the prompt's editor draws a line again that reaches the last of its 160 columns, its prompt with it, and then the next would be typed one prompt early)
+  ! grep -v '^#' "$repo/init/outside.session" | grep -E '^.{152}' || die "outside: a line too long for the prompt"
+  image own
+  rm -f "$dir/outside.watch"
+  RUN="$repo/bin/net-watch $dir/outside.watch inside" machine outside "$repo/init/outside.session" "outside cols=160" -net inside || st=$?
+  tail -n 3 "$dir/outside.err" >&2; [ "$st" = 0 ] || die "outside: status $st: $dir/outside.txt"
+  tail -n 1 "$dir/outside.watch" | grep '^ok: ' || die "outside: a socket: $dir/outside.watch"
+  held outside "$repo/results/user/outside.txt"
+  whole "$img" outside || die "outside left a disk with faults: $dir/outside.fsck"
+  echo "boot-user64: ok: outside: the session as the x86-64 machine's, $(wc -l < "$dir/outside.said") lines; no socket; the disk is sound"
+}
+for step; do
+  case $step in
+    image) image own; stays=1; echo "$img $(stat -c %s "$img") bytes, $(( $(stat -c %b "$img") / 2048 )) MiB of them on this disk; $dir/first.cpio" ;;
+    lasting | outside) stays=; "$step" ;;
+    *) die "no step $step" ;;
+  esac
+done

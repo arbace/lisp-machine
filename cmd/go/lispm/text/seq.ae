@@ -1,0 +1,38 @@
+(in-ns 'go.lispm.text)
+(go/file "seq.go" :imports [[strconv "strconv"] [strings "strings"]])
+
+(go/func seq ^int [^{:tag (* Call)} c]
+  (let [args (.-Args c)
+        numbers (lit (array 3 float64) 1 1 0) ; first, step, last
+        places 0
+        whole 0] ; how wide the numbers were given before their point
+    (when (or (== (len args) 0) (> (len args) 3)) (return (.wrong c "")))
+    (range [i a args]
+      (let [(values v n) (leading a)
+            to 2
+            (values before behind _) (strings/Cut a ".")]
+        (when (or (== n 0) (!= n (len a))) (return (.wrong c "")))
+        (when (< i (- (len args) 1))
+          (set! to i)
+          (set! places (max places (len behind))))
+        (set! whole (max whole (len before)))
+        (set! (aget numbers to) v)))
+    (let [(values first step last) (values (aget numbers 0) (aget numbers 1) (aget numbers 2))
+          text (fn ^{:tag (slice byte)} [^{:tag (slice byte)} b ^float64 v] (strconv/AppendFloat b v \f places 64))
+          width 0
+          between (.Last c \s "\n")
+          ^{:tag (slice byte)} b (zero (slice byte))
+          some false]
+      (when (.Has c \w) (set! width whole) (when (> places 0) (set! width + (+ 1 places))))
+      (for [(values v n) (values first 0.0)] (or (and (>= step 0) (<= v last)) (and (< step 0) (>= v last))) (set! (values v n) (values (+ first (* (+ n 1) step)) (+ n 1))) ; not by adding on, which gathers what is rounded
+        (when some (.Say (.-Out c) between))
+        (set! some true)
+        (set! b (text (subslice b _ 0) v))
+        (let [digits b]
+          (when (< (len b) width)
+            (when (== (aget b 0) \-) (.Byte (.-Out c) \-) (set! digits (subslice b 1)))
+            (for [n (len b)] (< n width) (inc! n) (.Byte (.-Out c) \0)))
+          (.Write (.-Out c) digits))
+        (when (!= (.-Err (.-Out c)) nil) (break)))
+      (when some (.Byte (.-Out c) \newline))
+      0)))

@@ -4,6 +4,8 @@
 (require 'arbace.string)
 (when-not (and (= 1 (.pid (java.lang.ProcessHandle/current))) (re-find #" -- /init\.ae( |$)" (arbace.string/trim (slurp "/proc/cmdline"))))
   (throw (ex-info "this file is the guest's alone: here is no kernel that was started for /init.ae, or this isn't its first program" {})))
+(when-not (= "amd64" (System/getProperty "os.arch"))   ; the segments and the way over (init/kexec.ae) are laid for that processor
+  (throw (ex-info (str "another kernel is begun on x86-64 alone, and this machine is " (System/getProperty "os.arch")) {})))
 (ns go.kex (:require [arbace.go :as go]))
 (go/file "kex.go" :imports [[syscall "syscall"] [unsafe "unsafe"]])
 
@@ -34,5 +36,5 @@
 (go/func Load "Load gives the kernel the segments and the address at which the processor goes on (kexec_load); 0, or the error's number. Only process 1's.\n"
   ^int [^int entry]
   (when (!= (syscall/Getpid) 1) (return (conv int syscall/EPERM)))
-  (let [(values _ _ e) (syscall/Syscall6 246 (conv uintptr entry) (conv uintptr (len segments)) (conv uintptr (conv unsafe/Pointer (addr (aget segments 0)))) 0 0 0)]
+  (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_KEXEC_LOAD (conv uintptr entry) (conv uintptr (len segments)) (conv uintptr (conv unsafe/Pointer (addr (aget segments 0)))) 0 0 0)]
     (return (conv int e))))

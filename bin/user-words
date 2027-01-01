@@ -11,7 +11,7 @@ exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
 if [ "${1:-}" = --controls ]; then
   bad=0 c=$(mktemp -d "$TMPDIR/user-words-controls.XXXXXX"); trap 'rm -r "${c:?}"' EXIT
   control() { # NAME FILE SED
-    cp "$repo/init/words.ae" "$repo/init/editor.ae" "$c/"; sed -i "$3" "$c/$2"
+    cp "$repo/init/words.ae" "$repo/init/editor.ae" "$repo/init/look.ae" "$c/"; sed -i "$3" "$c/$2"
     if cmp -s "$repo/init/$2" "$c/$2"; then echo "FAIL: control: $1: nothing was planted"; bad=1
     elif WORDS_AT=$c "$0" > "$c/out" 2>&1 || ! grep -q '^FAIL: user-words: ' "$c/out"; then echo "FAIL: control: $1: not refused"; bad=1
     else echo "ok: control: $1: refused"; fi

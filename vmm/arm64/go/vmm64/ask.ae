@@ -1,0 +1,384 @@
+;; ask puts one question to Hypervisor.framework and says what it answers (vmm64 -on hvf -ask NAME): what this backend had to leave open, because no document says
+;; it or none was at hand. macOS 26.7.1 on an M2 Max has answered all (what the backend rests on: hvf.ae's head); another macOS can be asked again. A question is some instructions of a guest without a kernel and the framework's own calls; nothing is judged here. Each is a program's run
+;; of its own, and `watch` ends one that doesn't come back, so that a wrong belief costs a line.
+(in-ns 'go.vmm64)
+
+(go/file "ask.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [io "io"] [slices "slices"] [maps "maps"] [strings "strings"] [time "time"] [board "arbace/a64m/board"]])
+
+(go/type asker (struct
+    ^{:tag (* hvf)} s
+    ^{:tag (* monitor)} m
+    ^{:tag (slice byte)} mem
+    ^io/Writer w
+    ^bool up ; the interrupt is said to be pending before each run
+    ^bool alone)) ; no kick after a second: for many runs
+
+(go/const [codeAt 0x40100000] [vectorsAt 0x40110000] [nowhere 0x09000000] [insEnd 0xd4000c62]) ; hvc #99, hvc #1, b . and so on
+(go/const [insHVC1 0xd4000022] [insLoop 0x14000000] [insISB 0xd5033fdf] [insNOP 0xd503201f] [insUnmask 0xd50342ff] [insSMC 0xd4000003] [insWFI 0xd503207f] [insBack 0x17ffffff]
+  [insSTR 0xb9000041]) ; str w1, [x2]
+
+(go/var questions (lit (map string (func [^{:tag (* asker)} a] [error]))
+    ["touch" (method-expr (* asker) touch)]
+    ["calls" (method-expr (* asker) calls)] ["brk" (method-expr (* asker) brk)]
+    ["kick" (method-expr (* asker) kick)] ["pending" (method-expr (* asker) pending)] ["smc" (method-expr (* asker) smc)] ["registers" (method-expr (* asker) registers)]
+    ["written" (method-expr (* asker) written)] ["instructions" (method-expr (* asker) instructions)] ["timer" (method-expr (* asker) timer)]
+    ["cost" (method-expr (* asker) cost)] ["pair" (method-expr (* asker) pair)] ["wfi" (method-expr (* asker) wfi)] ["wake" (method-expr (* asker) wake)]))
+
+(go/func ask "ask puts the question NAME.\n" ^error [^string name ^io/Writer w]
+  (let [f (aget questions name)]
+    (when (== f nil)
+      (return (fmt/Errorf "no question %q: %s" name (strings/Join (slices/Sorted (maps/Keys questions)) ", "))))
+    (let [(values mem room err) (newMemory (<< 2 20))]
+      (when (!= err nil)
+        (return err))
+      (let [m (newMonitor mem 0 true (fn [^byte b]) nil)]
+        (set! (.-room m) room)
+        (for [i 0] (< i 16) (inc! i) ; the vectors: hvc #(256 + number), and then nothing
+          (.PutUint32 binary/LittleEndian (subslice mem (+ (- vectorsAt board/Base) (* 128 i))) (bit-or 0xd4002002 (<< (conv uint32 i) 5)))
+          (.PutUint32 binary/LittleEndian (subslice mem (+ (- vectorsAt board/Base) (* 128 i) 4)) insLoop))
+        (let [(values v err) (openHVF (lit Config))]
+          (when (!= err nil)
+            (.close m)
+            (return err))
+          (set! (.-vm m) v)
+          (set! err (.Map v mem board/Base))
+          (when (== err nil)
+            (set! (values (.-p m) err) (.Processor v 0 m)))
+          (when (== err nil)
+            (let [a (addr (lit asker :s (assert (* hvf) (.-p m)) :m m :mem mem :w w))]
+              (set! err (f a))))
+          (when [e (.close m)] (== err nil)
+            (set! err e))
+          (return err))))))
+
+(go/method say [^{:tag (* asker)} a ^string f & ^{:tag (slice any)} x] (fmt/Fprintf (.-w a) (+ f "\n") (spread x)))
+
+(go/method put "put is a guest of these instructions, as a reset leaves it, with x1 = 1 and x2 where a device would be.\n" ^error [^{:tag (* asker)} a & ^{:tag (slice uint32)} words]
+  (range [i w words]
+    (.PutUint32 binary/LittleEndian (subslice (.-mem a) (+ (- codeAt board/Base) (* 4 i))) w))
+  (range [_ n (lit (slice string) "sys_dcache_flush" "sys_icache_invalidate")]
+    (.call (.-fw (.-vm (.-s a))) n (address (addr (aget (.-mem a) 0))) (conv uintptr (len (.-mem a)))))
+  (range [_ c (lit (slice (struct ^Reg r ^uint64 v)) (lit _ PC codeAt) (lit _ PSTATE 0x3c5) (lit _ VBAR vectorsAt) (lit _ 0 0) (lit _ 1 1) (lit _ 2 nowhere))]
+    (when [err (.Set (.-s a) (.-r c) (.-v c))] (!= err nil)
+      (return err)))
+  nil)
+
+(go/method out "out is hv_vcpus_exit in a while.\n" ^{:tag (* time/Timer)} [^{:tag (* asker)} a ^time/Duration d]
+  (time/AfterFunc d (fn [] (.call (.-fw (.-vm (.-s a))) "hv_vcpus_exit" (address (addr (.-id (.-s a)))) 1))))
+
+(go/method once "once is one hv_vcpu_run: its exit and the program counter after it.\n" [^{:tag (* asker)} a] :results [^exitInfo e ^uint64 pc ^error err]
+  (let [s (.-s a)]
+    (when (.-up a)
+      (set! err (.waits a true)))
+    (when (== err nil)
+      (when (not (.-alone a))
+        (let [t (.out a time/Second)] ; so that one that would go on for ever comes back, for the reason 0
+          (defer (.Stop t))))
+      (set! err (.try (.-vm s) "hv_vcpu_run" (conv uintptr (.-id s)))))
+    (when (== err nil)
+      (set! e @(.-exit s))
+      (set! (values pc err) (.Get s PC)))
+    (return e pc err)))
+
+(go/method waits ^error [^{:tag (* asker)} a ^bool up]
+  (let [^uintptr n 0]
+    (when up
+      (set! n 1))
+    (.try (.-vm (.-s a)) "hv_vcpu_set_pending_interrupt" (conv uintptr (.-id (.-s a))) 0 n)))
+
+(go/func class ^uint64 [^exitInfo e] (bit-and (>> (.-syndrome e) 26) 63))
+(go/func shows ^string [^exitInfo e ^uint64 pc]
+  (when (!= (.-reason e) 1)
+    (return (fmt/Sprintf "reason %d, pc +%d" (.-reason e) (conv int64 (- pc codeAt)))))
+  (fmt/Sprintf "reason 1, syndrome %#x (class %#x), va %#x, pa %#x, pc +%d" (.-syndrome e) (class e) (.-va e) (.-pa e) (conv int64 (- pc codeAt))))
+
+(go/method play "play runs the guest to its hvc #99 and says each exit on the way, or what it came to instead; LINE is all of it.\n" [^{:tag (* asker)} a] :results [^string line ^error err]
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (for [i 0] (< i 8) (inc! i)
+      (let [(values e pc err) (.once a)]
+        (when (!= err nil)
+          (return (strings/Join l "; ") err))
+        (let [hvc (and (== (.-reason e) 1) (== (class e) 0x16))
+            imm (bit-and (>> (.word a (- pc 4)) 5) 0xffff)] ; of the instruction, not of the syndrome: one belief less
+          (cond (and hvc (== imm 99)) (do
+              (let [(values x err) (.Get (.-s a) 0)]
+                (return (strings/Join (append l (fmt/Sprintf "the end, x0 %#x" x)) "; ") err)))
+            (and hvc (>= imm 256)) (do
+              (let [(values esr _) (.Get (.-s a) ESR)
+                  (values elr _) (.Get (.-s a) ELR)]
+                (return (strings/Join (append l (fmt/Sprintf "the guest took the exception of the vector %d: esr_el1 %#x, elr_el1 +%d" (- imm 256) esr (conv int64 (- elr codeAt)))) "; ") nil))))
+          (set! l (append l (shows e pc)))
+          (when (!= (.-reason e) 1)
+            (return (strings/Join l "; ") nil))
+          (do
+            (when (or (== (.word a pc) 0) (== (class e) 0x20) (== (class e) 0x3c))
+              (return (strings/Join l "; ") nil))
+            (when (and (not hvc) (or (!= (class e) 0x17) (== (.word a pc) insSMC)))
+              (when [err (.Set (.-s a) PC (+ pc 4))] (!= err nil)
+                (return (strings/Join l "; ") err)))))))
+    (return (+ (strings/Join l "; ") "; and so on") nil)))
+
+(go/method word "word is the instruction at PC, 0 outside the memory.\n" ^uint32 [^{:tag (* asker)} a ^uint64 pc]
+  (let [at (- pc board/Base)]
+    (when (> at (conv uint64 (- (len (.-mem a)) 4)))
+      (return 0))
+    (.Uint32 binary/LittleEndian (subslice (.-mem a) at))))
+
+(go/method tries "tries is a guest of these instructions, played: a line under its name.\n" ^error [^{:tag (* asker)} a ^string name & ^{:tag (slice uint32)} words]
+  (when [err (.put a (spread (append words insEnd)))] (!= err nil)
+    (return err))
+  (let [(values l err) (.play a)]
+    (.say a "%s: %s" name l)
+    err))
+
+;; ---- the questions
+
+(go/method calls "The functions that the first program never called, each with its return code; what the counter begins with.\n" ^error [^{:tag (* asker)} a]
+  (let [s (.-s a)
+      v (.-vm s)
+      code (fn [^string name & ^{:tag (slice uintptr)} x]
+          (if (.has (.-fw v) name)
+            (.say a "%s: %#x" name (conv uint32 (.call (.-fw v) name (spread x))))
+            (.say a "%s: this macOS has no function of that name" name)))]
+    (code "mach_timebase_info" (address (addr (.-ratio v))))
+    (.say a "  %d nanoseconds for %d ticks" (aget (.-ratio v) 0) (aget (.-ratio v) 1))
+    (code "hv_vcpu_get_vtimer_offset" (conv uintptr (.-id s)) (address (addr (.-word s))))
+    (let [host (.call (.-fw v) "mach_absolute_time")
+        (values now hz) (.Count s)]
+      (.say a "  the offset %d, mach_absolute_time %d, so a guest's counter by our reckoning %d, %.3f s of %d Hz" (.-word s) host now (/ (conv float64 now) (conv float64 hz)) hz))
+    (when [err (.tries a "  the guest reads cntvct_el0" 0xd53be040)] (!= err nil)
+      (return err))
+    (let [(values now _) (.Count s)]
+      (.say a "  and by our reckoning it is now %#x" now))
+    (code "hv_vcpu_set_vtimer_offset" (conv uintptr (.-id s)) (conv uintptr (.-offset v)))
+    (code "hv_vcpu_set_vtimer_mask" (conv uintptr (.-id s)) 0)
+    (code "hv_vcpu_get_vtimer_mask" (conv uintptr (.-id s)) (address (addr (.-flag s))))
+    (.say a "  the mask %d" (.-flag s))
+    (.say a "hv_vcpu_destroy: %v" (.Close s))
+    (set! (.-p (.-m a)) nil)
+    (.say a "hv_vm_destroy: %v" (.Close v))
+    (set! (.-vm (.-m a)) nil)
+    nil))
+
+(go/method brk "Does brk in the guest come as an exit? A kernel's warning is one.\n" ^error [^{:tag (* asker)} a]
+  (when [err (.tries a "brk" 0xd4200000)] (!= err nil)
+    (return err))
+  (range [_ n (lit (slice string) "hv_vcpu_set_trap_debug_exceptions" "hv_vcpu_set_trap_debug_reg_accesses")]
+    (if (.has (.-fw (.-vm (.-s a))) n)
+      (.say a "%s, off: %#x" n (conv uint32 (.call (.-fw (.-vm (.-s a))) n (conv uintptr (.-id (.-s a))) 0)))
+      (.say a "%s: this macOS has no function of that name" n)))
+  (.tries a "brk once more" 0xd4200000))
+
+(go/method wake
+  "Does a word from another thread reach the processor wherever it is: about to run, in a loop, or asleep in the monitor's wait? By the monitor's own loop, a hundred times each; one that is lost is no answer.\n"
+  ^error [^{:tag (* asker)} a]
+  (range [_ c (lit (slice (struct ^string where ^uint32 first ^time/Duration from ^time/Duration step))
+        (lit _ "about to run" insLoop 0 (* 2 time/Microsecond))
+        (lit _ "in a loop" insLoop (* 2 time/Millisecond) (* 10 time/Microsecond))
+        (lit _ "asleep" insWFI (* 2 time/Millisecond) (* 10 time/Microsecond)))]
+    (let [m (.-m a)
+        slept (.-slept m)
+        ^{:tag (slice time/Duration)} took (zero (slice time/Duration))]
+      (for [i 0] (< i 100) (inc! i)
+        (when [err (.put a (.-first c) insBack)] (!= err nil)
+          (return err))
+        (set! (.-stopped m) "")
+        (let [told (make (chan time/Time) 1)
+            wait (+ (.-from c) (* (conv time/Duration i) (.-step c)))
+            began (time/Now)]
+          (go ((fn []
+              (time/Sleep (- wait time/Millisecond)) ; (nothing when that is less than 0)
+              (while (< (time/Since began) wait))
+              (let [at (time/Now)]
+                (.halt m "woken")
+                (>! told at)))))
+          (let [(values ended err) (.run m)
+              over (time/Now)]
+            (when (or (== err nil) (!= (.Error err) "woken"))
+              (return (fmt/Errorf "%s, number %d: ended by %q, %v" (.-where c) i ended err)))
+            (set! took (append took (.Sub over (<! told)))))))
+      (slices/Sort took)
+      (set! slept (- (.-slept m) slept))
+      (when (and (== (.-first c) insWFI) (< slept (* 100 time/Millisecond)))
+        (return (fmt/Errorf "asleep: only %v were slept" slept)))
+      (.say a "%s: 100 of 100 words from another thread came through, the median after %v, the last after %v; asleep meanwhile %v" (.-where c) (aget took 50) (aget took 99) (.Round slept time/Millisecond))))
+  nil)
+
+(go/method kick "Is hv_vcpus_exit remembered while the processor isn't running?\n" ^error [^{:tag (* asker)} a]
+  (when [err (.put a insLoop)] (!= err nil)
+    (return err))
+  (.call (.-fw (.-vm (.-s a))) "hv_vcpus_exit" (address (addr (.-id (.-s a)))) 1)
+  (let [t (.out a (* 300 time/Millisecond))
+      began (time/Now)
+      (values e pc err) (.once a)
+      took (time/Since began)
+      what "remembered"]
+    (.Stop t)
+    (when (>= took (* 200 time/Millisecond))
+      (set! what "forgotten"))
+    (.say a "a kick before the run is %s: %s after %v (a second one came after 300 ms)" what (shows e pc) took)
+    err))
+
+(go/method pending "Is a pending interrupt still there after an exit?\n" ^error [^{:tag (* asker)} a]
+  (range [_ each (lit (slice bool) true false)]
+    (let [words (lit (slice uint32) insSTR insUnmask insISB insNOP insNOP insNOP insNOP)
+        name "said once, before the first run"]
+      (when each
+        (set! name "said before each run"))
+      (set! (.-up a) each)
+      (when [err (.waits a true)] (!= err nil)
+        (return err))
+      (when [err (.tries a name (spread words))] (!= err nil)
+        (return err))))
+  (.say a "(the vector 5 is the interrupt)")
+  nil)
+
+(go/method smc "Where does the program counter stand after smc?\n" ^error [^{:tag (* asker)} a] (.tries a "smc at +0" insSMC))
+
+(go/method each "each reads, or writes with 0, the registers, one guest each.\n" ^error [^{:tag (* asker)} a ^uint32 ins ^{:tag (slice reg)} l]
+  (range [_ r l]
+    (when [err (.tries a (.-name r) (bit-or ins (<< (.-r r) 5)))] (!= err nil) ; x0
+      (return err)))
+  nil)
+
+(go/type reg (struct ^string name ^uint32 r))
+
+(go/method registers "Which registers have a value, which come as an exit, which are undefined?\n" ^error [^{:tag (* asker)} a]
+  (.each a 0xd5200000 (lit (slice reg) (lit _ "midr_el1" 0xc000) (lit _ "ccsidr_el1" 0xc800) (lit _ "clidr_el1" 0xc801) (lit _ "aidr_el1" 0xc807)
+      (lit _ "id_aa64mmfr3_el1" 0xc03b) (lit _ "id_aa64mmfr4_el1" 0xc03c) (lit _ "id_aa64isar3_el1" 0xc033) (lit _ "id_aa64pfr2_el1" 0xc022)
+      (lit _ "id_aa64smfr0_el1" 0xc025) (lit _ "id_aa64fpfr0_el1" 0xc027) (lit _ "id_aa64zfr0_el1" 0xc024) (lit _ "a place without a register, s3_0_c0_c7_7" 0xc03f) (lit _ "csselr_el1" 0xd000)
+      (lit _ "ctr_el0" 0xd801) (lit _ "dczid_el0" 0xd807) (lit _ "actlr_el1" 0xc081) (lit _ "disr_el1" 0xc609) (lit _ "erridr_el1" 0xc298) (lit _ "errselr_el1" 0xc299)
+      (lit _ "mdscr_el1" 0x8012) (lit _ "mdccint_el1" 0x8010) (lit _ "dbgbvr0_el1" 0x8004) (lit _ "dbgbcr0_el1" 0x8005) (lit _ "dbgwvr0_el1" 0x8006) (lit _ "dbgwcr0_el1" 0x8007)
+      (lit _ "oslsr_el1" 0x808c) (lit _ "osdlr_el1" 0x809c) (lit _ "lorc_el1" 0xc523) (lit _ "lorid_el1" 0xc527) (lit _ "pmcr_el0" 0xdce0) (lit _ "pmuserenr_el0" 0xdcf0)
+      (lit _ "amcr_el0" 0xde90) (lit _ "amuserenr_el0" 0xde93) (lit _ "cntkctl_el1" 0xc708) (lit _ "cntfrq_el0" 0xdf00) (lit _ "cntpct_el0" 0xdf01) (lit _ "cntvct_el0" 0xdf02)
+      (lit _ "cntp_ctl_el0" 0xdf11) (lit _ "cntv_ctl_el0" 0xdf19) (lit _ "contextidr_el1" 0xc681) (lit _ "icc_sre_el1" 0xc665) (lit _ "apiakeylo_el1" 0xc108) (lit _ "rndr" 0xd920)
+      (lit _ "gcr_el1" 0xc086))))
+
+(go/method written "The same for writing 0: those that a kernel writes at its start.\n" ^error [^{:tag (* asker)} a]
+  (.each a 0xd5000000 (lit (slice reg) (lit _ "csselr_el1" 0xd000) (lit _ "mdscr_el1" 0x8012) (lit _ "mdccint_el1" 0x8010) (lit _ "dbgbvr0_el1" 0x8004) (lit _ "dbgbcr0_el1" 0x8005)
+      (lit _ "dbgwvr0_el1" 0x8006) (lit _ "dbgwcr0_el1" 0x8007) (lit _ "oslar_el1" 0x8084) (lit _ "osdlr_el1" 0x809c) (lit _ "disr_el1" 0xc609) (lit _ "lorc_el1" 0xc523)
+      (lit _ "pmuserenr_el0" 0xdcf0) (lit _ "amuserenr_el0" 0xde93) (lit _ "cntkctl_el1" 0xc708) (lit _ "contextidr_el1" 0xc681) (lit _ "cntp_ctl_el0" 0xdf11)
+      (lit _ "apiakeylo_el1" 0xc108) (lit _ "tpidr_el1" 0xc684) (lit _ "cpacr_el1" 0xc082))))
+
+(go/method instructions "What a kernel of today does that a64i's machine never showed.\n" ^error [^{:tag (* asker)} a]
+  (range [_ r (lit (slice reg) (lit _ "tlbi vmalle1is" 0xd508831f) (lit _ "tlbi vmalle1os" 0xd508811f) (lit _ "tlbi rvae1is" 0xd5088220) (lit _ "tlbi rvae1os" 0xd5088520)
+        (lit _ "ic ialluis" 0xd508711f) (lit _ "pacia x0, x1" 0xdac10020) (lit _ "bti c" 0xd503245f) (lit _ "esb" 0xd503221f) (lit _ "sb" 0xd50330ff)
+        (lit _ "msr pan, #1" 0xd500419f) (lit _ "msr dit, #1" 0xd503415f) (lit _ "msr ssbs, #0" 0xd503403f) (lit _ "wfe" 0xd503205f))]
+    (when [err (.tries a (.-name r) (.-r r))] (!= err nil)
+      (return err)))
+  nil)
+
+(go/method timer "Does the timer's exit set its mask by itself? Does it come again while it is masked, and when it is unmasked?\n" ^error [^{:tag (* asker)} a]
+  (let [s (.-s a)]
+    (when [err (.put a 0xd51be35f 0xd51be321 insISB insLoop)] (!= err nil) ; msr cntv_cval_el0, xzr; msr cntv_ctl_el0, x1
+      (return err))
+    (range [_ what (lit (slice string) "the mask not set" "and again, nothing changed" "and again, the mask cleared")]
+      (when (== what "and again, the mask cleared")
+        (when [err (.try (.-vm s) "hv_vcpu_set_vtimer_mask" (conv uintptr (.-id s)) 0)] (!= err nil)
+          (return err)))
+      (let [t (.out a (* 300 time/Millisecond))
+          began (time/Now)
+          (values e pc err) (.once a)
+          took (time/Since began)]
+        (.Stop t)
+        (when (== err nil)
+          (set! err (.try (.-vm s) "hv_vcpu_get_vtimer_mask" (conv uintptr (.-id s)) (address (addr (.-flag s))))))
+        (when (!= err nil)
+          (return err))
+        (let [(values ctl _) (.Get s CNTVCTL)]
+          (.say a "%s: %s after %v; the mask is now %d, cntv_ctl_el0 %#x" what (shows e pc) took (.-flag s) ctl))))
+    nil))
+
+(go/method cost "What an exit costs.\n" ^error [^{:tag (* asker)} a]
+  (set! (.-alone a) true)
+  (let [n 100000]
+    (range [_ store (lit (slice bool) false true)]
+      (let [(values name w) (values "hvc" (conv uint32 insHVC1))]
+        (when store
+          (set! (values name w) (values "a store to a device, with the program counter read and set" insSTR)))
+        (when [err (.put a w 0x17ffffff)] (!= err nil) ; and back to it
+          (return err))
+        (let [began (time/Now)]
+          (for [i 0] (< i n) (inc! i)
+            (let [(values e pc err) (.once a)]
+              (when (or (!= err nil) (!= (.-reason e) 1) (!= (== (class e) 0x24) store))
+                (.say a "%s: the exit %d was %s" name i (shows e pc))
+                (return err))
+              (when store
+                (when [err (.Set (.-s a) PC (+ pc 4))] (!= err nil)
+                  (return err)))))
+          (let [d (time/Since began)]
+            (.say a "%s: %d exits in %v, %.2f us each" name n (.Round d time/Microsecond) (/ (* (.Seconds d) 1e6) (conv float64 n)))))))
+    nil))
+
+(go/method touch "What does a page cost that the guest touches first, and does the touch come out of hv_vcpu_run?\n" ^error [^{:tag (* asker)} a]
+  (set! (.-alone a) true)
+  (let [size (<< 64 20)
+      page 0x4000]
+    (range [i written (lit (slice bool) false true)]
+      (let [(values mem _ err) (newMemory size) ; (never given back: the machine has it to the program's end)
+          name "never touched by the host"
+          at (+ (conv uint64 0x50000000) (* (conv uint64 i) 0x10000000))]
+        (when (!= err nil)
+          (return err))
+        (when written
+          (set! name "written by the host before")
+          (for [o 0] (< o size) (set! o (+ o page))
+            (aset mem o 1)))
+        ;; not by Map: its flush of the caches would be a touch
+        (when [err (.try (.-vm (.-s a)) "hv_vm_map" (address (addr (aget mem 0))) (conv uintptr at) (conv uintptr size) hvRWX)] (!= err nil)
+          (return err))
+        (range [_ time (lit (slice string) "first" "second")]
+          (when [err (.touches a (+ name ", the guest's " time " touch") at size page)] (!= err nil)
+            (return err)))))
+    nil))
+
+(go/method touches "touches is a guest that writes one byte into each page, without its caches: a line with the time and the exits by kind.\n" ^error [^{:tag (* asker)} a ^string name ^uint64 at ^int size ^int page]
+  ;; strb w1, [x2]; add x2, x2, #16384; cmp x2, x3; b.lo the first; hvc #99
+  (when [err (.put a 0x39000041 0x91401042 0xeb03005f 0x54ffffa3 insEnd)] (!= err nil)
+    (return err))
+  (when [err (.Set (.-s a) 2 at)] (!= err nil)
+    (return err))
+  (when [err (.Set (.-s a) 3 (+ at (conv uint64 size)))] (!= err nil)
+    (return err))
+  (let [kinds (make (map string int))
+      n (/ size page)
+      ended "no end after so many exits"
+      began (time/Now)]
+    (for [i 0] (< i (* 4 n)) (inc! i)
+      (let [(values e pc err) (.once a)]
+        (when (!= err nil)
+          (return err))
+        (when (and (== (.-reason e) 1) (== (class e) 0x16) (== pc (+ codeAt 20)))
+          (set! ended "all written")
+          (break))
+        ;; any other exit: counted, and the same instruction once more
+        (if (== (.-reason e) 1)
+          (inc! (aget kinds (fmt/Sprintf "reason 1, syndrome %#x" (.-syndrome e))))
+          (inc! (aget kinds (fmt/Sprintf "reason %d" (.-reason e)))))))
+    (let [d (time/Since began)
+        (values x err) (.Get (.-s a) 2)]
+      (.say a "%s: %s, %d of %d pages of 16 KiB in %v, %.3f us each; exits but for the end: %v" name ended (/ (- x at) (conv uint64 page)) n (.Round d time/Microsecond)
+        (/ (* (.Seconds d) 1e6) (conv float64 n)) kinds)
+      (return err))))
+
+(go/method pair "Are a pair, and a store with write-back, described at a device?\n" ^error [^{:tag (* asker)} a]
+  (range [_ r (lit (slice reg) (lit _ "ldp w0, w1, [x2]" 0x29400440) (lit _ "str w1, [x2], #4" 0xb8004441) (lit _ "ldrb w0, [x2]" 0x39400040) (lit _ "ldr wzr, [x2]" 0xb940005f)
+        (lit _ "ldrsb x0, [x2]" 0x39800040) (lit _ "ldar w0, [x2]" 0x88dffc40) (lit _ "dc civac, x2" 0xd50b7e22))]
+    (when [err (.tries a (.-name r) (.-r r))] (!= err nil)
+      (return err)))
+  (.say a "(the syndrome's bit 24 says that it describes the instruction)")
+  nil)
+
+(go/method wfi "Does wfi come out when an interrupt is pending and masked, and does it when none is?\n" ^error [^{:tag (* asker)} a]
+  (range [_ up (lit (slice bool) true false)]
+    (set! (.-up a) up)
+    (when [err (.waits a up)] (!= err nil)
+      (return err))
+    (let [t (.out a (* 500 time/Millisecond))
+        err (.tries a (fmt/Sprintf "wfi, an interrupt pending: %v" up) insWFI)]
+      (.Stop t)
+      (when (!= err nil)
+        (return err))))
+  nil)

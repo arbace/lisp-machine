@@ -1,7 +1,7 @@
 ;; Code written at the prompt runs in the running kernel (plan/USER.md, step 2.4). (load-file "/src/module.ae") (refer 'module), then
 ;;   (define "sq" "int sq(int n) { return n * n; }")  (ask "sq" 7)  (define "sq" "... another text ...")  (forget "sq")
 ;; The function's text is compiled here by Arbace's native back end, its frame init/frame.c with it, the versions of what they use are taken from the
-;; kernel's Module.symvers, our ld -r joins the four, and finit_module loads them: no compiler, assembler or linker but Arbace's is on the disk.
+;; kernel's Module.symvers, our ld -r joins the four, and init_module loads them (init/load.ae): no compiler, assembler or linker but Arbace's is on the disk.
 (load-file (str (or (System/getenv "KERNEL_SRC") "/src") "/kernel.ae"))
 
 (ns module (:require [arbace.string :as str]) (:import (java.io File)))

@@ -4,6 +4,8 @@ word() { sed -n "s/.*\\blispm\\.$1=\\([A-Za-z0-9._-]*\\).*/\\1/p" /proc/cmdline;
 rows=$(word rows) cols=$(word cols); stty sane rows "${rows:-24}" cols "${cols:-80}" iutf8
 export TERM="$(word term)" COLORTERM="$(word color)"; [ -n "$TERM" ] || TERM=dumb
 [ -n "$COLORTERM" ] || unset COLORTERM
-# lispm.shell=arbace: Arbace's prompt in the place of that user's bash, once bash has read ~/.profile: the first thing it would do for its prompt. Without the word it is bash
-[ "$(word shell)" != arbace ] || export PROMPT_COMMAND='unset PROMPT_COMMAND; exec /usr/bin/arbace'
+# what that user's bash does once, before its first prompt, ~/.profile read: the commands in Arbace's forms get their place in its PATH, where ~/.profile gave them none
+export PROMPT_COMMAND='unset PROMPT_COMMAND; . /usr/lib/lispm/path'
+# lispm.shell=arbace: then Arbace's prompt takes that bash's place. Without the word it stays bash
+[ "$(word shell)" != arbace ] || PROMPT_COMMAND="$PROMPT_COMMAND; exec /usr/bin/arbace"
 login -p -f lisp

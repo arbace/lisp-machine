@@ -1,0 +1,63 @@
+#!/bin/bash
+# test/commands-manner PROGRAM [--deaf] [--small]: how the commands of cmd/ end and wait, beside the busybox installed here (part of test/commands-test): Ctrl-C (SIGINT) and SIGTERM end each while it waits to write, and those that read
+# while they wait to read; one whose reader has gone ends silently by SIGPIPE; a slow reader behind a slow writer gets everything; sort ends when its input is larger than half its memory limit.
+# --small: the small commands instead (part of test/commands-small). --deaf: the control: the same with the signals ignored when a command begins, which must be told of every command.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+ours=$1 deaf= small=; shift; for o in "$@"; do case $o in --deaf) deaf=1 ;; --small) small=1 ;; *) echo "commands-manner: $o: no such word" >&2; exit 2 ;; esac; done
+w=$(mktemp -d "$TMPDIR/commands-manner.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
+cp "$ours" "$w/ours"; mkdir "$w/d"; seq 20000 > "$w/d/lines"; chmod 755 "$w"; cd "$w/d"; theirs=/bin/busybox ours=../ours # an ordinary user may not go by the whole name of a place below /root
+as=(); [ "$(id -u)" != 0 ] || as=(chroot --userspec=65534:65534 --groups= --skip-chdir /)
+set -m # each command is a job of its own: only so has it SIGINT as a person's command has it
+all=("cat lines" "head lines" "tail lines" "wc lines" "sort lines" "uniq lines" "cut -c1 lines" "tr 0 1" "tee" "seq 3" "basename a/b" "dirname a/b" "printf x" "echo x" "od lines" "ls" "stat lines" "df" "du" "ps" "grep 1 lines" "sed s/1/2/ lines" "find")
+readers=(cat head tail wc sort uniq "cut -c1" "tr 0 1" tee od "grep 1" "sed s/1/2/")
+slow=(cat "head -n 30000" "tail -n 30000" wc sort uniq "cut -c1-3" "tr 0 1" tee "od -c")
+if [ -n "$small" ]; then
+  "$theirs" uuencode lines x > uu
+  all=(yes "factor 12" "expr 1 + 2" "cmp lines uu" "comm lines lines" "diff lines uu" "expand lines" "unexpand lines" "fold lines" "nl lines" "paste lines" "rev lines" "tac lines" "shuf lines" "strings lines" "xxd lines" "hexdump lines"
+    id groups whoami env "env echo a" printenv uname arch nproc uptime free "which ls" pwd tty date cal hostname "md5sum lines" "sha1sum lines" "sha256sum lines" "sha512sum lines" "sha3sum lines" "cksum lines" "sum lines" "base64 lines" "uuencode lines x" "uudecode -o - uu")
+  readers=("sleep 9" "usleep 9000000" "env sleep 9" "env cat" factor "cmp - lines" "comm - lines" "diff - lines" expand unexpand fold nl paste rev tac shuf strings xxd hexdump md5sum sha1sum sha256sum sha512sum sha3sum cksum sum base64 "uuencode x" uudecode)
+  slow=(factor "comm - lines" "diff - lines" expand unexpand "fold -w 3" nl "paste -s" rev tac strings xxd hexdump md5sum sha256sum cksum sum base64 "uuencode x")
+fi
+begin() { # the command as the test has it begin; it takes this shell's place
+  [ -z "$deaf" ] || [ "$1" = "$theirs" ] || trap '' INT TERM PIPE; exec "${as[@]}" "$@"; }
+bad=0 n=0 ; declare -A missed
+judge() { # COMMAND WHAT WANT GOT...: both must have ended as wanted
+  local c=$1 what=$2 want=$3; shift 3; n=$((n + 1))
+  [ -z "$deaf" ] || [ "$1" = "$want" ] || return 0 # what the control tells must be ours alone
+  [ "$*" = "$want $want" ] || { bad=$((bad + 1)); missed[$c]=1; [ -n "$deaf" ] || echo "DIFFERENT: $c, $what: wanted $want, Alpine's and ours: $*"; }; }
+
+for sig in INT:130 TERM:143; do
+  for how in write read; do
+    declare -a pids=(); i=0; if [ $how = write ]; then cases=("${all[@]}"); else cases=("${readers[@]}"); fi
+    for c in "${cases[@]}"; do for who in theirs ours; do
+      p=$w/p$i; mkfifo "$p"; exec {fd}<> "$p"
+      if [ $how = write ]; then head -c 65536 /dev/zero >&"$fd"; (begin "${!who}" $c < lines > "$p" 2> "$w/e$i") & else (begin "${!who}" $c < "$p" > "$w/o$i" 2> "$w/e$i") & fi # full: nothing more goes in; empty: nothing comes
+      pids[i]=$!; i=$((i + 1))
+    done; done
+    sleep 1.5; for p in "${pids[@]}"; do kill -"${sig%:*}" "$p" 2> /dev/null || true; done
+    sleep 0.5; i=0; got=()
+    for p in "${pids[@]}"; do if kill -0 "$p" 2> /dev/null; then kill -KILL "$p"; wait "$p" 2> /dev/null || true; got[i]=runs; else st=0; wait "$p" 2> /dev/null || st=$?; got[i]=$st; fi; [ ! -s "$w/e$i" ] || got[i]+=:said; i=$((i + 1)); done
+    i=0; for c in "${cases[@]}"; do judge "$c" "SIG${sig%:*} while it waits to $how" "${sig#*:}" "${got[i]}" "${got[i+1]}"; i=$((i + 2)); done
+    for ((k = 0; k < i; k++)); do rm "$w/p$k"; done
+    for f in /proc/$$/fd/*; do case $(readlink "$f") in "$w"/p*) k=${f##*/}; exec {k}>&- ;; esac; done
+  done
+done
+for c in "${all[@]}"; do got=(); for who in theirs ours; do
+  { sleep 0.05; st=0; (begin "${!who}" $c < lines 2> "$w/e") || st=$?; [ ! -s "$w/e" ] || st+=:said; echo "$st" > "$w/st"; } | :; got+=("$(cat "$w/st")"); done
+  judge "$c" "its reader has gone" 141 "${got[@]}"; done
+if [ -z "$deaf" ]; then
+  slowly() { for i in 1 2 3 4 5 6 7 8; do seq $((i * 3000)) $((i * 3000 + 4000)); sleep 0.05; done; }
+  slow() { while head -c 20000 > "$1" && [ -s "$1" ]; do cat "$1"; sleep 0.02; done; }
+  slowly > "$w/all"; cases=("${slow[@]}"); i=0
+  for c in "${cases[@]}"; do (st=0; slowly | timeout -s KILL 30 "$ours" $c | slow "$w/piece$i" > "$w/got$i" || st=$?; [ "$c" != "diff - lines" ] || [ $st != 1 ] || st=0; { "$theirs" $c < "$w/all" || true; } | cmp -s "$w/got$i" - || st+=:other; echo "$st" > "$w/slow$i") & i=$((i + 1)); done; wait
+  i=0; for c in "${cases[@]}"; do n=$((n + 1)); st=$(cat "$w/slow$i"); i=$((i + 1)); [ "$st" = 0 ] || { bad=$((bad + 1)); echo "DIFFERENT: $c between a slow writer and a slow reader: $st"; }; done
+  if [ -z "$small" ]; then
+  seq 1000000 | awk '{print ($1 * 7919) % 1000003}' > "$w/big"; st=0; GOMEMLIMIT=12MiB timeout -s KILL 60 "$ours" sort "$w/big" > "$w/got" || st=$?; "$theirs" sort "$w/big" > "$w/want"
+  n=$((n + 1)); [ $st = 0 ] && cmp -s "$w/got" "$w/want" || { bad=$((bad + 1)); echo "DIFFERENT: sort of $(stat -c %s "$w/big") bytes with a memory limit of 12 MiB: status $st"; }
+  fi
+  [ $bad = 0 ] && echo "ok: $n of $n ways to end and to wait as Alpine's" || { echo "FAIL: $((n - bad)) of $n ways to end and to wait as Alpine's"; exit 1; }
+else
+  k=0; for c in "${all[@]}"; do [ -z "${missed[$c]:-}" ] || k=$((k + 1)); done
+  [ $k = ${#all[@]} ] && echo "ok: control: a command deaf to signals: told of each of $k" || { echo "FAIL: control: a command deaf to signals: told of $k of ${#all[@]}"; exit 1; }
+fi

@@ -1,0 +1,49 @@
+;; A journal for a disk that init/disk.ae has just made: with it the ext2 is an ext4's, and what a machine that was killed left half done is finished or forgotten
+;; when the next one mounts it. After the kernel's own description of the format (Documentation/filesystems/ext4: journal.rst, and super.rst and inodes.rst for what the disk says of it): the inode 8, kept for that, a file of
+;; 1,024 blocks, the least that the kernel takes (JBD2_MIN_JOURNAL_BLOCKS, include/linux/jbd2.h), whose first one holds the journal's superblock, its numbers with the high byte first; the others are never read before they are
+;; written. Only for a disk of 4 KiB blocks that nobody has mounted yet. (init/diskfs.ae reads no disk with a journal: its judge is e2fsck.)
+(ns journal (:require [disk] [diskfs]) (:import (java.io RandomAccessFile) (java.nio ByteBuffer)))
+
+(def blocks "How many blocks the journal has." 1024)
+
+(defn- free-run "The first of N free blocks in a row in the bitmap BITS, among the first SIZE; nil where there are none." [^bytes bits size n]
+  (loop [i 0 have 0]
+    (cond (= have n) (- i n)
+          (= i size) nil
+          :else (recur (inc i) (if (zero? (bit-and (aget bits (quot i 8)) (bit-shift-left 1 (rem i 8)))) (inc have) 0)))))
+
+(defn- put-at! [^RandomAccessFile f at ^bytes b] (.seek f (long at)) (.write f b))
+(defn- number! "Writes V at the place AT of the file, SIZE bytes, the low one first." [f at size v]
+  (let [b (byte-array size), x (disk/le b)] (dotimes [i size] (aset b i (unchecked-byte (bit-shift-right (long v) (* 8 i))))) (put-at! f at b)))
+
+(defn lay!
+  "Lays a journal on the disk of PATH, and says where: {:journal its first block, :blocks}."
+  [path]
+  (diskfs/with-disk [d path true]
+    (let [{:keys [shape groups super]} d, bs (long (:bs shape)), f (:file d), n (inc blocks)]
+      (when-not (= bs 4096) (throw (ex-info (str "journal: a disk with blocks of " bs " bytes") {})))
+      (when-not (and (= 1 (:state super)) (zero? (long (:links (diskfs/inode d 8))))) (throw (ex-info "journal: the disk is in use, or its inode 8 is" {})))
+      (let [[g at] (or (first (for [g (range (:groups shape)) :let [i (free-run (diskfs/block-bytes d (:block-bitmap (nth groups g))) (disk/group-size shape g) n)] :when i] [g i]))
+                       (throw (ex-info (str "journal: no " n " free blocks in a row") {::full true})))
+            start (+ (disk/group-start shape g) (long at)), more (+ start blocks)     ; the journal's blocks, and behind them the one that names those past the twelfth
+            bitmap (:block-bitmap (nth groups g)), bits (diskfs/block-bytes d bitmap)
+            roots (vec (concat (range start (+ start 12)) [more 0 0]))
+            size (* blocks bs)]
+        (doseq [i (range at (+ (long at) n)) :let [j (quot i 8)]] (aset bits j (unchecked-byte (bit-or (aget bits j) (bit-shift-left 1 (rem i 8))))))
+        (put-at! f (* bitmap bs) bits)
+        (number! f (+ bs (* 32 g) 12) 2 (- (long (:free-blocks (nth groups g))) n))
+        (number! f (+ 1024 12) 4 (- (long (:free-blocks super)) n))
+        (let [b (byte-array bs), x (disk/le b)]
+          (doseq [i (range 12 blocks)] (.putInt x (int (* 4 (- i 12))) (unchecked-int (+ start i))))
+          (put-at! f (* more bs) b))
+        (let [b (byte-array bs), x (ByteBuffer/wrap b)]
+          ;; the magic number, a superblock of the second kind; the blocks' size, how many, the first of the log; the first transaction's number, and none is there; one file system has it
+          (doseq [[o v] [[0 0xc03b3998] [4 4] [12 bs] [16 blocks] [20 1] [24 1] [64 1]]] (.putInt x (int o) (unchecked-int v)))
+          (put-at! f (* start bs) b))
+        (let [at (diskfs/inode-at d 8)]
+          (doseq [[o s v] (concat [[0 2 0100600] [4 4 size] [26 2 1] [28 4 (* n (quot bs 512))]] (map-indexed (fn [i b] [(+ 40 (* 4 i)) 4 b]) roots))] (number! f (+ at (long o)) s v)))
+        ;; every copy of the superblock says that there is a journal, which inode it is and, for a checker that finds it broken, where it lies
+        (doseq [g (range (:groups shape)) :when (disk/backup? g) :let [at (if (zero? (long g)) 1024 (* bs (disk/group-start shape g)))]]
+          (doseq [[o s v] (concat [[92 4 (bit-or 4 (long (:compat super)))] [224 4 8] [253 1 1]] (map-indexed (fn [i b] [(+ 268 (* 4 i)) 4 b]) (concat roots [0 size])))]
+            (number! f (+ at (long o)) s v)))
+        {:journal start :blocks blocks}))))
