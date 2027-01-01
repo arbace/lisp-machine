@@ -21,7 +21,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "disk.go"
-  :imports [[binary "encoding/binary"] [fmt "fmt"] [os "os"] [exec "os/exec"] [syscall "syscall"] [time "time"]])
+  :imports [[binary "encoding/binary"] [errors "errors"] [fmt "fmt"] [os "os"] [exec "os/exec"] [syscall "syscall"] [time "time"]])
 
 (go/const
   [diskQueue 128] ; the most descriptors the queue may have
@@ -45,6 +45,7 @@
     ^{:tag (array 3 int)} requests ; reads, writes, flushes
     ^int refused ; of the writes
     ^{:tag (func [] [error])} keep ; -disk-keep's, or nil
+    ^string why ; why the last keeping failed, a word behind the disk's name, which the guest reads in /sys/block/vda/serial (init/user.ae): full, refused (the command's 3) or failed
     ^{:tag (slice int64)} kept)) ; how long each keeping took, in ms
 
 (go/method about [^{:tag (* disk)} d] :results [^uint32 id ^uint32 most] (return 2 diskQueue))
@@ -163,9 +164,10 @@
           (when (and (!= (.-keep d) nil) (.whole d))
             (let [t (time/Now)]
               (if [err ((.-keep d))] (!= err nil) (do
+                  (set! (.-why d) (whyNot err))
                   (fmt/Fprintf os/Stderr "%s: the disk is not kept: %v\n" program err)
                   (set! status ioerr))
-                (set! (.-kept d) (append (.-kept d) (.Milliseconds (time/Since t)))))))
+                (set! (values (.-why d) (.-kept d)) (values "" (append (.-kept d) (.Milliseconds (time/Since t))))))))
           (if (.-broken d)
             (set! status ioerr)
             (when [err (.sync (.bytes d))] (!= err nil)
@@ -174,7 +176,7 @@
           (when (or (!= last 2) (not (.-device (aget chain 1))))
             (return 0 (fmt/Errorf "a request for the name of another shape")))
           (clear (.-b (aget chain 1)))
-          (copy (.-b (aget chain 1)) "kdvmm")
+          (copy (.-b (aget chain 1)) (+ "kdvmm" (.-why d)))
           (set! wrote + (len (.-b (aget chain 1)))))
         (default
           (set! status unsupported)))
@@ -188,11 +190,41 @@
     (and (>= (len (.-data d)) (+ at 1024)) (== (.Uint16 binary/LittleEndian (subslice (.-data d) (+ at 56))) 0xef53)
          (== (bit-and (aget (.-data d) (+ at 58)) 1) 1))))
 
+(go/func whyNot ^string [^error err]
+  (let [^{:tag (* exec/ExitError)} ended (zero (* exec/ExitError))]
+    (when (or (errors/Is err syscall/ENOSPC) (errors/Is err syscall/EDQUOT))
+      (return " full"))
+    (when (and (errors/As err (addr ended)) (== (.ExitCode ended) 3))
+      (return " refused"))
+    (return " failed")))
+
+(go/func leave
+  "leave writes the disk's bytes to file, beside it first, as file.part, and by a rename in its place only when they are whole: what stood there is not cut. Of what can't be written whole the part goes where the machine goes on;
+at its end, last, it stays, for nobody else has it. A file that is there and is no regular one is written as it is.\n"
+  ^error [^string file ^{:tag (slice byte)} data ^bool last]
+  (let [part (+ file ".part")
+        (values st unknown) (os/Stat file)
+        beside (or (!= unknown nil) (.IsRegular (.Mode st)))]
+    (when (not beside)
+      (return (os/WriteFile file data 8r644)))
+    (let [err (os/WriteFile part data 8r644)]
+      (when (== err nil)
+        (set! err (os/Rename part file)))
+      (when (== err nil)
+        (return nil))
+      (when (not last)
+        (os/Remove part)
+        (return err))
+      (let [^int64 n 0]
+        (when [(values st err) (os/Stat part)] (== err nil)
+          (set! n (.Size st)))
+        (return (fmt/Errorf "%s has %d of %d bytes: %w" part n (len data) err))))))
+
 (go/method keeper
   "keeper writes the disk to file and has the command finish.\n"
   ^{:tag (func [] [error])} [^{:tag (* disk)} d ^string file ^string command]
   (fn ^error []
-    (when [err (os/WriteFile file (.-data d) 8r644)] (!= err nil)
+    (when [err (leave file (.-data d) false)] (!= err nil)
       (return err))
     (let [c (exec/Command "bash" "-c" command)]
       (set! (values (.-Stdout c) (.-Stderr c)) (values os/Stderr os/Stderr))

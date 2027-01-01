@@ -119,6 +119,8 @@
         (.pump f))))
   (when [err (.raise (.-card w))] (and (!= err nil) (== (.-broken w) nil))
     (set! (.-broken w) err))
+  (when [err (.trouble (.-policy w))] (and (!= err nil) (== (.-broken w) nil))
+    (set! (.-broken w) err))
   (.-broken w))
 
 (go/method refilled

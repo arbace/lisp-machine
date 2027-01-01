@@ -37,8 +37,10 @@
   (concat (keep (fn [[number row]] (wrong-socket number row log servers)) (sort-by key seen))
           (for [[table at] (sort (set/difference after before))] (str "the host listens at " table " " at ", which it did not before"))
           (for [[table at] (sort (set/difference before after))] (str "the host listened at " table " " at " and does no more"))))
-(defn- places "The places that the log has as connected to: not those that it says were refused, before or at the last moment." [log]
-  (set (for [l (host/lines log) :let [[_ _ place how :as cells] (str/split l #"\t" -1)] :when (and (= 6 (count cells)) (not (re-find #"^(refused: |the policy forbade)" how)))] place)))
+(defn- places "The places that the log has as connected to: those that a connection begins or ended at. Not those that it says were refused, before or at the last moment, unless another connection to them was let through." [log]
+  (let [all (for [l (host/lines log) :let [[_ _ place how :as cells] (str/split l #"\t" -1)] :when (and (= 6 (count cells)) (not (re-find #"^(refused: |noted: )" how)))] [place how])]
+    (set (for [[place hows] (update-vals (group-by first all) #(frequencies (map second %))) :let [forbidden (get hows "the policy forbade it at the last moment" 0), begun (get hows "begins" 0)]
+               :when (or (> begun forbidden) (seq (dissoc hows "begins" "the policy forbade it at the last moment")))] place))))
 
 (def ours "What this program itself has, from whoever called it: its standard input may be a socket, and the machine gets that too." (sockets-of (.pid (java.lang.ProcessHandle/current))))
 
@@ -69,9 +71,10 @@
      ["one less" [{} ssh #{} nil #{}] true]]))
 (defn- log-read-right? "Whether of a log with refusals the places are those that were connected to." []
   (let [line (fn [place how] (str "2026-12-31 08:00:00\tname.example\t" place "\t" how "\t0\t0\n"))]
-    (= #{"1.0.0.1:443" "1.0.0.4:443"}
+    (= #{"1.0.0.1:443" "1.0.0.4:443" "1.0.0.5:443" "1.0.0.6:443"}
        (places (str (line "1.0.0.1:443" "ended") (line "1.0.0.2:443" "refused: a place that is not on the list") (line "1.0.0.3:443" "the policy forbade it at the last moment")
-                    (line "1.0.0.4:443" "refused by the other side") "a line of another kind\n")))))
+                    (line "1.0.0.4:443" "refused by the other side") (line "1.0.0.5:443" "begins") (line "1.0.0.6:443" "begins") (line "1.0.0.6:443" "begins") (line "1.0.0.6:443" "the policy forbade it at the last moment")
+                    (line "1.0.0.3:443" "begins") (line "1.0.0.7:443" "noted: beside this name") "a line of another kind\n")))))
 (defn- looks-right? "Whether a look tells one closed before its row was read, one whose row comes late, and one that never has a row." []
   (let [turns (fn [all] (let [left (atom all)] (fn [] (let [now (first @left)] (when (next @left) (swap! left rest)) now)))), row {:table "tcp"}]
     (and (= {} (look (turns [#{}]) (turns [nil])))

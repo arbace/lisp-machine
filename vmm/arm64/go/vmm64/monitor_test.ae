@@ -3,7 +3,7 @@
 (in-ns 'go.vmm64)
 
 (go/file "monitor_test.go"
-  :imports [[binary "encoding/binary"] [fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"] [atomic "sync/atomic"] [testing "testing"] [time "time"] [a64i "arbace/a64i"] [a64m "arbace/a64m"]])
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [netip "net/netip"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [testing "testing"] [time "time"] [a64i "arbace/a64i"] [a64m "arbace/a64m"]])
 
 (go/func read ^{:tag (slice byte)} [^testing/TB t ^string name]
   (let [(values b err) (os/ReadFile name)]
@@ -77,7 +77,7 @@
     (send first)
     (while more
       (.Lock (.-mu m))
-      (when (or (strings/Contains (conv string (.-sent m)) "counting\n") (!= (.-stopped m) ""))
+      (when (or (strings/Contains (conv string (.-sent m)) "counting\n") (.-over m))
         (set! more false))
       (.Unlock (.-mu m))
       (if more
@@ -96,18 +96,18 @@
       out (fn [^byte b] (set! (.-out r) (append (.-out r) b)))]
     (when (!= typed "")
       (set! in (keysAfter typed after (addr (.-out r)))))
-    (let [(values m err) (assemble openSoft id 16 (guest t name) "" nil 1797984000 real lenient out in)]
+    (let [(values m err) (assemble openSoft id 16 1 (guest t name) "" nil 1797984000 real lenient out in)]
     (when (!= err nil)
         (.Fatal t name err))
       (set! (.-m r) m))
     r))
 
-(go/func softOf ^{:tag (* soft)} [^{:tag (* monitor)} m] (assert (* soft) (.-p m)))
+(go/func softOf ^{:tag (* soft)} [^{:tag (* monitor)} m] (assert (* soft) (.-p (aget (.-cpus m) 0))))
 
 (go/method run
-  "run runs the guest, ten seconds at most.\n"
+  "run runs the guest, 45 seconds at most.\n"
   [^{:tag (* rig)} r] :results [string error]
-  (let [t (time/AfterFunc (* 10 time/Second) (.-stop (.-m r)))]
+  (let [t (time/AfterFunc (* 45 time/Second) (.-stop (.-m r)))] ; far from what a guest takes: on a busy host two processors that hand over at each step are slow
     (defer (.Stop t))
     (defer (.close (.-m r)))
     (.run (.-m r))))
@@ -157,7 +157,7 @@
   "The monitor's answers for the registers that the framework leaves to it are a64i's: what guests/oslock.s prints, asked of the monitor itself.\n"
   [^{:tag (* testing/T)} t]
   (let [want (says t "oslock")
-      m (.-m (newRig t "oslock" false false))
+      m (aget (.-cpus (.-m (newRig t "oslock" false false))) 0)
       got ""]
     (range [_ v (lit (slice uint64) 1 0 1)]
       (let [(values a ok1) (.ReadReg m OSLSR)
@@ -169,6 +169,21 @@
       (.Errorf t "the monitor: %s" got))
     (when [(values _ ok) (.ReadReg m 0xc005)] (or ok (.WriteReg m 0xc005 0) (.WriteReg m OSLSR 0))
       (.Error t "a register that it hasn't"))))
+
+(go/func TestLose "Two processors that meet a register nobody has at the same time, as with -loose: each time is counted, and Go doesn't end the program for a map written by two.\n" [^{:tag (* testing/T)} t]
+  (let [m (newMonitor (make (slice byte) 4096) 2 0 true nil nil)
+      ^:const n 3000000 ; a few tenths of a second: far longer than the other takes to begin
+      ^sync/WaitGroup wait (zero sync/WaitGroup)]
+    (defer (runtime/GOMAXPROCS (runtime/GOMAXPROCS 4))) ; side by side in truth, whatever the tests are run with
+    (set! (.-loose m) true)
+    (range [_ c (.-cpus m)]
+      (.Go (addr wait) (fn []
+          (for [i 0] (< i n) (inc! i)
+            (.lose c 0xc005 "read")))))
+    (.Wait (addr wait))
+    (range [what k (.-lost m)]
+      (when (or (!= k (* 2 n)) (!= (len (.-lost m)) 1))
+        (.Errorf t "%s: %d of %d" what k (* 2 n))))))
 
 (go/func TestM2
   "The M2's table: a guest reads what it says, and each value is the one shown on the Mac or that less some fields, each of them named by its bit.\n"
@@ -213,17 +228,17 @@
           took (time/Since began)]
         (when (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
           (.Errorf t "real %v: %q %v\n%s" real ended err (.-out r)))
-        (when (and real (or (< (.-slept (.-m r)) (* 45 time/Millisecond)) (< took (* 45 time/Millisecond))))
-          (.Errorf t "slept %v of %v" (.-slept (.-m r)) took))
-        (when (and (not real) (!= (.-slept (.-m r)) 0))
-          (.Errorf t "slept %v where the time jumps" (.-slept (.-m r))))
-        (.Logf t "real %v: %v, asleep %v, %v" real took (.-slept (.-m r)) (.-asked (.-m r)))))))
+        (when (and real (or (< (.-slept (aget (.-cpus (.-m r)) 0)) (* 45 time/Millisecond)) (< took (* 45 time/Millisecond))))
+          (.Errorf t "slept %v of %v" (.-slept (aget (.-cpus (.-m r)) 0)) took))
+        (when (and (not real) (!= (.-slept (aget (.-cpus (.-m r)) 0)) 0))
+          (.Errorf t "slept %v where the time jumps" (.-slept (aget (.-cpus (.-m r)) 0))))
+        (.Logf t "real %v: %v, asleep %v, %v" real took (.-slept (aget (.-cpus (.-m r)) 0)) (.-asked (.-m r)))))))
 
 (go/type worst
   "worst is the monitor with somebody who raises the interrupt 40 at the worst moment there is: when the processor has just been told that nothing waits, and before it
 goes on by that. For a guest at work that is IRQ's answer, for one that goes to sleep the processor's own look before it asks to wait.\n"
   (struct
-    (* monitor)
+    (* cpu)
     ^{:tag (* rig)} r
     ^bool before ; within Wait, before it looks; else within IRQ, behind the look
     ^bool dumb ; the control: the line is raised and nobody is told
@@ -233,23 +248,23 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
   (when (and (not (.-done w)) (strings/HasSuffix (conv string (.-out (.-r w))) "ready\n"))
     (set! (.-done w) true)
     (if (.-dumb w)
-      (.Line (.-monitor w) 40 true)
-      (.raise (.-monitor w) 40 true))))
+      (.Line (.-cpu w) 40 true)
+      (.raise (.-cpu w) 40 true))))
 
 (go/method IRQ ^bool [^{:tag (* worst)} w]
-  (let [up (.IRQ (.-monitor w))]
-    (when (and (not up) (not (.-before w)) (== (bit-and (.-DAIF (.-Sys (.-cpu (softOf (.-monitor w))))) 128) 0))
+  (let [up (.IRQ (.-cpu w))]
+    (when (and (not up) (not (.-before w)) (== (bit-and (.-DAIF (.-Sys (.-cpu (softOf (.-m (.-r w)))))) 128) 0))
       (.strike w))
     up))
 
 (go/method Wait ^uint64 [^{:tag (* worst)} w ^uint64 at ^bool armed]
   (when (.-before w)
     (.strike w))
-  (.Wait (.-monitor w) at armed))
+  (.Wait (.-cpu w) at armed))
 
 (go/func worstRig ^{:tag (* worst)} [^testing/TB t ^string name]
   (let [r (newRig t name true false)
-      w (addr (lit worst :monitor (.-m r) :r r))]
+      w (addr (lit worst :cpu (aget (.-cpus (.-m r)) 0) :r r))]
     (set! (.-m (softOf (.-m r))) w)
     w))
 
@@ -274,7 +289,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
   ;; the control: raised without a word. The one at work never asks again; were that not so, the test above would say nothing of the kick
   (let [w (worstRig t "spin")]
     (set! (.-dumb w) true)
-    (time/AfterFunc (* 500 time/Millisecond) (.-stop (.-monitor w)))
+    (time/AfterFunc (* 500 time/Millisecond) (.-stop (.-cpu w)))
     (when [(values ended err) (.run (.-r w))] (or (== err nil) (!= (.Error err) "timeout") (not (.-done w)))
       (.Errorf t "raised without a kick, and it came all the same: %q %v" ended err))))
 
@@ -290,7 +305,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
             (inTwo (.-m r) typed (fn [^string keys] (.typed (.-m r) (conv (slice byte) keys)))))))
         (when [(values ended err) (.run r)] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string (.-out r)) want))
           (.Fatalf t "typed after %d us: %q %v\n%s" i ended err (.-out r)))
-        (when (> (.-slept (.-m r)) 0)
+        (when (> (.-slept (aget (.-cpus (.-m r)) 0)) 0)
           (inc! asleep))))
     (when (< asleep 30)
       (.Errorf t "of 300 only %d were asleep" asleep))
@@ -363,7 +378,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
           (when hard
             (set! apple (newSham t a53 (lit ways) false))
             (set! (values open id) (values openHVF nil)))
-          (let [(values m err) (assemble open id 16 (guest t "disk") "" nil 0 false false (fn [^byte b] (set! out (append out b))) nil (spread l))]
+          (let [(values m err) (assemble open id 16 1 (guest t "disk") "" nil 0 false false (fn [^byte b] (set! out (append out b))) nil (spread l))]
             (when (!= err nil)
               (.Fatal t err))
             (when [(values ended err) (.run (addr (lit rig :m m)))] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string out) want))
@@ -379,7 +394,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
             (when (or (!= (.-requests (.-second has)) (lit (array 3 int) 1 1 0)) (!= (.-refused (.-second has)) 1))
               (.Errorf t "requests of the second: %v, refused %d" (.-requests (.-second has)) (.-refused (.-second has))))
             (when lasts
-              (.Close (assert hostFile (.-f (assert (* inFile) (.-s (.-first has)))))))))))))
+              (.Close (assert hostFile (.-f (assert (* inFile) (.-store (assert (* timed) (.-s (.-first has)))))))))))))))
 
 (go/type counted
   "counted is a disk's bytes that count how often they were to last, and fail at it when told.\n"
@@ -413,7 +428,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
   [^{:tag (* testing/T)} t]
   (let [^drives has (zero drives)
       l (.plugs (addr has) "" false "" "" "" "inside")
-      (values m err) (assemble openSoft (ids t) 16 (guest t "spin") "" nil 0 false false (fn [^byte b]) nil (spread l))]
+      (values m err) (assemble openSoft (ids t) 16 1 (guest t "spin") "" nil 0 false false (fn [^byte b]) nil (spread l))]
     (when (!= err nil)
       (.Fatal t err))
     (let [s (.slot m (lit memory) (aget l 0))]
@@ -424,6 +439,17 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
     ((.-end (.-wire (.-card has))) (fmt/Errorf "why"))
     (when [(values ended err) (.run m)] (or (== err nil) (!= (.Error err) "network: why"))
       (.Errorf t "%q %v" ended err))
+    ;; a connection that is open when the machine ends has its last line
+    (let [w (.-wire (.-card has))
+        at (lit pair 1000 (netip/MustParseAddrPort "192.0.2.11:7"))
+        ^{:tag (slice string)} lines (zero (slice string))]
+      (set! (.-say (.-policy w)) (fn ^error [^string l]
+          (set! lines (append lines l))
+          nil))
+      (aset (.-flows w) at (addr (lit flow :w w :at at :name "echo.test" :more (sync/NewCond (addr (.-mu m))))))
+      (.end (addr has) (addr (lit strings/Builder)) 0)
+      (when (or (!= (len lines) 1) (not (strings/HasSuffix (aget lines 0) "\techo.test\t192.0.2.11:7\topen when the machine ended\t0\t0")))
+        (.Errorf t "the log at the end: %q" lines)))
     (when [err (.close m)] (!= err nil)
       (.Error t err))
     (let [late (make (chan (struct)))]
@@ -483,7 +509,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
 (go/func TestSecond "A second processor is refused by name.\n" [^{:tag (* testing/T)} t]
   (let [m (.-m (newRig t "sleep" false false))]
     (range [_ k (lit (slice int) 0 1)]
-      (when [(values _ err) (.Processor (.-vm m) k m)] (or (== err nil) (not (strings/Contains (.Error err) (fmt/Sprintf "the processor %d:" k))))
+      (when [(values _ err) (.Processor (.-vm m) k (aget (.-cpus m) 0))] (or (== err nil) (not (strings/Contains (.Error err) (fmt/Sprintf "the processor %d:" k))))
         (.Error t k err)))))
 
 (go/func TestStop "A guest that only sleeps is stopped from outside.\n" [^{:tag (* testing/T)} t]
@@ -501,7 +527,7 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
     (let [(values ended err) (.run r)]
       (when (or (== err nil) (!= (conv string (.-out r)) "before\n") (not (strings/Contains (.Error err) "by the instruction 29405b35 at 0x402")))
         (.Fatalf t "%q %v\n%s" ended err (.-out r)))
-      (let [(values pc _) (.Get (.-p (.-m r)) PC)]
+      (let [(values pc _) (.Get (softOf (.-m r)) PC)]
         (when (not (strings/Contains (.Error err) (fmt/Sprintf "at %#x, which" pc)))
           (.Errorf t "the program counter is %#x: %v" pc err)))
       (when (!= (aget (.-asked (.-m r)) "loads") 0)
@@ -517,6 +543,41 @@ goes on by that. For a guest at work that is IRQ's answer, for one that goes to 
         (lit _ 0x88027c20 false "stxr w2, w0, [x1]") (lit _ 0xb8200020 false "ldadd w0, w0, [x1]") (lit _ 0x88a07c20 false "cas w0, w0, [x1]") (lit _ 0xd50b7421 false "dc zva, x1"))]
     (when (!= (described (.-w c)) (.-ok c))
       (.Errorf t "%s: %v" (.-what c) (not (.-ok c))))))
+
+(go/const ^{:doc "guestLine is the command line for a Linux whose first program is init.s or cpus.s: without the word behind it they do nothing (guests/lib/ours.s).\n"} guestLine "console=ttyAMA0 -- vmm64-guest-one")
+
+(go/func TestOurs
+  "init.s and cpus.s end the kernel they run on, so they refuse every one but our guest's. Here they run as ordinary processes, and each call that could do harm, the power off,
+the mount and the making of a directory, is replaced before by an exit: even one that refuses nothing does nothing.\n"
+  [^{:tag (* testing/T)} t]
+  (when (or (!= runtime/GOOS "linux") (!= runtime/GOARCH "arm64"))
+    (.Skip t "an arm64 Linux's programs"))
+  (range [_ g (lit (slice (struct ^string name ^int harm ^int goes ^string said)) (lit _ "init" 1 173 "init: here\ninit: slept\n") (lit _ "cpus" 3 156 ""))] ; how many there are; what the first of them has in x0
+    (range [_ one (lit (slice bool) false true)] ; whether it takes itself for the process 1
+      (let [b (guest t (.-name g))
+          (values harm asks) (values 0 0)]
+        (for [i 0] (<= (+ i 8) (len b)) (set! i (+ i 4))
+          (switch (.Uint32 binary/LittleEndian (subslice b i))
+            (case [0xd28011c8 0xd2800508 0xd2800448] ; mov x8, #142, #40, #34
+              (.PutUint32 binary/LittleEndian (subslice b i) 0xd2800ba8) ; mov x8, #93
+              (inc! harm))
+            (case [0xd2801588] ; mov x8, #172, and its svc
+              (inc! asks)
+              (when one
+                (.PutUint32 binary/LittleEndian (subslice b (+ i 4)) 0xd2800020))))) ; mov x0, #1
+        (when (or (!= harm (.-harm g)) (!= asks 1))
+          (.Fatalf t "%s has %d calls that do harm and asks %d times who it is: it isn't started" (.-name g) harm asks))
+        (let [exe (filepath/Join (.TempDir t) (.-name g))]
+          (when [err (os/WriteFile exe b 0755)] (!= err nil)
+            (.Fatal t err))
+          (range [_ args (lit (slice (slice string)) nil (lit _ "vmm64-guest-one") (lit _ "vmm64-guest-two") (lit _ "vmm64-guest-one" "x"))]
+            (let [c (exec/Command exe (spread args))
+                (values said _) (.CombinedOutput c)
+                (values want says) (values 77 "")]
+              (when (and one (== (len args) 1) (== (aget args 0) "vmm64-guest-one"))
+                (set! (values want says) (values (.-goes g) (.-said g))))
+              (when (or (!= (.ExitCode (.-ProcessState c)) want) (!= (conv string said) says))
+                (.Errorf t "%s %v, as process 1: %v: %v, %q" (.-name g) args one (.-ProcessState c) said)))))))))
 
 (go/func archive
   "archive is an initramfs of one file, /init (newc, the kernel's Documentation/driver-api/early-userspace/buffer-format).\n"
@@ -541,12 +602,13 @@ instruction and the tick. VMM64_SAID is a directory for what was said and the ar
     (when (== name "")
       (.Skip t "VMM64_LINUX names no Image"))
     (let [(values image disk) (values (read t name) (archive (guest t "init")))
-        line "console=ttyAMA0"]
+        line guestLine]
       (range [_ which (lit (slice string) m2 a53)]
+        (set! chance (conv (slice byte) known))
         (let [^{:tag (slice byte)} ours (zero (slice byte))
             ^{:tag (slice byte)} theirs (zero (slice byte))
             id (idsOf t which)
-            (values m err) (assemble openSoft id 512 image line disk 1797984000 false false (fn [^byte b] (set! ours (append ours b))) nil)]
+            (values m err) (assemble openSoft id 512 1 image line disk 1797984000 false false (fn [^byte b] (set! ours (append ours b))) nil)]
           (when (!= err nil)
             (.Fatal t err))
           (let [timer (time/AfterFunc (* 4 time/Minute) (.-stop m))
@@ -565,7 +627,7 @@ instruction and the tick. VMM64_SAID is a directory for what was said and the ar
               (.Errorf t "%s: it didn't come to its end" which)
               (continue))
             (set! (.-mem (.-vm (softOf m))) nil)
-            (let [a (a64m/New (lit a64m/Config :MemMiB 512 :ID id :Clock 1797984000 :Out (fn [^byte b] (set! theirs (append theirs b)))))
+            (let [a (a64m/New (lit a64m/Config :MemMiB 512 :ID id :Clock 1797984000 :Seed (conv (slice byte) known) :Out (fn [^byte b] (set! theirs (append theirs b)))))
                 (values k err) (.LoadKernel a image)]
               (when (!= err nil)
                 (.Fatal t err))

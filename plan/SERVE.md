@@ -50,13 +50,13 @@ in the monitor that every other step has (below). `bin/boot-user outside` is the
   a refusal by the other side stays one. The policy is asked again just before the connection is made.
 - **A name that isn't on the list** has no address, and nobody is asked. No datagrams but to the name server, no IPv6.
 - **Nothing can come in.** There is no code that begins anything towards the guest, and each frame to it passes one door (`emit` in `wire.ae`) that ends the run when the guest is no cause of it. Before the guest's first instruction the monitor gives up `listen`, `accept`, `bind`,
-  `io_uring`, starting programs and, with the invented outside, sockets altogether (`cage.ae`, seccomp; it needs no root).
+  `io_uring`, starting programs and, with the invented outside, sockets altogether (`cage.ae`, seccomp; it needs no root). The monitor for arm64 has the same cage on Linux, and on macOS a wall (`plan/CLAUDE.md`).
 - **A connection that the guest has ended and the outside never does** goes after four minutes in which nothing moved.
 - **Words**: `(lookup "web.test")`, `(fetch "http://web.test/")`, `(digest "http://web.test/64m")`; https too, by Arbace's own `arbace.tls`, which has Mozilla's roots in it. `(trust PEM)` puts others in their place: the invented outside
   makes a root and a certificate for itself at each start (`secret.ae`), so no key is kept anywhere.
 - **DHCP** (`dhcp.ae`) for Alpine's `udhcpc`: always the one address. Our own first program sets it without asking. `bin/boot-user dhcp` tries it with the host's busybox on the disk.
 
-What tries it: Go's tests of each file, without a guest and without a socket; `test/net-mutants`, faults put into them one at a time, each told; `test/net-outgoing-test`, the monitor's forms read for anything that listens, 36 faults planted; the session
+What tries it: Go's tests of each file, without a guest and without a socket; `test/net-mutants`, faults put into them one at a time, each told; `test/net-outgoing-test`, the monitor's forms read for anything that listens, 134 faults planted; the session
 `init/outside.session`; and beside that session `bin/net-watch`, which looks from the host at the monitor's sockets: there must be none. On 2026-12-30 the whole step also ran once under `strace -f -e trace=%network,io_uring_setup`: not one such call, by the monitor or by any
 program beside it. The 64 MiB came whole, in 0.5 to 1.3 s by Go's executable of the monitor and in 31 s by the forms: the session is the same by both, but such a step stays with Go's (the first thing to try: leave the sums
 to the monitor's trust, VIRTIO_NET_F_GUEST_CSUM, and larger frames).
@@ -70,11 +70,11 @@ nothing installed; what is sent is the request alone, `GET`, `Host` and `User-Ag
 
 - **Where to**: `vmm/outside.names`, five names, each by port 443: `downloads.claude.ai`, `api.anthropic.com`, `claude.ai`, `claude.com`, `platform.claude.com`. All else is refused, as above: another name, another port, a private address behind an allowed name.
 - **By name, not by address alone**: `hello.ae` holds back what the guest sends until its first message is whole. It must be TLS's ClientHello, and the server it names one of the five, and one that led to this very address. Plain text, another name, no name, two
-  names, half a message or none within ten seconds: both sides get a reset, nothing has gone out but the connection itself, and the log says why. The invented outside has the same rule for its port 443.
-- **At most 64 connections and questions for names at once, then 20 a second**; the rest is left unanswered, and the guest asks again. After 100,000 connections there are no more, so the log stays small. An address counts for an hour after
+  names, half a message or none within ten seconds: both sides get a reset, nothing has gone out but the connection itself, and the log says why. Where the greeting has an encrypted part beside a listed name, the log notes it: nobody here can read what name it holds, and many programs send an empty one. The invented outside has the same rule for its port 443.
+- **At most 64 connections and questions for names at once, then 20 a second**; the rest is left unanswered, and the guest asks again. After 100,000 connections there are no more, so the log stays small. Each has a line before it is made, `begins`, and one at its end, with how it ended and how much went each way; one that is still open when the machine ends, or a monitor that is ended by force, leaves at the least the first. A log that can't be written closes the way out and ends the run. Of each kind of refusal there are at most 1,024 lines, and then one that says so. An address counts for an hour after
   its name was asked for.
 - **One monitor can**: `-net outside` is refused by every executable but the one that `bin/kdvmm --outside` links; the linker puts the SHA-256 of that list into it, and it takes no other list. No source has it, and Arbace's interpreter of the forms can't have it.
-  `test/net-outgoing-test` holds that one step of `bin/boot-user` and two of `bin/boot-claude` ask for it, and that the list is these five.
+  `test/net-outgoing-test` holds that one step of `bin/boot-user` and two of `bin/boot-claude` ask for it, and of the scripts for a Mac the fourth package's second command alone, and that the list is these five.
 - **Names** are asked of the servers in the host's `resolv.conf`, in the clear as names are, and only the five; the guest's other questions are answered by the monitor, "no such name".
 - **Watched from the host**: strace has every call of the monitor that touches a network, and `bin/lib/net-calls.ae` holds each to the list: the name in each question, the place of each connection, nothing bound, nothing that listens. `bin/net-watch` looks at its sockets meanwhile, ten
   times a second. The step starts nothing before both have told their planted faults. One thing they see that is no connection: where a name has several addresses Go's resolver joins a datagram socket to each, port 53, to learn the way there, and closes it; that nothing is sent on it is held too.

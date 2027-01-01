@@ -1,9 +1,12 @@
 # The first program of a Linux without anything else: a word on the console, a second's sleep, a word, power off.
+# It ends by the power off of whatever kernel it runs on, so it does nothing at all but in this monitor's guest (lib/ours.s).
+# with: lib/ours.s
 # stdout: "init: here\n"
 # stdout: "init: slept\n"
 	.globl	_start
 	.text
-_start:	mov	x0, #1
+_start:	bl	ours
+	mov	x0, #1
 	adr	x1, 1f
 	mov	x2, #11
 	mov	x8, #64				// write

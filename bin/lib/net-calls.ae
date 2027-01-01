@@ -38,9 +38,10 @@
   (let [listed (into #{} (keep #(let [w (str/split (str/trim (str/replace % #"#.*" "")) #"\s+")] (when (= 2 (count w)) w))) (str/split-lines names))
         hosts (into #{} (map first) listed)
         servers (into #{} (keep #(second (re-matches #"nameserver\s+(\S+)\s*" %))) (str/split-lines resolv))
-        places (into #{} (keep #(let [[_ name place how :as w] (str/split % #"\t")]
-                                  (when (and (= 6 (count w)) (not (re-find #"^(refused: |the policy forbade)" how)) (listed [name (last (str/split place #":"))])) place)))
-                     (str/split-lines log))]
+        lines (keep #(let [[_ name place how :as w] (str/split % #"\t")] (when (and (= 6 (count w)) (not (re-find #"^(refused: |noted: )" how)) (listed [name (last (str/split place #":"))])) [place how])) (str/split-lines log))
+        ;; a connection has a line when it begins and one at its end; one that was forbidden at the last moment was none
+        places (into #{} (for [[place hows] (update-vals (group-by first lines) #(frequencies (map second %))) :let [late "the policy forbade it at the last moment"]
+                               :when (or (> (get hows "begins" 0) (get hows late 0)) (seq (dissoc hows "begins" late)))] place))]
     (loop [cs (calls (str/split-lines trace)) fds {} seen {:bad [] :names #{} :places [] :routes 0}]
       (if-let [[[call args result] & cs] (seq cs)]
         (let [fd (second (re-find #"^(\d+)" args)), s (fds fd), failed (or (nil? result) (str/starts-with? result "-1")), wrong #(update seen :bad conj (str % ": " call "(" (subs args 0 (min 160 (count args))) ") = " result))]
@@ -94,6 +95,7 @@
    ["port 80 of an allowed name" (more tcp (to "198.51.100.7" 80))] ["an address without a line" (more tcp (to "198.51.100.8" 443))] ["a private address" (more tcp (to "10.0.0.1" 443))] ["this host" (more tcp (to "127.0.0.1" 443))]
    ["a second connection, to a place that was refused" (more tcp (to "198.51.100.9" 443))] ["a line under a name that is not listed" (update lab :log str/replace "good.example" "evil.example")]
    ["a line under an allowed name, by port 80" (-> (more tcp (to "198.51.100.7" 80)) (update :log str/replace "-\t198.51.100.7:80\trefused: a place that is not on the list" "good.example\t198.51.100.7:80\tended"))]
+   ["the same, with the line of its beginning" (update lab :log #(str (str/replace % "\tended" "\tthe policy forbade it at the last moment") "\n2026-12-31 08:00:00\tgood.example\t198.51.100.7:443\tbegins\t0\t0"))]
    ["the place forbidden at the last moment" (update lab :log str/replace "\tended" "\tthe policy forbade it at the last moment")]
    ["bytes on a look at a route" (let [[a b] (split-at 13 (:trace lab))] (assoc lab :trace (concat a ["7 write(9, \"x\", 1) = 1"] b)))] ["a datagram to the right place" (more (str/replace tcp "STREAM" "DGRAM") (to "198.51.100.7" 443))]
    ["a datagram that names its place" (more (str/replace tcp "STREAM" "DGRAM") "9 sendto(5, \"x\", 1, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"192.0.2.53\")}, 16) = 1")]

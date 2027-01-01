@@ -1,0 +1,269 @@
+;; The question `two` (vmm64 -on hvf -ask two): what two processors in one machine do on this Mac, before any Linux is given two. Each part is a line, or a few; none is judged here.
+;; What each answer would mean: plan/MONITOR.md, "Several processors on arm64".
+(in-ns 'go.vmm64)
+
+(go/file "two.go"
+  :imports [[binary "encoding/binary"] [fmt "fmt"] [runtime "runtime"] [slices "slices"] [atomic "sync/atomic"] [time "time"] [unsafe "unsafe"] [board "arbace/a64m/board"]])
+
+(go/var ^{:doc "rounds is how often a value goes round, and a quarter of how many the ring carries; many how often a word goes to the other processor. The sham has fewer (hvf_test.ae).\n"}
+  [(values rounds many) (values 500000 1000)])
+
+(go/const ^{:doc "where the parts' guests and what they share lie: beside asker's own, in its memory.\n"} [secondAt 0x40120000] [tablesAt 0x40130000] [sharedAt 0x40140000])
+
+(go/func init [] (aset questions "two" (method-expr (* asker) two)))
+
+;; tabled is a guest's beginning: the caches and translation on, one block of a gigabyte where the memory is, inner shareable and written back, as Linux has its memory
+(go/var tabled (lit (slice uint32) 0xd2801fe9 0xd518a209 0xd286a329 0xf2a01009 0xf2c00029 0xd5182049 0xd2a80269 0xd5182009 0xd5033fdf 0xd508871f 0xd5033f9f 0xd5033fdf 0xd5381009 0xb27e0129 0xb2400129 0xb2740129 0xd5181009 0xd5033fdf))
+;; handing: x1 the shared place, x2 the first step that is one's own and each second from there, x3 the end; x0 how often the counter was smaller than what the other had read before
+(go/var handing (lit (slice uint32) 0x88dffc24 0x6b02009f 0x54ffffc1 0xf9402025 0xd5033fdf 0xd53be046 0xeb0500df 0x9a802400 0xf9002026 0x11000444 0x889ffc24 0x11000842 0x6b03005f 0x54fffe63 0xd4000c62))
+;; polling: x1 the ring's index, x3 how many; x0 how many places didn't hold yet what the index had promised
+(go/var polling (lit (slice uint32) 0xc8dffc24 0xeb02009f 0x54ffffc9 0x92401445 0x8b050c25 0xf94800a6 0x91000442 0xeb0200df 0x9a800400 0x91010027 0xc89ffce2 0xeb03005f 0x54fffe83 0xd4000c62))
+
+(go/type second "second is the processor 1 on a thread of its own, which does what it is given to do.\n" (struct
+    (* asker)
+    ^{:tag (chan (func []))} do
+    ^{:tag (chan error)} did))
+
+(go/method beside "beside makes processor 1 on another thread.\n" [^{:tag (* asker)} a] :results [^{:tag (* second)} b ^error err]
+  (set! b (addr (lit second :asker (addr (lit asker :m (.-m a) :mem (.-mem a) :w (.-w a))) :do (make (chan (func []))) :did (make (chan error)))))
+  (go ((fn []
+      (let [(values p err) (.Processor (.-vm (.-s a)) 1 (.-m a))]
+        (when (== err nil)
+          (set! (.-s b) (assert (* hvf) p)))
+        (>! (.-did b) err)
+        (range [f (.-do b)]
+          (f))))))
+  (return b (<! (.-did b))))
+
+(go/method does "does gives processor 1 something to do, and doesn't wait: DID says when it is done, and how it went.\n" [^{:tag (* second)} b ^{:tag (func [] [error])} f]
+  (>! (.-do b) (fn [] (>! (.-did b) (f)))))
+
+(go/method at "at puts a guest of these instructions at PC, its interrupts masked, and x1 to x3.\n" ^error [^{:tag (* asker)} a ^uint64 pc ^{:tag (array 3 uint64)} x & ^{:tag (slice uint32)} words]
+  (range [i w words]
+    (.PutUint32 binary/LittleEndian (subslice (.-mem a) (+ (- pc board/Base) (* 4 (conv uint64 i)))) w))
+  (let [fw (.-fw (.-vm (.-s a)))
+      where (address (addr (aget (.-mem a) (- pc board/Base))))]
+    (.call fw "sys_dcache_flush" where (conv uintptr (* 4 (len words))))
+    (.call fw "sys_icache_invalidate" where (conv uintptr (* 4 (len words)))))
+  (range [_ c (lit (slice (struct ^Reg r ^uint64 v)) (lit _ PC pc) (lit _ PSTATE 0x3c5) (lit _ SCTLR 0x30d00800) (lit _ VBAR vectorsAt) (lit _ 0 0) (lit _ 1 (aget x 0)) (lit _ 2 (aget x 1)) (lit _ 3 (aget x 2)))]
+    (when [err (.Set (.-s a) (.-r c) (.-v c))] (!= err nil)
+      (return err)))
+  nil)
+
+(go/method given "given is `at` for both, each on its own thread, as the framework wants it: the second's x2 is one more than the first's when they take TURNS.\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a ^{:tag (array 3 uint64)} x ^uint64 turns & ^{:tag (slice uint32)} words]
+  (when [err (.at a codeAt x (spread words))] (!= err nil)
+    (return err))
+  (set! (aget x 1) + turns)
+  (.does b (fn ^error [] (return (.at b secondAt x (spread words)))))
+  (<! (.-did b)))
+
+(go/method goes "goes is one run of a guest to its hvc #99, with what x0 is then; WITHIN, it is called back.\n" [^{:tag (* asker)} a ^time/Duration within] :results [^uint64 x ^error err]
+  (let [t (.out a within)]
+    (defer (.Stop t))
+    (when [(set! err (.try (.-vm (.-s a)) "hv_vcpu_run" (conv uintptr (.-id (.-s a)))))] (!= err nil)
+      (return 0 err))
+    (let [e @(.-exit (.-s a))
+        (values pc _) (.Get (.-s a) PC)]
+      (when (or (!= (.-reason e) 1) (!= (.-syndrome e) 0x5a000063))
+        (return 0 (fmt/Errorf "reason %d, syndrome %#x, pc %#x, and not its end" (.-reason e) (.-syndrome e) pc))))
+    (.Get (.-s a) 0)))
+
+(go/method both "both runs a guest on each processor at once: what x0 is at the end of each.\n" [^{:tag (* second)} b ^{:tag (* asker)} a] :results [^uint64 x ^uint64 y ^error err]
+  (.does b (fn ^error [] (let [^error e (zero error)] (set! (values y e) (.goes b (* 3 time/Second))) (return e))))
+  (set! (values x err) (.goes a (* 3 time/Second)))
+  (when [e (<! (.-did b))] (== err nil)
+    (set! err e))
+  (return x y err))
+
+(go/method shared "shared is a place in the memory that both know.\n" ^{:tag (* uint64)} [^{:tag (* asker)} a ^int off] (conv (* uint64) (conv unsafe/Pointer (addr (aget (.-mem a) (+ (- sharedAt board/Base) off))))))
+
+(go/method two "Two processors on two threads: how many there may be, a word from one's thread to the other, what each has for itself, one counter, one made again, wfe, and the order of what the host writes.\n"
+  ^error [^{:tag (* asker)} a]
+  (let [s (.-s a)
+      v (.-vm s)]
+    (if [err (.try v "hv_vm_get_max_vcpu_count" (address (addr (.-word s))))] (!= err nil)
+      (.say a "how many there may be: %v" err)
+      (.say a "how many there may be: %d" (bit-and (.-word s) 0xffffffff)))
+    (let [(values b err) (.beside a)]
+      (when (!= err nil)
+        (return (fmt/Errorf "the second one: %w" err)))
+      (.PutUint64 binary/LittleEndian (subslice (.-mem a) (+ (- tablesAt board/Base) 8)) 0x40000701) ; the block from 0x40000000 on
+      (.call (.-fw v) "sys_dcache_flush" (address (addr (aget (.-mem a) (- tablesAt board/Base)))) 0x4000)
+      (range [_ part (lit (slice (struct ^string name ^{:tag (func [^{:tag (* second)} b ^{:tag (* asker)} a] [error])} f)) (lit _ "each one's number" (method-expr (* second) numbers)) (lit _ "words" (method-expr (* second) words))
+            (lit _ "each one's own" (method-expr (* second) apart)) (lit _ "one counter" (method-expr (* second) counter)) (lit _ "wfe" (method-expr (* second) event)) (lit _ "the order" (method-expr (* second) order))
+            (lit _ "made again" (method-expr (* second) again)))]
+        (when [err ((.-f part) b a)] (!= err nil) ; the others are asked all the same
+          (.say a "%s: NOT ANSWERED: %v" (.-name part) err)))
+      (.does b (fn ^error [] (.Close (.-s b))))
+      (set! err (<! (.-did b)))
+      (close (.-do b))
+      (return err))))
+
+(go/method numbers ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (when [err (.given b a (lit (array 3 uint64)) 0 0xd53800a0 insEnd)] (!= err nil) ; mrs x0, mpidr_el1
+    (return err))
+  (let [(values x y err) (.both b a)]
+    (.say a "mpidr_el1 of the first %#x, of the second %#x" x y)
+    err))
+
+(go/method words "The first comes out of its guest, and its thread calls the second: as the monitor does for an interrupt between them.\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (range [_ early (lit (slice bool) true false)]
+    (let [^{:tag (slice time/Duration)} took (zero (slice time/Duration))
+        flag (conv (* uint32) (conv unsafe/Pointer (.shared a 0x4000)))
+        where "in a loop"
+        ^time/Time back (zero time/Time)
+        ^exitInfo e (zero exitInfo)]
+      (when early
+        (set! where "about to run"))
+      (for [i 0] (< i many) (inc! i)
+        (atomic/StoreUint32 flag 0)
+        (let [on (make (chan (struct)))]
+          (.does b (fn ^error []
+              (let [err (.at b secondAt (lit (array 3 uint64) (+ sharedAt 0x4000) 1) (spread (append (slices/Clone tabled) 0xb9000022 insLoop)))] ; str w2, [x1]
+                (close on)
+                (when (!= err nil)
+                  (return err)))
+              (let [t (.out b time/Second)] ; for one that is lost
+                (defer (.Stop t))
+                (let [err (.try (.-vm (.-s b)) "hv_vcpu_run" (conv uintptr (.-id (.-s b))))]
+                  (set! (values back e) (values (time/Now) @(.-exit (.-s b))))
+                  (return err)))))
+          (<! on)
+          (let [err (.at a codeAt (lit (array 3 uint64)) insEnd)]
+            (when (== err nil)
+              (set! (values _ err) (.goes a time/Second)))
+            (when (not early)
+              (for [began (time/Now)] (and (== (atomic/LoadUint32 flag) 0) (< (time/Since began) time/Second)) _))
+            (let [told (time/Now)]
+              (.call (.-fw (.-vm (.-s a))) "hv_vcpus_exit" (address (addr (.-id (.-s b)))) 1)
+              (when [e (<! (.-did b))] (== err nil)
+                (set! err e))
+              (set! took (append took (.Sub back told))))
+            (when (!= err nil)
+              (return err))
+            (when (!= (.-reason e) 0)
+              (return (fmt/Errorf "%s, number %d: reason %d, syndrome %#x" where i (.-reason e) (.-syndrome e)))))))
+      (slices/Sort took)
+      (let [lost 0]
+        (range [_ d took]
+          (when (> d (* 500 time/Millisecond))
+            (inc! lost)))
+        (.say a "a word from the first's thread to the second, %s: %d, of them lost %d; the median after %v, the last after %v" where many lost (aget took (/ many 2)) (aget took (- many 1))))))
+  nil)
+
+(go/method apart "What is set for one, and whether the other has it too.\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (when [err (.waits a true)] (!= err nil)
+    (return err))
+  (let [v (.-vm (.-s a))
+      id (conv uintptr (.-id (.-s a)))
+      said "it took none"]
+    (when [err (.try v "hv_vcpu_set_vtimer_mask" id 1)] (!= err nil)
+      (return err))
+    (.does b (fn ^error []
+        (when [err (.at b secondAt (lit (array 3 uint64)) insUnmask insISB insNOP insNOP insNOP insNOP insEnd)] (!= err nil)
+          (return err))
+        (when [(values _ err) (.goes b time/Second)] (!= err nil)
+          (set! said (.Error err)))
+        (.try v "hv_vcpu_get_vtimer_mask" (conv uintptr (.-id (.-s b))) (address (addr (.-flag (.-s b)))))))
+    (let [err (<! (.-did b))]
+      (.say a "an interrupt pending on the first, and the second lets them come: %s; the first's timer masked, the second's mask is %d" said (.-flag (.-s b)))
+      (when (== err nil)
+        (set! err (.try v "hv_vcpu_set_vtimer_mask" id 0)))
+      (when (== err nil)
+        (set! err (.waits a false)))
+      (return err))))
+
+(go/method counter "The counter's value goes from one to the other and back, by the memory alone.\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (atomic/StoreUint64 (.shared a 0) 0)
+  (atomic/StoreUint64 (.shared a 64) 0)
+  (when [err (.given b a (lit (array 3 uint64) sharedAt 0 (conv uint64 (* 2 rounds))) 1 (spread (append (slices/Clone tabled) (spread handing))))] (!= err nil)
+    (return err))
+  (let [began (time/Now)
+      (values x y err) (.both b a)]
+    (.say a "the counter, %d times there and back: smaller than the other's last %d times on the first, %d on the second; %v" rounds x y (.Round (time/Since began) time/Millisecond))
+    err))
+
+(go/method event "Does wfe come out, on a processor that has another beside it?\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (.does b (fn ^error []
+      (when [err (.at b secondAt (lit (array 3 uint64)) 0xd503205f 0xd503205f insEnd)] (!= err nil) ; wfe, twice: the first may only take an event that was there
+        (return err))
+      (let [t (.out b (* 300 time/Millisecond))
+          began (time/Now)
+          err (.try (.-vm (.-s b)) "hv_vcpu_run" (conv uintptr (.-id (.-s b))))
+          (values pc _) (.Get (.-s b) PC)]
+        (.Stop t)
+        (.say a "wfe, twice, and nobody sends an event: reason %d, syndrome %#x, at the instruction %d, after %v" (.-reason (.-exit (.-s b))) (.-syndrome (.-exit (.-s b))) (/ (- (conv int64 pc) secondAt) 4)
+          (.Round (time/Since began) time/Microsecond))
+        err)))
+  (<! (.-did b)))
+
+(go/method order "The host fills a ring as a device does, and moves its index last; a processor that polls the index looks whether the place holds what it promises. The control: the index first.\n"
+  ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (range [_ wrong (lit (slice bool) false true)]
+    (let [(values index taken) (values (.shared a 0) (.shared a 64))
+        ring (unsafe/Slice (.shared a 0x1000) 64)
+        n (conv uint64 (* 4 rounds))
+        how "the index last"
+        began (time/Now)
+        ^uint64 x 0]
+      (atomic/StoreUint64 index 0)
+      (atomic/StoreUint64 taken 0)
+      (clear ring)
+      (.does b (fn ^error []
+          (let [err (.at b secondAt (lit (array 3 uint64) sharedAt 0 n) (spread (append (slices/Clone tabled) (spread polling))))]
+            (when (== err nil)
+              (set! (values x err) (.goes b (* 2 time/Second))))
+            err)))
+      (for [i (conv uint64 0)] (and (< i n) (< (time/Since began) (* 2 time/Second))) _
+        (if (>= (- i (atomic/LoadUint64 taken)) 64)
+          (runtime/Gosched) ; full
+          (do
+            (when wrong
+              (atomic/StoreUint64 index (+ i 1)))
+            (aset ring (% i 64) (+ i 1))
+            (when (not wrong)
+              (atomic/StoreUint64 index (+ i 1)))
+            (inc! i))))
+      (let [err (<! (.-did b))]
+        (when wrong
+          (set! how "the control, the index first"))
+        (.say a "a ring filled by this program and polled by the second, %s: %d of %d places were seen before they were filled; %v" how x n (.Round (time/Since began) time/Millisecond))
+        (when (!= err nil)
+          (return err)))))
+  nil)
+
+(go/method again "The second destroyed and made anew, while the first runs.\n" ^error [^{:tag (* second)} b ^{:tag (* asker)} a]
+  (let [n 0
+      runs 0
+      ^{:tag (map uint64 int)} numbers (lit (map uint64 int))]
+    (.does b (fn ^error []
+        (while (< n 100)
+          (when [err (.Close (.-s b))] (!= err nil)
+            (return (fmt/Errorf "number %d, destroyed: %w" n err)))
+          (let [(values p err) (.Processor (.-vm (.-s a)) 1 (.-m a))]
+            (when (!= err nil)
+              (return (fmt/Errorf "number %d, made: %w" n err)))
+            (set! (.-s b) (assert (* hvf) p)))
+          (inc! (aget numbers (.-id (.-s b))))
+          (when [err (.at b secondAt (lit (array 3 uint64)) 0xd538c000 insEnd)] (!= err nil) ; mrs x0, vbar_el1, which is vectorsAt by `at`
+            (return err))
+          (when [(values x err) (.goes b time/Second)] (or (!= err nil) (!= x vectorsAt))
+            (return (fmt/Errorf "number %d, run: %#x, %w" n x err)))
+          (inc! n))
+        nil))
+    (when [err (.put a insLoop)] (!= err nil)
+      (<! (.-did b))
+      (return err))
+    (while true
+      (select
+        (case [err (<! (.-did b))]
+          (.say a "the second destroyed and made again: %d times, while the first ran, called back %d times; the framework's numbers for it %v" n runs numbers)
+          (return err))
+        (default
+          (let [t (.out a time/Millisecond)
+              err (.try (.-vm (.-s a)) "hv_vcpu_run" (conv uintptr (.-id (.-s a))))]
+            (.Stop t)
+            (inc! runs)
+            (when (!= err nil)
+              (<! (.-did b))
+              (return err))))))))

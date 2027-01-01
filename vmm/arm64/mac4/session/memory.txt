@@ -1,0 +1,4 @@
+# how much memory the machine has
+awk '/^MemTotal/ { print ($2 > 7700000 && $2 < 8400000) ? "some 8 GB" : $2 }' /proc/meminfo
+cat /proc/sys/kernel/random/entropy_avail
+exit

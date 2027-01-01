@@ -145,10 +145,23 @@ bytes, but for one:
 - **Whole or not at all.** The guest's disk takes the file's place, by one rename, only when it is whole: the superblock says clean, the length is right and e2fsck passes. ext2 is marked clean by the halt's remount to read-only, and
   while it is held still: `(keep)` freezes the file system (`FIFREEZE`), flushes the disk and thaws it. The monitor answers that flush when the host's file has the disk (`-disk-keep`, `vmm/go/kdvmm/disk.ae`), and with an error when it could not;
   `(keep)` says that. The whole image, 16 MiB, is written each time: 0.2 to 0.6 s on this host, as it was busy, so there is no journal and the file's form is what it was.
-- **One machine at a time.** The monitor itself holds the lock, so it lasts as long as the machine does, also when the script is killed. The second is refused by name.
+- **What can't take the place is put aside**: cut short, not halted, with faults, or from before the host was started anew. It lies beside the disk as `user.img.left-20270101T060233Z-1a2b3c4d`, by the date of its machine's start (UTC) and the
+  first eight digits of the host's own start, and a line says so. `user.img.start` has that name while the machine runs. **No program deletes one**; from the third on a line says how many there are and how much room they take. What a
+  machine leaves later takes the place of what it left before only where nothing is worse in it: closed if the earlier one is, and with the same faults or none, as `e2fsck` or our check lists them by kind and inode, without the numbers that change as the disk is written on. Else it gets a
+  second name, `-2`. So a disk with a lasting fault has one place however often it is saved, and a pulled plug doesn't cost the last save. An empty one isn't kept, nor one that holds what the kept
+  disk or one of the three newest put aside already holds: the same names, byte for byte, with the same kinds, owners, rights, sizes, contents and targets, whatever the times and counters say (`init/diskfs.ae`, `holds`). So a plug pulled before
+  anything was written leaves nothing. That comparison starts Arbace when the bytes differ and takes a few seconds, so a line says it first; a save doesn't wait for it. What can't be compared for sure is put aside: a disk with any fault but that it
+  wasn't closed, with a journal, or with bytes in its free blocks that the other hasn't. A file comes out of it with `debugfs -R 'cat /FILE' DISK`, or without e2fsprogs with `arbace init/machine.ae cat DISK /FILE`. `kept-reset` leaves these and
+  names them; it deletes the kept disk, and `user.img.after` where that hadn't taken its place yet, which it says.
+- **A save that the host can't keep** says why at the prompt and in the editor: no room, or the disk has faults and is put aside. The monitor leaves that word behind the disk's name (`/sys/block/vda/serial`). Nothing half stays on the host, and the
+  text is still in the editor.
+- **No room when the machine ends**: nobody else has what it wrote then, so what could be written stays, put aside with `-cut` in its name, and the script says that the disk could not be written whole. The monitor writes beside the file, as
+  `user.img.after.part`, and renames it when it is whole; an earlier whole one is not cut by it.
+- **For you alone.** `user.img` and what lies beside it have mode 0600, whatever your umask. Older ones that others could read are put right at the next start, and a line names them.
+- **One machine at a time.** The monitor itself holds the lock, so it lasts as long as the machine does, also when the script is killed. The second is refused by name. On a file system without locks, or without the command `flock`, nothing starts on your disk, and the refusal says what does: `KEPT=0`, or a store elsewhere.
 - **An older disk.** Its label holds the number of its form, `demo-kept-1`; another number, another disk, a cut or a faulty one is refused by name and left as it is. A disk of an older image works: the
-  machine's own files on it (`first`, `init.ae`, `look.ae`, `words.ae`, `editor.ae`) are made the present ones. One that you changed, told by its date, stays and is named; `bin/boot-user kept-renew` puts the machine's in its
-  place and yours beside it, `words.ae.yours`. That is also the way out when such a change stops the machine from starting; the script says so.
+  machine's own files on it (`first`, `init.ae`, `look.ae`, `words.ae`, `editor.ae`, `prompt.ae`, `serve.ae`, `net.ae`, `web.ae` and `/commands`) are made the present ones. One that you changed, told by its date, stays and is named; `bin/boot-user kept-renew` puts the machine's in its
+  place and yours beside it, `words.ae.yours`, the next time `words.ae.yours-2`: none of them is ever removed, and the same text isn't put there twice. That is also the way out when such a change stops the machine from starting; the script says so.
 - **Nothing recorded sees it.** Every other step boots an image made from the repository.
 
 `bin/boot-user kept` tries all this in some seventy boots, about ten minutes on a loaded host, at a disk of its own (`bin/lib/userkept.ae`, `results/user/kept.txt`): the plug, a kill of the machine, of the script, of both in the

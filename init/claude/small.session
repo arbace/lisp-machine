@@ -1,0 +1,10 @@
+# Alpine's files at work without Claude Code's program and without a network: bash, busybox, git, curl's help (bin/boot-claude session)
+id; uname -rm; tty; stty size; ls /sys/class/net; cat /etc/alpine-release; date -u +%Y
+awk '/MemTotal|MemAvail/' /proc/meminfo; df -h / | tail -1; cat /proc/uptime
+echo $BASH_VERSION; echo $((6 * 7)); for i in 1 2 3; do printf '%s ' $i; done; echo
+busybox | head -1; ls -l /bin/ls; echo hello | gzip | gunzip | sha256sum | cut -c1-16
+git --version; mkdir -p w && cd w && git init -q -b main . && git config user.name lisp && git config user.email lisp@lispm.test && echo one > a && git add a && git commit -q -m one && git log --oneline | wc -l; cd
+curl --version | head -1; curl --help | head -3
+touch /etc/x; su -c true; ls /exe; cat /etc/shadow
+dmesg 2>&1 | tail -3; cat /proc/uptime
+exit

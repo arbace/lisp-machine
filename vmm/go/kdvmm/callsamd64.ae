@@ -1,0 +1,16 @@
+;; The numbers of what the cage forbids (cage.ae) on x86-64.
+;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
+
+(go/file "callsamd64.go"
+  :build ["//go:build linux && amd64"])
+
+(go/const
+  "x86-64's numbers, and how the kernel calls the architecture\n"
+  [(values sysSocket sysAccept sysBind sysListen sysSocketpair) (values 41 43 49 50 53)]
+  [(values sysExecve sysPtrace sysAccept4 sysExecveat) (values 59 101 288 322)]
+  [(values sysPrctl sysSeccomp sysIoUringSetup sysPidfdGetfd) (values 157 317 425 438)]
+  [(values sysPivotRoot sysChroot sysMount sysUmount2 sysReboot) (values 155 161 165 166 169)]
+  [(values sysInitModule sysDeleteModule sysFinitModule sysKexecLoad sysKexecFileLoad) (values 175 176 313 246 320)]
+  [(values sysUnshare sysSetns sysPerfEventOpen sysProcessVmReadv sysProcessVmWritev sysBpf) (values 272 308 298 310 311 321)]
+  [(values sysOpenTree sysMoveMount sysFsopen sysFsconfig sysFsmount sysMountSetattr) (values 428 429 430 431 432 442)]
+  [auditArch 0xc000003e])

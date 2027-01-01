@@ -27,7 +27,8 @@ linker does, for bin/kdvmm --outside.\n"} outsideList "")
 (go/type realOutside (struct
     ^{:tag (* policy)} policy
     ^{:tag (slice netip/AddrPort)} servers
-    ^net/Dialer dialer))
+    ^net/Dialer dialer
+    ^{:tag (func [^context/Context c ^string name] [(slice netip/Addr) error])} asks)) ; the resolver, which takes a name as it is given
 
 (go/func newOutside
   "newOutside reads what it needs of the host, its own addresses among it, before the cage closes.\n"
@@ -50,6 +51,9 @@ linker does, for bin/kdvmm --outside.\n"} outsideList "")
     (when (== (len (.-servers o)) 0)
       (return nil (fmt/Errorf "resolv.conf names no server that is reached by IPv4")))
     (set! (.-dialer o) (lit net/Dialer :Timeout (* 30 time/Second) :Control (.-control o)))
+    (let [r (lit net/Resolver :PreferGo true :Dial (fn [^context/Context c ^string network ^string address] :results [net/Conn error]
+            (.DialContext (.-dialer o) c (+ (strings/TrimRight network "46") "4") address)))]
+      (set! (.-asks o) (fn [^context/Context c ^string name] :results [(slice netip/Addr) error] (return (.LookupNetIP (addr r) c "ip4" name)))))
     (return o nil)))
 
 (go/func serversOf [^string conf] :results [^{:tag (slice netip/AddrPort)} out]
@@ -73,11 +77,9 @@ linker does, for bin/kdvmm --outside.\n"} outsideList "")
     nil))
 
 (go/method resolve [^{:tag (* realOutside)} o ^string name] :results [(slice netip/Addr) error]
-  (let [r (lit net/Resolver :PreferGo true :Dial (fn [^context/Context c ^string network ^string address] :results [net/Conn error]
-          (.DialContext (.-dialer o) c (+ (strings/TrimRight network "46") "4") address)))
-      (values c cancel) (context/WithTimeout (context/Background) (* 10 time/Second))]
+  (let [(values c cancel) (context/WithTimeout (context/Background) (* 10 time/Second))]
     (defer (cancel))
-    (.LookupNetIP r c "ip4" (+ name ".")))) ; (as it stands, without the host's own domains behind it)
+    ((.-asks o) c (+ name ".")))) ; (as it stands, without the host's own domains behind it)
 
 (go/method dial [^{:tag (* realOutside)} o ^netip/AddrPort to] :results [stream error]
   (let [(values c err) (.DialContext (.-dialer o) (context/Background) "tcp4" (.String to))]

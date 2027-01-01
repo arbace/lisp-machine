@@ -3,14 +3,28 @@
 (ns go.machine (:require [arbace.go :as go]))
 (go/file "machine.go" :imports [[syscall "syscall"] [signal "os/signal"] [os "os"] [unsafe "unsafe"] [strings "strings"]])
 
-(go/func Lock "Lock opens PATH and takes it for this process and what it starts; the descriptor, or -1 where another has it, -2 where it can't be opened.\n"
+(go/func Lock "Lock opens PATH and takes it for this process and what it starts; the descriptor, or -1 where another has it, -2 where it can't be opened, -3 where there are no locks.\n"
   ^int [^string path]
   (let [(values fd e) (syscall/Open path (bit-or syscall/O_RDWR syscall/O_CREAT) 0644)]
     (when (!= e nil) (return -2))
-    (when (!= (syscall/Flock fd (bit-or syscall/LOCK_EX syscall/LOCK_NB)) nil) (syscall/Close fd) (return -1))
+    (when [e (syscall/Flock fd (bit-or syscall/LOCK_EX syscall/LOCK_NB))] (!= e nil)
+      (syscall/Close fd)
+      (when (== e syscall/EWOULDBLOCK) (return -1))
+      (return -3))
     (return fd)))
 
 (go/func Unlock "Unlock gives the lock's descriptor back.\n" [^int fd] (syscall/Close fd))
+
+(go/func Umask "Umask sets which rights a new file of this process, and of what it starts, doesn't get; what was set before.\n" ^int [^int mask] (return (syscall/Umask mask)))
+
+(go/func Private "Private puts PATH right when it is a real file, the caller's own, and others could read or write it: the mode it had, else 0. Nothing is done through a link.\n"
+  ^int [^string path]
+  (let [st (addr (lit syscall/Stat_t))]
+    (when (!= (syscall/Lstat path st) nil) (return 0))
+    (let [mode (conv int (.-Mode st))]
+      (when (or (!= (bit-and mode syscall/S_IFMT) syscall/S_IFREG) (or (!= (conv int (.-Uid st)) (syscall/Geteuid)) (== (bit-and mode 077) 0))) (return 0))
+      (when (!= (syscall/Chmod path (conv uint32 (bit-and mode 07700))) nil) (return 0))
+      (return (bit-and mode 07777)))))
 
 (go/func Modes "Modes is the terminal's settings at the descriptor fd, nil where it is none.\n"
   ^{:tag (* syscall/Termios)} [^int fd]

@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "hello_test.go"
-  :imports [[bytes "bytes"] [tls "crypto/tls"] [binary "encoding/binary"] [io "io"] [netip "net/netip"] [strings "strings"] [testing "testing"] [time "time"]])
+  :imports [[bytes "bytes"] [tls "crypto/tls"] [binary "encoding/binary"] [fmt "fmt"] [io "io"] [netip "net/netip"] [strings "strings"] [testing "testing"] [time "time"]])
 
 (go/func helloFor
   "helloFor is what Go's own client says first to a server of that name, \"\" for none: over a pipe, to nobody.\n"
@@ -93,6 +93,8 @@
               (.until b (.-what c) (fn ^bool [] (>= (len (out)) (len (.-says c)))))
               (when (not (bytes/Equal (out) (.-says c)))
                 (.Errorf t "%s: other bytes went out" (.-what c)))
+              (when (!= (strings/Contains (strings/Join (.-lines b) "\n") "\tnoted: beside this name there may be another, encrypted") (strings/Contains (.-what c) "encrypted"))
+                (.Errorf t "%s: what the log notes: %q" (.-what c) (.-lines b)))
               (.pass b (* 2 helloWait)) ; the clock that was set has nothing to say any more
               (when (gone)
                 (.Errorf t "%s: stopped later: %q" (.-what c) (.-lines b)))
@@ -105,7 +107,7 @@
                   l (strings/Join (.-lines b) "\n")]
                 (when (or (== (len got) 0) (== (bit-and (.-flags (segOf (aget got (- (len got) 1)))) flagRST) 0))
                   (.Errorf t "%s: the guest isn't told" (.-what c)))
-                (when (or (not (strings/Contains l "\tstopped: ")) (not (strings/Contains l (.-stopped c))) (!= (strings/Count l "\n") 0))
+                (when (or (not (strings/Contains l "\tstopped: ")) (not (strings/HasSuffix l "\t0\t0")) (not (strings/Contains l (.-stopped c))) (!= (strings/Count l "\n") 1) (not (strings/Contains l "\tbegins\t0\t0\n")))
                   (.Errorf t "%s: the log, %d: %q" (.-what c) i l)))))
           (.over b))))))
 
@@ -137,6 +139,40 @@
     (let [(values p err) (newPolicy "name.example 443\nname.example 80\n")]
       (when (or (!= err nil) (not (.tls p 443)) (not (.tls p 80)) (not (.tls p 8443)) (.tls (.-policy (newLab t)) 80))
         (.Error t "which ports must begin with TLS")))))
+
+(go/func TestLog
+  "Each connection has a line before it is made and one at its end, the machine's end among those; many refusals of one kind hide none of another; and when a line can't be written nothing goes out any more.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (newLab t)
+      p (.-policy b)
+      has (fn ^int [^string what] (strings/Count (+ (strings/Join (.-lines b) "\n") "\n") what))]
+    (.lookup b "echo.test")
+    (set! (.-hold b) (make (chan error))) ; the outside isn't there yet
+    (.give b (tcpOf (lit pair 1000 (placeOf "echo.test" 7)) 100 0 2 8000 nil nil))
+    (when (or (!= (len (.-lines b)) 1) (!= (has "\techo.test\t192.0.2.11:7\tbegins\t0\t0\n") 1))
+      (.Errorf t "before it is made: %q" (.-lines b)))
+    (>! (.-hold b) nil)
+    (.next b "it is made")
+    (.Lock (.-mu b))
+    (.closing (.-w b))
+    (.Unlock (.-mu b))
+    (when (or (!= (len (.-lines b)) 2) (!= (has "\techo.test\t192.0.2.11:7\topen when the machine ended\t0\t0\n") 1) (!= (len (.-flows (.-w b))) 0))
+      (.Errorf t "at the end: %q" (.-lines b)))
+    (for [i 0] (< i (+ mostSaid 500)) (inc! i)
+      (.refuse p "a name that is not on the list" (fmt/Sprintf "n%d.example" i) "-"))
+    (.refuse p "a place that is not on the list" "-" "169.254.169.254:80")
+    (when (or (!= (has "\trefused: a name that is not on the list\t") mostSaid) (!= (has "\t-\t-\trefused: a name that is not on the list: more of these, which are not written any more\t") 1)
+              (!= (has "\t169.254.169.254:80\trefused: a place that is not on the list\t") 1))
+      (.Errorf t "%d names, and the metadata's place %d times" (has "a name that is not") (has "169.254.169.254:80")))
+    (.over b))
+  (let [b (newLab t)]
+    (.lookup b "echo.test")
+    (set! (.-say (.-policy b)) (fn ^error [^string _] io/ErrShortWrite))
+    (.give b (tcpOf (lit pair 1000 (placeOf "echo.test" 7)) 100 0 2 8000 nil nil))
+    (.until b "the run is ended" (fn ^bool [] (> (len (.-ended b)) 0)))
+    (.until b "nothing goes on" (fn ^bool [] (== (.-live (.-w b)) 0)))
+    (when (or (!= (len (.-dials b)) 0) (!= (.allows (.-policy b) (placeOf "echo.test" 7)) "") (not (strings/Contains (.Error (aget (.-ended b) 0)) "the log can't be written")))
+      (.Errorf t "without its log: %v, %v" (.-dials b) (.-ended b)))))
 
 (go/func TestRate
   "A guest that begins and gives up without end: some go out at once, then so many a second, and an honest one still gets through.\n"

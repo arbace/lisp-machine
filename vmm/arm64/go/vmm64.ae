@@ -4,19 +4,30 @@
 ;; This program's own files, and those of the monitor for x86-64 that serve both, loaded where they lie (plan/MONITOR.md, "Files that two programs share").
 (go/package main
   :path "vmm64"
-  :files ["ask.go" "devices.go" "hvf.go" "hvflib_darwin_arm64.go" "hvfread.go" "main.go" "monitor.go" "processor.go" "soft.go"
-          "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go" "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "wire.go"]
+  :files ["ask.go" "chance.go" "devices.go" "hvf.go" "hvflib_darwin_arm64.go" "hvfread.go" "main.go" "monitor.go" "open.go" "outward.go" "processor.go" "soft.go" "two.go" "wall.go" "walls_darwin.go" "walls_linux.go" "way.go"
+          "cage.go" "callsamd64.go" "callsarm64.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go" "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "wire.go"]
   :other-files ["hvflib_darwin_arm64.s"])
 
 (load "vmm64/ask")
+(load "vmm64/chance")
 (load "vmm64/devices")
 (load "vmm64/hvf")
 (load "vmm64/hvflib_darwin_arm64")
 (load "vmm64/hvfread")
 (load "vmm64/main")
 (load "vmm64/monitor")
+(load "vmm64/open")
+(load "vmm64/outward")
 (load "vmm64/processor")
 (load "vmm64/soft")
+(load "vmm64/two")
+(load "vmm64/wall")
+(load "vmm64/walls_darwin")
+(load "vmm64/walls_linux")
+(load "vmm64/way")
+(load "../../go/kdvmm/cage")
+(load "../../go/kdvmm/callsamd64")
+(load "../../go/kdvmm/callsarm64")
 (load "../../go/kdvmm/datasync")
 (load "../../go/kdvmm/dhcp")
 (load "../../go/kdvmm/disk")

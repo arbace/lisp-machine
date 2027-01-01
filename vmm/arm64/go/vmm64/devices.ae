@@ -4,7 +4,7 @@
 (in-ns 'go.vmm64)
 
 (go/file "devices.go"
-  :imports [[fmt "fmt"] [io "io"] [board "arbace/a64m/board"]])
+  :imports [[fmt "fmt"] [io "io"] [time "time"] [board "arbace/a64m/board"]])
 
 ;; a page for each, from where QEMU's `virt` has the first of its own, and the interrupts that follow
 (go/var
@@ -28,30 +28,44 @@
           (.write d off v)))))
 
 (go/method line
-  "line is the interrupt's line of a shared number, a level. Whoever changes it has the lock; inside a store of the guest's the processor looks by itself.\n"
+  "line is the interrupt's line of a shared number, a level. Whoever changes it has the lock; behind a store of the guest's comes `leave`, which has the processors look.\n"
   ^{:tag (func [^bool level])} [^{:tag (* monitor)} m ^uint32 irq]
   (fn [^bool level]
     (.Line (.-b m) 0 (conv int irq) level)
-    (when (and level (not (.-asking m)))
-      (.poke m))))
+    (when (== (.-asker m) nil)
+      (.look m nil))))
 
 ;; ---- what main's options make
 
+(go/type timed "timed is a disk that lasts and how long its longest flush took: the lock is held meanwhile, and another processor's timer rings so much later (plan/MONITOR.md).\n" (struct store ^time/Duration most))
+
+(go/method sync ^error [^{:tag (* timed)} s]
+  (let [began (time/Now)
+      err (.sync (.-store s))]
+    (set! (.-most s) (max (.-most s) (time/Since began)))
+    err))
+
 (go/type drives
-  "drives is the options: a disk read whole and never written back (-disk), or one that lasts (-disk-file, -disk-layers); one that is only read (-disk2); the card (-net).\n"
+  "drives is the options: a disk read whole and never written back (-disk), or one that lasts (-disk-file, -disk-layers); one that is only read (-disk2); the card (-net), its list and its log.\n"
   (struct
     ^{:tag (* disk)} first ^{:tag (* disk)} second
-    ^{:tag (* nic)} card))
+    ^{:tag (* nic)} card
+    ^string names ^string log
+    ^bool dated)) ; -clock was given
 
 (go/method plugs ^{:tag (slice plug)} [^{:tag (* drives)} d ^string file ^bool ro ^string lasting ^string layers ^string second ^string net]
   (when [why (diskRefusal file lasting layers ro "" "")] (!= why "")
+    (fail "%s" why))
+  (when [why (netRefusal net (.-names d) (.-log d) false (.-dated d))] (!= why "")
     (fail "%s" why))
   (let [^{:tag (slice plug)} l (zero (slice plug))]
     (when (!= (+ file lasting layers) "")
       (set! l (append l (lit plug :at diskAt :make (fn ^registers [^mmio r ^{:tag (* monitor)} _]
                 (if (!= file "")
                   (set! (.-first d) (newDisk file ro false r))
-                  (set! (.-first d) (newLasting lasting layers false r)))
+                  (do
+                    (set! (.-first d) (newLasting lasting layers false r))
+                    (set! (.-s (.-first d)) (addr (lit timed :store (.-s (.-first d)))))))
                 (return (.-first d)))))))
     (when (!= second "")
       (when (== (len l) 0)
@@ -59,17 +73,14 @@
       (set! l (append l (lit plug :at disk2At :make (fn ^registers [^mmio r ^{:tag (* monitor)} _]
                 (set! (.-second d) (newDisk2 second r))
                 (return (.-second d)))))))
-    (switch net
-      (case [""])
-      (case ["inside"]
-        (set! l (append l (lit plug :at cardAt :make (fn ^registers [^mmio r ^{:tag (* monitor)} m]
-                  (set! (.-card d) (newCard r m))
-                  (return (.-card d)))))))
-      (default (fail "-net %s: only `inside`, the invented outside, is here" net)))
+    (when (!= net "")
+      (set! l (append l (lit plug :at cardAt :make (fn ^registers [^mmio r ^{:tag (* monitor)} m]
+                (set! (.-card d) (newCard r m net (.-names d) (.-log d)))
+                (return (.-card d)))))))
     l))
 
-(go/func newCard "newCard is the card with the invented outside behind it: no socket is opened.\n" ^{:tag (* nic)} [^mmio r ^{:tag (* monitor)} m]
-  (let [(values o p) (newInside)
+(go/func newCard "newCard is the card and what -net has behind it (way.ae).\n" ^{:tag (* nic)} [^mmio r ^{:tag (* monitor)} m ^string net ^string names ^string log]
+  (let [(values o p) (newWay opens net names log)
       n (addr (lit nic :mmio r))]
     (set! (.-wire n) (newWire (addr (.-mu m)) n o p (fn [^error err] (.halt m (+ "network: " (.Error err))))))
     n))
@@ -96,8 +107,15 @@
 
 (go/method about "about is a line for each, for the report.\n" [^{:tag (* drives)} d ^io/Writer w]
   (when [f (.-first d)] (!= f nil)
-    (fmt/Fprintf w "vmm64: the disk: read %d, written %d, flushed %d, refused %d\n" (aget (.-requests f) 0) (aget (.-requests f) 1) (aget (.-requests f) 2) (.-refused f)))
+    (fmt/Fprintf w "vmm64: the disk: read %d, written %d, flushed %d, refused %d\n" (aget (.-requests f) 0) (aget (.-requests f) 1) (aget (.-requests f) 2) (.-refused f))
+    (when [(values s ok) (assert (* timed) (.-s f))] ok
+      (fmt/Fprintf w "vmm64: the disk's longest flush: %v\n" (.Round (.-most s) time/Microsecond))))
   (when [f (.-second d)] (!= f nil)
     (fmt/Fprintf w "vmm64: the second disk: read %d, refused %d\n" (aget (.-requests f) 0) (.-refused f)))
   (when (!= (.-card d) nil)
-    (fmt/Fprintf w "vmm64: the network%s\n" (.about (.-wire (.-card d))))))
+    (fmt/Fprintf w "vmm64: the network%s\n" (.about (.-wire (.-card d)))))
+  (.last d))
+
+(go/method last "last has each connection that still stands get its last line in the log; under the lock.\n" [^{:tag (* drives)} d]
+  (when (!= (.-card d) nil)
+    (.closing (.-wire (.-card d)))))

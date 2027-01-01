@@ -1,0 +1,65 @@
+lisp:~$ id; uname -rm; tty; ls /sys/class/net; cat /etc/resolv.conf
+uid=1000(lisp) gid=1000(lisp) groups=1000(lisp)
+7.3.11-0-virt aarch64
+/dev/ttyAMA0
+eth0  lo
+nameserver 10.0.2.3
+lisp:~$ echo $BASH_VERSION; echo $((6 * 7)); busybox | head -1 | cut -c1-16; echo hello | gzip | gunzip | sha256sum | cut -c1-16
+5.3.9(1)-release
+42
+BusyBox v1.38.0 
+5891b5b522d5df08
+lisp:~$ git --version; mkdir w && cd w && git init -q -b main . && git config user.name lisp && git config user.email lisp@lispm.test && echo one > a && git add a && git commit -q -m one && git log --oneline | wc -l; cd
+git version 2.56.1
+1
+lisp:~$ curl --version | head -1 | cut -d' ' -f1-2; ls -ld /exe/arbace | cut -c1-10
+curl 8.24.0
+-rwxr-xr-x
+lisp:~$ touch /etc/x; su -c true; cat /etc/shadow
+touch: /etc/x: Permission denied
+su: must be suid to work properly
+cat: can't open '/etc/shadow': Permission denied
+lisp:~$ curl -0 -sS http://web.test/; echo "status $?"
+This page comes from inside the monitor.
+status 0
+lisp:~$ curl -0 -sS https://web.test/; echo "status $?"
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+status 60
+lisp:~$ curl -0 -sS -o root.pem http://web.test/root.pem; cat /etc/ssl/certs/ca-certificates.crt root.pem > both.pem
+lisp:~$ curl -0 -sS --cacert both.pem https://web.test/; echo "status $?"
+This page comes from inside the monitor.
+status 0
+lisp:~$ curl -0 -sS --cacert both.pem https://echo.test/; echo "status $?"
+curl: (60) SSL: no alternative certificate subject name matches target hostname 'echo.test'
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+status 60
+lisp:~$ curl -0 -sS --cacert both.pem https://web.test/64m | sha256sum | cut -c1-64
+a7dd6ae9d91505ee8483cf171b98e4c160453284f412262c2a4f026ddbda8f3e
+lisp:~$ curl -0 -sS http://web.test/short | wc -c
+curl: (18) end of response with 41 bytes missing
+41
+lisp:~$ git -c http.sslCAInfo=$HOME/both.pem ls-remote https://web.test/a.git
+fatal: repository 'https://web.test/a.git/' not found
+lisp:~$ for u in http://other.test/ http://home.test/ http://web.test:81/ http://192.0.2.77/ http://10.0.2.2:22/ http://169.254.169.254/ http://closed.test/; do curl -0 -sS -m 20 $u > out 2>&1; echo "$u: status $?"; done
+http://other.test/: status 6
+http://home.test/: status 6
+http://web.test:81/: status 7
+http://192.0.2.77/: status 7
+http://10.0.2.2:22/: status 7
+http://169.254.169.254/: status 7
+http://closed.test/: status 7
+lisp:~$ exit
+logout
+The system is going down NOW!
+Sent SIGTERM to all processes
+Sent SIGKILL to all processes
+Requesting system poweroff

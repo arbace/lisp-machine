@@ -1,32 +1,49 @@
 ;; The smallest monitor around the processor (processor.ae) and the devices, Arbace's go/arbace/a64m/board, which know nothing of each other: Machine as the
-;; processor asks it, the one lock that the board stands under, the wait of wfi, what is typed, the loop.
+;; processor asks it, the one lock that the board stands under, the wait of wfi, what is typed, the loop. `monitor` is the machine, `cpu` what each of its processors
+;; has for itself, and the Machine that this one asks. Whoever holds the lock may touch the board, always with the asker's number; and pokes a processor under it.
 (in-ns 'go.vmm64)
 
 (go/file "monitor.go"
-  :imports [[bytes "bytes"] [fmt "fmt"] [sync "sync"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [board "arbace/a64m/board"]])
+  :imports [[bytes "bytes"] [errors "errors"] [fmt "fmt"] [sync "sync"] [syscall "syscall"] [time "time"] [unsafe "unsafe"] [board "arbace/a64m/board"]])
 
 (go/type monitor (struct
     ^sync/Mutex mu ; all of the board is under it
     ^{:tag (* board/Board)} b
-    ^VM vm ^Processor p
+    ^VM vm ^{:tag (slice (* cpu))} cpus
     ^bool real ; wfi sleeps; else the time jumps to what it waits for, so that a run is the same each time
-    ^{:tag (chan (struct))} wake ; of one place: something has changed
-    ^bool asking ; the processor is in a question of its own, and looks at the interrupts behind it
-    ^string stopped ; why somebody outside has ended the run; "" while nobody has
-    ^string why ; what the firmware or a device has ended the run for
+    ^{:tag (* cpu)} asker ; the processor in a question of its own: it looks at the interrupts behind it; nil: none is
+    ^bool over ^string ended ^error err ; the end, the first one alone: by the guest's or a device's words, or what stopped it
+    ^{:tag (chan (struct))} gate ^sync/Once opened ; closed when the processors may run
+    ^int owners ^{:tag (chan (struct))} empty ; how many there are; closed when the last has gone
+    ^{:tag (chan (struct))} ending ; of one place: over is set
+    ^{:tag (slice int)} missing ; the processors that didn't come back at the end
     ^uint64 clock ^uint64 born ^uint64 now ; seconds since 1970 at the start; the counter then, and as the question came
     ^{:tag (slice byte)} keys ; typed, and not taken yet
     ^{:tag (slice byte)} sent ; all that the guest has said
     ^{:tag (* session)} typing ; -session's, or nil
     ^{:tag (func [^byte b] [bool])} shows ; whether what the guest has sent is written out now, behind this byte; nil: never
-    ^uint64 osLock ^uint64 osDouble
-    ^{:tag (map Reg uint64)} held ; the debug registers and the like: as they were written, without an effect
     ^{:tag (map uint32 uint64)} id ; the table of ID registers, where there is one
     ^bool loose ; a register that nobody has reads as 0, and what is written to it is lost: each told in the report
     ^{:tag (map string int)} lost
     ^{:tag (slice byte)} room ; what the memory was cut from
-    ^{:tag (map string int)} asked ; how often each question came, for the report
-    ^time/Duration slept))
+    ^{:tag (map string int)} asked)) ; how often each question came, for the report
+
+(go/type cpu "cpu is a processor of the machine. One goroutine makes it, runs it, reads it and closes it, its owner: a backend may want one thread for all of that.\n" (struct
+    (* monitor)
+    ^int k ^Processor p
+    ^{:tag (chan (struct))} wake ; of one place: something has changed
+    ^uint64 osLock ^uint64 osDouble
+    ^bool told ; that an interrupt waits for it: once is enough, until it has looked itself (look)
+    ^{:tag (* entry)} start ; where it begins, when the firmware has switched it on
+    ^bool used ; it has run: what is switched on again is a new one
+    ^bool done ; closed at the end
+    ^bool gone ; it has switched itself off, and its Run is to come back
+    ^{:tag (map Reg uint64)} held ; the debug registers and the like: as they were written, without an effect
+    ^time/Duration slept ^bool sleeps ^int naps ; how long in all; that it does now; which sleep this is or the last was
+    ^uint64 pc ^uint64 count ^{:tag (slice string)} stood ; where it stood at the end, as its owner has noted it
+    ^error atClose)) ; what closing it came to
+
+(go/type entry (struct ^uint64 pc ^uint64 x0))
 
 (go/const again "SYSTEM_RESET, the restart that the guest asked for")
 
@@ -38,74 +55,111 @@ knows it). A panic's reset has the panic's lines there, whatever a program may h
     (and whole (== (.next (newEnder) (subslice sent (+ (bytes/LastIndexByte l \newline) 1))) "powered off (the guest asked for a restart)"))))
 
 (go/func newMonitor
-  "newMonitor is a monitor with its devices and without a processor. OUT, unless nil, is given what the guest sends. IN is where the serial line's bytes come from; nil: what `typed` is given.\n"
-  ^{:tag (* monitor)} [^{:tag (slice byte)} mem ^uint64 clock ^bool real ^{:tag (func [^byte b])} out ^{:tag (func [] [byte bool])} in & ^{:tag (slice plug)} plugs]
+  "newMonitor is a monitor with its devices, for CPUS processors, whose backend makes none yet. With several the time is always the clock's. OUT, unless nil, is given what the guest sends. IN is where the serial line's bytes come from; nil: what `typed` is given.\n"
+  ^{:tag (* monitor)} [^{:tag (slice byte)} mem ^int cpus ^uint64 clock ^bool real ^{:tag (func [^byte b])} out ^{:tag (func [] [byte bool])} in & ^{:tag (slice plug)} plugs]
   (let [^{:tag (slice board/Slot)} slots (zero (slice board/Slot))
-      m (addr (lit monitor :clock clock :real real :wake (make (chan (struct)) 1) :asked (lit (map string int)) :held (lit (map Reg uint64)) :lost (lit (map string int))))
-      ends (fn ^{:tag (func [])} [^string why] (return (fn [] (set! (.-why m) why))))]
+      m (addr (lit monitor :clock clock :real (or real (> cpus 1)) :gate (make (chan (struct))) :empty (make (chan (struct))) :ending (make (chan (struct)) 1) :asked (lit (map string int)) :lost (lit (map string int))))
+      ends (fn ^{:tag (func [])} [^string why] (return (fn [] (.end m why nil))))]
     (when (== in nil)
       (set! in (.-next m)))
+    (range [k cpus]
+      (set! (.-cpus m) (append (.-cpus m) (addr (lit cpu :monitor m :k k :wake (make (chan (struct)) 1) :held (lit (map Reg uint64)))))))
     (range [_ p plugs]
       (set! slots (append slots (.slot m (lit memory :b mem :base board/Base) p))))
     (set! (.-b m)
-      (board/New (lit board/Config :Mem mem :CPUs 1 :Slots slots :In in
+      (board/New (lit board/Config :Mem mem :CPUs cpus :Seed chance :Slots slots :In in
           :Out (fn [^byte b]
               (.says m b)
               (when (!= out nil)
                 (out b)))
           :Seconds (fn ^uint64 []
-              (let [(values _ hz) (.Count (.-p m))]
+              (let [(values _ hz) (.Count (.-p (.-asker m)))]
                 (+ (.-clock m) (/ (- (.-now m) (.-born m)) hz))))
           :Power (lit board/Power :Off (ends "SYSTEM_OFF") :Reset (fn []
-                (set! (.-why m) "SYSTEM_RESET")
-                (when (wanted (.-sent m))
-                  (set! (.-why m) again)))
+                (if (wanted (.-sent m))
+                  (.end m again nil)
+                  (.end m "SYSTEM_RESET" nil)))
+            :On (fn [^int k ^uint64 at ^uint64 x0]
+                (set! (.-start (aget (.-cpus m) k)) (addr (lit entry :pc at :x0 x0)))
+                (.poke (aget (.-cpus m) k)))
+            :Stop (fn [^int k]
+                (set! (.-gone (aget (.-cpus m) k)) true)
+                (.Line (.-b m) k 27 false)) ; its timer is of no use any more
             :Sleep (fn [^int k]))))) ; answered at once: a wake without a cause, which PSCI allows
     m))
 
+(go/method end "end is the machine's, under the lock: the first one counts. Whoever asked for it in a question comes back by itself, behind it.\n"
+  [^{:tag (* monitor)} m ^string ended ^error err]
+  (when (not (.-over m))
+    (set! (values (.-over m) (.-ended m) (.-err m)) (values true ended err))
+    (select
+      (case (>! (.-ending m) (lit (struct))))
+      (default))
+    (range [_ c (.-cpus m)]
+      (when (!= c (.-asker m))
+        (.poke c)))))
+
 ;; ---- asked by the processor
 
-(go/method enter [^{:tag (* monitor)} m ^string what]
-  (let [(values now _) (.Count (.-p m))]
-    (.Lock (.-mu m))
-    (inc! (aget (.-asked m) what))
-    (set! (.-asking m) true)
-    (set! (.-now m) now)))
+(go/method enter "enter begins a question. False: the machine has come to its end, and no device is touched any more, whoever asks: the kick comes late, this doesn't.\n" ^bool [^{:tag (* cpu)} c ^string what]
+  (.Lock (.-mu c))
+  (let [(values now _) (.Count (.-p c))] ; behind the wait for the lock, or the time would go back from one question to the next
+    (inc! (aget (.-asked c) what))
+    (set! (values (.-asker c) (.-now c)) (values c now)))
+  (not (.-over c)))
 
-(go/method leave "leave ends what enter began, and the run with it when something wants that.\n" [^{:tag (* monitor)} m]
-  (set! (.-asking m) false)
-  (let [why (.-why m)]
-    (.Unlock (.-mu m))
-    (when (!= why "")
-      (.End (.-p m) why))))
+(go/method leave "leave ends what enter began: the others hear of what it has changed; and the run ends with it when the machine has come to its end, or the processor has switched itself off.\n" [^{:tag (* cpu)} c]
+  (set! (.-asker c) nil)
+  (.look c c)
+  (let [ends (or (.-over c) (.-gone c))]
+    (.Unlock (.-mu c))
+    (when ends
+      (.End (.-p c) "the end")))) ; of what, the machine knows
 
-(go/method Load ^uint64 [^{:tag (* monitor)} m ^uint64 pa ^int size]
-  (.enter m "loads")
-  (defer (.leave m))
-  (when (not (.Device (.-b m) pa))
-    (set! (.-why m) (fmt/Sprintf "a load of %d bytes from %#x, where nothing is" size pa))
+(go/method look
+  "look tells each processor but SELF that an interrupt waits for it: once, when it has come up, and again only when that one has looked itself, or it was down meanwhile. Under the lock,
+behind every change of the board. Nobody sleeps through it: whoever goes to sleep has looked under the same lock, and the token stays.\n"
+  [^{:tag (* monitor)} m ^{:tag (* cpu)} self]
+  (range [k c (.-cpus m)]
+    (when (and (!= c self) (.On (.-b m) k))
+      (let [up (.IRQ (.-b m) k)]
+        (when (and up (not (.-told c)))
+          (.poke c))
+        (set! (.-told c) up)))))
+
+(go/method Load ^uint64 [^{:tag (* cpu)} c ^uint64 pa ^int size]
+  (let [open (.enter c "loads")]
+    (defer (.leave c))
+    (when (not open)
+      (return 0)))
+  (when (not (.Device (.-b c) pa))
+    (.end c (fmt/Sprintf "a load of %d bytes from %#x, where nothing is" size pa) nil)
     (return 0))
-  (let [(values v err) (.Load (.-b m) 0 pa size)]
+  (let [(values v err) (.Load (.-b c) (.-k c) pa size)]
     (when (!= err nil)
-      (set! (.-why m) (.Error err)))
+      (.end c (.Error err) nil))
     v))
 
-(go/method Store [^{:tag (* monitor)} m ^uint64 pa ^int size ^uint64 v]
-  (.enter m "stores")
-  (defer (.leave m))
-  (when (not (.Device (.-b m) pa))
-    (set! (.-why m) (fmt/Sprintf "a store of %d bytes to %#x, where nothing is" size pa))
+(go/method Store [^{:tag (* cpu)} c ^uint64 pa ^int size ^uint64 v]
+  (let [open (.enter c "stores")]
+    (defer (.leave c))
+    (when (not open)
+      (return)))
+  (when (not (.Device (.-b c) pa))
+    (.end c (fmt/Sprintf "a store of %d bytes to %#x, where nothing is" size pa) nil)
     (return))
-  (when [err (.Store (.-b m) 0 pa size v)] (!= err nil)
-    (set! (.-why m) (.Error err))))
+  (when [err (.Store (.-b c) (.-k c) pa size v)] (!= err nil)
+    (.end c (.Error err) nil)))
 
-(go/method Call [^{:tag (* monitor)} m ^bool smc ^{:tag (* (array 4 uint64))} x]
-  (.enter m "calls")
-  (defer (.leave m))
+(go/method Call [^{:tag (* cpu)} c ^bool smc ^{:tag (* (array 4 uint64))} x]
+  (let [open (.enter c "calls")]
+    (defer (.leave c))
+    (when (not open)
+      (return)))
   (when smc ; the tree says hvc
     (aset x 0 (bit-not (conv uint64 0)))
     (return))
-  (when [(values r back) (.Call (.-b m) 0 @x)] back
+  (when [(values r back) (.Call (.-b c) (.-k c) @x)] back
     (aset x 0 r)))
 
 (go/const "The registers that Hypervisor.framework leaves to the monitor, as a kernel asks for them first (seen on an M2 Max, macOS 26.7.1).\n"
@@ -114,69 +168,78 @@ knows it). A panic's reset has the panic's lines there, whatever a program may h
 (go/method ReadReg
   "ReadReg and WriteReg are the OS lock and the double lock, held and never acted on: as a64i answers for them itself (guests/oslock.s). The debug registers and Linux's
 other first ones are held. The ID registers' space reads as the architecture says. Any other register is refused.\n"
-  [^{:tag (* monitor)} m ^Reg r] :results [^uint64 v ^bool ok]
-  (.Lock (.-mu m))
-  (defer (.Unlock (.-mu m)))
+  [^{:tag (* cpu)} c ^Reg r] :results [^uint64 v ^bool ok]
+  (.Lock (.-mu c))
+  (defer (.Unlock (.-mu c)))
   (switch r
     (case [OSLSR]
-      (return (bit-or 8 (<< (.-osLock m) 1)) true)) ; OSLM: there is a lock
+      (return (bit-or 8 (<< (.-osLock c) 1)) true)) ; OSLM: there is a lock
     (case [OSDLR]
-      (return (.-osDouble m) true))
+      (return (.-osDouble c) true))
     (case [CNTPCT] ; the physical counter: the same one
-      (let [(values now _) (.Count (.-p m))]
+      (let [(values now _) (.Count (.-p c))]
         (return now true))))
   (when (holds r)
-    (return (aget (.-held m) r) true))
+    (return (aget (.-held c) r) true))
   (when (or (and (>= r 0xc008) (<= r 0xc03f)) (== r AIDR)) ; the ID registers' space, whose places without a register read as 0 (Arm DDI 0487, D23.3.1)
-    (let [(values v ok) (aget (.-id m) (conv uint32 r))]
+    (let [(values v ok) (aget (.-id c) (conv uint32 r))]
       (when (not ok)
-        (inc! (aget (.-lost m) (+ (regName r) " read, as 0"))))
+        (inc! (aget (.-lost c) (+ (regName r) " read, as 0"))))
       (return v true)))
   (return 0 false))
 
 (go/func holds "holds is whether what is written to a register stays there and does nothing: the debug registers (op0 2, CRn 0), the limited ordering regions', and DISR_EL1.\n"
   ^bool [^Reg r] (or (== (>> r 7) 0x100) (and (>= r 0xc520) (<= r 0xc523)) (== r 0xc609)))
 
-(go/method lose "lose is asked when nobody has a register: whether it may be passed over, and it is told in the report.\n" ^bool [^{:tag (* monitor)} m ^Reg r ^string how]
-  (when (.-loose m)
-    (inc! (aget (.-lost m) (+ (regName r) " " how))))
-  (.-loose m))
+(go/method lose "lose is asked when nobody has a register: whether it may be passed over, and it is told in the report.\n" ^bool [^{:tag (* cpu)} c ^Reg r ^string how]
+  (.Lock (.-mu c)) ; the backend asks, which has it not
+  (defer (.Unlock (.-mu c)))
+  (when (.-loose c)
+    (inc! (aget (.-lost c) (+ (regName r) " " how))))
+  (.-loose c))
 
-(go/method WriteReg ^bool [^{:tag (* monitor)} m ^Reg r ^uint64 v]
-  (.Lock (.-mu m))
-  (defer (.Unlock (.-mu m)))
+(go/method WriteReg ^bool [^{:tag (* cpu)} c ^Reg r ^uint64 v]
+  (.Lock (.-mu c))
+  (defer (.Unlock (.-mu c)))
   (switch r
     (case [OSLAR]
-      (set! (.-osLock m) (bit-and v 1)))
+      (set! (.-osLock c) (bit-and v 1)))
     (case [OSDLR]
-      (set! (.-osDouble m) (bit-and v 1)))
+      (set! (.-osDouble c) (bit-and v 1)))
     (default
       (when (holds r)
-        (aset (.-held m) r v)
+        (aset (.-held c) r v)
         (return true))
       (return false)))
   true)
 
-(go/method Line [^{:tag (* monitor)} m ^int irq ^bool up]
-  (.Lock (.-mu m))
-  (.Line (.-b m) 0 irq up)
-  (.Unlock (.-mu m)))
+(go/method Line [^{:tag (* cpu)} c ^int irq ^bool up]
+  (.Lock (.-mu c))
+  (.Line (.-b c) (.-k c) irq up)
+  (.Unlock (.-mu c)))
 
-(go/method IRQ ^bool [^{:tag (* monitor)} m]
-  (.Lock (.-mu m))
-  (defer (.Unlock (.-mu m)))
-  (.IRQ (.-b m) 0))
+(go/method IRQ ^bool [^{:tag (* cpu)} c]
+  (.Lock (.-mu c))
+  (defer (.Unlock (.-mu c)))
+  (.looks c))
 
-(go/method Wait ^uint64 [^{:tag (* monitor)} m ^uint64 at ^bool armed]
-  (let [(values now hz) (.Count (.-p m))]
-    (.Lock (.-mu m))
-    (inc! (aget (.-asked m) "waits"))
-    (let [ready (or (!= (.-stopped m) "") (.IRQ (.-b m) 0))]
-      (.Unlock (.-mu m))
+(go/method looks "looks is the processor's own look, under the lock.\n" ^bool [^{:tag (* cpu)} c]
+  (set! (.-told c) (.IRQ (.-b c) (.-k c)))
+  (.-told c))
+
+(go/method Wait ^uint64 [^{:tag (* cpu)} c ^uint64 at ^bool armed]
+  (.Lock (.-mu c))
+  (let [(values now hz) (.Count (.-p c))] ; behind the wait for the lock, which may have taken longer than the sleep is to
+    (inc! (aget (.-asked c) "waits"))
+    (let [ready (or (.-over c) (.looks c))]
+      (set! (.-sleeps c) (and (not ready) (or (.-real c) (not armed))))
+      (inc! (.-naps c))
+      (.Unlock (.-mu c))
       (cond ready
         (return now)
-        (and armed (not (.-real m)))
+        (and armed (not (.-real c)))
         (return (max at now))))
+    (defer (.awake c))
     (let [began (time/Now)
         ^{:tag (chan :recv time/Time)} ring (zero (chan :recv time/Time))]
       (when armed
@@ -186,25 +249,33 @@ other first ones are held. The ID registers' space reads as the architecture say
           (defer (.Stop t))
           (set! ring (.-C t))))
       (select
-        (case (<! (.-wake m)))
+        (case (<! (.-wake c)))
         (case (<! ring)))
       (let [d (time/Since began)]
-        (set! (.-slept m) + d)
-        (when (not (.-real m))
+        (set! (.-slept c) + d)
+        (when (not (.-real c))
           (return now)) ; (nothing was armed, and the time stands still)
         (+ now (conv uint64 (/ (* (conv float64 d) (conv float64 hz)) 1e9)))))))
 
+(go/method awake [^{:tag (* cpu)} c]
+  (.Lock (.-mu c))
+  (set! (.-sleeps c) false)
+  (.Unlock (.-mu c)))
+
 ;; ---- asked by the others
 
-(go/method poke "poke has the processor ask again: it may be running, about to run, or asleep.\n" [^{:tag (* monitor)} m]
+(go/method poke "poke has the processor ask again: it may be running, about to run, or asleep. Under the lock, which its closing takes too: nobody is kicked who is gone.\n" [^{:tag (* cpu)} c]
   (select
-    (case (>! (.-wake m) (lit (struct))))
+    (case (>! (.-wake c) (lit (struct))))
     (default))
-  (.Kick (.-p m)))
+  (when (!= (.-p c) nil)
+    (.Kick (.-p c))))
 
 (go/method raise "raise is a device's interrupt from another goroutine than the owner's.\n" [^{:tag (* monitor)} m ^int irq ^bool up]
-  (.Line m irq up)
-  (.poke m))
+  (.Lock (.-mu m))
+  (defer (.Unlock (.-mu m)))
+  (.Line (.-b m) 0 irq up) ; (a shared one belongs to nobody)
+  (.look m nil))
 
 (go/method next [^{:tag (* monitor)} m] :results [byte bool]
   (when (== (len (.-keys m)) 0)
@@ -230,43 +301,160 @@ other first ones are held. The ID registers' space reads as the architecture say
 
 (go/method typed "typed is somebody's keys, from another goroutine than the owner's.\n" [^{:tag (* monitor)} m ^{:tag (slice byte)} text]
   (.Lock (.-mu m))
+  (defer (.Unlock (.-mu m)))
   (set! (.-keys m) (append (.-keys m) (spread text)))
   (.Typed (.-b m))
-  (.Unlock (.-mu m))
-  (.poke m))
+  (.look m nil))
 
 (go/method stop "stop ends the run from outside, because its time is over; halt, for the reason why.\n" [^{:tag (* monitor)} m] (.halt m "timeout"))
 (go/method halt [^{:tag (* monitor)} m ^string why]
   (.Lock (.-mu m))
-  (set! (.-stopped m) why)
-  (.Unlock (.-mu m))
-  (.poke m))
+  (defer (.Unlock (.-mu m)))
+  (.end m "" (errors/New why)))
 
-(go/method run "run is the owner's loop: why the guest ended, or what stopped it.\n" [^{:tag (* monitor)} m] :results [^string ended ^error err]
+(go/method ready "ready waits while the processor is switched off. False: the machine has come to its end.\n" [^{:tag (* cpu)} c] :results [^bool on ^error err]
+  (.Lock (.-mu c))
+  (while (and (not (.-over c)) (not (.On (.-b c) (.-k c))))
+    (.Unlock (.-mu c))
+    (<! (.-wake c))
+    (.Lock (.-mu c)))
+  (let [(values start used) (values (.-start c) (.-used c))]
+    (set! (values (.-start c) (.-gone c) (.-used c)) (values nil false true))
+    (when (and (not (.-over c)) (!= start nil) used)
+      (set! err (.anew c)))
+    (set! on (not (.-over c)))
+    (.Unlock (.-mu c))
+    (when (or (not on) (!= err nil))
+      (return on err))
+    (when (!= start nil)
+      (when [(set! err (.Set (.-p c) PC (.-pc start)))] (== err nil)
+        (set! err (.Set (.-p c) 0 (.-x0 start)))))
+    (return true err)))
+
+(go/method anew
+  "anew puts a new processor in the place of one that was switched off: what the guest had set in it is gone, as a reset has it. Under the lock, so that nobody kicks one that is gone.\n"
+  ^error [^{:tag (* cpu)} c]
+  (let [err (.Close (.-p c))]
+    (set! (values (.-p c) (.-held c) (.-osLock c) (.-osDouble c)) (values nil (lit (map Reg uint64)) 0 0))
+    (when (== err nil)
+      (set! (values (.-p c) err) (.Processor (.-vm c) (.-k c) c)))
+    err))
+
+(go/method loop "loop runs the processor, each time that it is on, to the machine's end; its owner's.\n" [^{:tag (* cpu)} c]
   (while true
-    (.Lock (.-mu m))
-    (let [stopped (.-stopped m)]
-      (.Unlock (.-mu m))
-      (when (!= stopped "")
-        (return "" (fmt/Errorf "%s" stopped))))
-    (let [(values ended err) (.Run (.-p m))]
+    (let [^string ended ""
+        (values on err) (.ready c)]
+      (when (not on)
+        (return))
+      (when (== err nil)
+        (set! (values ended err) (.Run (.-p c))))
       (when (or (!= ended "") (!= err nil))
-        (return ended err)))))
+        (.Lock (.-mu c))
+        (when (or (!= err nil) (not (.-gone c))) ; else it was the processor's end alone
+          (.end c ended err))
+        (.Unlock (.-mu c))))))
 
-(go/func newMemory "newMemory is memory of the host's own, not of Go's, on a page of 16 KiB.\n" [^int size] :results [^{:tag (slice byte)} mem ^{:tag (slice byte)} room ^error err]
-  (set! (values room err) (syscall/Mmap -1 0 (+ size 0x4000) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_ANON syscall/MAP_PRIVATE)))
+(go/method goes "goes is the owner's leave: the last one says that all have.\n" [^{:tag (* cpu)} c]
+  (.Lock (.-mu c))
+  (defer (.Unlock (.-mu c)))
+  (set! (.-done c) true)
+  (dec! (.-owners c))
+  (when (== (.-owners c) 0)
+    (close (.-empty c))))
+
+(go/method own
+  "own is the owner's whole life: the processor made, and BEGIN done to it, which MADE is told; from the gate's opening it runs, to the machine's end; it is noted, and closed.\n"
+  [^{:tag (* cpu)} c ^{:tag (func [^Processor p] [error])} begin ^{:tag (chan :send error)} made]
+  (defer (.goes c))
+  (let [(values p err) (.Processor (.-vm c) (.-k c) c)]
+    (when (!= err nil)
+      (>! made err)
+      (return))
+    (.Lock (.-mu c)) ; an end that comes this early pokes
+    (set! (.-p c) p)
+    (.Unlock (.-mu c))
+    (>! made (begin p))
+    (<! (.-gate c))
+    (.loop c)
+    (when (!= (.-p c) nil)
+      (.stands c))
+    (.Lock (.-mu c))
+    (when (!= (.-p c) nil)
+      (set! (.-atClose c) (.Close (.-p c))))
+    (.Unlock (.-mu c))))
+
+(go/method start "start has an owner make the processor K, and waits until it is there.\n" ^error [^{:tag (* monitor)} m ^int k ^{:tag (func [^Processor p] [error])} begin]
+  (let [made (make (chan error))]
+    (.Lock (.-mu m))
+    (inc! (.-owners m))
+    (.Unlock (.-mu m))
+    (go (.own (aget (.-cpus m) k) begin made))
+    (<! made)))
+
+(go/method run "run is the machine's, from its first instruction to its end: why the guest ended, or what stopped it. It comes back when all processors have stopped and are closed, but for those
+that don't within two seconds, which are `missing`.\n" [^{:tag (* monitor)} m] :results [^string ended ^error err]
+  (.Do (addr (.-opened m)) (fn [] (close (.-gate m))))
+  (let [all (.-empty m)]
+    (select
+      (case (<! all)
+        (return (.-ended m) (.-err m)))
+      (case (<! (.-ending m))))
+    (for [i 0] (< i 2) (inc! i) ; twice: at first one may have waited for the lock, which a disk's flush holds
+      (select
+        (case (<! all)
+          (return (.-ended m) (.-err m)))
+        (case (<! (time/After time/Second))))
+      (.Lock (.-mu m))
+      (.Unlock (.-mu m)))
+    (.Lock (.-mu m))
+    (defer (.Unlock (.-mu m)))
+    (range [_ c (.-cpus m)]
+      (when (not (.-done c))
+        (set! (.-missing m) (append (.-missing m) (.-k c)))))
+    (return (.-ended m) (.-err m))))
+
+(go/func status "status is the program's for such an end: 0 when it is the guest's own or the person's, 124 when the time was over, else 1.\n" ^int [^string ended ^error err]
+  (cond (== err nil)
+    (when (or (== ended "SYSTEM_OFF") (== ended again)) ; (a machine here starts once)
+      (return 0))
+    (== (.Error err) gone)
+    (return 0)
+    (== (.Error err) "timeout")
+    (return 124))
+  1)
+
+(go/const ^{:doc "mostMiB is the most memory that a guest has. Hypervisor.framework's addresses for a guest have 36 bits unless more are asked for, and not every Mac has more: 64 GiB,
+of which the first is the devices'. The board has nothing behind the memory, so there is no other limit.\n"} mostMiB (- (<< 1 16) (>> board/Base 20)))
+
+(go/const ^{:doc "mostCPUs is the most processors a guest has here; the controller and the board have places for eight.\n"} mostCPUs 4)
+
+(go/func memRefusal "memRefusal says why a guest can't have so much memory; \"\" when it can.\n" ^string [^int mib]
+  (cond (< mib 4)
+    (return (fmt/Sprintf "-mem %d: too little, 4 to %d MiB" mib mostMiB))
+    (> mib mostMiB)
+    (return (fmt/Sprintf "-mem %d: too much, 4 to %d MiB: its addresses end at 64 GiB" mib mostMiB)))
+  "")
+
+(go/func newMemory "newMemory is memory of the host's own, not of Go's, on a page of 16 KiB. Only what is touched is taken from this host.\n" [^int size] :results [^{:tag (slice byte)} mem ^{:tag (slice byte)} room ^error err]
+  (set! (values room err) (syscall/Mmap -1 0 (+ size 0x4000) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_ANON syscall/MAP_PRIVATE syscall/MAP_NORESERVE)))
   (when (!= err nil)
     (return nil nil (fmt/Errorf "%d bytes of memory: %v" size err)))
   (let [at (bit-and (- (conv uintptr (conv unsafe/Pointer (addr (aget room 0))))) 0x3fff)]
     (return (subslice room at (+ (conv int at) size) (+ (conv int at) size)) room nil)))
 
 (go/method close
-  "close gives all back; from the owner's goroutine. It takes the lock for good: the wire's goroutines go on, and the memory is no longer there.\n"
+  "close gives all back, once the owners are gone; a machine that never ran ends here. It takes the lock for good: the wire's goroutines go on, and the memory is no longer there.\n"
   ^error [^{:tag (* monitor)} m]
+  (.halt m "closed")
+  (when (and (> (.-owners m) 0) (== (len (.-missing m)) 0)) ; (whoever makes them is the one who closes)
+    (.run m))
   (.Lock (.-mu m))
+  (when (> (len (.-missing m)) 0) ; it may still write there
+    (return (fmt/Errorf "the processors %v didn't come back: the machine and its memory stay" (.-missing m))))
   (let [^error err (zero error)]
-    (when (!= (.-p m) nil)
-      (set! err (.Close (.-p m))))
+    (range [_ c (.-cpus m)]
+      (when (== err nil)
+        (set! err (.-atClose c))))
     (when (!= (.-vm m) nil)
       (when [e (.Close (.-vm m))] (== err nil)
         (set! err e)))
@@ -274,12 +462,33 @@ other first ones are held. The ID registers' space reads as the architecture say
       (set! err e))
     err))
 
-(go/method state
-  "state is the processor's registers as they stand, a line each, for the report of a run that didn't end as it should.\n"
-  ^{:tag (slice string)} [^{:tag (* monitor)} m]
+(go/method state "state is where each processor stood, for the report of a run that didn't end as it should.\n" ^{:tag (slice string)} [^{:tag (* monitor)} m]
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [_ c (.-cpus m)]
+      (range [_ s (.-stood c)]
+        (when (> (len (.-cpus m)) 1)
+          (set! s (fmt/Sprintf "processor %d: %s" (.-k c) s)))
+        (set! l (append l s))))
+    l))
+
+(go/method place "place is where the processor stood at the end and what it has done, for the report.\n" ^string [^{:tag (* cpu)} c]
+  (range [_ k (.-missing c)]
+    (when (== k (.-k c))
+      (return "not back")))
+  (fmt/Sprintf "pc %#x, %d ticks" (.-pc c) (.-count c)))
+
+(go/method stands
+  "stands notes where the processor stands: its program counter and its count, and behind an end that isn't a good one its registers, a line each. Its owner's, once the run is over.\n"
+  [^{:tag (* cpu)} c]
+  (set! (values (.-pc c) _) (.Get (.-p c) PC))
+  (set! (values (.-count c) _) (.Count (.-p c)))
+  (when (!= (status (.-ended c) (.-err c)) 0)
+    (set! (.-stood c) (.registers c))))
+
+(go/method registers ^{:tag (slice string)} [^{:tag (* cpu)} c]
   (let [^{:tag (slice string)} l (zero (slice string))
       said (fn [^string name ^Reg r]
-          (let [(values v err) (.Get (.-p m) r)]
+          (let [(values v err) (.Get (.-p c) r)]
             (if (!= err nil)
               (set! l (append l (fmt/Sprintf "%s: %v" name err)))
               (set! l (append l (fmt/Sprintf "%s %016x" name v))))))]
@@ -292,18 +501,18 @@ other first ones are held. The ID registers' space reads as the architecture say
     ;; what an interrupt that doesn't come would be found by
     (said "cntv_ctl_el0" CNTVCTL)
     (said "cntv_cval_el0" CNTVCVAL)
-    (let [(values now hz) (.Count (.-p m))]
+    (let [(values now hz) (.Count (.-p c))]
       (set! l (append l (fmt/Sprintf "the count %016x, of %d Hz" now hz))))
-    (when [(values a ok) (assert (interface (also ^{:tag (slice string)} [])) (.-p m))] ok
+    (when [(values a ok) (assert (interface (also ^{:tag (slice string)} [])) (.-p c))] ok
       (set! l (append l (spread (.also a)))))
-    (.Lock (.-mu m))
-    (defer (.Unlock (.-mu m)))
-    (set! l (append l (fmt/Sprintf "an interrupt waits: %v; the processor has slept %v" (.IRQ (.-b m) 0) (.-slept m))))
+    (.Lock (.-mu c))
+    (defer (.Unlock (.-mu c)))
+    (set! l (append l (fmt/Sprintf "an interrupt waits: %v; the processor has slept %v" (.IRQ (.-b c) (.-k c)) (.-slept c))))
     ;; (not GICC_IAR: whoever reads it takes the interrupt)
     (range [_ d (lit (slice (struct ^string name ^uint64 pa)) (lit _ "GICD_CTLR" 0x08000000) (lit _ "GICD_ISENABLER0" 0x08000100) (lit _ "GICD_ISENABLER1" 0x08000104)
           (lit _ "GICD_ISPENDR0" 0x08000200) (lit _ "GICD_ISPENDR1" 0x08000204) (lit _ "GICD_ISACTIVER0" 0x08000300) (lit _ "GICD_ISACTIVER1" 0x08000304)
           (lit _ "GICC_CTLR" 0x08010000) (lit _ "GICC_PMR" 0x08010004) (lit _ "UARTIMSC" 0x09000038) (lit _ "UARTRIS" 0x0900003c))]
-      (let [(values v err) (.Load (.-b m) 0 (.-pa d) 4)]
+      (let [(values v err) (.Load (.-b c) (.-k c) (.-pa d) 4)]
         (if (!= err nil)
           (set! l (append l (fmt/Sprintf "%s: %v" (.-name d) err)))
           (set! l (append l (fmt/Sprintf "%s %08x" (.-name d) v))))))

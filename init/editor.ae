@@ -139,7 +139,9 @@
   [["arrows, Home, End, PgUp, PgDn" "move; Ctrl or Alt with left and right: a word"] ["Ctrl-A, Ctrl-E" "the line's begin, its end"] ["Ctrl-K, Ctrl-Y" "cut to the line's end or the form that begins here; put it back"] ["Ctrl-Z" "one step back"]
    ["Ctrl-F, Ctrl-G" "find a text; find it again"] ["Ctrl-R" "evaluate the form at the cursor"] ["Ctrl-T" "evaluate the whole form about it, as a definition"] ["Tab" "this line where its form wants it"]
    ["Ctrl-S" "save"] ["Ctrl-Q" "leave; twice when something isn't saved"] ["Ctrl-L" "draw the screen again, as large as the window is now"]])
-(defn- save! [s] (try (may-change! (file (:path s)) false) (spit (:path s) (text s)) (assoc s :saved (:lines s) :say (str "saved" (when-let [f @keeper] (if-let [why (f)] (str " in the machine, but not kept, " why) " and kept")) ": " (:file s) ", " (count (:lines s)) " lines"))
+(defn- save! [s] (try (may-change! (file (:path s)) false) (spit (:path s) (text s)) (let [f @keeper, why (when f (f))]
+                                                                                                  (assoc s :saved (:lines s) :say (if why (str "not kept: " why "; your text is still here. Saved in the machine: " (:file s))
+                                                                                                                                    (str "saved" (when f " and kept") ": " (:file s) ", " (count (:lines s)) " lines"))))
                       (catch java.io.IOException e (assoc s :say (str "not saved: " (ex-message e)))) (catch arbace.lang.ExceptionInfo e (assoc s :say (str "not saved: " (ex-message e))))))
 (defn- reindent [s]
   (let [{:keys [lines y]} s {:keys [from text]} (about lines y) t (subs text 0 (place lines from y 0)) old (count (re-find #"^\s*" (line s))) l (lex t) n (indent t l)]

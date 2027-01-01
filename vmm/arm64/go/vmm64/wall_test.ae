@@ -1,0 +1,132 @@
+;; The wall (wall.ae) where there is no macOS: the sham has a sandbox that holds, one that can't be put on, one that lets a thing through, and a framework that goes on within
+;; it or doesn't. What a Mac does nobody knows yet; the program must have an answer to each. The attempts themselves are made here too, without a wall: on this machine alone.
+(in-ns 'go.vmm64)
+
+(go/file "wall_test.go"
+  :build ["//go:build !darwin"]
+  :imports [[errors "errors"] [fmt "fmt"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [strings "strings"] [syscall "syscall"] [testing "testing"]])
+
+(go/method sandboxed "sandboxed is sandbox_init.\n" ^uint32 [^{:tag (* sham)} s ^uintptr text ^uintptr flags ^uintptr said]
+  (let [p (addr text)
+      t (words p)]
+    (set! (.-rules s) t)
+    (when (or (!= flags 0) (and (not (strings/HasPrefix t (profile true))) (!= t (profile false))))
+      (.Errorf (.-t s) "sandbox_init: flags %d, %q" flags t)))
+  (when (or (.-walled s) (== (.-wall s) "refuses"))
+    (set! (.-words s) (conv (slice byte) "no such rule\u0000"))
+    (set! @((inst at uintptr) said) (address (addr (aget (.-words s) 0))))
+    (return 0xffffffff))
+  (set! (.-walled s) true)
+  0)
+
+(go/method behind "behind has the attempts come to what they would on a Mac: with the wall on, not permitted, but for the one that the sham lets through. It gives back the undoing.\n"
+  ^{:tag (func [])} [^{:tag (* sham)} s]
+  (let [(values f a r) (values forbidden allowed far)
+      as (fn ^{:tag (slice attempt)} [^{:tag (slice attempt)} from ^bool shut & ^{:tag (slice error)} open]
+          (let [^{:tag (slice attempt)} l (zero (slice attempt))]
+            (range [i x from]
+              (set! l (append l (lit attempt :what (.-what x) :try (fn ^error []
+                        (when (and shut (.-walled s) (!= (.-wall s) (fmt/Sprintf "leaks %d" i)))
+                          (return syscall/EPERM))
+                        (aget open i))))))
+            l))]
+    (when (== (.-wall s) "lacks")
+      (aset (.-lacks s) "sandbox_init" true))
+    (set! forbidden (as f true nil nil syscall/ECONNREFUSED))
+    (set! allowed (as a false syscall/ECONNREFUSED syscall/ECONNREFUSED nil))
+    (set! far (append (as (subslice r _ 1) true nil) (spread (as (subslice r 1) false nil))))
+    (return (fn [] (set! (values forbidden allowed far) (values f a r))))))
+
+(go/func TestProfile "What the sandbox is told, to the letter: the wall is nothing else.\n" [^{:tag (* testing/T)} t]
+  (let [^:const top "(version 1)\n(allow default)\n(deny network*)\n"
+      ^:const out "(allow network-outbound (remote tcp \"*:443\") (remote tcp \"*:53\") (remote udp \"*:53\"))\n"
+      ^:const end "(deny process-fork)\n(deny process-exec*)\n"]
+    (when (or (!= (profile true) (+ top out end)) (!= (profile false) (+ top end)))
+      (.Errorf t "%s\n%s" (profile true) (profile false)))))
+
+(go/func TestAttempts "The attempts without a wall: two are done and undone, and nobody is there at port 9. So a `not permitted` is the wall's.\n" [^{:tag (* testing/T)} t]
+  (set! harmless "/bin/true") ; where Linux has it
+  (range [i want (lit (slice error) nil nil syscall/ECONNREFUSED)]
+    (when [err ((.-try (aget forbidden i)))] (not (errors/Is err want))
+      (.Errorf t "%s: %v, not %v" (.-what (aget forbidden i)) err want)))
+  (range [_ a allowed]
+    (when [err ((.-try a))] (and (!= err nil) (not (errors/Is err syscall/ECONNREFUSED)))
+      (.Errorf t "%s: %v" (.-what a) err)))
+  (range [_ a far] ; no packet: a datagram's connect only notes the address
+    (when [err ((.-try a))] (and (!= err nil) (not (errors/Is err syscall/ENETUNREACH)))
+      (.Errorf t "%s: %v" (.-what a) err)))
+  (when [err (proven)] (or (== err nil) (not (strings/Contains (.Error err) "to take a port of this machine: <nil>, and not \"operation not permitted\"")))
+    (.Errorf t "proven without a wall: %v" err)))
+
+(go/func TestWall "Put on and proven, or an error that says which of the two failed and what macOS said.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string wall ^string want))
+        (lit _ "" "") (lit _ "lacks" "can't be put on: this macOS has no function sandbox_init") (lit _ "refuses" "can't be put on: sandbox_init: -1, \"no such rule\"")
+        (lit _ "leaks 0" "doesn't hold: to take a port of this machine: <nil>") (lit _ "leaks 1" "doesn't hold: to start a program: <nil>")
+        (lit _ "leaks 2" "doesn't hold: to connect to this machine's port 9: connection refused"))]
+    (range [_ sockets (lit (slice bool) true false)]
+      (let [s (newSham t m2 (lit ways) false)]
+        (set! (.-wall s) (.-wall c))
+        (set! apple s)
+        (let [undo (.behind s)
+            err (wall sockets)]
+          (undo)
+          (when (or (!= (== err nil) (== (.-want c) "")) (and (!= err nil) (not (strings/Contains (.Error err) (.-want c)))))
+            (.Errorf t "%q: %v" (.-wall c) err)))))))
+
+(go/func TestAskWall "Both questions, whichever way macOS turns out.\n" [^{:tag (* testing/T)} t]
+  (range [_ q (lit (slice string) "wall" "wall-first")]
+    (range [_ c (lit (slice (struct ^string wall ^string err ^{:tag (slice string)} said))
+          (lit _ "" "" (lit (slice string) "the wall holds: three of three" "a guest within the wall: the end, x0 0x0" "more memory within the wall: <nil>" "called back within the wall: reason 0, pc +0, <nil>"
+              "behind the wall, this machine's port 443: connection refused" "behind the wall, another machine's port 9, by a datagram's socket, nothing sent: operation not permitted" "behind the wall, to start a program: operation not permitted" "hv_vm_destroy within the wall: <nil>"))
+          (lit _ "refuses" "" (lit (slice string) "can't be put on: sandbox_init: -1, \"no such rule\"" "a guest within the wall: the end"))
+          (lit _ "leaks 1" "" (lit (slice string) "the wall doesn't hold: to start a program: <nil>"))
+          (lit _ "chokes" "HV_DENIED" (lit (slice string) "the wall holds")))]
+      (let [s (newSham t m2 (lit ways :masks true) true)
+          ^strings/Builder b (zero strings/Builder)]
+        (set! (values (.-free s) (.-wall s)) (values true (.-wall c)))
+        (set! apple s)
+        (let [undo (.behind s)
+            err (ask q (addr b))
+            said (.String b)]
+          (undo)
+          (when (or (!= (== err nil) (== (.-err c) "")) (and (!= err nil) (not (strings/Contains (.Error err) (.-err c)))))
+            (.Errorf t "%s, %q: %v" q (.-wall c) err))
+          (range [_ w (append (.-said c) "before the wall, to connect to this machine's port 9: connection refused")]
+            (when (not (strings/Contains said w))
+              (.Errorf t "%s, %q: %q isn't said:\n%s" q (.-wall c) w said)))
+          (when (and (== (.-wall c) "") (== q "wall"))
+            (.Logf t "%s" said)))))))
+
+(go/func TestAskStrict "The stricter walls: each is the first one's rules and more, and the question is answered to its end whatever comes of it.\n" [^{:tag (* testing/T)} t]
+  (range [q more stricter]
+    (when (not (strings/HasPrefix more "(deny "))
+      (.Errorf t "%s: %q" q more))
+    (range [_ way (lit (slice string) "" "refuses" "chokes")]
+      (let [s (newSham t m2 (lit ways :masks true) true)
+          ^strings/Builder b (zero strings/Builder)]
+        (set! (values (.-free s) (.-wall s)) (values true way))
+        (set! apple s)
+        (let [undo (.behind s)
+            err (ask q (addr b))
+            said (.String b)]
+          (undo)
+          (when (or (!= (== err nil) (!= way "chokes")) (not (strings/HasPrefix said "before the wall, to write a file: <nil>\n")) (not (strings/Contains said "behind the wall, to write a file: "))
+                    (!= (strings/Contains said "the wall is on\n") (!= way "refuses"))
+                    (and (!= way "refuses") (!= (.-rules s) (+ (profile true) more))))
+            (.Errorf t "%s, %q: %v\n%s" q way err said)))))))
+
+(go/func TestShut "The program itself, a process of its own: a wall that isn't on or doesn't hold ends it before the guest has said a word, and one that holds lets it go on.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string wall ^string want))
+        (lit _ "" "") (lit _ "refuses" "vmm64: -net inside: the wall can't be put on") (lit _ "leaks 2" "vmm64: -net inside: the wall doesn't hold"))]
+    (let [x (exec/Command (aget os/Args 0) "-on" "hvf" "-net" "inside" "-timeout" "20s" (filepath/Join (os/Getenv "VMM64_GUESTS") "oslock"))
+        ^strings/Builder out (zero strings/Builder)
+        ^strings/Builder said (zero strings/Builder)]
+      (set! (.-Env x) (append (os/Environ) "VMM64_SHAM=1" (+ "VMM64_WALL=" (.-wall c))))
+      (set! (values (.-Stdout x) (.-Stderr x)) (values (addr out) (addr said)))
+      (.Run x)
+      (let [code (.ExitCode (.-ProcessState x))]
+        (if (== (.-want c) "")
+          (when (or (!= code 0) (== (.Len (addr out)) 0))
+            (.Errorf t "the wall holds: %d, %q\n%s" code (.String (addr out)) (.String (addr said))))
+          (when (or (!= code 2) (!= (.Len (addr out)) 0) (not (strings/HasPrefix (.String (addr said)) (.-want c))))
+            (.Errorf t "%q: %d, %q\n%s" (.-wall c) code (.String (addr out)) (.String (addr said)))))))))

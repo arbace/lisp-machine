@@ -28,7 +28,7 @@ stubs() { # DIR/bin: macOS's commands
 }
 case ${1:-} in
   --rehearse)
-    d=$(cd "$2" && pwd); r=$d/rehearsal; rm -rf "${r:?}"; mkdir "$r"; stubs "$r/bin"; [ -x "$d/sham" ] || "$repo/bin/vmm64" --sham "$d/sham"
+    d=$(cd "$2" && pwd); r=$d/rehearsal; rm -rf "${r:?}"; mkdir "$r"; stubs "$r/bin"; "$repo/bin/vmm64" --sham "$d/sham"
     # the README's one command, but that the program and the sums are the stand-ins'
     ln -s "$d/$name.tar" "$r/$name.tar"; (cd "$r" && tar -xf "$name.tar"); (cd "$r/$name" && sha256sum --quiet -c SHA256SUMS) || die "the package's sums"
     printf '#!/bin/bash\nexec env VMM64_SHAM=1 VMM64_SOURCES=%s %s "$@"\n' "$at" "$d/sham" > "$r/$name/third"; sums "$r/$name"
@@ -138,7 +138,7 @@ for a, b in [
     s = s.replace(a, b)
 open(f, "w").write(s)
 P
-(cd "$t/sign" && CGO_ENABLED=0 GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
+(cd "$t/sign" && CGO_ENABLED=0 GOENV=off GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
 "$t/signer" "$t/plain" "$p/third" third com.apple.security.hypervisor
 python3 -I "$t/macho.py" "$p/third" "$at/mac3/entitlements.plist" > "$t/macho.txt" || { cat "$t/macho.txt"; die "the Mach-O"; }
 python3 -I "$t/macho-faults.py" "$t/macho.py" "$p/third" "$at/mac3/entitlements.plist" "$t/faults"

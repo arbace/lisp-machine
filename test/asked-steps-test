@@ -20,13 +20,9 @@ bad() { # bad TRIAL SCRIPT OLD NEW WHAT
 
 # ---- a person's kept disk
 t_left() { # what a machine left is whole, and can't take the kept disk's place: it stays, and the next start takes it
-  from "$1" kept_place kept_adopt; fresh; kept=$w/kept.img; echo before > "$kept"; echo after > "$kept.after"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
-  kept_why() { :; }; sync() { :; }
+  from "$1" kept_place kept_say kept_same kept_named kept_yields kept_aside kept_adopt; raw="" taking=""; own() { return 1; }; fresh; kept=$w/kept.img; echo before > "$kept"; echo after > "$kept.after"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
+  kept_why() { :; }; kept_state() { echo closed; }; sync() { :; }
   ! (mv() { return 1; }; kept_adopt) 2> "$t/said" && [ "$(cat "$kept" "$kept.after" 2>&1 | tr '\n' ' ')" = "before after " ] && grep -q 'the next start tries again' "$t/said" && kept_adopt && [ "$(cat "$kept")" = after ] && [ ! -e "$kept.after" ]
-}
-t_faulty_left() { # and one that isn't whole goes, as ever
-  from "$1" kept_place kept_adopt; fresh; kept=$w/kept.img; echo before > "$kept"; echo after > "$kept.after"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
-  kept_why() { echo "it is cut short"; }; ! kept_adopt && [ "$(cat "$kept")" = before ] && [ ! -e "$kept.after" ]
 }
 t_dumped() { # a file read out of the disk by half
   from "$1" dumped; fresh; echo "a file of the person's" > "$w/file"
@@ -36,18 +32,17 @@ t_dumped() { # a file read out of the disk by half
   by=:; ! dumped disk file "$w/out"
 }
 t_first_disk() { # the first kept disk, no room for it
-  from "$1" kept_place kept_ready; fresh; kept=$w/kept.img dir=$w kept_label=x; echo "the whole disk" > "$w/prompt.img"
-  kept_lock() { :; }; kept_adopt() { return 1; }; kept_renew() { :; }; kept_why() { :; }; sync() { :; }; tune2fs() { :; }
+  from "$1" kept_place kept_named kept_ready; fresh; kept=$w/kept.img dir=$w kept_label=x; echo "the whole disk" > "$w/prompt.img"
+  kept_lock() { :; }; kept_adopt() { return 1; }; kept_renew() { :; }; kept_why() { :; }; kept_state() { echo closed; }; sync() { :; }; tune2fs() { :; }
   (cp() { half "$@"; }; kept_ready) > "$t/said" 2>&1; [ ! -e "$kept" ] && [ ! -e "$kept.new" ] && grep -q "can't be made: is there room" "$t/said" && kept_ready && cmp -s "$w/prompt.img" "$kept"
 }
 t_left_start() { # and while it stays, no machine is started, which would write its own over it
-  from "$1" kept_place kept_adopt kept_ready; fresh; kept=$w/kept.img dir=$w; echo before > "$kept"; echo after > "$kept.after"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
-  kept_lock() { :; }; kept_renew() { :; }; kept_why() { :; }; sync() { :; }
+  from "$1" kept_place kept_say kept_same kept_named kept_yields kept_aside kept_adopt kept_ready; raw="" taking=""; own() { return 1; }; fresh; kept=$w/kept.img dir=$w; echo before > "$kept"; echo after > "$kept.after"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
+  kept_lock() { :; }; kept_renew() { :; }; kept_why() { :; }; kept_state() { echo closed; }; sync() { :; }
   ! (mv() { return 1; }; kept_ready) > "$t/said" 2>&1 && [ "$(cat "$kept.after")" = after ] && grep -q 'no machine is started' "$t/said" && (kept_ready) > "$t/said" 2>&1 && [ "$(cat "$kept")" = after ]
 }
-good t_left_start "$user" "a start while it stays"; bad t_left_start "$user" '[ ! -e "$kept.after" ] || { echo "boot-user: no machine' 'true || { echo "boot-user: no machine' "a machine is started over it"
-good t_left "$user" "what a machine left"; bad t_left "$user" '! kept_place "$kept.after" || return 0' 'kept_place "$kept.after" && return 0; rm -f "$kept.after"' "what a machine left is deleted"
-good t_faulty_left "$user" "a disk that isn't whole"
+good t_left_start "$user" "a start while it stays"; bad t_left_start "$user" '{ [ ! -e "$kept.after" ] && [ ! -e "$kept.after.part" ]; } || { echo "boot-user: no machine' 'true || { echo "boot-user: no machine' "a machine is started over it"
+good t_left "$user" "what a machine left"; bad t_left "$user" 'elif kept_place "$kept.after"; then took=0' 'elif kept_place "$kept.after"; then took=0; elif rm -f "$kept.after"; then :' "what a machine left is deleted"
 good t_dumped "$user" "a file read out by half"; bad t_dumped "$user" '[ -n "$size" ] && [ -f "$3" ] && [ "$(stat -c %s "$3")" = "$size" ]' '[ -n "$size" ]' "a file read out by half passes"
 good t_first_disk "$user" "the first kept disk"; bad t_first_disk "$user" 'cp "$dir/prompt.img" "$kept.new" && tune2fs' 'cp "$dir/prompt.img" "$kept.new"; tune2fs' "the half of it is kept"
 

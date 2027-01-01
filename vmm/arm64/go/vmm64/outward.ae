@@ -1,0 +1,23 @@
+;; The way out of this monitor, and what closes behind it. Every build but one has neither the list nor the code: bin/vmm64 --outside alone links the list's digest in
+;; (outside.ae, outsideList) and compiles open.ae, so that no other program here can make a connection, whatever it is told.
+(in-ns 'go.vmm64)
+
+(go/file "outward.go"
+  :imports [[fmt "fmt"]])
+
+(go/var
+  ^{:doc "opens makes the real outside, in the one build that has it (open.ae).\n"} ^{:tag (func [^{:tag (* policy)} p] [outside error])} opens)
+(go/var
+  ^{:doc "closes shuts the program in for good, before the guest's first instruction: nothing may come in, and with SOCKETS some may go out.\n"} ^{:tag (func [^bool sockets] [error])} closes)
+
+(go/func shut "shut closes the wall that this system has, for a machine with the network NET. Without one there is no real outside.\n" ^error [^string net]
+  (cond (!= closes nil)
+    (return (closes (!= net "inside")))
+    (!= net "inside")
+    (return (fmt/Errorf "no wall can be put around this program, and without one there is no way out")))
+  nil)
+
+(go/func outward "outward says for which list this program has a way out.\n" ^string []
+  (when (or (== outsideList "") (== opens nil))
+    (return "the real outside is closed in this program"))
+  (+ "the real outside, for the list of SHA-256 " outsideList " alone"))

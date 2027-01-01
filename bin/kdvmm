@@ -43,7 +43,7 @@ printed() {
 go_() {
   local d=$1; shift
   [ -x "$LISPM_GO" ] || { echo "kdvmm: no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)" >&2; return 1; }
-  (cd "$d" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS= GOPROXY=off GOCACHE=$LISPM_STORE/gocache GOTOOLCHAIN=local "$LISPM_GO" "$@" 2>&1) | sed -E 's#\[/[^]]*\.go:[0-9:]+\]##g; s#(^|[[:space:]])(\./|kdvmm/)?([a-z0-9_]+\.ae:[0-9])#\1vmm/go/kdvmm/\3#g'
+  (cd "$d" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOENV=off GOFLAGS= GOPROXY=off GOCACHE=$LISPM_STORE/gocache GOTOOLCHAIN=local "$LISPM_GO" "$@" 2>&1) | sed -E 's#\[/[^]]*\.go:[0-9:]+\]##g; s#(^|[[:space:]])(\./|kdvmm/)?([a-z0-9_]+\.ae:[0-9])#\1vmm/go/kdvmm/\3#g'
 }
 case $how in
   --go) [ -n "${2:-}" ] && [ ! -e "$2" ] || { echo "kdvmm --go DIR: a directory that isn't there yet" >&2; exit 2; }

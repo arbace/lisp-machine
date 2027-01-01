@@ -285,15 +285,16 @@
 ;; bin/boot-user's rules and words (plan/USER.md, "What is on the disk, and what stays").
 (def kept-label "demo-kept-1")
 
-(defn kept-why "Why FILE can't be the user's disk; nil when it can." [file]
+(defn- minor? "A fault that e2fsck only mentions: the superblock's own sums of what is free, which Linux makes anew." [fault] (str/starts-with? fault "the disk counts "))
+(defn kept-why "Why FILE can't be the user's disk; nil when it can. The label is the guest's to write, and a terminal shows it: nothing but plain letters of it is said." [file]
   (let [sb (try (with-open [f (RandomAccessFile. (str file) "r")] (diskfs/superblock f)) (catch Exception _ nil))]
     (cond (nil? sb) "it is no whole ext2 disk"
-          (not= kept-label (:label sb)) (str "it is of another version of the machine: its label is '" (:label sb) "', not '" kept-label "'")
+          (not= kept-label (:label sb)) (str "it is of another version of the machine: its label is '" (str/replace (:label sb) #"[^ -~]" "?") "', not '" kept-label "'")
           (not= (.length (File. (str file))) (* (long (:blocks sb)) (long (:bs sb)))) "it is cut short"
-          (not= 1 (:state sb)) "the machine that wrote it did not halt"
-          :else (let [faults (diskfs/check file)]
+          (not= 1 (:state sb)) "it isn't marked closed: its machine did not halt, or could not close it"
+          :else (let [faults (remove minor? (diskfs/check file))]
                   (when (seq faults)
-                    (spit (str (place :kept) ".fsck") (str (str/join "\n" faults) "\n"))
+                    (try (spit (str (place :kept) ".fsck") (str (str/join "\n" faults) "\n")) (catch java.io.IOException _)) ; (no room for that text is no fault)
                     (str "the check finds faults in it (" (place :kept) ".fsck)"))))))
 
 (defn- relabel! "The label of the disk FILE, in its superblock and its copies." [file label]
@@ -310,26 +311,118 @@
 
 (defn- boot-id [] (slurp "/proc/sys/kernel/random/boot_id"))
 
+(def ^:private raw "Does the terminal show a line feed as nothing more than that?" (atom false))
+(defn- kept-say [& ws] (err "boot-user: " (apply str ws) (when @raw "\r")))
+(defn- mode-of "PATH's own mode, a link's not its file's; nil where nothing is." [p] (try (long (get (disk/attrs p) "mode")) (catch java.io.IOException _ nil)))
+(defn- real-file? [p] (= 0100000 (bit-and (or (mode-of p) 0) 0170000)))
+(defn- same-bytes? [a b]
+  (and (exists? a) (exists? b) (= (.length (File. (str a))) (.length (File. (str b)))) (java.util.Arrays/equals ^bytes (Files/readAllBytes (path a)) ^bytes (Files/readAllBytes (path b)))))
+(defn- same-disk? "Does the disk of A hold nothing that B's doesn't, byte for byte or by its files (diskfs/holds)? What can't be told is no." [a b]
+  (or (same-bytes? a b) (and (exists? a) (exists? b) (diskfs/same? a b))))
+(def ^:private taking "Does a machine wait for the answer to a save (kept-take)?" (atom false))
+(defn- put-aside "The disks put aside earlier, by their names." []
+  (let [f (File. ^String (place :kept)), before (str (.getName f) ".left-")]
+    (for [n (sort (.list (.getParentFile f))) :when (str/starts-with? n before), :let [p (str (.getParent f) "/" n)] :when (real-file? p)] p)))
+(defn- dated "SECONDS since 1970 as 20270101T060233Z." [seconds]
+  (.format (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") (.atZone (java.time.Instant/ofEpochSecond seconds) java.time.ZoneOffset/UTC)))
+
+(defn- same-as
+  "The disk here that holds what the disk of A holds: of the kept one and the three newest of those put aside, where they have its size. A double costs room and no more, and who
+  waits for a save waits for no comparison of files. Comparing the bytes takes no time; comparing the files does, so it is said before."
+  [a]
+  (let [size #(.length (File. ^String %)), date #(quot (.lastModified (File. ^String %)) 1000)
+        sized (filter #(= (size %) (size a)) (put-aside)), others (concat (filter #(and (exists? %) (= (size %) (size a))) [(place :kept)]) (take 3 (reverse (sort-by (juxt date identity) sized))))]
+    (or (first (filter #(same-bytes? a %) others))
+        (when (and (seq others) (not @taking))
+          (kept-say "what the machine left is compared with your disk, file by file; that takes some seconds")
+          (first (filter #(same-disk? a %) others))))))
+(defn- kept-named
+  "The name of the place where what this machine leaves is put aside: the date of its start and the first eight of this computer's own start, in .start beside the disk, where the next
+  start and kept-take find it. No disk that is there has it, or a name that begins with it. An earlier checkout writes .boot and no .start: a .start older than .boot is another machine's."
+  [new?]
+  (let [^String kept (place :kept), start (str kept ".start"), boot (str kept ".boot")
+        date (fn [p] (Files/getLastModifiedTime (path p) (make-array LinkOption 0)))
+        there (when (and (not new?) (real-file? start) (not (and (exists? boot) (pos? (compare (date boot) (date start)))))) (str/trim (slurp start)))]
+    (if (and there (re-matches #"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}(\.[0-9]+)?" there)) there
+      (let [names (.list (.getParentFile (File. kept))), base (str (dated (quot (System/currentTimeMillis) 1000)) "-" (subs (boot-id) 0 8))
+            n (first (remove (fn [n] (some #(str/starts-with? % (str (.getName (File. kept)) ".left-" n)) names)) (cons base (map #(str base "." %) (iterate inc 2)))))]
+        (try (spit start (str n "\n")) (catch java.io.IOException _ (when new? (die "boot-user: " start " can't be written: is there room? No machine is started"))))
+        n))))
+(defn- kind "A fault's kind and its inode or name, without the numbers that change as the disk is written on: what is free, a file's blocks and size." [fault]
+  (-> fault (str/replace #" counts \d+ (free blocks|free inodes|directories|sectors|links) and has \d+$" " counts $1") (str/replace #"( bitmap differs:).*" "$1")
+      (str/replace #"( past its size of| a directory of| a link to a name of) \d+ bytes$" "$1")))
+(defn- kept-state "[closed? faults] of the disk FILE: whether its superblock says closed, and the kinds of what the check finds in it." [file]
+  (let [have (.length (File. (str file))), sb (try (with-open [f (RandomAccessFile. (str file) "r")] (diskfs/superblock f)) (catch Exception _ nil))]
+    (cond (nil? sb) [false [(str "no ext2, " have " bytes")]]
+          (not= have (* (long (:blocks sb)) (long (:bs sb)))) [(= 1 (:state sb)) [(str "cut short, " have " bytes")]]
+          :else [(= 1 (:state sb))
+                 (vec (for [f (try (diskfs/check file) (catch Exception e [(str "not to be checked: " (.getMessage e))])) :when (not (or (minor? f) (str/starts-with? f "it isn't marked clean")))]
+                        (kind f)))])))
+(defn- yields? "Does what a machine left give way to what it left later, by their states? When the later one is closed if the earlier one is, and has the same faults or none." [[closed faults] [closed-later faults-later]]
+  (and (or closed-later (not closed)) (or (empty? faults-later) (= faults faults-later))))
+
+(defn- kept-aside
+  "What a machine left and can't be gone on with, WHY, is somebody's work all the same. It is put aside beside the kept disk, as .left- and the name of its machine's start, unless it is empty or
+  holds what a disk that is here holds. What a machine leaves later takes the place of what it left before only where nothing is worse in it (yields?); else it gets a
+  second name, and what was cut short has -cut in it. No program deletes one. bin/boot-user's kept_aside is the same."
+  [why]
+  (let [kept (place :kept), after (str kept ".after"), none? (zero? (.length (File. after))), same (when-not none? (same-as after))]
+    (cond
+      (or none? (= same kept)) (delete! after)
+      same (do (delete! after) (kept-say "what the machine left can't be your disk (" why "); the same, but for times, is put aside already: " same))
+      :else
+      (let [n (str kept ".left-" (kept-named false) (when (#{"it is cut short" "it is no whole ext2 disk"} why) "-cut"))
+            state (kept-state after)
+            to (first (filter #(or (nil? (mode-of %)) (and (real-file? %) (yields? (kept-state %) state))) (cons n (map #(str n "-" %) (iterate inc 2)))))
+            earlier? (exists? to)]
+        (if-let [e (try (move! after to) nil (catch Exception e e))]
+          (kept-say "what the machine left can't be your disk (" why ") and could not be put aside: it stays as " after ": " (.getMessage ^Exception e))
+          (do (kept-say "what the machine left can't be your disk (" why "); it is put aside" (when earlier? ", in the place of what the same machine left before") ": " to)
+              (when-not earlier?
+                (let [all (put-aside), bytes (reduce + (map #(.length (File. ^String %)) all))]
+                  (when (<= 3 (count all))
+                    (kept-say (count all) " such disks lie beside yours now, " (quot (+ bytes 1048575) 1048576) " MiB; no program deletes them, that is yours to do: " kept ".left-*"))))))))))
+
 (defn kept-adopt
-  "The disk that a machine left takes the user's place when it is whole and its machine halted; else that stays. One left by a program that was killed is
+  "The disk that a machine left takes the user's place when it is whole and its machine halted; else that stays, and the other is put aside. One left by a program that was killed is
   taken at the next start, but not after the host itself went down: then what looks whole may lack its blocks."
   []
-  (let [kept (place :kept), after (str kept ".after")]
-    (when (.isFile (File. after))
-      (if (and (exists? (str kept ".boot")) (= (slurp (str kept ".boot")) (boot-id)) (nil? (kept-why after)))
-        (try (kept-place after) true
-             (catch Exception e
-               (when (exists? after)
-                 (err "boot-user: the disk that the machine left is whole and could not take your disk's place: it stays as " after ", and the next start tries again: " (.getMessage e)))
-               false))
-        (do (delete! after) false)))))
+  (let [kept (place :kept), after (str kept ".after"), part (str after ".part")
+        takes? (fn []
+                 (if-let [why (or (kept-why after)
+                                  (when-not (and (exists? (str kept ".boot")) (= (slurp (str kept ".boot")) (boot-id))) "this computer was started anew since, and it may lack what was written last"))]
+                   (do (kept-aside why) false)
+                   (try (kept-place after) true
+                        (catch Exception e
+                          (when (exists? after)
+                            (kept-say "the disk that the machine left is whole and could not take your disk's place: it stays as " after ", and the next start tries again: " (.getMessage e)))
+                          false))))]
+    (loop [took false]
+      (cond (.isFile (File. after)) (let [took (takes?)] (if (exists? after) false (recur took)))
+            (or (exists? after) (not (.isFile (File. part)))) (and took (not (exists? after)))
+            ;; what the monitor was writing when it was killed, or when there was no more room, is .after.part: later than an .after that stays from before, so it comes after that one, and what becomes of it is the answer
+            (try (move! part after) true (catch Exception e (kept-say "what the machine left stays as " part ": " (.getMessage e)) false))
+            (do (when took (kept-say "what the machine left before is your disk now; what it wrote last comes next")) (recur false))
+            :else false))))
 
-(defn- kept-lock "One machine at a time: two would each write its own. The monitor inherits the lock, so it holds as long as the machine runs." []
+(def ^:private mask "Which rights a new file didn't get before the lock was taken." (atom nil))
+(defn- private! "Of these files those that others could read are put right, and one line says which (bin/lib/private.bash)." [files]
+  (when-let [opened (seq (for [f files, :let [m ((term 'Private) (str f))] :when (pos? m)] (format " %s (was %o)" f m)))]
+    (say "boot-user: others on this computer could read these files of yours, now only you can:" (str/join opened))))
+(defn- kept-end [fd] (when-let [m @mask] ((term 'Umask) m) (reset! mask nil)) ((term 'Unlock) fd))
+(defn- kept-lock
+  "One machine at a time: two would each write its own. The monitor inherits the lock, so it holds as long as the machine runs. What is made of this disk from
+  here on, the monitor's file too, is for its person alone, until kept-end."
+  []
   (let [kept (place :kept)]
+    (reset! mask ((term 'Umask) 077))
     (mkdirs (.getParent (File. ^String kept)))
     (loop [i 0]
       (let [fd ((term 'Lock) (str kept ".lock"))]
-        (cond (>= fd 0) fd
+        (when (= fd -2) (die "boot-user: " kept ".lock can't be opened"))
+        (when (= fd -3) (die "boot-user: " kept " can't be locked where it lies, and two machines on it would take each other's disks: nothing was started or changed\n"
+                             "boot-user: KEPT=0 bin/boot-user tty starts one with a fresh disk, which nothing keeps; a store on a file system with locks (LISPM_STORE) can keep one"))
+        (cond (>= fd 0) (do (private! (concat (map #(str kept %) ["" ".after" ".after.part" ".new" ".boot" ".start" ".lock" ".fsck"]) (put-aside))) fd)
               (< i 10) (do (Thread/sleep 500) (recur (inc i)))   ; what a machine leaves behind may still be at its end
               :else (die "boot-user: another machine runs on your disk, " kept "; KEPT=0 bin/boot-user tty starts one with a fresh disk beside it"))))))
 
@@ -337,7 +430,7 @@
 
 (defn- kept-renew
   "The machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their time is the image's, 0); with ALL,
-  those too, the user's as NAME.yours."
+  those too, the user's as NAME.yours, or NAME.yours-2 and so on where that name is taken: what an earlier renewing put there stays."
   [all]
   (let [{:keys [dir kept repo]} @places
         t (str dir "/renew"), copy (str t "/disk")
@@ -350,26 +443,32 @@
           _ (doseq [f folders :when (and free? (nil? (there f)))] (diskfs/with-disk [d copy true] (diskfs/mkdir! d f)))
           files (concat kept-files (when free? (for [f forms] [f 0644])))
           done (diskfs/with-disk [image (str dir "/prompt.img")]
-                 (reduce (fn [[new left] [f mode]]
+                 (reduce (fn [[new left beside] [f mode]]
                            (let [want (diskfs/file-bytes image (str "/" f))
                                  [there old date] (diskfs/with-disk [d copy] (let [n (diskfs/lookup d (str "/" f))] [(some? n) (when (= :file (:type n)) (diskfs/content d n)) (:mtime n)]))
                                  cant (fn [] (die "boot-user: " f " can't be put on your disk; it stays as it was: " kept))]
-                             (cond (and there old (java.util.Arrays/equals ^bytes old ^bytes want)) [new left]
-                                   (and there (not= 0 date) (not all)) [new (conj left f)]
-                                   :else (do (when (and there (not old)) (cant))
-                                             (when (and there (not= 0 date))
-                                               (diskfs/with-disk [d copy true] (diskfs/put! d (str "/" f ".yours") old 0644)))
+                             (cond (and there old (java.util.Arrays/equals ^bytes old ^bytes want)) [new left beside]
+                                   (and there (not= 0 date) (not all)) [new (conj left f) beside]
+                                   :else (let [_ (when (and there (not old)) (cant))
+                                               yours (when (and there (not= 0 date))
+                                                       (diskfs/with-disk [d copy true]
+                                                         (let [same? #(let [n (diskfs/lookup d (str "/" %))] (and (= :file (:type n)) (java.util.Arrays/equals ^bytes (diskfs/content d n) ^bytes old)))
+                                                               y (first (filter #(or (nil? (diskfs/lookup d (str "/" %))) (same? %)) (cons (str f ".yours") (map #(str f ".yours-" %) (iterate inc 2)))))]
+                                                           (when-not (diskfs/lookup d (str "/" y)) (diskfs/put! d (str "/" y) old 0644))
+                                                           (when-not (same? y) (cant))
+                                                           y)))]
                                              (diskfs/with-disk [d copy true] (diskfs/put! d (str "/" f) want mode))
                                              (when-not (java.util.Arrays/equals ^bytes (diskfs/with-disk [d copy] (diskfs/file-bytes d (str "/" f))) ^bytes want) (cant))
-                                             [(conj new f) left]))))
-                         [[] []] files))
-          [new left] done
+                                             [(conj new f) left (if yours (conj beside yours) beside)]))))
+                         [[] [] []] files))
+          [new left beside] done
           new (distinct (map #(if (str/starts-with? % "commands/") "/commands" %) new))]
       (when (seq new)
         (when-let [why (kept-why copy)] (die "boot-user: your disk with the machine's new files: " why "; it stays as it was: " kept))
         (copy! copy (str kept ".new"))
         (kept-place (str kept ".new"))
-        (say "boot-user: the machine's own files on your disk are the new ones: " (str/join " " new)))
+        (say "boot-user: the machine's own files on your disk are the new ones: " (str/join " " new))
+        (when (seq beside) (say "boot-user: yours are beside them: " (str/join " " beside))))
       (when (seq left)
         (say "boot-user: these of the machine's files are as you changed them, not the machine's: " (str/join " " left) " (bin/boot-user kept-renew puts the machine's in, yours beside them)"))
       (delete! copy) (delete! t))))
@@ -378,8 +477,9 @@
   (let [{:keys [dir kept]} @places
         fd (kept-lock)]
     (when (kept-adopt) (say "boot-user: the disk of your last machine, which halted, is kept"))
-    (when (exists? (str kept ".after")) (die "boot-user: no machine is started: it would write over what your last one left"))
+    (when (or (exists? (str kept ".after")) (exists? (str kept ".after.part"))) (die "boot-user: no machine is started: it would write over what your last one left"))
     (spit (str kept ".boot") (boot-id))
+    (kept-named true)
     (when-not (exists? kept)
       (copy! (str dir "/prompt.img") (str kept ".new"))
       (relabel! (str kept ".new") kept-label)
@@ -390,12 +490,18 @@
     fd))
 
 (defn kept-take "The monitor's, which holds the lock: the machine asked for its disk to be kept now ((keep), or the editor's save)." []
-  (when-let [why (kept-why (str (place :kept) ".after"))] (err "boot-user: the machine's disk: " why))
-  (when-not (kept-adopt) (die "")))
+  (reset! raw true) (reset! taking true)
+  (when-not (kept-adopt)
+    (if (exists? (str (place :kept) ".after")) (die "") (do (flush) (.halt (Runtime/getRuntime) 3)))))   ; 3: it can't be the disk, and is put aside; the monitor tells the machine so
 
 (defn- quoted [s] (str "'" (str/replace (str s) "'" "'\\''") "'"))
 (defn- stamp [p] (let [a (disk/attrs p)] [(get a "ino") (str (get a "lastModifiedTime"))]))
 
+(defn- ended? "Did the machine come to its own end, by the monitor's words?" [errs] (boolean (re-find #"(?m)^kdvmm: (system halted|powered off|the machine ended)" errs)))
+(defn- end-said "How a machine ended whose disk didn't take the kept one's place." [errs]
+  (cond (re-find #"(?m)^kdvmm: the machine ended" errs) "The machine ended, and its disk could not be written whole (above)."
+        (ended? errs) "The machine halted, but its disk can't take the place of yours (above)."
+        :else "The machine did not halt."))
 (defn tty
   "A boot in which you type; (halt) ends it, or Ctrl-]. What you write is kept in your own disk file unless KEPT=0."
   []
@@ -423,27 +529,29 @@
                               more)
           _ (say "boot-user: the kernel, then Arbace's prompt in some seconds; (halt) ends it, Ctrl-] pulls the plug")
           _ (when-not (zero? ((term 'Raw) 0)) (die "boot-user tty: the terminal can't be set"))
+          _ (reset! raw true)
           [status signal] (try (seq ((term 'Run) (str/join "\u0000" argv) (str dir "/tty.err")))
                                (catch Throwable e ((term 'SetModes) 0 modes) (throw e)))]
       ;; the disk first, whatever becomes of the terminal; only then a word on it
       ((term 'Deaf))
-      (let [adopted (and keep? (kept-adopt))]
+      (let [adopted (and keep? (kept-adopt)), errs (try (slurp (str dir "/tty.err")) (catch java.io.IOException _ ""))] ; (the terminal is put right first, whatever can be read)
         ((term 'SetModes) 0 modes)
+        (reset! raw false)
         (if (pos? signal)
           (.halt (Runtime/getRuntime) (int (+ 128 signal)))
-          (do (say) (print (slurp (str dir "/tty.err"))) (flush)
+          (do (say) (print errs) (flush)
               (when keep?
                 (cond adopted (say "boot-user: your disk is kept: " kept)
-                      (exists? (str kept ".after")) (say "boot-user: the machine halted; its disk is " kept ".after (above)")
-                      (not= (stamp kept) was) (say "boot-user: the machine did not halt: your disk is as the last (keep) or save in the editor left it, at "
+                      (exists? (str kept ".after")) (say "boot-user: " (end-said errs) " What it left is " kept ".after (above)")
+                      (not= (stamp kept) was) (say "boot-user: " (end-said errs) " Your disk is as the last (keep) or save in the editor left it, at "
                                                    (.format (java.time.format.DateTimeFormatter/ofPattern "HH:mm:ss")
                                                             (.atZone (.toInstant (Files/getLastModifiedTime (path kept) (make-array LinkOption 0))) java.time.ZoneOffset/UTC))
                                                    " UTC")
-                      :else (say "boot-user: the machine did not halt: your disk is as it was before this start"))
-                (when (re-find #"(?m)^kdvmm: panic" (slurp (str dir "/tty.err")))
+                      :else (say "boot-user: " (end-said errs) " Your disk is as it was before this start"))
+                (when (re-find #"(?m)^kdvmm: panic" errs)
                   (say "boot-user: if a change of yours to the machine's own files stops it from starting: bin/boot-user kept-renew")))
-              (when lock ((term 'Unlock) lock))
-              (when-not (zero? status) (die ""))))))))
+              (when lock (kept-end lock))
+              (when (or (pos? status) (and keep? (not adopted) (ended? errs))) (die ""))))))))
 
 ;; ---------------------------------------------------------------- the checker's control
 (defn control
@@ -483,13 +591,18 @@
            "tty" (do (tty) more)
            "control" (do (control) more)
            "kept-take" (do (kept-take) more)
-           "kept-renew" (do (ready) ((term 'Unlock) (kept-ready true)) more)
-           "kept-reset" (let [fd (kept-lock)] (delete! (place :kept)) (delete! (str (place :kept) ".after")) ((term 'Unlock) fd)
-                          (say "boot-user: the next start makes your disk anew") more)
+           "kept-renew" (do (ready) (kept-end (kept-ready true)) more)
+           "kept-reset" (let [fd (kept-lock), left (map #(str (place :kept) %) [".after" ".after.part"])]
+                          (doseq [f left :when (exists? f)] (say "boot-user: what a machine left and had not taken your disk's place yet is deleted with it: " f))
+                          (delete! (place :kept)) (run! delete! left)
+                          (say "boot-user: the next start makes your disk anew")
+                          (doseq [p (put-aside)] (say "boot-user: put aside earlier, and still there: " p))
+                          (kept-end fd) more)
            "check" (let [faults (diskfs/check (first more))]
                      (doseq [f faults] (say f))
                      (if (seq faults) (die "") (say (first more) ": no fault found"))
                      (rest more))
+           "same" (let [[a & others] more] (if-let [b (first (filter #(same-disk? a %) others))] (say b) (die "")) nil) ; the first of the others that holds what A holds
            "ls" (do (listing (first more)) (rest more))
            "mkfs" (let [[out dir mib] more
                         mib (or (some-> mib parse-long) (die "machine: mkfs IMAGE DIRECTORY MIB"))]
@@ -501,7 +614,7 @@
                      (.flush System/out)
                      (drop 2 more))
            "wanted" (let [[record out] more] (spit out (wanted (slurp record))) (drop 2 more))
-           (die "machine: " step " is no step (first image exe-disk run self tty kept-renew kept-reset control mkfs check ls cat wanted)")))))
+           (die "machine: " step " is no step (first image exe-disk run self tty kept-renew kept-reset control mkfs check same ls cat wanted)")))))
     (catch Exception e
       (if (::said (ex-data e))
         (do (when-not (= "" (.getMessage e)) (err (.getMessage e))) (flush) (.halt (Runtime/getRuntime) 1))

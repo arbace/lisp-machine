@@ -1,0 +1,16 @@
+# bash, git and curl in the machine, with the outside that is invented in the program. Nothing leaves it
+id; uname -rm; tty; ls /sys/class/net; cat /etc/resolv.conf
+echo $BASH_VERSION; echo $((6 * 7)); busybox | head -1 | cut -c1-16; echo hello | gzip | gunzip | sha256sum | cut -c1-16
+git --version; mkdir w && cd w && git init -q -b main . && git config user.name lisp && git config user.email lisp@lispm.test && echo one > a && git add a && git commit -q -m one && git log --oneline | wc -l; cd
+curl --version | head -1 | cut -d' ' -f1-2; ls -ld /exe/arbace | cut -c1-10
+touch /etc/x; su -c true; cat /etc/shadow
+curl -0 -sS http://web.test/; echo "status $?"
+curl -0 -sS https://web.test/; echo "status $?"
+curl -0 -sS -o root.pem http://web.test/root.pem; cat /etc/ssl/certs/ca-certificates.crt root.pem > both.pem
+curl -0 -sS --cacert both.pem https://web.test/; echo "status $?"
+curl -0 -sS --cacert both.pem https://echo.test/; echo "status $?"
+curl -0 -sS --cacert both.pem https://web.test/64m | sha256sum | cut -c1-64
+curl -0 -sS http://web.test/short | wc -c
+git -c http.sslCAInfo=$HOME/both.pem ls-remote https://web.test/a.git
+for u in http://other.test/ http://home.test/ http://web.test:81/ http://192.0.2.77/ http://10.0.2.2:22/ http://169.254.169.254/ http://closed.test/; do curl -0 -sS -m 20 $u > out 2>&1; echo "$u: status $?"; done
+exit

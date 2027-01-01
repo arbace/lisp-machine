@@ -1,7 +1,8 @@
+;; The tests of the cage, and of the real outside, which is only asked what it would do. arm64's program (vmm/arm64) takes them too, whose printer passes over the in-ns.
 (in-ns 'go.kdvmm)
 
 (go/file "cage_test.go"
-  :imports [[sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [netip "net/netip"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [runtime "runtime"]
+  :imports [[sha256 "crypto/sha256"] [context "context"] [errors "errors"] [fmt "fmt"] [net "net"] [netip "net/netip"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [runtime "runtime"]
             [slices "slices"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [testing "testing"]])
 
 (go/const minus (bit-not (conv uintptr 0)))
@@ -31,14 +32,16 @@
     (when (!= (len w) 3)
       (.Skip t "TestCage's child"))
     (let [(values i _) (strconv/Atoi (aget w 0))
-        (values ask said) (values (make (chan bool)) (make (chan syscall/Errno)))]
+        (values ask said there) (values (make (chan bool)) (make (chan syscall/Errno)) (make (chan bool)))]
       (go ((fn [] ; a thread of its own, there before the cage
             (runtime/LockOSThread)
+            (>! there true)
             (<! ask)
             (let [r (aget cageRows i)
                 (values _ _ e) (syscall/RawSyscall6 (.-number r) (aget (.-args r) 0) (aget (.-args r) 1) (aget (.-args r) 2) (aget (.-args r) 3)
                                  (aget (.-args r) 4) 0)]
               (>! said e)))))
+      (<! there) ; else it could come to be behind the cage, and inherit it
       (when (!= (aget w 1) "none")
         (when [err (cage (== (aget w 1) "outside"))] (!= err nil)
           (.Fatal t err)))
@@ -109,10 +112,22 @@
     (.Fatal t "the filter has no end")
     0))
 
+(go/var ^{:doc "hostCalls change the host: mount and its kin, modules, a kernel, namespaces, others' memory, bpf; written here a second time, by each architecture's table.\n"} hostCalls (lit (map string (slice uint32))
+    ["amd64" (lit _ 155 161 165 166 169 175 176 246 272 298 308 310 311 313 320 321 428 429 430 431 432 442)]
+    ["arm64" (lit _ 39 40 41 51 97 104 105 106 142 241 268 270 271 273 280 294 428 429 430 431 432 442)]))
+
+(go/func TestCageNumbers "The rows' numbers a second time, by each architecture's table: the rows have them from the cage's own file, and a wrong one would be wrong in both.\n" [^{:tag (* testing/T)} t]
+  (let [want (aget (lit (map string (array 12 uintptr))
+                ["amd64" (lit _ 50 43 288 425 59 322 101 438 0x40000032 49 53 41)]
+                ["arm64" (lit _ 201 202 242 425 221 281 117 438 0x400000c9 200 199 198)]) runtime/GOARCH)]
+    (range [i r cageRows]
+      (when (!= (.-number r) (aget want i))
+        (.Errorf t "%s: %d, not %d" (.-what r) (.-number r) (aget want i))))))
+
 (go/func TestCageFilter
   "The sockets that may be made are tried here alone, on the filter and not on the kernel, for there one would come to be.\n"
   [^{:tag (* testing/T)} t]
-  (let [(values ^:const no ^:const x64) (values (bit-or seccompErrno (conv uint32 syscall/EACCES)) auditArchX8664)
+  (let [(values ^:const no ^:const ours) (values (bit-or seccompErrno (conv uint32 syscall/EACCES)) auditArch)
       (values in out) (values (cageFilter false) (cageFilter true))]
     (range [_ c (lit (slice (struct
               ^uint64 family ^uint64 kind ^uint64 proto
@@ -125,9 +140,9 @@
       (let [want (conv uint32 no)]
         (when (.-ok c)
           (set! want seccompAllow))
-        (when [v (verdict t out x64 sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v want)
+        (when [v (verdict t out ours sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v want)
           (.Errorf t "socket %+v: %#x" c v))
-        (when [v (verdict t in x64 sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v no)
+        (when [v (verdict t in ours sysSocket (.-family c) (.-kind c) (.-proto c))] (!= v no)
           (.Errorf t "socket %+v, inside: %#x" c v))))
     (range [_ f (lit (slice (slice bpf)) in out)]
       (for [n (conv uint32 0)] (< n 600) (inc! n)
@@ -137,11 +152,11 @@
               (set! want seccompKillProcess)
               (== (.-number r) (conv uintptr n))
               (set! want no)))
-          (when (slices/Contains (lit (slice uint32) 155 161 165 166 169 175 176 246 272 298 308 310 311 313 320 321 428 429 430 431 432 442) n)
+          (when (slices/Contains (aget hostCalls runtime/GOARCH) n)
             (set! want seccompKillProcess)) ; what changes the host is tried here alone, on the filter: mount and its kin, modules, a kernel, namespaces, others' memory, bpf
-          (when [v (verdict t f x64 n 0x7fff)] (!= v want)
+          (when [v (verdict t f ours n 0x7fff)] (!= v want)
             (.Errorf t "call %d: %#x" n v))
-          (when (or (!= (verdict t f 0x40000003 n) seccompKillProcess) (!= (verdict t f x64 (bit-or x32Bit n)) seccompKillProcess))
+          (when (or (!= (verdict t f 0x40000003 n) seccompKillProcess) (!= (verdict t f ours (bit-or x32Bit n)) seccompKillProcess))
             (.Errorf t "call %d by another architecture" n)))))))
 
 (go/func TestLastQuestion
@@ -195,6 +210,8 @@
         (.Error t "the list itself" err))
       (when [why (netRefusal "outside" "n" "l" false false)] (!= why "")
         (.Error t why))
+      (when [why (netRefusal "outside" "n" "l" false true)] (not (strings/Contains why "a clock that is set by hand"))
+        (.Errorf t "with a clock of its own: %q" why))
       (range [_ s (lit (slice string) "" (+ list "example.com 443\n") (strings/Replace list " 443" " 80" 1) (strings/Replace list "claude.com 443\n" "" 1))]
         (when [(values _ err) (taken s)] (== err nil)
           (.Errorf t "another list is taken: %q" s)))
@@ -230,6 +247,28 @@
               (.Error t err))
             (when (or (== (asks a 80) nil) (== (asks a 8443) nil) (== (asks b 443) nil))
               (.Error t "refused, and then taken"))))))))
+
+(go/func TestOutsideOfThisHost
+  "The real outside as it is made here, and asked nothing: this host's own addresses are none to connect to, and a name is asked for as it stands, with the point that keeps the host's own domains away from it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values p err) (newPolicy "name.example 443\n")
+      (values mine e) (net/InterfaceAddrs)]
+    (when (or (!= err nil) (!= e nil) (== (len mine) 0))
+      (.Fatal t err e mine))
+    (newOutside p) ; (without a server for names it is an error; the policy has the addresses all the same)
+    (range [_ a mine]
+      (when (not (slices/Contains (.-mine p) (.Unmap (.Addr (netip/MustParsePrefix (.String a))))))
+        (.Errorf t "%v is this host's, and the policy doesn't know it" a)))
+    (let [(values o err) (outsideOf p "nameserver 192.168.1.1\n")
+        ^string got ""]
+      (when (!= err nil)
+        (.Fatal t err))
+      (set! (.-asks o) (fn [^context/Context _ ^string name] :results [(slice netip/Addr) error]
+          (set! got name)
+          (return nil nil)))
+      (.resolve o "name.example")
+      (when (!= got "name.example.")
+        (.Errorf t "asked for: %q" got)))))
 
 (go/func TestNetRefusal [^{:tag (* testing/T)} t]
   (range [_ c (lit (slice (struct

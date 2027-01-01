@@ -1,0 +1,6 @@
+;; On Linux what closes behind the program is kdvmm's cage (cage.ae), for the invented outside too: no file that a network needs is opened after it.
+(in-ns 'go.vmm64)
+
+(go/file "walls_linux.go")
+
+(go/func init [] (set! closes cage))

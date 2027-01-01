@@ -8,6 +8,7 @@
 (let [[r d i] *command-line-args*] (def checkout r) (def place d) (def image i))
 (def kept "The user's disk." (str place "/kept.img"))
 (def after "What a machine leaves beside it, until it is found whole." (str place "/kept.img.after"))
+(def part "And while it is being written." (str after ".part"))
 (def boot-user (str checkout "/bin/boot-user"))
 
 (def failed (atom false))
@@ -22,6 +23,7 @@
 ;; ---- the disk, looked at from the host
 (defn- there? [path] (.exists (host/file path)))
 (defn- size [path] (.length (host/file path)))
+(defn- written "How much of what a machine leaves the host has." [] (max (size after) (size part)))
 (defn- digest [path] (host/sha256 (host/bytes-of path)))
 (defn- debugfs "Changes the disk F by debugfs's commands." [f & commands] (doseq [c commands] (host/out-of {} "debugfs" "-w" "-R" c f)))
 (defn- inside "The text of the file F on the kept disk as it is now, or nil." [f]
@@ -114,7 +116,7 @@
              "KEPT=0 beside it: a fresh disk, which says so; the kept one untouched" all)
       (say m (write "/lost" "x"))
       (let [all (end! m plug)]
-        (trial (and (= was (digest kept)) (has? all "did not halt: your disk is as it was")) "the plug pulled: the disk is what it was, byte for byte, and that is said" all)))))
+        (trial (and (= was (digest kept)) (has? all "did not halt. Your disk is as it was")) "the plug pulled: the disk is what it was, byte for byte, and that is said" all)))))
 
 (defn- killed-while-it-runs []
   (let [was (digest kept), m (started), got (str (say m (show "/lost")) (say m (show "/my.ae")))]
@@ -126,8 +128,8 @@
   (let [was (digest kept), whole (size kept), partly? #(< 0 % whole)
         cut (loop [left 6]
               (let [m (started), _ (say m (write "/lost" "x")), ps (processes m)]
-                (press m "(halt)\r") (wait-for 60 1 #(do (hear m) (pos? (size after)))) (cut-off! ps) (end! m nil)
-                (let [cut (size after)] (if (or (partly? cut) (not= was (digest kept)) (= left 1)) cut (do (.delete (host/file after)) (recur (dec left)))))))
+                (press m "(halt)\r") (wait-for 60 1 #(do (hear m) (pos? (written)))) (cut-off! ps) (end! m nil)
+                (let [cut (written)] (if (or (partly? cut) (not= was (digest kept)) (= left 1)) cut (do (.delete (host/file after)) (.delete (host/file part)) (recur (dec left)))))))
         {:keys [answers status]} (visit {} (show "/lost") (show "/my.ae"))]
     (trial (and (partly? cut) (shown? answers "NOT THERE") (shown? answers "(def answer 42)") (= status 0))
            "kdvmm and the script killed in the middle of the save, the file cut short: the next start has the last whole disk" "cut at " cut " of " whole "\n" answers)))
@@ -160,7 +162,7 @@
     (trial (and ok (shown? got "in time")) "(keep): when the prompt says so the host has the file, for all is killed at that moment; the next start has it" got)
     (say m (write "/k2" "x"))
     (let [was (digest kept), all (end! m plug)]
-      (trial (and (= was (digest kept)) (has? all "did not halt: your disk is as it was before this start")) "what was written after it, and not kept, is lost with the plug" all))))
+      (trial (and (= was (digest kept)) (has? all "did not halt. Your disk is as it was before this start")) "what was written after it, and not kept, is lost with the plug" all))))
 
 (defn- saved-in-the-editor []
   (let [m (started)]
@@ -168,7 +170,7 @@
     (let [saved (until m "saved and kept: /k3.txt, 1 lines" 60)]
       (press m " and lost") (Thread/sleep 1000)
       (let [all (end! m plug)]
-        (trial (and saved (= "typed here" (inside "/k3.txt")) (has? all "did not halt: your disk is as the last (keep) or save in the editor left it, at "))
+        (trial (and saved (= "typed here" (inside "/k3.txt")) (has? all "did not halt. Your disk is as the last (keep) or save in the editor left it, at "))
                "a save in the editor is kept, and says so; then the plug, in the open editor: only what was typed since is lost, and nothing is asked" all)))))
 
 (defn- closed-after-keeping []
@@ -184,9 +186,9 @@
                        (doseq [line [(write "/n" old) "(keep)" (write "/n" new) (write own (str i))]] (say m line))
                        (let [ps (processes m)]
                          (press m "(keep)\r")
-                         (if (< i 6) (wait-for 20 1 #(pos? (size after))) (Thread/sleep (long (* 400 (.nextDouble draw)))))
+                         (if (< i 6) (wait-for 20 1 #(pos? (written))) (Thread/sleep (long (* 400 (.nextDouble draw)))))
                          (cut-off! ps)
-                         (let [partial (and (there? after) (< (size after) full))]
+                         (let [partial (< 0 (written) full)]
                            (Thread/sleep 500) ; the host's part of it may still end
                            (let [ok (and (whole?) (contains? #{[old nil] [new (str i)]} [(inside "/n") (inside own)]))] (end! m nil) {:ok ok :partial partial}))))))
         {:keys [answers]} (visit {} (show "/n"))]
@@ -214,7 +216,7 @@
   (refused "a disk that is none of these" "it is of another version of the machine: its label is 'user'" #(host/copy! image kept))
   (refused "a disk cut short" "it is" #(let [b (host/bytes-of kept)] (host/write! kept (host/latin (java.util.Arrays/copyOf b (int (quot (alength b) 2)))))))
   (refused "a file that is no disk" "it is no whole ext2 disk" #(host/write! kept (str/join (repeat 100 "no disk at all\n"))))
-  (refused "a disk of a machine that did not halt" "the machine that wrote it did not halt" #(debugfs kept "set_super_value state 0"))
+  (refused "a disk of a machine that did not halt" "it isn't marked closed: its machine did not halt" #(debugfs kept "set_super_value state 0"))
   (refused "a disk with a fault" "e2fsck finds faults in it" #(debugfs kept "clri /my.ae")))
 
 (defn- older-image "The machine's files as they were (test/older-user.ae: no words, no editor), the user's file with them." []
@@ -250,7 +252,7 @@
     (trial (and (shown? answers "typed before") (shown? answers "1")) "after kept-renew it starts, with all that was written" said answers))
   (let [{:keys [ok said]} (script "kept-reset")] (trial (and ok (not (there? kept))) "kept-reset forgets it" said)))
 
-;; ---- 7: the trials see a fault: boot-user with one rule taken out
+;; ---- 7: the trials see a fault: boot-user with one rule taken out. Each text stands once in it, in one line here behind (faulty: test/kept-own-test reads them so, and the reasons of (refused, without a guest
 (defn- faulty "The script of a checkout that is this one by links, but for OLD in bin/boot-user, NEW there." [old new]
   (let [at (host/file place "/faulty"), text (host/text boot-user), link! (fn [dir] (doseq [f (.list (host/file checkout dir)) :when (not (#{"bin" ".tmp" ".git" "boot-user"} f))]
                                                                                    (Files/createSymbolicLink (.toPath (host/file at dir "/" f)) (.toPath (host/file checkout dir "/" f)) (make-array FileAttribute 0))))
@@ -263,14 +265,14 @@
 
 (defn- controls []
   (visit {})
-  (let [was (digest kept), m (started :at (faulty "grep -q '^Filesystem state: *clean$' <<< \"$h\"" "true"))]
+  (let [was (digest kept), m (started :at (faulty "grep -q '^Filesystem state: *clean$' <<< \"$h\" || {" "true || {"))]
     (say m (write "/lost" "x")) (Thread/sleep 6000)
     (let [all (end! m plug)] (trial (not= was (digest kept)) "the control: without the question whether the machine halted, a pulled plug changes the disk" all)))
   (script "kept-reset")
-  (let [ok (kept-when-said? (started :at (faulty "kept_adopt || exit 1 ;;" "(sleep 3; kept_adopt) > /dev/null 2>&1 & ;;")) "/early")]
+  (let [ok (kept-when-said? (started :at (faulty "kept_adopt || { [ -e \"$kept.after\" ] || exit 3; exit 1; } ;;" "(sleep 3; kept_adopt) > /dev/null 2>&1 & ;;")) "/early")]
     (Thread/sleep 4000)
     (trial (not ok) "the control: a (keep) that is reported before the host has the bytes: at that moment the file is not there"))
-  (let [m (started), {:keys [up]} (visit {:at (faulty "flock -n 7 ||" "true ||")})]
+  (let [m (started), {:keys [up]} (visit {:at (faulty "said=$(flock -n 7 2>&1) || st=$?" "said=")})]
     (end! m) (trial up "the control: without the lock a second machine starts on the same disk"))
   (visit {} changed-words)
   (let [{:keys [answers]} (visit {:at (faulty "\"$date\" != 00000000" "\"$date\" = no")} "(println (some? (resolve (symbol \"words\" \"mine\"))))")]

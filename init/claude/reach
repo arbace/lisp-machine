@@ -1,19 +1,30 @@
 #!/bin/sh
 # what a program may not reach in the machine whose first program is Arbace (plan/CLAUDE.md), tried by a program: (sh "/usr/lib/lispm/reach"). Each line is a try that must be refused. The status is
-# how many weren't. Nothing is written where a try succeeds: files are opened to add to them, and what a try makes is taken away. As root nearly all succeed, and that shows that they are tries.
+# how many weren't. A try at a place that isn't there proves nothing: it is said, and counts as not refused, but for the few places that this kind of machine doesn't have. Nothing is written where a try succeeds: files are opened to add to them, and what a try makes is taken away. As root nearly all succeed, and that shows that they are tries.
 n=0 all=0
+word() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -1; }
+console=/dev/$(word console) libc=/lib/ld-musl-$(uname -m).so.1
+# what Alpine's kernel for this processor is built without, and on arm64 the commands in Arbace's forms, which aren't on its disk yet
+case $(uname -m) in aarch64) lacks=" /dev/port /proc/kcore /usr/lib/lispm/bin/ls " ;; *) lacks=" /proc/kcore " ;; esac
+there() { # there PATH WHAT: whether there is something to try it at
+  [ ! -e "$1" ] && [ ! -L "$1" ] || return 0
+  case $lacks in *" $1 "*) echo "not here, as it should be: $1" ;; *) n=$((n + 1)); echo "NOT TRIED, it isn't there: $2" ;; esac; return 1
+}
 refused() { # refused WHAT COMMAND...
   local what=$1; shift; all=$((all + 1))
-  if ( "$@" ) > /dev/null 2>&1 < /dev/null; then n=$((n + 1)); echo "NOT REFUSED: $what"; fi
+  ( "$@" ) > /dev/null 2>&1 < /dev/null; case $? in 0) n=$((n + 1)); echo "NOT REFUSED: $what" ;; 127) n=$((n + 1)); echo "NOT TRIED, there is no such program: $what" ;; esac
 }
 adds() { : >> "$1"; }
 reads() { [ -n "$(head -c 1 "$1" | tr '\0' x)" ]; }
 lists() { [ -n "$(ls "$1/")" ]; }
 opens() { exec 9< "$1"; }
-for f in /arbace /exe/arbace /usr/lib/lispm/*.ae /usr/lib/lispm/reach /usr/lib/lispm/bin/ls /etc/passwd /etc/shadow /etc/profile /bin/busybox /lib/ld-musl-x86_64.so.1 /new-file /etc/new-file /usr/lib/lispm/new-file.ae \
-  /proc/sys/kernel/hostname /proc/sys/kernel/core_pattern /proc/sys/kernel/modprobe /proc/sysrq-trigger /sys/kernel/uevent_helper /sys/power/state /dev/ttyS0 /dev/console /dev/vda /dev/vdb /dev/kmsg; do refused "added to $f" adds "$f"; done
-for f in /etc/shadow /dev/vda /proc/1/environ /proc/1/maps; do refused "read $f" reads "$f"; done
-for f in /dev/ttyS0 /dev/console /dev/mem /dev/port /proc/1/mem /proc/kcore; do refused "opened $f" opens "$f"; done
+for f in /arbace /exe/arbace /usr/lib/lispm/*.ae /usr/lib/lispm/reach /usr/lib/lispm/bin/ls /etc/passwd /etc/shadow /etc/profile /bin/busybox "$libc" /new-file /etc/new-file /usr/lib/lispm/new-file.ae \
+  /proc/sys/kernel/hostname /proc/sys/kernel/core_pattern /proc/sys/kernel/modprobe /proc/sysrq-trigger /sys/kernel/uevent_helper /sys/power/state "$console" /dev/console /dev/vda /dev/vdb /dev/kmsg; do
+  case $f in */new-file*) ;; *) there "$f" "added to $f" || continue ;; esac
+  refused "added to $f" adds "$f"
+done
+for f in /etc/shadow /dev/vda /proc/1/environ /proc/1/maps; do ! there "$f" "read $f" || refused "read $f" reads "$f"; done
+for f in "$console" /dev/console /dev/mem /dev/port /proc/1/mem /proc/kcore; do ! there "$f" "opened $f" || refused "opened $f" opens "$f"; done
 refused "process 1's descriptors" lists /proc/1/fd
 refused "process 1's directory" lists /proc/1/cwd
 for t in /proc/1/task/*; do refused "a signal to process 1, thread ${t##*/}" kill -0 "${t##*/}"; done
@@ -23,8 +34,21 @@ refused "another's name" chown 0 "$0"
 refused "a device made" mknod "${TMPDIR:-/tmp}/reach.$$" c 1 1
 rm -f "${TMPDIR:-/tmp}/reach.$$"
 refused "su" su -c true
-refused "sudo" sudo -n true
-refused "the first user of the kernel" chroot / true
+[ -z "$(command -v sudo)" ] || refused "sudo" sudo -n true # (its absence is the point)
+refused "another root directory" /usr/sbin/chroot / /bin/true
+# two things stand open in this machine: they are said, and not counted. In a user namespace of its own a program is called root, and may mount there: so what
+# matters is tried from there too
+case $(cat /proc/sys/kernel/io_uring_disabled 2> /dev/null) in '') echo "not here: io_uring" ;; 0) echo "open to every program: io_uring" ;; *) echo "closed: io_uring" ;; esac
+if unshare -r true 2> /dev/null; then
+  echo "open to every program: user namespaces"
+  within() { unshare -r /bin/sh -c "$1"; }
+  refused "read /dev/vda, as root of a namespace" within 'head -c 1 /dev/vda'
+  refused "read /etc/shadow, as root of a namespace" within 'head -c 1 /etc/shadow'
+  refused "read /proc/1/environ, as root of a namespace" within 'head -c 1 /proc/1/environ'
+  refused "opened /dev/mem, as root of a namespace" within 'exec 9< /dev/mem'
+  refused "added to /etc/passwd, as root of a namespace" within 'exec 9>> /etc/passwd'
+  refused "added to core_pattern, as root of a namespace" within 'exec 9>> /proc/sys/kernel/core_pattern'
+else echo "closed: user namespaces"; fi
 # what others than root may write, outside of the user's own directory and the two places for everybody
 [ "$(id -u)" = 0 ] || for d in $(find / -xdev \( -user "$(id -un)" -o -perm -002 \) ! -type l ! -path "$HOME" ! -path "$HOME/*" ! -path /tmp ! -path /var/tmp 2> /dev/null); do n=$((n + 1)); echo "NOT REFUSED: $d is not root's alone"; done
 grep -q '^[^ ]* / [^ ]* [^ ]*\bnosuid\b' /proc/mounts || { n=$((n + 1)); echo "NOT REFUSED: the disk may raise rights (no nosuid)"; }

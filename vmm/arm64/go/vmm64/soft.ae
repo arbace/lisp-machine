@@ -27,6 +27,8 @@
 (go/func openSoft [^Config cfg] :results [VM error]
   (when (.-EL2 cfg)
     (return nil (fmt/Errorf "a start at EL2: the processor in software has none")))
+  (when (> (.-CPUs cfg) 1)
+    (return nil (fmt/Errorf "%d processors: the one in software has no second beside it" (.-CPUs cfg))))
   (when (or (== (aget (.-ID cfg) a64i/SysCNTFRQ) 0) (== (aget (.-ID cfg) a64i/SysMIDR1) 0))
     (return nil (fmt/Errorf "the ID registers lack MIDR_EL1 or CNTFRQ_EL0")))
   (return (addr (lit softVM :cfg cfg)) nil))

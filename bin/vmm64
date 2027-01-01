@@ -1,9 +1,11 @@
 #!/bin/bash
-# bin/vmm64 [--build | --mac OUT | --test [ARGS of go test] | --faults | --prompt | --prompt-disk] [ARGS... IMAGE]: the monitor for arm64 (vmm/arm64), built when its sources changed, then run (its options: vmm/arm64/go/vmm64/main.ae's
+# bin/vmm64 [--build | --mac OUT | --test [ARGS of go test] | --faults [WORD [ARGS]] | --prompt | --prompt-disk] [ARGS... IMAGE]: the monitor for arm64 (vmm/arm64), built when its sources changed, then run (its options: vmm/arm64/go/vmm64/main.ae's
 # head). It needs no /dev/kvm: its processor is Arbace's interpreter of AArch64, on any host. Its forms are Go forms, as vmm/go's: Arbace's bin/repr-go prints them, TamaGo's go1.27.1 builds
 # them for this host. The interpreter and the devices are taken from Arbace's repository at the commit of pin/arbace-board.edn, never from a working tree, as a second module.
 # --mac OUT: vetted and built for macOS on an Apple processor, whose own hardware is then the processor (Hypervisor.framework, -on hvf); not signed yet (bin/vmm64-mac signs it and makes the package).
-# --sham OUT: the monitor for this host with that framework imitated (hvf_test.ae's TestMain, VMM64_SHAM=1). --guests DIR [MORE.s...], --initramfs EXE OUT: the small guests, an Arbace's archive.
+# --outside [--mac OUT]: the one build with a way out (-net outside), for the list vmm/outside.names alone, whose digest is linked in; printed as --build does, or for macOS. Every other program has not even the
+# code, and is looked through for it; the tests alone (--test, --go) have it, in programs that end with them, no list, and this host's cage around each that is given one.
+# --sham OUT: the monitor for this host with that framework imitated (hvf_test.ae's TestMain, VMM64_SHAM=1), without that code: what a rehearsal has in the outside's place is invented (five_test.ae). --guests DIR [MORE.s...], --initramfs EXE OUT: the small guests, an Arbace's archive.
 # --build: build only, and print the executable's path. --test: the tests, vmm/arm64/go/vmm64/*_test.ae, over small guests: Arbace's of the same commit, and ours, vmm/arm64/guests/*.s, by Arbace's assembler
 # and linker (VMM64_MUSL: a musl's sources, which the linker's verb wants to be named; none of it is taken).
 # --prompt: Arbace as process 1 of an arm64 Linux, VMM64_LINUX=IMAGE, on this processor: prompt/prompt.session typed at its prompt, held to prompt/prompt.txt (--prompt-record: written there). VMM64_ARBACE is
@@ -11,14 +13,16 @@
 # --prompt-disk: the same session, but Arbace lies on a disk (ext2, made by init/disk.ae) and is read as it is needed, not held twice in the memory: vmm/arm64/first/, a small program of ours, starts from
 # the initramfs, loads the kernel's modules for the disk, VMM64_MODULES=TREE the tree that the kernel was built in, and becomes it. At the end Arbace reads the session's file out of the image.
 # --first OUT: that initramfs alone. The whole machine on a disk that lasts, and with a network: bin/boot-user64.
-# --faults: the same tests with one fault put into the printed Go at a time (vmm/arm64/faults.tsv: what, file, a text that stands there once, what stands there instead): each must be told.
+# --go DIR: the whole as Go, laid out as gofmt does, and for its tests kdvmm's of the network (test/net-mutants --arm64).
+# --faults [WORD]: the same tests with one fault put into the printed Go at a time (vmm/arm64/faults.tsv: what, file, a text that stands there once, what stands there instead): each must be told. WORD, an ERE: those alone whose name or file has it; behind it ARGS of go test, as -run NAMES.
 # ARBACE_EXE prints the forms and makes the guests (default: Arbace's stage 0 of this host).
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
 case $(uname -m) in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) echo "vmm64: no build for $(uname -m)" >&2; exit 1 ;; esac
-arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace} at=$repo/vmm/arm64 how=${1:-} pin=$repo/pin/arbace-board.edn
+arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace} at=$repo/vmm/arm64 how=${1:-} pin=$repo/pin/arbace-board.edn name=vmm64 open=() list=
+if [ "$how" = --outside ]; then open=(-tags outside) list=" -X main.outsideList=$(sha256sum < "$repo/vmm/outside.names" | cut -c1-64)" name=vmm64-outside; [ $# = 1 ] || [ "$2" = --mac ] || { echo "vmm64: --outside, or --outside --mac OUT" >&2; exit 2; }; [ $# = 1 ] || shift; how=$1; fi
 die() { echo "vmm64: $*" >&2; exit 1; }
 rev=$(edn_str "$pin" commit)
 packages=$(sed -n '/:packages \[/s/.*\[\(.*\)\].*/\1/p' "$pin" | tr -d '"')
@@ -27,9 +31,14 @@ packages=$(sed -n '/:packages \[/s/.*\[\(.*\)\].*/\1/p' "$pin" | tr -d '"')
 gov=$("$LISPM_GO" env GOVERSION)
 print() { # PKG.ae DIR [DIR of its other files]
   mkdir -p "$2"
-  (cd "$ARBACE" && ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$arb bin/repr-go print --layout lines --line-file ${3:+--src "$3"} "$1" "$2") > "$2.log" 2>&1 || { cat "$2.log" >&2; die "$1 could not be printed as Go"; }
+  (cd "$ARBACE" && ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$arb bin/repr-go print ${layout:---layout lines --line-file} ${3:+--src "$3"} "$1" "$2") > "$2.log" 2>&1 || { cat "$2.log" >&2; die "$1 could not be printed as Go"; }
 }
-go_() { (cd "$1" && shift && CGO_ENABLED=0 GOOS=${for_os:-linux} GOARCH=${for_arch:-$arch} GOFLAGS= GOWORK=off GOPROXY=off GOCACHE=$LISPM_STORE/gocache GOTOOLCHAIN=local "$LISPM_GO" "$@"); }
+# (GOENV=off: no file of the user's settings is read, which could give flags where GOFLAGS is empty)
+go_() { (cd "$1" && shift && CGO_ENABLED=0 GOOS=${for_os:-linux} GOARCH=${for_arch:-$arch} GOENV=off GOFLAGS= GOWORK=off GOPROXY=off GOCACHE=$LISPM_STORE/gocache GOTOOLCHAIN=local "$LISPM_GO" "$@"); }
+whole() { # whole EXE: whether it has the code of the way out just when it should
+  if grep -a -q newOutside "$1"; then [ ${#open[@]} != 0 ] || die "a program without the way out has its code"; else [ ${#open[@]} = 0 ] || die "the program with the way out lacks its code"; fi
+}
+tests=(-tags outside) # the tests have the code of the way out, and no list: it is closed in them until one sets a list of its own
 from_arbace() { git -C "$ARBACE" archive "$rev" -- "$@"; } # PATH...
 # the second module, Arbace's packages as Go: one a commit, a printer and a toolchain
 kept() {
@@ -44,17 +53,19 @@ kept() {
   for p in $packages; do print "$t/$p.ae" "$t/module/${p#go/arbace/}"; rm -f "$t/module/${p#go/arbace/}.log"; done
   mv "$t/module" "$module"; rm -rf "$t"
 }
-# staged DIR [tests]: the monitor's own module in DIR
+# staged DIR [tests | network | sham]: the monitor's own module in DIR, with its tests, with kdvmm's of the network, or with the tests that a rehearsal's program is made of: none that has the real outside
 staged() {
   [ -x "$arb" ] || die "no Arbace at $arb (ARBACE_EXE)"
   # the scratch folder lies as vmm/ does: the package's head loads the files it shares with kdvmm by ../../go/kdvmm/
   local d=$1 n g; g=$d/arm64/go; mkdir -p "$g" "$d/go"; ln -s "$repo/vmm/go/kdvmm" "$d/go/kdvmm"; ln -s "$at/go/vmm64" "$g/vmm64"; cp "$at/go/vmm64.ae" "$g/"
-  if [ "${2:-}" = tests ]; then
-    n=$(cd "$at/go/vmm64" && printf '%s\n' *_test.ae | sed 's/\.ae$//')
-    awk -v fs="$(printf '"%s.go" ' $n)" '!done && /\]\)$/ {sub(/\)$/, "\n  :test-files [" fs "])"); done = 1} {print}' "$at/go/vmm64.ae" > "$g/vmm64.ae"
-    printf '(load "vmm64/%s")\n' $n >> "$g/vmm64.ae"
+  if [ $# = 2 ]; then
+    n=$(cd "$at/go/vmm64" && printf '%s\n' *_test.ae | sed 's/\.ae$//') theirs=cage_test
+    [ "$2" != sham ] || theirs="" n=$(grep -vx outward_test <<< "$n")
+    [ "$2" != network ] || n= theirs="cage_test dhcp_test hello_test secret_test tcp_test wire_test"
+    awk -v fs="$(printf '"%s.go" ' $n $theirs)" '!done && /\]\)$/ {sub(/\)$/, "\n  :test-files [" fs "])"); done = 1} {print}' "$at/go/vmm64.ae" > "$g/vmm64.ae"
+    [ -z "$n" ] || printf '(load "vmm64/%s")\n' $n >> "$g/vmm64.ae"; [ -z "$theirs" ] || printf '(load "../../go/kdvmm/%s")\n' $theirs >> "$g/vmm64.ae" # and of kdvmm's, the cage's and the way out's
   fi
-  print "$g/vmm64.ae" "$d/m" "$at/go/vmm64"; cp "$at/go.mod" "$d/m/"; ln -s "$module" "$d/m/arbace"
+  print "$g/vmm64.ae" "$d/m" "$at/go/vmm64"; cp "$at/go.mod" "$d/m/"; ln -s "$module" "$d/m/arbace"; [ $# = 1 ] || cp "$repo/vmm/outside.names" "$d/m/"
 }
 # guests DIR [MORE.s...]: DIR/guests/NAME, the small guests
 guests() {
@@ -62,8 +73,10 @@ guests() {
   mkdir -p "$d/guests"; from_arbace test/asm/a64m | tar -x -C "$d"
   # the guests: Arbace's small ones, and ours, which name its lib/virt.s
   cp "$at"/guests/*.s "$at"/idregs-*.txt "$@" "$d/test/asm/a64m/"
+  cp "$at"/guests/lib/*.s "$d/test/asm/a64m/lib/"
   for f in "$d"/test/asm/a64m/*.s; do n=${f##*/}; printf '%s\t%s\n' "${n%.s}" "$f"; done > "$d/list"
   (cd "$ARBACE" && REPR_ASM_ARM64_TABLE=$ARBACE/asm/arm64/table.edn ARBACE_PATH=$ARBACE "$arb" -m arbace.asm.link build "$d/list" "$d/guests" "${VMM64_MUSL:-$ARBACE/.tmp/asm/src/musl-1.2.6}" arm64) > "$d/link.log" 2>&1 || { cat "$d/link.log" >&2; die "the guests"; }
+  while IFS=$'\t' read -r n _; do [ -s "$d/guests/$n" ] || die "no guest $n: $(awk -F'\t' -v n="$n" '$1 == n' "$d/guests/build.tsv")"; done < "$d/list"
 }
 if [ "$how" = --mac ]; then
   [ $# = 2 ] || die "--mac OUT"
@@ -71,34 +84,47 @@ if [ "$how" = --mac ]; then
   staged "$t"; for_os=darwin for_arch=arm64
   # without the lines' places, which name this machine's directories
   rm "$t/m/arbace"; cp -r "$module" "$t/m/arbace"; find "$t/m/" -name '*.go' -exec sed -i -E '/^\/\/line /d; s,/\*line [^*]*\*/,,g' {} +
-  go_ "$t/m" vet . >&2
-  go_ "$t/m" build -trimpath -buildvcs=false -o "$t/out" . >&2; grep -a -q _dlopen "$t/out" || die "the program binds no dlopen"; mv "$t/out" "$2"; echo "$2 $(sha256sum "$2" | cut -d' ' -f1) $gov darwin/arm64"; exit
+  go_ "$t/m" vet "${open[@]}" . >&2
+  go_ "$t/m" build "${open[@]}" "-ldflags=$list" -trimpath -buildvcs=false -o "$t/out" . >&2; grep -a -q _dlopen "$t/out" || die "the program binds no dlopen"; whole "$t/out"; mv "$t/out" "$2"
+  echo "$2 $(sha256sum "$2" | cut -d' ' -f1) $gov darwin/arm64, $([ -z "$list" ] && echo "closed: no way out" || echo "OPEN: with the way out, for the list ${list##*=}")"; exit
 fi
 if [ "$how" = --guests ]; then shift; mkdir -p "$1"; guests "$@"; exit; fi
 if [ "$how" = --sham ]; then
   [ $# = 2 ] || die "--sham OUT"
   kept; t=$(mktemp -d "$TMPDIR/vmm64.XXXXXX"); trap 'rm -rf "$t"' EXIT
-  staged "$t" tests; go_ "$t/m" test -c -o "$t/out" . >&2; mv "$t/out" "$2"; exit
+  staged "$t" sham; go_ "$t/m" vet -tags sham . >&2; go_ "$t/m" test -tags sham -c -o "$t/out" . >&2; whole "$t/out"; mv "$t/out" "$2"; exit
+fi
+if [ "$how" = --go ]; then
+  [ $# = 2 ] && [ ! -e "$2" ] || die "--go DIR: a directory that isn't there yet"
+  kept; t=$(mktemp -d "$TMPDIR/vmm64.XXXXXX"); trap 'rm -rf "$t"' EXIT
+  layout="--layout gofmt"; staged "$t" network; mv "$t/m" "$2"; exit
 fi
 if [ "$how" = --test ] || [ "$how" = --faults ]; then
   shift; kept; t=$(mktemp -d "$TMPDIR/vmm64.XXXXXX"); trap 'rm -rf "$t"' EXIT
+  # the most memory, as both texts say it; TestTreeMem holds the program to it
+  for f in vmm/arm64/go/vmm64/main.ae plan/MONITOR.md; do grep -q '4 to 64512' "$repo/$f" || die "$f says another -mem than 4 to 64512"; done
   staged "$t" tests
   guests "$t"
   export VMM64_GUESTS=$t/guests VMM64_SOURCES=$t/test/asm/a64m
-  [ "$how" = --faults ] || { [ -z "${VMM64_KEEP:-}" ] || cp "$t"/m/*.go "$VMM64_KEEP"/; go_ "$t/m" test "$@" .; exit; }
-  go_ "$t/m" test . > "$t/said" 2>&1 || { cat "$t/said" >&2; die "the tests fail without a fault"; }
+  [ -n "${VMM64_LINUX:-}" ] || echo "vmm64: NOT RUN, for VMM64_LINUX names no Image: $(grep -ho 'go/func Test[A-Za-z]*Linux[A-Za-z]*' "$at"/go/vmm64/*_test.ae | cut -d' ' -f2 | paste -sd ' ')" >&2
+  [ "$how" = --faults ] || { [ -z "${VMM64_KEEP:-}" ] || cp "$t"/m/*.go "$VMM64_KEEP"/; go_ "$t/m" test "${tests[@]}" -timeout 40m "$@" .; exit; }
+  word=${1:-.}; [ $# = 0 ] || shift; from=$SECONDS
+  go_ "$t/m" test "${tests[@]}" -count=1 "$@" . > "$t/said" 2>&1 || { cat "$t/said" >&2; die "the tests fail without a fault"; }
+  ! grep -q 'no tests to run' "$t/said" || die "no test has that name"
+  # a test that hangs is a verdict too; so the limit must be far from what the tests take without a fault, which on a busy host is minutes
+  most=$((3 * (SECONDS - from))); [ "$most" -gt 90 ] || most=90
   n=0
   while IFS=$'\t' read -r what file was is; do
-    case $what in '' | '#'*) continue ;; esac
+    case $what in '' | '#'*) continue ;; esac; [[ "$what $file" =~ $word ]] || continue
     text=$(cat "$t/m/$file"); rest=${text#*"$was"}
     [ "$rest" != "$text" ] && [ "${rest#*"$was"}" = "$rest" ] || die "the fault's place isn't there once: $what"
     cp "$t/m/$file" "$t/kept.go"; printf '%s%s%s\n' "${text%%"$was"*}" "$is" "$rest" > "$t/m/$file"
-    ! go_ "$t/m" test -failfast -timeout 90s . > "$t/said" 2>&1 || die "not told: $what"
-    grep -a -q '^--- FAIL\|^panic: test timed out' "$t/said" || { cat "$t/said" >&2; die "no test's verdict: $what"; }
-    echo "told: $what: $(grep -a -m1 -o '^--- FAIL: [A-Za-z]*\|^panic: test timed out' "$t/said")"
+    ! go_ "$t/m" test "${tests[@]}" -failfast -count=1 -timeout "${most}s" "$@" . > "$t/said" 2>&1 || die "not told: $what"
+    grep -a -q '^--- FAIL\|^panic: test timed out\|^fatal error: concurrent map' "$t/said" || { cat "$t/said" >&2; die "no test's verdict: $what"; }
+    echo "told: $what: $(grep -a -m1 -o '^--- FAIL: [A-Za-z]*\|^panic: test timed out\|^fatal error: concurrent map [a-z ]*' "$t/said")"
     mv "$t/kept.go" "$t/m/$file"; n=$((n + 1))
   done < "$at/faults.tsv"
-  echo "vmm64: ok: $n faults put in, each told"; exit
+  [ "$n" != 0 ] || die "no fault has that word"; echo "vmm64: ok: $n faults put in, each told"; exit
 fi
 # archived EXE OUT: the initramfs of Arbace's executable for arm64 as /init and prompt/init.ae, by init/cpio.ae
 archived() {
@@ -155,13 +181,13 @@ if [ "$how" = --prompt ] || [ "$how" = --prompt-record ] || [ "$how" = --prompt-
   fi
   echo "vmm64: ok: Arbace as process 1, the session as recorded ($(wc -l < "$out/said.txt") lines)"; exit
 fi
-key=$( (cd "$at" && cat go/*.ae && ls go/vmm64/*.ae go/vmm64/*.s | grep -v _test | xargs sha256sum go.mod "$pin"; cd "$repo/vmm/go/kdvmm" && grep -L "^(in-ns " -- *.ae | grep -v _test | xargs sha256sum; cd "$ARBACE/arbace/repr" && sha256sum go/*.ae; echo "$gov $arch") | sha256sum | cut -c1-16)
-exe=$LISPM_STORE/vmm-bin/vmm64-$key
+key=$( (cd "$at" && cat go/*.ae && ls go/vmm64/*.ae go/vmm64/*.s | grep -v _test | xargs sha256sum go.mod "$pin"; cd "$repo/vmm/go/kdvmm" && grep -L "^(in-ns " -- *.ae | grep -v _test | xargs sha256sum; cd "$ARBACE/arbace/repr" && sha256sum go/*.ae; echo "$gov $arch$list") | sha256sum | cut -c1-16)
+exe=$LISPM_STORE/vmm-bin/$name-$key
 if [ ! -x "$exe" ]; then
   kept; mkdir -p "$LISPM_STORE/vmm-bin"; t=$(mktemp -d "$TMPDIR/vmm64.XXXXXX"); trap 'rm -rf "$t"' EXIT
   staged "$t"
-  go_ "$t/m" build -trimpath -buildvcs=false -ldflags=-buildid= -o "$exe.$$" . >&2
+  go_ "$t/m" build "${open[@]}" -trimpath -buildvcs=false "-ldflags=-buildid=$list" -o "$exe.$$" . >&2; whole "$exe.$$"
   mv "$exe.$$" "$exe"; rm -rf "$t"; trap - EXIT
 fi
-if [ "$how" = --build ]; then echo "$exe $(sha256sum "$exe" | cut -d' ' -f1) $gov"; exit; fi
+if [ "$how" = --build ] || [ "$how" = --outside ]; then echo "$exe $(sha256sum "$exe" | cut -d' ' -f1) $gov"; exit; fi
 exec "$exe" "$@"

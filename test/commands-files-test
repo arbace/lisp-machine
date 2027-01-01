@@ -25,6 +25,7 @@ said=$("$exe" "$repo/test/commands-files.ae" outside) || { echo "$said"; exit 1;
 echo "${said##*$'\n'}"
 [ -d "$TMPDIR" ] && [ "${TMPDIR:0:1}" = / ] || { echo "commands-files-test: TMPDIR is no whole name of a directory" >&2; exit 1; }
 w=$(mktemp -d "$TMPDIR/commands-files.XXXXXX")
+/bin/busybox chattr +A "$w" 2> /dev/null || true # no time of reading is kept in it, but for one that a command sets: where this disk keeps them (relatime), busybox's following a link that ours doesn't is no difference that is meant here
 clean() { case $w in "$TMPDIR"/commands-files.??????) [ -d "$w" ] && [ ! -L "$w" ] && rm -rf "$w" ;; esac; } # only the folder made above, by its full name
 trap clean EXIT
 if [ "$want" = faults ]; then

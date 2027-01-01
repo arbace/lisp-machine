@@ -39,3 +39,6 @@ b6a13276dc788ac2e7b35ca2453755e524bd32811150f26de2a969cc89f61be6  usr/lib/lispm/
 -  usr/lib/lispm/path
 -  usr/lib/lispm/reach
 da5c9c9b322f429e55c1be879ac8f6811e80d73214d3d9a4be8a63f419b1104e  usr/lib/lispm/reach
+e3c336a9b95133507fd478834a449f46b04bfa4f2f91ea1cb602083e406982d0  usr/lib/lispm/reach
+b3c53f63a76e1947b419680dfa683fa06efbd86e5a19c85606e9e7e0df587554  usr/lib/lispm/reach
+9cb611990f0444695547a4eb777279798e07109b50fb7610ab619bc0ee3cdcda  usr/lib/lispm/init.ae

@@ -19,7 +19,7 @@ sums() { (cd "$1" && find . -type f ! -name SHA256SUMS | sed 's,^\./,,' | sort |
 rehearsal() {
   local d=$1/rehearsal
   rm -rf "${1:?}/rehearsal"; mkdir -p "$d/bin"; tar -xzf "$1/$name.tar.gz" -C "$d"
-  [ -x "$1/sham" ] || "$repo/bin/vmm64" --sham "$1/sham"
+  "$repo/bin/vmm64" --sham "$1/sham"
   stub() { printf '#!/bin/bash\n%s\n' "$2" > "$d/bin/$1"; chmod +x "$d/bin/$1"; }
   stub sw_vers 'case $1 in -productVersion) echo 26.7;; -buildVersion) echo 25X1;; esac'
   stub sysctl 'if [ "$1" = -n ]; then case $2 in kern.hv_support) echo 1;; *) echo "Apple M2 Max";; esac; else for k; do echo "$k: 1"; done; fi'
@@ -62,7 +62,7 @@ mkdir -p "$1"; d=$(cd "$1" && pwd); t=$(mktemp -d "$TMPDIR/vmm64-mac.XXXXXX"); t
 p=$t/$name; mkdir -p "$p" "$t/sign" "$t/faults"; rm -f "${d:?}/sham" # of an earlier tree
 "$repo/bin/vmm64" --mac "$t/plain"
 theirs sign/main.go > "$t/sign/main.go"; theirs macho.py > "$t/macho.py"; theirs macho-faults.py > "$t/macho-faults.py"; theirs guest/hello.s > "$t/hello.s"
-(cd "$t/sign" && CGO_ENABLED=0 GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
+(cd "$t/sign" && CGO_ENABLED=0 GOENV=off GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
 "$t/signer" "$t/plain" "$p/second" second com.apple.security.hypervisor
 python3 -I "$t/macho.py" "$p/second" "$at/mac/entitlements.plist" > "$t/macho.txt" || { cat "$t/macho.txt"; die "the Mach-O"; }
 python3 -I "$t/macho-faults.py" "$t/macho.py" "$p/second" "$at/mac/entitlements.plist" "$t/faults"

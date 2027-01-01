@@ -1,0 +1,151 @@
+;; The way out (way.ae, outward.ae, open.ae), as far as it can be tried without one packet to another machine: what is refused, and in which words; the log; and the real
+;; outside itself behind this host's cage, connecting to nobody but this machine, where nobody answers.
+(in-ns 'go.vmm64)
+
+(go/file "outward_test.go"
+  :build ["//go:build linux && outside"]
+  :imports [[sha256 "crypto/sha256"] [errors "errors"] [fmt "fmt"] [netip "net/netip"] [os "os"] [exec "os/exec"] [filepath "path/filepath"] [strings "strings"] [syscall "syscall"]
+            [testing "testing"] [time "time"]])
+
+(go/func as "as runs this program as vmm64 itself, on the sham, with these variables and options.\n" [^{:tag (* testing/T)} t ^{:tag (slice string)} env & ^{:tag (slice string)} options] :results [^int code ^string out ^string said]
+  (let [x (exec/Command (aget os/Args 0) (spread (append (append (lit (slice string) "-on" "hvf" "-timeout" "20s") (spread options)) (filepath/Join (os/Getenv "VMM64_GUESTS") "oslock"))))
+      ^strings/Builder o (zero strings/Builder)
+      ^strings/Builder e (zero strings/Builder)]
+    (set! (.-Env x) (append (append (os/Environ) "VMM64_SHAM=1") (spread env)))
+    (set! (values (.-Stdout x) (.-Stderr x)) (values (addr o) (addr e)))
+    (.Run x)
+    (return (.ExitCode (.-ProcessState x)) (.String o) (.String e))))
+
+(go/func TestOutward
+  "The whole program: it ends before the guest has said a word, with kdvmm's words, or runs with the outside open and says for which list. The guest is one that asks for nothing.\n"
+  [^{:tag (* testing/T)} t]
+  (let [d (.TempDir t)
+      (values names other log) (values (filepath/Join d "names") (filepath/Join d "other") (filepath/Join d "log"))
+      list "name.example 443\n"
+      (values lockfile err) (os/Create (filepath/Join d "had"))]
+    (when (!= err nil)
+      (.Fatal t err))
+    (when [err (syscall/Flock (conv int (.Fd lockfile)) syscall/LOCK_EX)] (!= err nil)
+      (.Fatal t err))
+    (defer (.Close lockfile))
+    (range [f s (lit (map string string) [names list] [other (+ list "more.example 443\n")])]
+      (when [err (os/WriteFile f (conv (slice byte) s) 0600)] (!= err nil)
+        (.Fatal t err)))
+    (let [conf (fn ^bool []
+            (let [(values b _) (os/ReadFile "/etc/resolv.conf")]
+              (> (len (serversOf (conv string b))) 0)))
+        sum (fmt/Sprintf "%x" (sha256/Sum256 (conv (slice byte) list)))
+        open (+ "VMM64_LIST=" sum)
+        out (fn ^{:tag (slice string)} [& ^{:tag (slice string)} l] (append (lit (slice string) "-net" "outside") (spread l)))]
+      (range [_ c (lit (slice (struct ^{:tag (slice string)} env ^{:tag (slice string)} options ^string want))
+            (lit _ nil (out "-net-names" names "-net-log" log) "-net outside: closed in this monitor; -net inside has an invented one")
+            (lit _ nil (lit (slice string) "-net" "tap") "-net tap: inside or outside")
+            (lit _ nil (lit (slice string) "-net-log" log) "-net-names and -net-log are -net's")
+            (lit _ nil (lit (slice string) "-net" "inside" "-net-names" names) "-net-names with -net inside: the invented outside has names of its own")
+            (lit _ (lit (slice string) open) (out "-net-names" names) "-net outside without -net-names and -net-log")
+            (lit _ (lit (slice string) open) (out "-net-log" log) "-net outside without -net-names and -net-log")
+            (lit _ (lit (slice string) open) (out "-net-names" other "-net-log" log) (+ "-net-names: " other " is not the list that this monitor was built for"))
+            (lit _ (lit (slice string) open) (out "-net-names" names "-net-log" log "-clock" "1") "-net outside with a clock that is set by hand: an old certificate would be taken")
+            (lit _ (lit (slice string) open) (out "-net-names" (+ d "/none") "-net-log" log) (+ "-net-names: open " d "/none: no such file or directory")))]
+        (let [(values code o e) (as t (.-env c) (spread (.-options c)))]
+          (when (or (!= code 2) (!= o "") (!= e (+ "vmm64: " (.-want c) "\n")))
+            (.Errorf t "%v: %d, %q, %q" (.-options c) code o e))))
+      (when [(values _ err) (os/Stat log)] (== err nil)
+        (.Error t "a log is made for a machine that was refused"))
+      (let [(values code o e) (as t (lit (slice string) "VMM64_WALL=") "-net" "inside" "-net-log" (+ log "2"))]
+        (when [(values _ err) (os/Stat (+ log "2"))] (or (!= err nil) (!= code 0) (not (strings/Contains o "end")) (strings/Contains e "real outside"))
+          (.Errorf t "the invented outside with a log: %d, %q, %q, %v" code o e err)))
+      (when (not (conf))
+        (.Skip t "this host has no name server that is reached by IPv4: the outside refuses to be made"))
+      (range [_ c (lit (slice (struct ^string env ^string log ^string want))
+            (lit _ "VMM64_WALL=refuses" log "-net outside: the wall can't be put on: ") (lit _ "VMM64_WALL=lacks" log "-net outside: the wall can't be put on: ")
+            (lit _ "VMM64_WALL=leaks 0" log "-net outside: the wall doesn't hold: ") (lit _ "VMM64_WALL=leaks 1" log "-net outside: the wall doesn't hold: ")
+            (lit _ "VMM64_WALL=leaks 2" log "-net outside: the wall doesn't hold: ") (lit _ "VMM64_WALL=" (+ d "/none/log") (+ "-net-log: open " d "/none/log: "))
+            (lit _ "VMM64_WALL=" (+ d "/had") (+ "-net-log " d "/had: another machine has a network with this log: ")))]
+        (let [(values code o e) (as t (lit (slice string) open (.-env c)) (spread (out "-net-names" names "-net-log" (.-log c))))]
+          (when (or (!= code 2) (!= o "") (not (strings/HasPrefix e (+ "vmm64: " (.-want c)))))
+            (.Errorf t "%s, %s: %d, %q, %q" (.-env c) (.-log c) code o e))
+          (when [(values _ err) (os/Stat log)] (== err nil)
+            (.Errorf t "%s: an empty log stays" (.-env c)))))
+      (when [err (os/WriteFile log nil 8r644)] (!= err nil) ; an older one, open to all: it isn't any more
+        (.Fatal t err))
+      (range [_ way (lit (slice string) "VMM64_WALL=" "VMM64_CAGE=1")] ; both behind this host's cage (TestMain)
+        (let [(values code o e) (as t (lit (slice string) open way) (spread (out "-net-names" names "-net-log" log)))
+            (values st err) (os/Stat log)]
+          (when (or (!= err nil) (!= (.Perm (.Mode st)) 0600) (!= (.Size st) 0))
+            (.Errorf t "the log: %v %v" st err))
+          (when (or (!= code 0) (not (strings/Contains o "end")) (not (strings/HasPrefix e (+ "vmm64: the real outside, for the list of SHA-256 " sum " alone\n"))))
+            (.Errorf t "%s: %d, %q, %q" way code o e)))))))
+
+(go/func TestWay "What newWay hands on: the policy of the list, its log with a line for what was refused, and the outside that was made of that policy.\n" [^{:tag (* testing/T)} t]
+  (let [d (.TempDir t)
+      (values names log) (values (filepath/Join d "names") (filepath/Join d "log"))
+      list "name.example 443\n"
+      ^{:tag (* policy)} given (zero (* policy))]
+    (when [err (os/WriteFile names (conv (slice byte) list) 0600)] (!= err nil)
+      (.Fatal t err))
+    (set! outsideList (fmt/Sprintf "%x" (sha256/Sum256 (conv (slice byte) list))))
+    (defer ((fn [] (set! outsideList ""))))
+    (let [(values o p) (newWay (fn [^{:tag (* policy)} q] :results [outside error]
+            (set! given q)
+            (return (outsideOf q "nameserver 192.0.2.1\n"))) "outside" names log)]
+      (when (or (== given nil) (!= p given) (!= (.-policy (assert (* realOutside) o)) p) (not (.listed p "name.example")) (.listed p "web.test"))
+        (.Error t "another policy, or another list"))
+      (.refuse p "a try" "other.example" "192.0.2.7:443")
+      (let [(values b err) (os/ReadFile log)]
+        (when (or (!= err nil) (!= (strings/Count (conv string b) "\n") 1) (not (strings/Contains (conv string b) "\tother.example\t192.0.2.7:443\trefused: a try\t")))
+          (.Errorf t "the log: %q %v" b err))))
+    (let [(values o p) (newWay nil "inside" "" "")]
+      (when [(values _ ok) (assert (* insideOnly) o)] (or (not ok) (!= (.-say p) nil) (not (.listed p "web.test")))
+        (.Error t "not the invented one")))
+    ;; the invented one has the log too, in any build: its lines are what a refusal is judged by
+    (let [(values _ p) (newWay nil "inside" "" (+ log "2"))]
+      (.refuse p "a name that is not on the list" "other.example" "-")
+      (when [(values b err) (os/ReadFile (+ log "2"))] (or (!= err nil) (not (strings/Contains (conv string b) "\tother.example\t-\trefused: a name that is not on the list\t")))
+        (.Errorf t "the invented outside's log: %q %v" b err)))))
+
+(go/func TestShutting "Which wall closes, and that there is no real outside without one.\n" [^{:tag (* testing/T)} t]
+  (let [was closes
+      ^string got ""]
+    (defer ((fn [] (set! closes was))))
+    (set! closes nil)
+    (when (or (!= (shut "inside") nil) (== (shut "outside") nil))
+      (.Error t "without a wall: the invented outside is refused, or the real one isn't"))
+    (set! closes (fn ^error [^bool sockets]
+        (set! got + (fmt/Sprint sockets " "))
+        (fmt/Errorf "why")))
+    (when (or (== (shut "inside") nil) (== (shut "outside") nil) (!= got "false true "))
+      (.Errorf t "sockets: %q" got))))
+
+(go/func TestBehindChild
+  "TestBehind's child: this host's cage is closed, and the real outside, which is allowed this machine alone, connects to it. Nobody answers.
+No name is asked for: Go's resolver has the servers' list from this host and not from here, and only control would stand before a real one.\n"
+  [^{:tag (* testing/T)} t]
+  (when (== (os/Getenv "VMM64_BEHIND") "")
+    (.Skip t "TestBehind's child"))
+  (let [(values p err) (newPolicy "name.example 9\n")
+      here (netip/MustParseAddr "127.0.0.1")]
+    (when (!= err nil)
+      (.Fatal t err))
+    (set! (.-invented p) (lit (slice netip/Addr) here))
+    (aset (.-learned p) here (lit (slice string) "name.example"))
+    (aset (.-until p) here (.Add (time/Now) time/Hour))
+    (let [(values o err) (outsideOf p "nameserver 127.0.0.1\n")]
+      (when (!= err nil)
+        (.Fatal t err))
+      (when [err (cage true)] (!= err nil)
+        (.Fatal t err))
+      (let [(values _ refused) (.dial o (netip/AddrPortFrom here 9))
+          (values _ forbidden) (.dial o (netip/AddrPortFrom here 10))
+          (values _ elsewhere) (.dial o (netip/AddrPortFrom (netip/MustParseAddr "127.0.0.2") 9))
+          (values names unnamed) (.Dial (.-dialer o) "udp4" "127.0.0.1:53")]
+        (when (or (not (errors/Is refused errRefused)) (not (errors/Is forbidden errForbidden)) (not (errors/Is elsewhere errForbidden)) (!= unnamed nil))
+          (.Fatalf t "port 9: %v; port 10: %v; another address: %v; the name server: %v" refused forbidden elsewhere unnamed))
+        (.Close names) ; nothing was sent on it
+        (fmt/Println "as it must be")))))
+
+(go/func TestBehind "What the cage leaves the real outside is enough for it.\n" [^{:tag (* testing/T)} t]
+  (let [c (exec/Command (aget os/Args 0) "-test.run=^TestBehindChild$")]
+    (set! (.-Env c) (append (os/Environ) "VMM64_BEHIND=1"))
+    (when [(values out err) (.CombinedOutput c)] (or (!= err nil) (not (strings/Contains (conv string out) "as it must be")))
+      (.Errorf t "%v %s" err out))))

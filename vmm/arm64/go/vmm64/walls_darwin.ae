@@ -1,0 +1,7 @@
+;; On macOS it is the wall (wall.ae), in the build with a way out alone; the others have no socket to forbid.
+(in-ns 'go.vmm64)
+
+(go/file "walls_darwin.go"
+  :build ["//go:build outside"])
+
+(go/func init [] (set! closes wall))

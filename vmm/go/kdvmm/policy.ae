@@ -12,14 +12,14 @@
   :imports [[fmt "fmt"] [netip "net/netip"] [slices "slices"] [strconv "strconv"] [strings "strings"] [sync "sync"] [time "time"]])
 
 (go/var ^{:doc "notPublic is what no name can open: this network, private ones, a carrier's, this host, link-local (the metadata), protocols', documentation's,
-a cloud's own server (Azure's), a private one, benchmarks', documentation's twice, multicast and what is above.\n"} notPublic
+a cloud's own server (Azure's), a private one, benchmarks', documentation's twice, four that IANA gives to services of its own, multicast and what is above.\n"} notPublic
   (lit (slice string) "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16" "172.16.0.0/12" "192.0.0.0/24" "192.0.2.0/24" "168.63.129.16/32"
-    "192.168.0.0/16" "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" "224.0.0.0/3"))
+    "192.168.0.0/16" "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" "192.31.196.0/24" "192.52.193.0/24" "192.88.99.0/24" "192.175.48.0/24" "224.0.0.0/3"))
 
 (go/const
   [mostLearned 4096] ; addresses
   [learnedFor time/Hour] ; then a name has to be asked for again: an address goes to others
-  [mostSaid 1024]) ; lines about what was refused
+  [mostSaid 1024]) ; lines about what was refused, of each kind
 
 (go/type policy (struct
     ^sync/Mutex mu ; its own: the outside asks without the monitor's
@@ -30,10 +30,12 @@ a cloud's own server (Azure's), a private one, benchmarks', documentation's twic
     ^{:tag (map netip/Addr (slice string))} learned
     ^{:tag (map netip/Addr time/Time)} until ; and for how long
     ^{:tag (map string bool)} said
-    ^{:tag (func [^string line])} say)) ; the log, or nil
+    ^{:tag (map string int)} kinds ; how many lines of a kind there are
+    ^{:tag (func [^string line] [error])} say ; the log, or nil
+    ^error lost)) ; a line that could not be written: from then on nothing goes out
 
 (go/func newPolicy [^string list] :results [(* policy) error]
-  (let [p (addr (lit policy :names (lit (map string (slice uint16))) :learned (lit (map netip/Addr (slice string))) :until (lit (map netip/Addr time/Time)) :said (lit (map string bool))))]
+  (let [p (addr (lit policy :names (lit (map string (slice uint16))) :learned (lit (map netip/Addr (slice string))) :until (lit (map netip/Addr time/Time)) :said (lit (map string bool)) :kinds (lit (map string int))))]
     (range [_ r notPublic]
       (set! (.-refused p) (append (.-refused p) (netip/MustParsePrefix r))))
     (range [i l (strings/Split list "\n")]
@@ -88,7 +90,7 @@ a cloud's own server (Azure's), a private one, benchmarks', documentation's twic
     (range [_ a as]
       (set! a (.Unmap a))
       (when (or (not (.listed p name)) (not (.open p a)) (and (== (aget (.-learned p) a) nil) (>= (len (.-learned p)) mostLearned)))
-        (.once p "the name's address" name (.String a))
+        (.once p "refused" "the name's address" name (.String a))
         (continue))
       (when (not (slices/Contains (aget (.-learned p) a) name))
         (aset (.-learned p) a (append (aget (.-learned p) a) name)))
@@ -121,6 +123,8 @@ a cloud's own server (Azure's), a private one, benchmarks', documentation's twic
   ^string [^{:tag (* policy)} p ^netip/AddrPort to]
   (.Lock (.-mu p))
   (defer (.Unlock (.-mu p)))
+  (when (!= (.-lost p) nil)
+    (return ""))
   (range [_ name (aget (.-learned p) (.Addr to))]
     (when (.led p name to)
       (return name)))
@@ -131,21 +135,55 @@ a cloud's own server (Azure's), a private one, benchmarks', documentation's twic
   [^{:tag (* policy)} p ^string what ^string name ^string place]
   (.Lock (.-mu p))
   (defer (.Unlock (.-mu p)))
-  (.once p what name place))
+  (.once p "refused" what name place))
 
-(go/method once [^{:tag (* policy)} p ^string what ^string name ^string place]
-  (let [k (+ what " " name " " place)]
-    (when (or (== (.-say p) nil) (aget (.-said p) k) (>= (len (.-said p)) mostSaid))
+(go/method notes
+  "notes is refuse for what was let through and can't be judged whole.\n"
+  [^{:tag (* policy)} p ^string what ^string name ^string place]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.once p "noted" what name place))
+
+(go/method once
+  "once writes such a line. What a guest can cause without end is written a number of times of each kind, and then a line says so: many of one kind hide none of another.\n"
+  [^{:tag (* policy)} p ^string verdict ^string what ^string name ^string place]
+  (let [(values kind k) (values (+ verdict ": " what) (+ what " " name " " place))]
+    (when (or (== (.-say p) nil) (aget (.-said p) k) (> (aget (.-kinds p) kind) mostSaid))
       (return))
+    (inc! (aget (.-kinds p) kind))
+    (when (> (aget (.-kinds p) kind) mostSaid)
+      (set! (values kind name place) (values (+ kind ": more of these, which are not written any more") "-" "-")))
     (aset (.-said p) k true)
     (when (and (!= name "-") (not (plainName name))) ; the guest's own bytes: they are to be no line of the log's
       (set! name (strconv/QuoteToASCII name)))
-    ((.-say p) (fmt/Sprintf "%s\t%s\t%s\trefused: %s\t0\t0" (.Format (.UTC (time/Now)) time/DateTime) name place what))))
+    (.write p (fmt/Sprintf "%s\t%s\t%s\t%s\t0\t0" (.Format (.UTC (time/Now)) time/DateTime) name place kind))))
+
+(go/method write
+  "write adds a line to the log, if there is one. A line that can't be written closes the way out for good (allows), and the wire ends the run.\n"
+  ^bool [^{:tag (* policy)} p ^string line]
+  (when (== (.-say p) nil)
+    (return true))
+  (when [err ((.-say p) line)] (!= err nil)
+    (when (== (.-lost p) nil)
+      (set! (.-lost p) (fmt/Errorf "the log can't be written, and nothing goes out without it: %w" err)))
+    (return false))
+  true)
+
+(go/method trouble ^error [^{:tag (* policy)} p]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.-lost p))
+
+(go/method begins
+  "begins notes a connection before it is made: so each has its line, whatever ends this program. False when the line could not be written: then it must not be made.\n"
+  ^bool [^{:tag (* policy)} p ^time/Time began ^string name ^string place]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.write p (fmt/Sprintf "%s\t%s\t%s\tbegins\t0\t0" (.Format (.UTC began) time/DateTime) name place)))
 
 (go/method ended
-  "ended notes a connection: when it began, the name, the place, how it ended, the bytes out and in. Never a byte of what was in them.\n"
+  "ended notes a connection's end, its second line: when it began, the name, the place, how it ended, the bytes out and in. Never a byte of what was in them.\n"
   [^{:tag (* policy)} p ^time/Time began ^string name ^string place ^string how ^{:tag (array 2 uint64)} bytes]
   (.Lock (.-mu p))
   (defer (.Unlock (.-mu p)))
-  (when (!= (.-say p) nil)
-    ((.-say p) (fmt/Sprintf "%s\t%s\t%s\t%s\t%d\t%d" (.Format (.UTC began) time/DateTime) name place how (aget bytes 0) (aget bytes 1)))))
+  (.write p (fmt/Sprintf "%s\t%s\t%s\t%s\t%d\t%d" (.Format (.UTC began) time/DateTime) name place how (aget bytes 0) (aget bytes 1))))

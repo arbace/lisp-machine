@@ -83,6 +83,7 @@ set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/bin/lib/store.bash"
+. "$repo/bin/lib/private.bash"
 case ${1:-} in claude) exec "$repo/bin/boot-claude" person ;; claude-reset) exec "$repo/bin/boot-claude" reset ;; esac
 [[ ${1:-} != serve* || -n ${KERNEL:-} ]] || KERNEL=b4c exec "$0" "$@"
 [[ ${1:-} != outside* && ${1:-} != internet* && ${1:-} != lasting* && ${1:-} != plug && ${1:-} != dhcp || -n ${KERNEL:-} ]] || KERNEL=alp exec "$0" "$@"
@@ -156,6 +157,7 @@ disk_of() {
   else lispm_disktools && SOURCE_DATE_EPOCH=0 mke2fs -q -t ext2 -b 4096 -I 256 -N "$4" -m 0 -L "$5" -U "$u$6" -E "hash_seed=$u$(($6 + 1)),root_owner=0:0,lazy_itable_init=0" -d "$1" "$2" "$3"M; fi
 }
 # whole FILE LOG: the disk a machine left has no fault: by our own check, and where the host has e2fsck by that too, the second opinion
+tools=1; for f in dumpe2fs e2fsck debugfs tune2fs; do [ -n "$(command -v $f)" ] || tools=; done # what a kept disk needs of the host's
 second=; [ -z "$(command -v e2fsck)" ] || second=" and e2fsck"
 whole() { own check "$1" > "$2" 2>&1 && { [ -z "$second" ] || e2fsck -fn "$1" >> "$2" 2>&1; }; }
 exe_disk() {
@@ -226,42 +228,130 @@ present() { local f; [ -f "$dir/prompt.img" ] && forms_since "$dir/prompt.img" |
 # used any more; and whether the machine halted, for ext2 is marked clean by a remount to read-only alone, or while it is held still (init/user.ae's Keep)
 kept=${DIR:+$DIR/kept.img}; kept=${kept:-$LISPM_STORE/kept/user.img}
 kept_label=demo-kept-1
-kept_why() { # kept_why FILE: why it can't be the user's disk; nothing when it can
-  local h label blocks size
+kept_why() { # kept_why FILE: why it can't be the user's disk; nothing when it can. The label is the guest's to write, and a terminal shows it: nothing but plain letters of it is said
+  local h label blocks size said
   h=$(dumpe2fs -h "$1" 2>/dev/null) || { echo "it is no whole ext2 disk"; return; }
   label=$(sed -n 's/^Filesystem volume name: *//p' <<< "$h")
-  [ "$label" = "$kept_label" ] || { echo "it is of another version of the machine: its label is '$label', not '$kept_label'"; return; }
+  [ "$label" = "$kept_label" ] || { echo "it is of another version of the machine: its label is '$(LC_ALL=C tr -c '\040-\176\n' '?' <<< "$label")', not '$kept_label'"; return; }
   blocks=$(sed -n 's/^Block count: *//p' <<< "$h") size=$(sed -n 's/^Block size: *//p' <<< "$h")
   [ "$(stat -c %s "$1")" = $((blocks * size)) ] || { echo "it is cut short"; return; }
-  grep -q '^Filesystem state: *clean$' <<< "$h" || { echo "the machine that wrote it did not halt"; return; }
-  e2fsck -fn "$1" > "$kept.fsck" 2>&1 || echo "e2fsck finds faults in it ($kept.fsck)"
+  grep -q '^Filesystem state: *clean$' <<< "$h" || { echo "it isn't marked closed: its machine did not halt, or could not close it"; return; }
+  said=$(e2fsck -fn "$1" 2>&1) || { printf '%s\n' "$said" > "$kept.fsck" || true; echo "e2fsck finds faults in it ($kept.fsck)"; } # (a host without room for that text finds no fault by it)
 }
 kept_place() { sync "$1" && mv -f "$1" "$kept" && sync "$(dirname "$kept")"; } # FILE, whole on the host's disk before it takes the name
-# the disk that a machine left takes the user's place when it is whole and its machine halted; else that stays. One left by a script that was killed is taken at the
+raw="" # set while the terminal shows a line feed as nothing more than that
+kept_say() { printf 'boot-user: %s%s\n' "$*" "${raw:+$'\r'}" >&2; }
+taking="" # set where a machine waits for the answer to a save (kept-take)
+# kept_same DISK: the disk here that holds what DISK holds: byte for byte, or by its files with all but their times, which Arbace compares as init/machine.ae does (init/diskfs.ae, holds). Asked are the kept disk and the three
+# newest of those put aside, where they have its size: a double costs room and no more, and who waits for a save waits for no comparison of files. What can't be compared is not the same
+kept_same() {
+  local f said size others=()
+  size=$(stat -c %s "$1") || return 1
+  mapfile -t others < <(for f in "$kept".left-*; do if [ -f "$f" ] && [ ! -L "$f" ]; then stat -c '%s %Y %n' "$f"; fi; done | awk -v s="$size" '$1 == s' | LC_ALL=C sort -k2,2nr -k3r | head -3 | cut -d' ' -f3-)
+  [ "$(stat -c %s "$kept" 2>&1)" != "$size" ] || others=("$kept" "${others[@]}")
+  for f in "${others[@]}"; do ! cmp -s "$1" "$f" || { echo "$f"; return 0; }; done
+  [ ${#others[@]} != 0 ] && [ -z "$taking" ] || return 1
+  kept_say "what the machine left is compared with your disk, file by file; that takes some seconds"
+  said=$(own same "$1" "${others[@]}" 2> /dev/null) || return 1
+  for f in "${others[@]}"; do [ "$said" != "$f" ] || { echo "$f"; return 0; }; done; return 1
+}
+# kept_ended ERR: whether the machine came to its own end, by the monitor's words; kept_end_said ERR: how it ended, for one whose disk didn't take the kept one's place
+kept_ended() { grep -qE '^kdvmm: (system halted|powered off|the machine ended)' "$1"; }
+kept_end_said() {
+  if grep -q '^kdvmm: the machine ended' "$1"; then echo "The machine ended, and its disk could not be written whole (above)."
+  elif kept_ended "$1"; then echo "The machine halted, but its disk can't take the place of yours (above)."; else echo "The machine did not halt."; fi
+}
+# kept_named [new]: kept_n, the name of the place where what this machine leaves is put aside: the date of its start and the first eight of this computer's own start, in .start beside the disk, where the next start and kept-take find it. No disk that is
+# there has it, or a name that begins with it. An earlier checkout writes .boot and no .start: a .start older than .boot is another machine's. 1 when it can't be written
+kept_named() {
+  local f base i=1
+  kept_n=; if [ -z "${1:-}" ] && [ -f "$kept.start" ] && [ ! "$kept.boot" -nt "$kept.start" ]; then read -r kept_n < "$kept.start" || true; fi
+  ! [[ $kept_n =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}(\.[0-9]+)?$ ]] || return 0
+  base=$(date -u +%Y%m%dT%H%M%SZ)-$(cut -c1-8 /proc/sys/kernel/random/boot_id) || return 1; kept_n=$base
+  while for f in "$kept.left-$kept_n"*; do [ -e "$f" ] || [ -L "$f" ] || f=; break; done; [ -n "$f" ]; do i=$((i + 1)) kept_n=$base.$i; done
+  echo "$kept_n" > "$kept.start"
+}
+# kept_state FILE: closed or open, as its superblock says, and then what e2fsck finds in it, a line each: its kind and its inode or name, without the numbers that change as the disk is written on (what is free, a file's blocks, size and date)
+kept_state() {
+  local h blocks size have said
+  have=$(stat -c %s "$1"); h=$(dumpe2fs -h "$1" 2>/dev/null) || { printf 'open\nno ext2, %s bytes\n' "$have"; return 0; }
+  if grep -q '^Filesystem state: *clean$' <<< "$h"; then echo closed; else echo open; fi
+  blocks=$(sed -n 's/^Block count: *//p' <<< "$h") size=$(sed -n 's/^Block size: *//p' <<< "$h")
+  [ "$have" = $((blocks * size)) ] || { echo "cut short, $have bytes"; return 0; }
+  said=$(e2fsck -fn "$1" 2>&1) || sed -E '/^e2fsck [0-9]|^Pass [0-9]|^$|^Fix\? no$|: [0-9]+\/[0-9]+ files |WARNING: Filesystem still/d; s/(count wrong.*) \([0-9]+, counted=[0-9]+\)/\1/; s/( bitmap differences:).*/\1/; s/ is [0-9]+, should be [0-9]+/ is, should be/; s/, mod time [^)]*\)/)/' <<< "$said"
+}
+# kept_yields EARLIER LATER: whether what a machine left gives way to what it left later, by their states: when the later one is closed if the earlier one is, and has the same faults or none
+kept_yields() {
+  local earlier=${1#closed} later=${2#closed}
+  [ "$later" != "$2" ] || [ "$earlier" = "$1" ] || return 1
+  earlier=${earlier#open} later=${later#open}; [ -z "$later" ] || [ "$later" = "$earlier" ]
+}
+# kept_aside WHY: what a machine left ($kept.after) and can't be gone on with is somebody's work all the same. It is put aside beside the kept disk, as .left- and the name of its machine's start, unless it is empty or holds what a disk
+# that is here holds. What a machine leaves later takes the place of what it left before only where nothing is worse in it (kept_yields); else it gets a second name, and what was cut short has -cut in it. No program deletes one. init/machine.ae's
+# kept-aside is the same
+kept_aside() {
+  local after=$kept.after f n=0 i=1 to base state bytes=0
+  [ -s "$after" ] || { rm -f "$after"; return 0; }
+  if f=$(kept_same "$after"); then
+    [ "$f" = "$kept" ] || kept_say "what the machine left can't be your disk ($1); the same, but for times, is put aside already: $f"
+    rm -f "$after"; return 0
+  fi
+  kept_named || true; base=$kept.left-$kept_n; case $1 in 'it is cut short' | 'it is no whole ext2 disk') base=$base-cut ;; esac
+  state=$(kept_state "$after") to=$base
+  while [ -e "$to" ] || [ -L "$to" ]; do
+    [ ! -f "$to" ] || [ -L "$to" ] || ! kept_yields "$(kept_state "$to")" "$state" || break
+    i=$((i + 1)) to=$base-$i
+  done
+  f=; [ ! -e "$to" ] || f=", in the place of what the same machine left before"
+  mv -f "$after" "$to" || { kept_say "what the machine left can't be your disk ($1) and could not be put aside: it stays as $after"; return 1; }
+  kept_say "what the machine left can't be your disk ($1); it is put aside$f: $to"
+  [ -z "$f" ] || return 0
+  for f in "$kept".left-*; do if [ -f "$f" ] && [ ! -L "$f" ]; then n=$((n + 1)) bytes=$((bytes + $(stat -c %s "$f"))); fi; done
+  [ $n -lt 3 ] || kept_say "$n such disks lie beside yours now, $(((bytes + 1048575) / 1048576)) MiB; no program deletes them, that is yours to do: $kept.left-*"
+}
+# the disk that a machine left takes the user's place when it is whole and its machine halted; else that stays, and the other is put aside. One left by a script that was killed is taken at the
 # next start, but not after the host itself went down: then what looks whole may lack its blocks
 kept_adopt() {
-  [ -f "$kept.after" ] || return 1
-  if cmp -s "$kept.boot" /proc/sys/kernel/random/boot_id && [ -z "$(kept_why "$kept.after")" ]; then
-    ! kept_place "$kept.after" || return 0
-    [ ! -f "$kept.after" ] || echo "boot-user: the disk that the machine left is whole and could not take your disk's place: it stays as $kept.after, and the next start tries again" >&2
-    return 1
-  fi
-  rm -f "$kept.after"; return 1
+  local why took=1
+  while :; do
+    if [ ! -e "$kept.after" ]; then
+      # what the monitor was writing when it was killed, or when there was no more room, is .after.part: later than an .after that stays from before, so it comes after that one, and what becomes of it is the answer
+      [ -f "$kept.after.part" ] || return $took
+      mv -f "$kept.after.part" "$kept.after" || { kept_say "what the machine left stays as $kept.after.part"; return 1; }
+      [ $took = 1 ] || kept_say "what the machine left before is your disk now; what it wrote last comes next"
+    fi
+    took=1; [ -f "$kept.after" ] || return 1
+    why=$(kept_why "$kept.after")
+    [ -n "$why" ] || cmp -s "$kept.boot" /proc/sys/kernel/random/boot_id || why="this computer was started anew since, and it may lack what was written last"
+    if [ -n "$why" ]; then kept_aside "$why" || return 1
+    elif kept_place "$kept.after"; then took=0
+    elif [ -f "$kept.after" ]; then kept_say "the disk that the machine left is whole and could not take your disk's place: it stays as $kept.after, and the next start tries again"; fi
+    [ ! -e "$kept.after" ] || return 1
+  done
 }
 kept_lock() { # one machine at a time: two would each write its own. kdvmm inherits the lock, so it holds as long as the machine runs
+  kept_mask=$(umask); umask 077 # (what is made of this disk from here on, the monitor's file too, is for its person alone; kept_end)
   mkdir -p "$(dirname "$kept")"; exec 7> "$kept.lock"
-  local i; for i in 1 2 3 4 5 6 7 8 9 10; do ! flock -n 7 || return 0; sleep .5; done # (what a machine leaves behind may still be at its end)
+  local i st said; for i in 1 2 3 4 5 6 7 8 9 10; do # (what a machine leaves behind may still be at its end)
+    st=0; said=$(flock -n 7 2>&1) || st=$?
+    # (1 without a word: somebody has it. Anything else: no locks here)
+    [ $st = 0 ] || { [ $st = 1 ] && [ -z "$said" ]; } || { echo "boot-user: $kept can't be locked where it lies ($said), and two machines on it would take each other's disks: nothing was started or changed
+boot-user: KEPT=0 bin/boot-user tty starts one with a fresh disk, which nothing keeps; a store on a file system with locks (LISPM_STORE) can keep one" >&2; exit 1; }
+    [ $st != 0 ] || { private boot-user "$kept" "$kept".{after,after.part,new,boot,start,lock,fsck} "$kept".left-*; return 0; }
+    sleep .5
+  done
   echo "boot-user: another machine runs on your disk, $kept; KEPT=0 bin/boot-user tty starts one with a fresh disk beside it" >&2; exit 1
 }
+kept_end() { umask "$kept_mask"; exec 7>&-; }
 # dumped DISK FILE OUT: a file out of a disk, all of it: debugfs says nothing by its status, so its size on the disk is asked
 dumped() {
   local size; rm -f "$3"; size=$(debugfs -R "stat /$2" "$1" 2>/dev/null | sed -n 's/.*[[:space:]]Size: \([0-9][0-9]*\).*/\1/p' | head -1)
   debugfs -R "dump /$2 $3" "$1" 2>/dev/null; [ -n "$size" ] && [ -f "$3" ] && [ "$(stat -c %s "$3")" = "$size" ]
 }
 # kept_renew [all]: the machine's own files on the user's disk made the image's, on a copy: those that nobody changed in a machine (their date is the image's, 0); with
-# all, those too, the user's as NAME.yours
+# all, those too, the user's as NAME.yours, or NAME.yours-2 and so on where that name is taken: what an earlier renewing put there stays
 kept_renew() {
-  local t=$dir/renew f new="" left="" date at forms
+  local t=$dir/renew f new="" left="" beside="" date at forms n y
   rm -rf "$t"; mkdir "$t" "$t/image" "$t/yours"
   cp "$kept" "$t/disk" && cmp -s "$kept" "$t/disk" || { rm -rf "$t"; echo "boot-user: your disk can't be copied beside $kept to put the machine's newer files on it; it stays as it was: is there room?" >&2; return 1; }
   # the folder of the commands' forms, all at once, for most often nothing in it is new
@@ -284,8 +374,17 @@ kept_renew() {
       date=$(debugfs -R "stat /$f" "$t/disk" 2>/dev/null | sed -n 's/^ *mtime: 0x\([0-9a-f]*\).*/\1/p')
       if [ "$date" != 00000000 ]; then
         [ "${1:-}" = all ] || { left="$left $f"; continue; }
-        printf 'cd %s\nrm /%s.yours\nwrite %s %s.yours\n' "$at" "$f" "$t/old" "${f##*/}" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
-        rm -f "$t/was"; debugfs -R "dump /$f.yours $t/was" "$t/disk" 2>/dev/null; cmp "$t/was" "$t/old" || { echo "boot-user: your $f can't be put beside the machine's; your disk stays as it was: $kept" >&2; return 1; }
+        n=1 y=$f.yours
+        while [[ $(debugfs -R "stat /$y" "$t/disk" 2>/dev/null) == *" Type: "* ]]; do
+          ! { dumped "$t/disk" "$y" "$t/was" && cmp -s "$t/was" "$t/old"; } || { n=0; break; } # the same text is there already
+          n=$((n + 1)) y=$f.yours-$n
+        done
+        if [ $n != 0 ]; then
+          chmod 644 "$t/old" # (its mode goes along)
+          printf 'cd %s\nwrite %s %s\n' "$at" "$t/old" "${y##*/}" | debugfs -w -f - "$t/disk" >> "$t/log" 2>&1
+          dumped "$t/disk" "$y" "$t/was" && cmp "$t/was" "$t/old" || { echo "boot-user: your $f can't be put beside the machine's; your disk stays as it was: $kept" >&2; return 1; }
+        fi
+        beside="$beside $y"
       fi
     fi
     chmod 644 "$t/new"; [ "$f" != first ] || chmod 755 "$t/new"
@@ -298,6 +397,7 @@ kept_renew() {
     # (each step asked: behind `|| exit` a function goes on after a failure, and a copy cut short by a full disk would take the place of the only whole one)
     cp "$t/disk" "$kept.new" && cmp -s "$t/disk" "$kept.new" && kept_place "$kept.new" || { rm -f "$kept.new"; echo "boot-user: your disk with the machine's new files can't be written beside $kept, which stays as it was: is there room?" >&2; return 1; }
     echo "boot-user: the machine's own files on your disk are the new ones:$new"
+    [ -z "$beside" ] || echo "boot-user: yours are beside them:$beside"
   fi
   [ -z "$left" ] || echo "boot-user: these of the machine's files are as you changed them, not the machine's:$left (bin/boot-user kept-renew puts the machine's in, yours beside them)"
   rm -r "$t"
@@ -305,8 +405,9 @@ kept_renew() {
 kept_ready() { # the lock, the disk of a script that was killed, a first disk, a refusal by name, the machine's own files
   kept_lock
   ! kept_adopt || echo "boot-user: the disk of your last machine, which halted, is kept"
-  [ ! -e "$kept.after" ] || { echo "boot-user: no machine is started: it would write over what your last one left" >&2; exit 1; }
+  { [ ! -e "$kept.after" ] && [ ! -e "$kept.after.part" ]; } || { echo "boot-user: no machine is started: it would write over what your last one left" >&2; exit 1; }
   cat /proc/sys/kernel/random/boot_id > "$kept.boot"
+  kept_named new || { echo "boot-user: $kept.start can't be written: is there room? No machine is started" >&2; exit 1; }
   if [ ! -e "$kept" ]; then
     cp "$dir/prompt.img" "$kept.new" && tune2fs -L "$kept_label" "$kept.new" > "$kept.fsck" && [ -z "$(kept_why "$kept.new")" ] && kept_place "$kept.new" ||
       { rm -f "$kept.new"; echo "boot-user: your first disk, $kept, can't be made: is there room?" >&2; exit 1; }
@@ -479,9 +580,9 @@ strict() { set +e; (set -e; eval "$1"); [ $? = 0 ] || bad=1; set -e; }
 
 while [ $# -gt 0 ]; do
   step=$1; shift
-  # your own disk is read, renewed and kept here by the host's e2fsprogs; without them by our own program, which does the same steps
-  if [ -z "$second" ] && [[ $step = tty && ${KEPT:-1} = 1 || $step = kept-re* ]]; then
-    [ -z "$first" ] && [ "${MONITOR:-go}" = go ] || { echo "boot-user $step: no e2fsprogs here, and $repo/init/machine.ae has this step for the machine's configuration and Go's monitor alone; KEPT=0 has a fresh disk" >&2; exit 2; }
+  # your own disk is read, renewed and kept here by the host's e2fsprogs; without all four of them by our own program, which does the same steps
+  if [ -z "$tools" ] && [[ $step = tty && ${KEPT:-1} = 1 || $step = kept-re* ]]; then
+    [ -z "$first" ] && [ "${MONITOR:-go}" = go ] || { echo "boot-user $step: not all of dumpe2fs, e2fsck, debugfs and tune2fs here, and $repo/init/machine.ae has this step for the machine's configuration and Go's monitor alone; KEPT=0 has a fresh disk" >&2; exit 2; }
     DIR=$given KERNEL=$kernel KERNEL_IMAGE=$img USER_MEM=$mem own "$step" || bad=1; continue
   fi
   if [ -n "$other" ]; then
@@ -675,18 +776,21 @@ while [ $# -gt 0 ]; do
       trap 'exit 129' HUP; trap 'exit 143' TERM
       echo "boot-user: the kernel, $made_by, then Arbace's prompt in some seconds; (halt) ends it, Ctrl-] pulls the plug"
       stty raw -echo || { echo "boot-user tty: the terminal can't be set" >&2; exit 1; }
+      raw=1
       RUN=exec boot tty "cols=$([ "$cols" -gt 0 ] && echo "$cols" || echo 80) rows=$([ "$rows" -gt 0 ] && echo "$rows" || echo 24)${keeps:+ kept}" -timeout 24h -tty "${out[@]}" <&0 2> "$dir/tty.err" & vm=$!
       st=0; wait "$vm" || st=$?
       # the disk first, whatever becomes of the terminal; only then a word on it
       trap '' HUP TERM; vm= adopted=; [ -z "$keeps" ] || ! kept_adopt || adopted=1
-      trap - EXIT; stty "$old" || true; trap - HUP TERM
+      trap - EXIT; stty "$old" || true; raw=""; trap - HUP TERM
       echo; cat "$dir/tty.err"; [ "$st" = 0 ] || bad=1
       if [ -n "$keeps" ]; then
         if [ -n "$adopted" ]; then echo "boot-user: your disk is kept: $kept"
-        elif [ -e "$kept.after" ]; then echo "boot-user: the machine halted; its disk is $kept.after (above)"; bad=1
-        elif [ "$(stat -c '%i %y' "$kept")" != "$was" ]; then echo "boot-user: the machine did not halt: your disk is as the last (keep) or save in the editor left it, at $(date -u -r "$kept" +%T) UTC"
-        else echo "boot-user: the machine did not halt: your disk is as it was before this start"; fi
+        elif [ -e "$kept.after" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") What it left is $kept.after (above)"; bad=1
+        elif [ "$(stat -c '%i %y' "$kept")" != "$was" ]; then echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as the last (keep) or save in the editor left it, at $(date -u -r "$kept" +%T) UTC"
+        else echo "boot-user: $(kept_end_said "$dir/tty.err") Your disk is as it was before this start"; fi
+        ! kept_ended "$dir/tty.err" || [ -n "$adopted" ] || bad=1
         ! grep -q '^kdvmm: panic' "$dir/tty.err" || echo "boot-user: if a change of yours to the machine's own files stops it from starting: bin/boot-user kept-renew"
+        umask "$kept_mask"
       fi
       own="" ;;
     serve | serve-record)
@@ -704,10 +808,12 @@ while [ $# -gt 0 ]; do
       want=$repo/results/user/kept.txt; judge kept || bad=1
       want=$records/session.txt ;;
     kept-take) trap '' HUP TERM # kdvmm's, which holds the lock: the machine asked for its disk to be kept now ((keep), or the editor's save)
-      why=$(kept_why "$kept.after"); [ -z "$why" ] || echo "boot-user: the machine's disk: $why" >&2
-      kept_adopt || exit 1 ;;
-    kept-renew) present || image prompt; kept_ready all; exec 7>&- ;;
-    kept-reset) kept_lock; rm -f "$kept" "$kept.after"; exec 7>&-; echo "boot-user: the next start makes your disk anew" ;;
+      umask 077; raw=1 taking=1
+      kept_adopt || { [ -e "$kept.after" ] || exit 3; exit 1; } ;; # (3: it can't be the disk, and is put aside; the monitor tells the machine so)
+    kept-renew) present || image prompt; kept_ready all; kept_end ;;
+    kept-reset) kept_lock; for f in "$kept".after{,.part}; do [ ! -e "$f" ] || echo "boot-user: what a machine left and had not taken your disk's place yet is deleted with it: $f"; done
+      rm -f "$kept" "$kept".after{,.part}; echo "boot-user: the next start makes your disk anew"
+      for f in "$kept".left-*; do [ ! -f "$f" ] || echo "boot-user: put aside earlier, and still there: $f"; done; kept_end ;;
     made-host)
       at=${AT:-$ARBACE}; same_arbace "$at" made-host || exit 1
       rm -rf "$dir/made"; mkdir "$dir/made"; ref=$LISPM_WORK/$kernel/a/out

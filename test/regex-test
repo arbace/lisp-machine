@@ -10,7 +10,7 @@ controls=; [ "${*: -1}" != --controls ] || { controls=1; set -- "${@:1:$#-1}"; }
 seed=${1:-1} n=${2:-20000} exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
 lispm_cc
 w=$(mktemp -d "$TMPDIR/regex-test.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
-build() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --root "$1" -o "$w/ours" "$repo/test/regex" > "$w/log" 2>&1 || { cat "$w/log" >&2; echo "regex-test: not built" >&2; exit 1; }; }
+build() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --arch "$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)" --root "$1" -o "$w/ours" "$repo/test/regex" > "$w/log" 2>&1 || { cat "$w/log" >&2; echo "regex-test: not built" >&2; exit 1; }; }
 "$LISPM_CC" -O2 -static -o "$w/theirs" "$repo/test/regex-oracle.c"
 "$exe" "$repo/test/regex.ae" make "$w/cases" "$seed" "$n"
 (ulimit -v 300000; "$w/theirs" "$w/cases" > "$w/a")

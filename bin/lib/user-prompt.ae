@@ -142,7 +142,7 @@
    ["the screen isn't given back" "program.ae" "(if (= v \"h\") \"l\" \"h\")" "v"]
    ["a second Ctrl-X is the prompt's too" "prompt.ae" "(.startsWith ^String s \"\\u0018\\u0018\")" "false"]
    ["the prompt waits until the terminal is free" "program.ae" "(let [t @over]" "(let [t nil]"]
-   ["no shell above the program" "program.ae" "\"set -m; (eval" "\"(eval"]
+   ["no shell above the program" "program.ae" "set -m; (eval" "(eval"]
    ["an answer for a program typed at the prompt" "prompt.ae" "(settled s) (compare" "(compare"]
    ["and at the other one" "prompt.ae" "(settled \"\")" "nil"]
    ["a change of the window isn't told" "prompt.ae" "(when (and p (not= now" "(when (and nil (not= now"]

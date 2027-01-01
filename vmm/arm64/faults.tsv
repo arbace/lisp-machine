@@ -4,12 +4,12 @@ the refused instruction isn't given back	soft.go	c.PC = s.at	_ = s.at
 the time stands still over wfi	soft.go	y.SetNow(now * a64i.TickSteps)	y.SetNow(y.Now())
 write-back is let through	soft.go	w&0x3f200c00 == 0x38000000,	w&0x3f200000 == 0x38000000,
 nothing is refused	soft.go	if s.vm.cfg.Lenient {	if true {
-one that sleeps isn't woken	monitor.go	case m.wake <- struct{}{}:	case (chan struct{})(nil) <- struct{}{}:
-one at work isn't kicked	monitor.go	m.p.Kick() }	}
+one that sleeps isn't woken	monitor.go	case c.wake <- struct{}{}:	case (chan struct{})(nil) <- struct{}{}:
+one at work isn't kicked	monitor.go	c.p.Kick() } }	_ = 0 } }
 the time jumps a tick too far	monitor.go	return max(at, now) }	return max(at, now) + 1 }
-the end is never said	monitor.go	m.p.End(why)	_ = why
+the end is never said	monitor.go	c.p.End("the end") } }	_ = 0 } }
 the devices don't learn the time	monitor.go	(m.now-m.born)/hz	0*(m.now-m.born)/hz
-the lock is told in another bit	monitor.go	m.osLock<<1	m.osLock<<2
+the lock is told in another bit	monitor.go	c.osLock<<1	c.osLock<<2
 what is typed isn't told to the board	monitor.go	m.b.Typed()	_ = m
 a line is typed without a prompt	session.go	!bytes.HasSuffix(out, s.lines[0].wait)	false
 what a script types is lost	monitor.go	m.keys = append(m.keys, string(m.typing.next(m.sent))...)	_ = m.typing.next(m.sent)
@@ -28,7 +28,7 @@ the upper half by the lower tables	hvfread.go	tcr>>30&3], ttbr1 }	tcr>>30&3], tt
 a processor that doesn't come back loses its exits	main.go	.Load(); m != nil	.Load(); m == nil
 an unknown ID register is refused	monitor.go	r >= 0xc008	r >= 0xd008
 a device's interrupt never falls	devices.go	m.b.Line(0, int(irq), level)	m.b.Line(0, int(irq), true)
-what the wire brings wakes nobody	devices.go	if level && !m.asking {	if false {
+what the wire brings wakes nobody	devices.go	if m.asker == nil {	if false {
 a disk that lasts is never synced at the end	devices.go	return f.s.sync()	return nil
 a flush that failed is forgotten	devices.go	if f.broken {	if false {
 a disk that may lack something ends with 0	devices.go	code = 5	code = 0
@@ -41,3 +41,46 @@ a panic is taken for a restart	monitor.go	if wanted(m.sent) {	if true {
 a restart's word is believed anywhere	monitor.go	sent[bytes.LastIndexByte(l, '\n')+1:]	sent[0*len(l):]
 a restart that was asked for is a fault	monitor.go	if wanted(m.sent) {	if false {
 -clock 0 is no clock given	main.go	if *clock == 1<<63 {	if *clock == 1<<63 || *clock == 0 {
+the tree has no seed	monitor.go	CPUs: cpus, Seed: chance,	CPUs: cpus,
+a machine that sleeps has the fixed seed	chance.go	how = "host"	how = "fixed"
+the host's seed is zeros	chance.go	rand.Read(chance)	_ = rand.Read
+the fixed seed isn't told	chance.go	fmt.Fprintln(w, "vmm64: a fixed seed	fmt.Fprintln(io.Discard, "vmm64: a fixed seed
+the seed is kept	chance.go	clear(chance)	_ = 0
+the caches are flushed of all the memory	hvf.go	size = min(size, v.cfg.Written)	_ = size
+too much memory is let through	monitor.go	mib > mostMiB	mib > mostMiB+1
+too little memory is let through	monitor.go	mib < 4	mib < 3
+-net is refused by nobody	devices.go	d.log, false, d.dated); why != ""	d.log, false, d.dated); false && why != ""
+a log that two machines have	way.go	syscall.LOCK_EX|syscall.LOCK_NB); err != nil	syscall.LOCK_EX|syscall.LOCK_NB); err != nil && false
+the log is written by nobody	way.go	fmt.Fprintln(f, l)	fmt.Fprint(f)
+an older log that others may read	way.go	f.Chmod(0o600)	f.Chmod(0o644)
+a clock of the person's own, with the outside open	way.go	mode == "outside" && clock	mode == "outside" && false
+that clock not told of	main.go	*clock != 1<<63	false
+an empty log left behind	main.go	e == nil && st.Size() == 0	e == nil && st.Size() < 0
+no last lines at the end	devices.go	d.card.wire.closing()	_ = d.card
+a stricter wall that is none	wall.go	profile(true)+rules	profile(true)+rules[:0]
+the outside without its log	way.go	names == "" || log == ""	names == ""
+the real outside without a wall	outward.go	else if net != "inside"	else if false
+the wall for the other outside	outward.go	closes(net != "inside")	closes(net == "inside")
+the wall forgotten	main.go	err := shut(*net); err != nil	err := error(nil); err != nil
+a wall that can't be put on is none	main.go	err := shut(*net); err != nil	err := shut(*net); err != nil && false
+the wall believed for its word	wall.go	return proven()	return nil
+any refusal is a proof	wall.go	!errors.Is(err, syscall.EPERM)	errors.Is(err, nil)
+sandbox_init's answer unread	wall.go	if r == 0 {	if r != 1 {
+the wall lets come in	wall.go	(deny network*)	(deny network-bind)
+the wall lets a program start	wall.go	(deny process-fork)	(allow process-fork)
+the wall for all ports	wall.go	*:443	*:*
+what one processor causes, another isn't told (ring)	monitor.go	c.look(c)	_ = c
+an interrupt is looked for at processor 0 alone (aimed)	monitor.go	up := m.b.IRQ(k)	up := m.b.IRQ(0)
+told again at every question (masked)	monitor.go	if up && !c.told {	if up {
+processor 1 has another offset (clocks)	hvf.go	uintptr(s.vm.offset)) }	uintptr(s.vm.offset+24000000)) }
+the debug registers are kept once for all (locks)	monitor.go	held: map[Reg]uint64{}}) }	held: func() map[Reg]uint64 { if k > 0 { return m.cpus[0].held }; return map[Reg]uint64{} }()}) }
+a question reaches a device behind the end (last)	monitor.go	return !c.over }	return true }
+switched on again, a processor is the one it was (again)	monitor.go	err = c.anew() }	err = nil }
+the timer's line stays up when a processor goes off (again)	monitor.go	m.b.Line(k, 27, false) }	_ = k }
+a register that nobody has is counted without the lock (lose)	monitor.go	lose(r Reg, how string) bool {	lose(r Reg, how string) bool { if c.loose { c.lost[regName(r)+" "+how]++; return true };
+a processor that is not back is no fault	main.go	code = 6	_ = code
+the framework's refusal of a kick is told by nobody	hvf.go	s.vm.denied.Add(1)	_ = r
+an owner reports itself gone before it closes its processor	monitor.go	c.stands() }	c.stands() }; c.goes(); time.Sleep(200 * time.Millisecond)
+all processors on one thread	hvf.go	runtime.LockOSThread()	_ = k
+a program that outlives its script	main.go	if *leashed {	if false && *leashed {
+a parent looked for once	main.go	os.Getppid() == parent	parent != 0

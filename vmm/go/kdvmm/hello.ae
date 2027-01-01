@@ -3,7 +3,7 @@
 ;; nobody or somebody else, ends before it is whole or takes too long is stopped with a reset to both sides, and the log says why. The real outside has no other ports.
 ;;
 ;; What it proves is the name that the guest says it wants, and no more. What follows is encrypted and isn't read: a request inside for another site (HTTP's Host) that the same provider
-;; answers at that address can't be seen. A name can be encrypted too (ECH); then the outer one stands here, and it is held to the list like any: what it hides stays hidden.
+;; answers at that address can't be seen. A name can be encrypted too (ECH); then the outer one stands here, and it is held to the list like any: what it hides stays hidden, and the log notes that there is such a thing (many programs send an empty one always).
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "hello.go"
@@ -116,6 +116,8 @@
         (when whole
           (when (.leads (.-policy w) name (.-to (.-at f)))
             (set! (values (.-name f) heard) (values name true))
+            (when ech
+              (.notes (.-policy w) "beside this name there may be another, encrypted, which nobody here can read" name (.String (.-to (.-at f)))))
             (.Unlock (.-mu w))
             (return true))
           (when (not (plainName name)) ; the guest's own bytes: they are to be no line of the log's

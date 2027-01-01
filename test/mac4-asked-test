@@ -1,0 +1,42 @@
+#!/bin/bash
+# test/mac4-asked-test [DIR]: DIR (without it this checkout's) has the package's claude.sh, fourth.sh and words.sh (vmm/arm64/mac4). What they say after a step that failed, in a home of this test's own, with stand-ins for what they start; no machine, no connection.
+set -uo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd); at=$(cd "${1:-$repo/vmm/arm64/mac4}" && pwd) && mkdir -p "${TMPDIR:=$repo/.tmp/tmp}" || exit 1
+bad=0; t=$(mktemp -d "$TMPDIR/mac4-asked.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+mkdir "$t/p" "$t/bin" "$t/home"; cp "$at"/{claude,fourth,words}.sh "$t/p/"; cd "$t/p" || exit 1
+ok() { echo "ok: $1"; }; no() { echo "FAIL: $1"; bad=1; }
+new() { rm -rf "${t:?}/home/claude-machine"; mkdir -p "$t/home/claude-machine/logs"; echo sign-in > "$t/home/claude-machine/claude.img"; }
+# a disk that can't be deleted: rm goes on with the rest and leaves it
+printf '#!/bin/bash\nfor f; do case $f in -*|*/claude.img) ;; *) command -p rm -f "$f" ;; esac; done; exit 1\n' > "$t/bin/rm"; chmod 755 "$t/bin/rm"
+new; said=$(echo delete | HOME=$t/home PATH=$t/bin:$PATH bash claude.sh delete 2>&1); st=$?
+[ -s "$t/home/claude-machine/claude.img" ] || no "the trial deleted the disk"
+if [ $st != 0 ] && grep -q 'could NOT be deleted' <<< "$said" && ! grep -q 'The machine is deleted\|Deleted from this Mac' <<< "$said"; then ok "a disk that can't be deleted is said to be there still"; else no "a disk that can't be deleted: $(tail -1 <<< "$said")"; fi
+new; said=$(echo delete | HOME=$t/home bash claude.sh delete 2>&1); st=$?
+if [ $st = 0 ] && [ ! -e "$t/home/claude-machine" ] && grep -q 'Deleted from this Mac' <<< "$said"; then ok "one that can be is deleted"; else no "one that can be: $said"; fi
+# a folder that can't be looked into: no file seems to be there, and rm alone says that it failed
+printf '#!/bin/bash\ncommand -p rm "$@"; exit 1\n' > "$t/bin/rm"
+new; said=$(echo delete | HOME=$t/home PATH=$t/bin:$PATH bash claude.sh delete 2>&1); st=$?
+if [ $st != 0 ] && grep -q 'not sure that the machine' <<< "$said" && ! grep -q 'disk is deleted\|Deleted from this Mac' <<< "$said"; then ok "rm's own word counts"; else no "rm failed: status $st, said: $(tail -1 <<< "$said")"; fi
+eval "$(grep '^closed() {' words.sh)"
+if closed "$t/nothing" 2> /dev/null; then no "a disk that can't be read is called closed"; else ok "a disk that can't be read isn't called closed"; fi
+head -c 2048 /dev/zero > "$t/d"; if closed "$t/d"; then ok "a closed one is"; else no "a closed one isn't"; fi
+# a program that ends by itself after its last word, before it can be ended by force; and one that doesn't
+ends() { (. ./words.sh > /dev/null 2>&1; sleep() { command sleep 1; }; until=1; limited 20 "$t/out" "$t/err" sh -c "echo kept 1; exec sleep $1"; echo "$cut") 2> /dev/null | tail -n 1; }
+if [ "$(ends 0.3)" = 0 ]; then ok "a program that ended by itself isn't called ended by force"; else no "a program that ended by itself is called ended by force"; fi
+if [ "$(ends 15)" = 1 ]; then ok "one that was ended by force is"; else no "one that was ended by force isn't called so"; fi
+# the last lines of the whole test, where its mark can't be written
+end=$(grep -F 'mark > passed.new' fourth.sh); mark() { echo mark; }; mv() { return 1; }
+said=$(f() { local bad=0; eval "$end"; return "$bad"; }; f); st=$?
+if [ $st != 0 ] && grep -q '^FAIL' <<< "$said"; then ok "a mark that can't be written is no pass"; else no "a mark that can't be written: status $st, said: $said"; fi
+# an older mark that stays
+line=$(grep -F '[ ! -e passed ]' fourth.sh); echo old > passed
+if [ -n "$line" ] && ! (eval "$line") > /dev/null; then ok "an older mark that can't be deleted stops it"; else no "an older mark that can't be deleted stands for this start"; fi
+rm -f passed; if (eval "$line"; exit 0) > /dev/null; then ok "none is no trouble"; else no "stopped without an older mark"; fi
+# the report of last time
+for s in claude fourth; do
+  line=$(grep -F "if [ -e $s.txt ]" "$s.sh"); [ -n "$line" ] || no "$s.sh has no such line"; echo "last time's" > "$s.txt"
+  (stop() { exit 1; }; eval "$line"; : > "$s.txt") > /dev/null; if [ "$(cat "$s.txt")" = "last time's" ]; then ok "$s.txt is not written over"; else no "$s.txt is written over"; fi
+done
+unset -f mv
+exit $bad

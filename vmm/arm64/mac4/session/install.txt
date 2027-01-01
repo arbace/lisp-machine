@@ -1,0 +1,8 @@
+# the installer, the very text that was shown, run once as the ordinary user; then the program held to the sum in its maker's own list
+[ "$(sha256sum install.sh | cut -c1-64)" = SUM ] && echo "the same text"
+[ "$(sha256sum install.sh | cut -c1-64)" = SUM ] && bash install.sh; echo "installer: status $?"
+p=$(readlink -f .local/bin/claude); v=${p##*/}; echo "version: $v"
+curl -fsS -m 60 -o manifest.json https://downloads.claude.ai/claude-code-releases/$v/manifest.json; want=$(tr -d ' \n\r\t' < manifest.json | sed -n 's/.*"linux-arm64-musl":{\([^}]*\)}.*/\1/p' | sed -n 's/.*"checksum":"\([0-9a-f]*\)".*/\1/p')
+[ ${#want} = 64 ] && [ "$(sha256sum "$p" | cut -c1-64)" = "$want" ] && echo "the program is the one of the list" || echo "the program is NOT the one of the list"
+claude --version; echo "it starts: status $?"
+exit

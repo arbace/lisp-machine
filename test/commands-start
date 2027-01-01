@@ -11,7 +11,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 exe=${ARBACE_EXE:-$ARBACE/target/seed/amd64/arbace}
 [ -x /bin/busybox ] || { echo "commands-start: no /bin/busybox here to compare with" >&2; exit 1; }
 w=$(mktemp -d "$TMPDIR/commands-start.XXXXXX"); trap 'rm -rf "${w:?}"' EXIT
-usual() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --go-flag "-ldflags=-s -w -buildid=" -o "$w/usual" "$repo/cmd" > "$w/log" 2>&1 || { cat "$w/log" >&2; exit 1; }; }
+usual() { ARBACE_GOROOT=$(dirname "$(dirname "$LISPM_GO")") ARBACE_HOST_EXE=$exe "$ARBACE/bin/build-go" --arch "$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)" --go-flag "-ldflags=-s -w -buildid=" -o "$w/usual" "$repo/cmd" > "$w/log" 2>&1 || { cat "$w/log" >&2; exit 1; }; }
 if [ "${1:-}" = --control ]; then
   mkdir -p "$w/faulty/bin/lib" "$w/faulty/pin"; cp -r "$repo/cmd" "$w/faulty/"; cp "$repo/bin/commands" "$w/faulty/bin/"; cp "$repo/bin/lib/store.bash" "$w/faulty/bin/lib/"; cp "$repo"/pin/{linux,alpine}.edn "$w/faulty/pin/"
   "$exe" "$repo/test/commands-faults.ae" "$w/faulty/cmd/go/lispm/text" start

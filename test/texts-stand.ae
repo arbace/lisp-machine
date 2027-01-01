@@ -1,0 +1,42 @@
+;; test/texts-stand-test's program: texts-stand.ae GO, the directory with the monitor's forms printed as Go. The tables are read as data, never run.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/../bin/lib/host.ae"))
+(ns texts-stand (:require [arbace.string :as str] [host]))
+
+(def go (first *command-line-args*))
+(defn- path [file] (str host/repo "/" file))
+(defn- forms "Of a file of this repository, as they are read." [file]
+  (with-open [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (host/text (path file))))]
+    (doall (take-while #(not= ::end %) (repeatedly #(read {:eof ::end :read-cond :allow} r))))))
+(defn- all-in [file] (mapcat #(tree-seq coll? seq %) (forms file)))
+(defn- defined [file nm] (or (some #(when (and (seq? %) (= 'def (first %)) (= nm (second %))) (last %)) (forms file)) (host/die (str "texts-stand-test: no " nm " in " file))))
+(defn- calls "What stands behind OP in FILE's forms, a list for each." [file op] (for [f (all-in file) :when (and (seq? f) (= op (first f)))] (rest f)))
+
+;; ---- what a control takes out: [TABLE WHAT FILE TEXT]
+(def taken
+  (concat
+    (for [[what file text] (defined "test/net-mutants.ae" 'faults)] ["test/net-mutants" what (str go "/" file) text])
+    (for [[what file text] (defined "bin/lib/user-prompt.ae" 'controls)] ["bin/user-prompt --controls" what (path (str "init/" file)) text])
+    (for [[text] (calls "bin/lib/userkept.ae" 'faulty)] ["bin/boot-user kept" "its control" (path "bin/boot-user") text])
+    (for [[_ table] (defined "test/commands-faults.ae" 'faults) [what [file text]] table] ["test/commands-faults" what (path (str "cmd/go/lispm/text/" file)) text])
+    (for [table (all-in "test/commands-files-faults.ae") :when (and (map? table) (table "realpath")) [what [file text]] table] ["test/commands-files-faults" what (path (str "cmd/go/lispm/text/" file)) text])))
+(defn- times [text whole] (loop [n 0 at (.indexOf ^String whole ^String text)] (if (neg? at) n (recur (inc n) (.indexOf ^String whole ^String text (int (inc at)))))))
+(def whole (memoize host/text))
+(defn- astray [rows] (for [[table what file text] rows :let [n (if (.exists (host/file file)) (times text (whole file)) 0)] :when (not= 1 n)] (str table ": " what ": " (host/shown text) " is there " n " times in " (str/replace file (str host/repo "/") ""))))
+
+;; ---- what the kept disk's trials wait for
+(def theirs "The kernel's own words, and debugfs's." #{"Linux version" "Kernel panic" "System halted" "File not found"})
+(def awaited (let [f "bin/lib/userkept.ae"]
+  (distinct (for [s (concat (map second (calls f 'has?)) (map second (calls f 'until))) :when (and (string? s) (< 5 (count (str/trim s))) (not (theirs s)))] (str/trim s)))))
+(def refusals "Why a kept disk is refused, as the trials have it behind `your disk can't be used, `: so each must begin what kept_why says." (distinct (filter string? (map second (calls "bin/lib/userkept.ae" 'refused)))))
+(def speakers (str/join "\n" (map #(host/text (path %)) ["bin/boot-user" "init/user.ae" "init/editor.ae" "init/words.ae" "init/prompt.ae" "init/first.c"])))
+;; a sentence with a place or a number of its own in it, or two sentences, are put together where they are said: each part must be there
+(defn- said? [s] (or (str/includes? speakers s) (every? #(str/includes? speakers %) (remove #(< (count %) 6) (str/split s #"(?:^|(?<=[:,] ))/\S+|\d+|'[^']*'|, 1 lines|: |(?<=\.) |(?= and kept)")))))
+(defn- unsaid [sentences] (for [s sentences :when (not (said? s))] (str "bin/boot-user kept waits for what nobody says: " (host/shown s))))
+(defn- unrefused [whys] (for [s whys :when (not (str/includes? (whole (path "bin/boot-user")) (str "echo \"" (first (str/split s #"'")))))] (str "bin/boot-user kept waits for a refusal that doesn't begin so: " (host/shown s))))
+
+(def bad (concat (astray taken) (unsaid awaited) (unrefused refusals)))
+(run! #(host/say (str "texts-stand-test: " %)) bad)
+(def controls (concat (for [[_ [row]] (group-by first taken)] (seq (astray [(update row 3 str "\u0001")]))) [(seq (unsaid ["the machine did not stop, and nobody says so"])) (seq (unrefused ["its machine did not halt"]))]))
+(let [told (count (filter some? controls)) fine (and (empty? bad) (= told (count controls)))]
+  (host/say (str "texts-stand-test: " (if fine "ok" "FAIL") ": " (count taken) " texts of controls, each once in its file, and " (+ (count awaited) (count refusals)) " sentences that are waited for, each said; " told " of " (count controls) " changed ones told"))
+  (host/end (if fine 0 1)))

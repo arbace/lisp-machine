@@ -271,12 +271,13 @@
       (set! code (.end drive code))
       (when (!= driveOut "")
         (signal/Ignore syscall/SIGHUP syscall/SIGTERM) ; the terminal may go now: the disk is written to its end
-        (when [err (os/WriteFile driveOut (.-data drive) 8r644)] (!= err nil)
-          (fail "%v" err))))
+        (when [err (leave driveOut (.-data drive) true)] (!= err nil)
+          (fail "the machine ended (%s), and its disk could not be written: %v" why err))))
     (when (!= drive2 nil)
       (set! about + (fmt/Sprintf "; second disk read %d refused %d" (aget (.-requests drive2) 0) (.-refused drive2))))
     (when (!= ether nil)
-      (set! about + (.about (.-wire ether))))
+      (set! about + (.about (.-wire ether)))
+      (.closing (.-wire ether)))
     (when (> above 0)
       (set! about + (fmt/Sprintf "; pieces above 4 GiB %d" above)))
     (when (!= firmware nil)
@@ -317,9 +318,13 @@
       (let [(values f err) (os/OpenFile log (bit-or os/O_CREATE os/O_APPEND os/O_WRONLY) 8r600)]
         (when (!= err nil)
           (fail "-net-log: %v" err))
+        (when [err (.Chmod f 8r600)] (!= err nil) ; an older file keeps its rights else
+          (fail "-net-log: %v" err))
         (when [err (syscall/Flock (conv int (.Fd f)) (bit-or syscall/LOCK_EX syscall/LOCK_NB))] (!= err nil)
           (fail "-net-log %s: another machine has a network with this log: %v" log err))
-        (set! (.-say p) (fn [^string l] (fmt/Fprintln f l)))))
+        (set! (.-say p) (fn ^error [^string l]
+              (let [(values _ err) (fmt/Fprintln f l)]
+                err)))))
     (let [n (addr (lit nic :mmio m))]
       (set! (.-wire n) (newWire (addr stopMu) n o p end))
       (when [err (cage (!= mode "inside"))] (!= err nil)
@@ -343,7 +348,7 @@
     (case [(and (== mode "outside") (== outsideList ""))]
       (return "-net outside: closed in this monitor; -net inside has an invented one"))
     (case [(and (== mode "outside") clock)]
-      (return "-rtc with -net outside: a clock that stands still breaks certificates"))
+      (return "-net outside with a clock that is set by hand: an old certificate would be taken"))
     (case [(and (== mode "outside") (or (== names "") (== log "")))]
       (return "-net outside without -net-names and -net-log")))
   "")

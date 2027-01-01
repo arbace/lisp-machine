@@ -488,6 +488,21 @@ screens that differ: 0 not understood: 0
 at [0 0]
 screens that differ: 0 not understood: 0
 "; again\n(+ 1 2)\n" 0
+|x
+|~
+|~
+|~
+|~
+|~
+|~
+|~
+|~
+|~
+# m.ae                                       1:2
+|not kept: the host put the disk aside, it has fa
+at [0 1]
+screens that differ: 0 not understood: 0
+"x"
 ---- refused
 > (edit "../trial-outside")
 !! ../trial-outside is a directory

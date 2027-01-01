@@ -1,7 +1,7 @@
 #!/bin/bash
-# test/net-outgoing-test: the monitor has no code by which anything could come in from the network, and one place alone that connects outwards, closed but in the monitor of one command: its forms (vmm/go/)
-# are read as data by Arbace, and refused where they import net elsewhere than in outside, name what listens, accepts or binds, make a raw system call
-# that isn't on a short list, or a dialer without the policy's last question; and no script asks for the real outside but one step of bin/boot-user and two of bin/boot-claude. The controls: each of these planted. test/net-outgoing.ae
+# test/net-outgoing-test: neither monitor, x86-64's or arm64's, has code by which anything could come in from the network, and one place alone connects outwards, closed but in the monitor of one command: the
+# forms (vmm/go/, vmm/arm64/go/) are read as data by Arbace, and refused where they import net elsewhere than in outside, name what listens, accepts or binds, make a raw system call
+# that isn't on a short list, or a dialer without the policy's last question; and no script asks for the real outside but one step of bin/boot-user and two of bin/boot-claude; those that go to a Mac (vmm/arm64/mac*/) are read too. On macOS functions can be found by name while the program runs: which, a list says, and it is asked before each look. The controls: each of these planted. test/net-outgoing.ae
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)

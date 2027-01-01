@@ -1,0 +1,15 @@
+# Claude's machine with a card and the outside that is invented in the monitor (NET=inside bin/boot-claude session): curl and git by name, by http and https, with the packages' certificates and the invented root beside them. Nothing leaves this host
+ls /sys/class/net; cat /etc/resolv.conf; ls -l /etc/ssl/certs/ | head -5
+curl -0 -sS http://web.test/; echo "status $?"
+echo "- a certificate that no package vouches for"; curl -0 -sS https://web.test/ 2>&1 | head -1
+curl -0 -sS -o root.pem http://web.test/root.pem; cat /etc/ssl/certs/ca-certificates.crt root.pem > both.pem; grep -c BEGIN both.pem root.pem
+echo "- and with the invented root beside them"; curl -0 -sS --cacert both.pem https://web.test/; echo "status $?"
+echo "- another's certificate"; curl -0 -sS --cacert both.pem https://echo.test/ 2>&1 | head -1
+curl -0 -sS --cacert both.pem https://web.test/64m | wc -c
+curl -0 -sS http://web.test/short | wc -c
+git ls-remote https://web.test/a.git 2>&1 | head -2
+git -c http.sslCAInfo=$HOME/both.pem ls-remote https://web.test/a.git 2>&1 | head -2
+echo "- refused: a name that isn't on the list, a private address behind a name, a port, addresses that no name led to"
+for u in http://other.test/ http://home.test/ http://web.test:81/ http://192.0.2.77/ http://10.0.2.2:22/ http://169.254.169.254/ http://closed.test/; do curl -0 -sS -m 20 $u 2>&1 | head -1; done
+cat /proc/uptime
+exit

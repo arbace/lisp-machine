@@ -15,14 +15,15 @@ good() { if "$1" "$2"; then :; else echo "disk-modes-test: FAIL: $3: $(cat "$t/s
 bad() { planted=$((planted + 1)); if "$1" "$t/faulty"; then echo "disk-modes-test: FAIL: the planted fault isn't told: $2"; failed=1; else told=$((told + 1)); fi; } # TRIAL WHAT
 # the disk as it is made: the tree's modes, as mke2fs finds them
 t_modes() { # FILE: a bin/boot-claude
-  local u ok=1; eval "$(sed -n -e '/^ours() {/,/^}/p' -e '/^commands() {/,/^}/p' -e '/^disk() {/,/^}/p' "$1")"
+  local u ok=1; eval "$(sed -n -e '/^ours() {/,/^}/p' -e '/^commands() {/,/^}/p' -e '/^own() {/,/^}/p' -e '/^lay() {/,/^}/p' -e '/^trees() {/,/^}/p' -e '/^held() {/p' -e '/^disk() {/,/^}/p' "$1")"
   for u in 000 002 022 077; do
     rm -rf "$t/made"; mkdir -p "$t/made/repo/bin/lib"; ln -s "$repo/init" "$t/made/repo/init"
-    printf '%s\n' '#!/bin/bash' 't=$2; mkdir -p "$t"/{etc,bin,lib,usr/bin,usr/lib,home}; printf "#!/bin/sh\n" > "$t/lib/ld-musl-x86_64.so.1"; chmod -R 755 "$t"' > "$t/made/repo/bin/lib/tool"
+    printf '%s\n' '#!/bin/bash' '[ "$1" = alpine-root ] || exit 0; t=$2; : > "$t.packages"; mkdir -p "$t"/{etc,bin,lib,usr/bin,usr/lib,home}; printf "#!/bin/sh\n" > "$t/lib/ld-musl-none.so.1"; chmod -R 755 "$t"' > "$t/made/repo/bin/lib/tool"
     printf '%s\n' '#!/bin/bash' 'mkdir -p "$2"; echo x > "$2/a-command"; chmod 755 "$2/a-command"' > "$t/made/repo/bin/commands"; chmod 755 "$t"/made/repo/bin/{commands,lib/tool}
-    (umask "$u"; repo=$t/made/repo disk=$t/made/disk packages=(none)
-      lispm_disktools() { :; }; chown() { :; }
-      mke2fs() { : > "$disk"; stat -c 'disk %a' "$disk"; cd "$disk.root"; find . -mindepth 1 ! -type l -perm /022; find . -mindepth 1 \( -path ./etc/shadow -o -path ./home/lisp \) -prune -o ! -type l ! -perm -004 -print; }
+    mkdir "$t/made/bin"; printf '%s\n' '#!/bin/bash' 'while [ "$1" != -d ]; do shift; done; : > "$3"; stat -c "disk %a" "$3"; cd "$2"' \
+      'find . -mindepth 1 ! -type l -perm /022; find . -mindepth 1 \( -path ./etc/shadow -o -path ./home/lisp \) -prune -o ! -type l ! -perm -004 -print' > "$t/made/bin/mke2fs"; chmod 755 "$t/made/bin/mke2fs"
+    (umask "$u"; repo=$t/made/repo disk=$t/made/disk packages=(none) libc=ld-musl-none.so.1 console=ttyS0 LISPM_STORE=$t/made/store PATH=$t/made/bin:$PATH
+      lispm_disktools() { :; }; chown() { :; }; here() { :; }; looked() { :; }
       disk) > "$t/modes" 2>&1 || ok=0
     [ "$(grep -v ' root .*/disk$\|^total' "$t/modes")" = "disk 600" ] || { ok=0; { echo "umask $u:"; head -3 "$t/modes"; } > "$t/said"; break; }
   done
@@ -30,7 +31,7 @@ t_modes() { # FILE: a bin/boot-claude
 }
 good t_modes "$repo/bin/boot-claude" "the files of a new disk, by any umask"
 without 'umask 022 #' ': #' "$repo/bin/boot-claude"; bad t_modes "the umask of who makes the disk decides who may write in /etc"
-without '(umask 077; mke2fs' '(mke2fs' "$repo/bin/boot-claude"; bad t_modes "the disk's file is anybody's to read while it is made"
+without '(umask 077; env' '(env' "$repo/bin/boot-claude"; bad t_modes "the disk's file is anybody's to read while it is made"
 
 t_user() { # FILE: a bin/boot-user; the prompt's disk, its tree alone
   local u; eval "$(sed -n '/^image() {/,/^}/p' "$1")"

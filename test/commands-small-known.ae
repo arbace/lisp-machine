@@ -33,7 +33,7 @@
     :when (fn [c a b] (and ((is "xxd") c) (str/includes? (:line c) "-i") (str/includes? (:line c) "-s") (but a b :out) (= (str/replace (:out a) #"_len = \d+" "") (str/replace (:out b) #"_len = \d+" ""))))}
    {:name "xxd -i: the array begins when the file is open"
     :when (fn [c a b] (and ((is "xxd") c) (but a b :out) (= "" (:out b)) (= "1" (:status b)) (str/starts-with? (:out a) "unsigned char")))}
-   {:name "expr: the smallest number divided by -1 is itself again, as the sum of the largest and 1 is the smallest; busybox is ended by a signal"
+   {:name "expr: the smallest number divided by -1 is itself again, as the sum of the largest and 1 is the smallest; busybox is ended by a signal (on x86-64, whose division traps there; arm64's gives the same as ours)" :rare (not= "amd64" (System/getProperty "os.arch"))
     :when (fn [c a b] (and ((is "expr") c) (= "136" (:status a))))}
    {:name "date -Ins: now has its nanoseconds; busybox always writes nine zeros"
     :when (fn [c a b] (and ((is "date") c) (:moves c) (but a b :out) (str/includes? (:line c) "-Ins") (str/includes? (:out a) ",000000000") (= (subs (:out a) 0 17) (subs (:out b) 0 17))))}

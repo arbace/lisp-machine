@@ -1,0 +1,178 @@
+;; claude-disk.ae IMAGE PACKAGES OWN WORDS: the disk of Claude's machine (bin/boot-claude) read back, all of it, and held to what may be on it. PACKAGES.tsv is alpine-root.ae's list of the
+;; packages' files and their checksums, PACKAGES.dirs of their directories; OWN a tree with our scripts' own files alone, made for the comparison. Each file of the disk is one of those, with that
+;; content, mode and owner, or it is told; so is one that is missing. Then every byte of the image that is not a package file's content, the free blocks among them, is searched for the WORDS (a file,
+;; one a line: this host's names, addresses, directories), for a key's words and for anything like a mail address. The packages' own files hold their authors' addresses, and their checksum says that
+;; nothing else is in them; a copy of Claude Code's program is held to the file that it was copied from, and not searched either. What is nobody's must be zero: each free block, the journal, the
+;; inodes that no name leads to; and the file system says no more of itself than its label. Status 1 when something is told.
+;; It reads the ext4 as the kernel's description has it (Documentation/filesystems/ext4), as mke2fs makes one, and writes nothing. A feature that it doesn't know ends it.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns claude-disk (:require [arbace.string :as str] [host])
+  (:import (java.io RandomAccessFile) (java.nio ByteBuffer ByteOrder) (java.nio.file Files LinkOption) (java.util Arrays)))
+
+(def ^RandomAccessFile image (RandomAccessFile. ^String (first *command-line-args*) "r"))
+(defn- bytes-at ^bytes [at n] (let [b (byte-array n)] (.seek image (long at)) (.readFully image b) b))
+(defn- le ^ByteBuffer [^bytes b] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN))
+(defn- u32 ^long [^ByteBuffer b at] (bit-and (long (.getInt b (int at))) 0xffffffff))
+(defn- u16 ^long [^ByteBuffer b at] (bit-and (long (.getShort b (int at))) 0xffff))
+
+;; ---- the file system
+(def super (le (bytes-at 1024 1024)))
+(when (not= 0xef53 (u16 super 56)) (host/die "claude-disk: no ext4"))
+(def incompat (u32 super 96))
+;; filetype, extents, 64bit, flex_bg, the checksums' seed: any other, a journal to be read first (4) among them, is refused
+(when-not (zero? (bit-and-not incompat (bit-or 2 0x40 0x80 0x200 0x2000))) (host/die (format "claude-disk: the disk has features that are not known here: %#x" incompat)))
+(def bs (bit-shift-left 1024 (u32 super 24)))
+(def per-group (u32 super 40))
+(def per-block-group (u32 super 32))
+(def inode-size (u16 super 88))
+(def wide (pos? (bit-and incompat 0x80)))
+(def desc-size (if wide (u16 super 254) 32))
+(defn- block ^bytes [n] (bytes-at (* (long n) (long bs)) bs))
+(def table "Where a group's inodes begin."
+  (memoize (fn [g] (let [d (le (bytes-at (+ (* (inc (u32 super 20)) bs) (* g desc-size)) desc-size))] (+ (u32 d 8) (if wide (bit-shift-left (u32 d 40) 32) 0))))))
+(defn- inode [ino]
+  (let [i (dec (long ino)) b (le (bytes-at (+ (* (table (quot i per-group)) bs) (* (rem i per-group) inode-size)) inode-size)) mode (u16 b 0)]
+    {:ino ino :raw b :type (bit-and mode 0170000) :mode (bit-and mode 07777) :uid (+ (u16 b 2) (bit-shift-left (u16 b 120) 16)) :gid (+ (u16 b 24) (bit-shift-left (u16 b 122) 16))
+     :size (+ (u32 b 4) (bit-shift-left (u32 b 108) 32)) :flags (u32 b 32) :more (or (pos? (u32 b 104)) (and (> inode-size 160) (= 0xea020000 (u32 b (+ 128 (u16 b 128))))))}))
+(defn- runs "What the inode N holds: [FIRST-BLOCK-OF-THE-FILE LENGTH FIRST-BLOCK-OF-THE-DISK], in order." [{:keys [raw flags ino]}]
+  (when (zero? (bit-and flags 0x80000)) (host/die (str "claude-disk: the inode " ino " has no extents")))
+  (letfn [(node [^ByteBuffer b at]
+            (when (not= 0xf30a (u16 b at)) (host/die (str "claude-disk: the inode " ino " has a broken tree of extents")))
+            (let [n (u16 b (+ at 2)) leaf (zero? (u16 b (+ at 6)))]
+              (mapcat (fn [k] (let [e (+ at 12 (* 12 k))]
+                                (if leaf (let [len (u16 b (+ e 4))] (when (> len 32768) (host/die (str "claude-disk: the inode " ino " has blocks that were never written"))) [[(u32 b e) len (+ (u32 b (+ e 8)) (bit-shift-left (u16 b (+ e 6)) 32))]])
+                                    (node (le (block (+ (u32 b (+ e 4)) (bit-shift-left (u16 b (+ e 8)) 32)))) 0))))
+                      (range n))))]
+    (vec (node raw 40))))
+(defn- content ^bytes [{:keys [size] :as n}]
+  (let [out (byte-array size)]
+    (doseq [[at len from] (runs n) :let [o (* (long at) (long bs)) k (min (* (long len) (long bs)) (- (long size) o))] :when (pos? k)] (System/arraycopy (bytes-at (* (long from) (long bs)) k) 0 out o k))
+    out))
+(defn- target [{:keys [size ^ByteBuffer raw flags] :as n}] (if (and (< size 60) (zero? (bit-and flags 0x80000))) (host/latin (Arrays/copyOfRange (.array raw) 40 (int (+ 40 size)))) (host/latin (content n))))
+(defn- names [n]
+  (let [all (content n) b (le all)]
+    (loop [at 0 out []]
+      (if (>= at (alength all)) out
+        (let [ino (u32 b at) len (u16 b (+ at 4)) k (bit-and (long (aget all (+ at 6))) 0xff) nm (host/latin (Arrays/copyOfRange all (int (+ at 8)) (int (+ at 8 k))))]
+          (when (< len 8) (host/die (str "claude-disk: a broken directory, the inode " (:ino n))))
+          (recur (+ at len) (if (or (zero? ino) (#{"." ".."} nm)) out (conj out [nm ino]))))))))
+(defn- walk [path ino] (let [n (inode ino)] (cons [path n] (when (= 0040000 (:type n)) (mapcat (fn [[nm i]] (walk (if (= "" path) nm (str path "/" nm)) i)) (sort (names n)))))))
+(def there (into (sorted-map) (walk "" 2)))
+
+;; ---- what may be on it
+(let [[_ packages own words] *command-line-args*]
+  (def package-files (into {} (for [l (host/lines (host/text (str packages ".tsv"))) :let [[pk mode owner path sum] (str/split l #"\t")]] [path {:package pk :mode mode :owner owner :sum sum}])))
+  (def package-dirs (into {"" ["755" "0:0"] "lost+found" ["700" "0:0"]} (for [l (host/lines (host/text (str packages ".dirs"))) :let [[path mode owner] (str/split l #"\t")]] [path [mode owner]])))
+  (def words (remove str/blank? (host/lines (host/text words))))
+  (def ours
+    (letfn [(under [^java.io.File f path]
+              (let [a (Files/readAttributes (.toPath f) "unix:mode,uid,gid" ^"[Ljava.nio.file.LinkOption;" (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])) mode (long (get a "mode")) type (bit-and mode 0170000)]
+                (cons [path {:file f :type type :mode (bit-and mode 07777) :uid (get a "uid") :gid (get a "gid")}]
+                      (when (= type 0040000) (mapcat #(under (java.io.File. f ^String %) (if (= "" path) % (str path "/" %))) (.list f))))))]
+      (into {} (under (java.io.File. ^String own) "")))))
+(def gone "What a package has and our scripts take away." #{"etc/motd"})
+
+(def told (atom []))
+(defn- tell [& s] (swap! told conj (apply str s)))
+(defn- octal [m] (Long/toOctalString m))
+(defn- sha1 [^bytes b] (str "Q1" (.encodeToString (java.util.Base64/getEncoder) (.digest (java.security.MessageDigest/getInstance "SHA-1") b))))
+(def program "Where a copy of the program stands." "home/lisp/.local/share/claude/versions/")
+(def counts (atom {:package 0 :ours 0 :dirs 0}))
+(def theirs "The disk's blocks that hold a package file's content." (atom []))
+(defn- whole "The file at AT is what it should be: its blocks aren't searched. What lies behind its end in the last one is nobody's content." [at n]
+  (when (pos? (:size n))
+    (let [last-run (peek (runs n)) tail (rem (:size n) bs)]
+      (doseq [[_ len from] (runs n)] (swap! theirs conj [from len]))
+      (when (pos? tail) (let [b (block (+ (nth last-run 2) (dec (nth last-run 1))))] (when-not (every? zero? (drop tail b)) (tell at ": something stands behind its end")))))))
+(doseq [[path {:keys [type mode uid gid more] :as n}] there :let [at (str "/" path) mine (ours path) pk (package-files path) owner (str uid ":" gid)]]
+  (when more (tell at ": it has attributes beside its mode and owner"))
+  (case (long type)
+    0040000 (let [[m o] (package-dirs path)]
+              (swap! counts update :dirs inc)
+              (cond m (when (not= [m o] [(octal mode) owner]) (tell at ": mode " (octal mode) " of " owner ", the package has " m " of " o))
+                    (nil? mine) (tell at ": a directory that is nobody's")
+                    (not= [(:type mine) (:mode mine) (:uid mine) (:gid mine)] [type mode uid gid]) (tell at ": mode " (octal mode) " of " owner ", ours has " (octal (:mode mine)) " of " (:uid mine) ":" (:gid mine))))
+    (0100000 0120000)
+    (let [link (= type 0120000) data (if link (host/latin-bytes (target n)) (content n))]
+      (cond mine (do (swap! counts update :ours inc)
+                     (cond (not= type (:type mine)) (tell at ": ours is of another kind")
+                           (not (Arrays/equals data (if link (host/latin-bytes (str (Files/readSymbolicLink (.toPath ^java.io.File (:file mine))))) (host/bytes-of (:file mine))))) (tell at ": not what our scripts write")
+                           (not= [uid gid] [(:uid mine) (:gid mine)]) (tell at ": of " owner)
+                           (and (not link) (not= mode (:mode mine))) (tell at ": mode " (octal mode) ", ours has " (octal (:mode mine)))
+                           (and (not link) (str/starts-with? path program)) (whole at n)))
+            pk (do (swap! counts update :package inc)
+                   (cond (not= (:sum pk) (sha1 data)) (tell at ": not the content that " (:package pk) " has")
+                         (not= owner (:owner pk)) (tell at ": of " owner ", the package has " (:owner pk))
+                         (not= (if link "link" (octal mode)) (:mode pk)) (tell at ": mode " (octal mode) ", the package has " (:mode pk))
+                         (not link) (whole at n)))
+            :else (tell at ": a foreign file, no package's and not ours")))
+    (tell at ": neither a file nor a directory nor a link")))
+;; Ours are compared with a tree that the same hands made, so their modes are looked at by themselves too: nobody but the owner writes, and the user reads; but what is for its owner alone is that.
+(doseq [[path {:keys [type mode]}] there :when (and (not= type 0120000) (ours path) (not (package-dirs path)) (not (package-files path)))
+        :let [at (str "/" path ": mode " (octal mode) ": ") can (if (= type 0040000) 5 4)]]
+  (cond (pos? (bit-and mode 022)) (tell at "others may write")
+        (#{"etc/shadow" "home/lisp"} path) (when (pos? (bit-and mode 7)) (tell at "others may read"))
+        (str/starts-with? path "home/lisp/") nil               ; (behind a folder that is the user's alone)
+        (not= can (bit-and mode can)) (tell at "the user can't read it")))
+(doseq [path (sort (concat (keys package-files) (keys ours))) :when (not (or (there path) (gone path)))] (tell "/" path ": missing"))
+
+;; ---- what is nobody's
+(def none (byte-array bs))
+(def described "The blocks at the head of a group that has a copy of the file system's description: that, the groups' table and its room to grow."
+  (+ 1 (long (Math/ceil (/ (* desc-size (Math/ceil (/ (double (u32 super 4)) per-block-group))) (double bs)))) (u16 super 206)))
+(defn- power? [n base] (loop [k base] (cond (= k n) true (> k n) false :else (recur (* k base)))))
+(def bitmap "A group's map of its blocks, or nil where none was made: then nothing in it is used but such a head."
+  (memoize (fn [g] (let [d (le (bytes-at (+ (* (inc (u32 super 20)) bs) (* g desc-size)) desc-size))]
+                     (when (zero? (bit-and 2 (u16 d 18))) (block (+ (u32 d 0) (if wide (bit-shift-left (u32 d 32) 32) 0))))))))
+(defn- used? [n]
+  (let [g (quot n per-block-group) k (rem n per-block-group)]
+    (if-let [^bytes m (bitmap g)] (bit-test (bit-and 0xff (long (aget m (int (quot k 8))))) (rem k 8))
+      (and (< k described) (or (< g 2) (power? g 3) (power? g 5) (power? g 7))))))
+;; what the file system says of itself, here and in each copy: what our script gives, and nothing of a place or a time where it was mounted. (Its own checksum and a copy's number differ.)
+(defn- cells [^bytes b from to] (Arrays/copyOfRange b (int from) (int to)))
+(let [b (.array ^ByteBuffer super) text #(str/replace (host/latin (cells b %1 %2)) "\u0000" "")]
+  (when (not= "claude" (text 120 136)) (tell "the file system's label isn't the one that our script gives"))
+  (when (not= ["6c6973706d0040008000000000000001" "6c6973706d0040008000000000000002"] (for [at [104 236]] (str/join (map #(format "%02x" (bit-and (long %) 0xff)) (cells b at (+ at 16)))))) (tell "the file system's numbers aren't the ones that our script gives"))
+  (when-not (every? zero? (cells b 136 200)) (tell "the file system names a place where it was mounted"))
+  (when-not (and (zero? (u32 super 44)) (zero? (u16 super 52))) (tell "the file system was mounted: a machine was started with it"))
+  (when-not (every? zero? (cells b 404 584)) (tell "the file system has noted a fault, or how it was mounted"))
+  (doseq [g (rest (range (quot (+ (u32 super 4) (dec per-block-group)) per-block-group))) :when (or (= g 1) (power? g 3) (power? g 5) (power? g 7)) :let [c (bytes-at (* g per-block-group bs) 1024)]
+          [from to] [[0 12] [20 44] [52 58] [60 90] [92 1020]] :when (not (Arrays/equals ^bytes (cells b from to) ^bytes (cells c from to)))]
+    (tell "a copy of the file system's description, in the group " g ", says something else")))
+(let [[[_ _ from] :as all] (runs (inode 8))]                     ; its first block describes the journal
+  (doseq [[_ len at] all k (range at (+ at len)) :when (and (not= k from) (not (Arrays/equals none (block k))))] (tell "the journal isn't empty: the block " k)))
+;; (640: the file system's own list of files that lost their names while open, an inode without a name)
+(let [known (into #{(u32 super 640)} (map (comp :ino val)) there) size (quot bs inode-size)]
+  (doseq [g (range (quot (u32 super 0) per-group)) k (range (quot (* per-group inode-size) bs)) :let [b (block (+ (table g) k))] :when (not (Arrays/equals none b))
+          i (range size) :let [ino (+ (* g per-group) (* k size) i 1)] :when (and (> ino 11) (not (known ino)) (not (every? zero? (Arrays/copyOfRange b (int (* i inode-size)) (int (* (inc i) inode-size))))))]
+    (tell "the inode " ino " isn't empty, and no name leads to it")))
+
+;; ---- the bytes that are no package's
+(def odd "What no byte of ours may say." #"ssh-(?:rsa|ed25519|dss)|ecdsa-sha2|BEGIN [A-Z ]*PRIVATE KEY|OPENSSH|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+(def noticed "Addresses that our own files have to name: a license's notice, in cmd/go/lispm/regex.ae." #{"vl@iki.fi"})
+(def whose (let [m (java.util.HashSet.)] (doseq [[from len] @theirs k (range len)] (.add m (long (+ (long from) (long k))))) m))
+(def searched (atom 0))
+(let [step 64 blocks (quot (.length image) bs) all-none (byte-array (* step bs))
+      look (fn [first-block ^bytes b]
+             (let [s (host/latin b)]
+               (doseq [w words :when (str/includes? s w)] (tell "the bytes from block " first-block " on, no package's: a word of this host's (the number " (inc (.indexOf ^java.util.List (vec words) w)) " of its list)"))
+               (doseq [w (distinct (re-seq odd s)) :when (not (noticed w))] (tell "the bytes from block " first-block " on, no package's: " (host/shown w)))))]
+  (loop [at 0 begun 0 kept (java.io.ByteArrayOutputStream.)]     ; what lies side by side is searched in one piece
+    (if (>= at blocks) (when (pos? (.size kept)) (look begun (.toByteArray kept)))
+      (let [n (min step (- blocks at)) ^bytes b (bytes-at (* at bs) (* n bs))]
+        (if (and (= n step) (Arrays/equals b all-none)) (do (when (pos? (.size kept)) (look begun (.toByteArray kept))) (recur (+ at n) 0 (java.io.ByteArrayOutputStream.)))
+          (let [[begun kept]
+                (reduce (fn [[begun ^java.io.ByteArrayOutputStream kept] k]
+                          (let [one (Arrays/copyOfRange b (int (* k bs)) (int (* (inc k) bs)))]
+                            (if (or (.contains ^java.util.HashSet whose (long (+ at k))) (Arrays/equals one none))
+                              (do (when (pos? (.size kept)) (look begun (.toByteArray kept))) [0 (java.io.ByteArrayOutputStream.)])
+                              (do (when-not (used? (+ at k)) (tell "the block " (+ at k) " is nobody's, and isn't empty"))
+                                  (swap! searched inc) (let [begun (if (zero? (.size kept)) (+ at k) begun)] (.write kept one 0 (alength one)) [begun kept])))))
+                        [begun kept] (range n))]
+            (recur (+ at n) begun kept)))))))
+
+(doseq [t (distinct @told)] (host/say "claude-disk:" t))
+(let [{:keys [package ours dirs]} @counts n (count (distinct @told))]
+  (host/say (str "claude-disk: " (if (zero? n) "ok" (str "FAIL: " n " told")) ": " package " files of packages, each with its checksum, " ours " of ours, " dirs " directories; "
+                 (* @searched bs) " bytes that are no package's searched for " (count words) " words of this host, for keys and for addresses"))
+  (host/end (if (zero? n) 0 1)))

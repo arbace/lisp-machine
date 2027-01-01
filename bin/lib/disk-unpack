@@ -1,0 +1,26 @@
+#!/bin/sh
+# disk-unpack PIECES DISK: the disk that bin/lib/disk-pieces.ae made pieces of, PIECES.gz and PIECES.list, put together again as a sparse file, and read back. For the MacBook too: sh, dd and gunzip, no
+# option of dd that not every system has. It never writes over a disk that is there, or comes while it runs: Claude's sign-in lies on it.
+set -eu
+pieces=$1 disk=$2 part=$2.part.$$
+fails() { echo "disk-unpack: $1"; exit 1; }
+[ ! -e "$disk" ] && [ ! -L "$disk" ] || fails "$disk is there already, and is left as it is"
+sum() { if command -v shasum > /dev/null 2>&1; then shasum -a 256; else sha256sum; fi | cut -d' ' -f1; }
+runs() { sed 1,3d "$pieces.list"; }
+[ "$(sed -n '1s/^list //p' "$pieces.list")" = "$(sed 1d "$pieces.list" | sum)" ] || fails "$pieces.list is not whole"
+blocks=$(sed -n '2s/^blocks //p' "$pieces.list") want=$(sed -n '3s/^sha256 //p' "$pieces.list")
+trap 'rm -f "${part:?}" "${part:?}.pieces"' EXIT
+trap 'exit 1' HUP INT TERM
+umask 077
+gunzip -c "$pieces.gz" > "$part.pieces" || fails "the pieces could not be unpacked beside $disk: is there room, and is $pieces.gz whole?"
+# copy ARGUMENT...: dd, whose words are heard only when it fails
+copy() { said=$(dd "$@" bs=65536 2>&1) || { echo "$said"; fails "$disk could not be written: is there room for it?"; }; }
+copy if=/dev/null of="$part" seek="$blocks" count=0
+skip=0
+runs | { while read -r at n; do copy if="$part.pieces" of="$part" skip="$skip" seek="$at" count="$n" conv=notrunc; skip=$((skip + n)); done; } || exit 1
+got=$(runs | while read -r at n; do dd if="$part" bs=65536 skip="$at" count="$n" 2> /dev/null; done | sum)
+size=$(wc -c < "$part")
+[ "$got" = "$want" ] && [ "$size" -eq $((blocks * 65536)) ] || fails "the disk is not what the list says"
+# by a second name, which never takes the place of what stands there, as mv does
+ln "$part" "$disk" 2> /dev/null && [ -f "$disk" ] || { [ ! -e "$disk" ] && [ ! -L "$disk" ] || fails "$disk came meanwhile, and is left as it is"; fails "$disk could not be named: the volume must be one of the Mac's own kind"; }
+echo "disk-unpack: ok: $disk, $((blocks / 16)) MiB"

@@ -26,6 +26,7 @@ arbace_row() { if [ -x "$exe" ]; then row "$@"; else skip "$1" "no Arbace built 
 
 row "the scripts' places: without the checkout's own path store.bash refuses in one line and makes nothing" env -u LISPM_RESOLVE_ONLY test/store-test
 row "no tool mounts anything on the host" test/no-mount-test
+row "what the fourth package for a Mac says after a step that failed: a disk not deleted, a report or a mark not written" test/mac4-asked-test
 arbace_row "what replaces a kernel, loads a module, mounts or reboots refuses by itself outside a guest; read, never run" test/guest-only-test
 arbace_row "what the prompt answers of its kernel is held to the image that runs" test/usersaid-test
 arbace_row "the version of Arbace in a session is held to the executable that runs, by both judges" test/userversion-test
@@ -33,14 +34,17 @@ arbace_row "the bytes a module takes in the kernel follow from its file" test/us
 if [ -x "$exe" ] && [ -x "$LISPM_GO" ]; then row "the monitor's forms are whole, and what is wrong in them is told by its place" test/forms-test
   row "the monitor's shared files serve a second program, with memory at 0x40000000, and take from it what plan/MONITOR.md says" test/shared-test
 else skip "the monitor's forms" "no Arbace built at $ARBACE (ARBACE_EXE names another), or no Go at $LISPM_GO"; fi
+arbace_row "the texts that the trials in guests rest on are still there: what each control takes out, and what the kept disk's trials wait for" test/texts-stand-test
 arbace_row "the monitor has no code by which anything could come in from a network; read, never run" test/net-outgoing-test
 arbace_row "the judge of what a monitor with a real outside asks of the kernel tells a sixth name, port 80, a private address, a refused place; planted, nothing connects" "$exe" bin/lib/net-calls.ae --controls
 arbace_row "what looks from the host at a machine with a network tells a socket, a listener, a peer without its line" bin/net-watch --controls
 row "the older init.ae of the kept disk's trials is the recorded one" test/older-user-test
 row "a disk of Claude's machine made by any version given out gets this one's files" test/older-disk-test
+arbace_row "a disk of Claude's machine is the same each time, is packed only when it is new, and comes back whole or not at all" env -u LISPM_RESOLVE_ONLY LISPM_STORE="$logs/store" test/claude-pack-test
 row "a full disk of the host's never costs the prompt's kept disk: a copy cut short doesn't take its place" test/kept-full-test
 row "a function that is called where bash doesn't stop at a failure loses nothing of a person's and keeps no half" test/asked-steps-test
-arbace_row "the same of the machine's own program: what a machine left stays when it can't take the kept disk's place" test/machine-left-test
+row "what a machine left is put aside, no NAME.yours is removed, two starts on one disk are told apart, and a person's files are theirs alone" test/kept-own-test
+arbace_row "the same rules, in the same words, in the machine's own program, and one lock for both" test/machine-left-test
 row "a new disk's files are root's alone to write and the user's to read, whatever the umask of who makes it" test/disk-modes-test
 row "an older disk gets the newer files whole, also when the power goes, and only root's own files are put right in their modes" test/disk-update-test
 arbace_row "ACPI's tables made by Arbace (vmm/acpi.ae) are the monitor's" test/acpi-test

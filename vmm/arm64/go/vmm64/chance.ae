@@ -1,0 +1,38 @@
+;; The guest's first chance. This machine shows it no random instruction (an M2 has none for a guest) and has no device for it, so a Linux would wait for the timer's
+;; jitter and could make its first keys of that. The board writes 32 bytes into the device tree, /chosen/rng-seed. Linux 7.3.11 takes them before its first line but
+;; one, counts eight bits for each byte (random.trust_bootloader=off on its command line comes too late to say otherwise), has enough with 256 bits, says "random: crng
+;; init done", and wipes them from the tree. The bytes stand in no line, report or error of this program.
+(in-ns 'go.vmm64)
+
+(go/file "chance.go"
+  :imports [[rand "crypto/rand"] [fmt "fmt"] [io "io"]])
+
+(go/var ^{:doc "chance is what the tree of the next machine gives its guest; nil: nothing. It serves once (spent): the machine after it is given its own.\n"} ^{:tag (slice byte)} chance)
+
+(go/const ^{:doc "known is -seed fixed's, which everybody may read here.\n"} known "for runs that repeat, no secret.")
+
+(go/func giveChance
+  "giveChance gets the next machine's seed: HOW is -seed's word. Without one, a machine that sleeps by the clock gets this host's, and one whose runs repeat the known one. What isn't the host's is told.\n"
+  ^error [^string how ^bool sleeps ^io/Writer w]
+  (when (== how "")
+    (set! how "fixed")
+    (when sleeps
+      (set! how "host")))
+  (switch how
+    (case ["host"]
+      (set! chance (make (slice byte) 32))
+      (rand/Read chance)) ; (it ends the program when the host has none)
+    (case ["fixed"]
+      (set! chance (conv (slice byte) known))
+      (fmt/Fprintln w "vmm64: a fixed seed: the guest's random numbers begin the same at each start and are NOT FIT FOR SECRETS (-seed host: this host's)"))
+    (case ["none"]
+      (set! chance nil)
+      (fmt/Fprintln w "vmm64: no seed: the guest's random numbers wait for the timer's jitter (-seed host: this host's)"))
+    (default
+      (return (fmt/Errorf "-seed %s: host, fixed or none" how))))
+  nil)
+
+(go/func spent "spent forgets the seed once it stands in the guest's memory, and TREE, the copy that the board gives back.\n" [^{:tag (slice byte)} tree]
+  (clear tree)
+  (clear chance)
+  (set! chance nil))

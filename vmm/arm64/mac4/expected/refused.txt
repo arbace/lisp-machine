@@ -1,0 +1,6 @@
+-	10.0.2.2:22	refused: a place that is not on the list
+-	169.254.169.254:80	refused: a place that is not on the list
+-	192.0.2.10:81	refused: a place that is not on the list
+-	192.0.2.77:80	refused: a place that is not on the list
+home.test	192.168.1.1	refused: the name's address
+other.test	-	refused: a name that is not on the list

@@ -19,6 +19,14 @@
 
 (go/var ^{:doc "apple is the framework where there is one.\n"} ^framework apple)
 
+(go/var ^{:doc "mayAsk is every function of macOS's that is asked for by its name; the binding finds no other (hvflib_darwin_arm64.ae). test/net-outgoing.ae has the same list.\n"} mayAsk
+  (lit (map string bool) ["hv_vm_create" true] ["hv_vm_destroy" true] ["hv_vm_map" true] ["hv_vm_get_max_vcpu_count" true] ["hv_vcpu_create" true] ["hv_vcpu_destroy" true] ["hv_vcpu_run" true] ["hv_vcpus_exit" true]
+    ["hv_vcpu_get_reg" true] ["hv_vcpu_set_reg" true] ["hv_vcpu_get_sys_reg" true] ["hv_vcpu_set_sys_reg" true] ["hv_vcpu_set_pending_interrupt" true]
+    ["hv_vcpu_get_vtimer_mask" true] ["hv_vcpu_set_vtimer_mask" true] ["hv_vcpu_get_vtimer_offset" true] ["hv_vcpu_set_vtimer_offset" true]
+    ["hv_vcpu_set_trap_debug_exceptions" true] ["hv_vcpu_set_trap_debug_reg_accesses" true]
+    ["sys_dcache_flush" true] ["sys_icache_invalidate" true] ["mach_absolute_time" true] ["mach_timebase_info" true]
+    ["sandbox_init" true])) ; the wall (wall.ae)
+
 (go/type exitInfo
   "exitInfo is hv_vcpu_exit_t: the reason in 32 bits, then the exception's syndrome, virtual and physical address in 64 bits each.\n"
   (struct
@@ -42,7 +50,9 @@
     ^framework fw
     ^Config cfg
     ^{:tag (slice byte)} mem ^uint64 base
+    ^{:tag (array 8 (* tally))} tallies
     ^uint64 offset ^bool counted ; the virtual counter's offset, the first processor's, which each other is given
+    ^atomic/Int64 denied ^atomic/Uint32 why ; the kicks that the framework refused, and its last answer
     ^{:tag (array 2 uint32)} ratio)) ; mach_timebase_info's: nanoseconds a tick, a fraction
 
 (go/type kind (struct ^int n ^string first))
@@ -56,7 +66,10 @@
     ^atomic/Bool kicked ^atomic/Bool closed
     ^bool masked ; the timer has rung, and its fall is still to be told
     ^string ended
-    ^sync/Mutex mu ^{:tag (map string (* kind))} seen)) ; under mu: the end's report may come from another goroutine
+    (* tally)))
+
+(go/type tally "tally is a processor's exits by their kinds, and goes on when it is made anew; under mu, for the end's report may come from another goroutine.\n"
+  (struct ^sync/Mutex mu ^{:tag (map string (* kind))} seen))
 
 (go/func address "address is where the C function finds or leaves something. X must be part of a value that lives as long.\n" :type-params [^any T] ^uintptr [^{:tag (* T)} x]
   (conv uintptr (conv unsafe/Pointer x)))
@@ -96,16 +109,23 @@
     (when (!= (bit-and (bit-or addr (conv uint64 (len b)) (conv uint64 at)) 0x3fff) 0)
       (return (fmt/Errorf "memory of %#x bytes at %#x, here at %#x: by 16 KiB" (len b) addr at)))
     ;; the guest begins with its caches off and reads the memory itself: what stands in the host's caches goes there first
-    (range [_ n (lit (slice string) "sys_dcache_flush" "sys_icache_invalidate")]
-      (when (not (.has (.-fw v) n))
-        (return (fmt/Errorf "%s: this macOS has no function of that name" n)))
-      (.call (.-fw v) n at (conv uintptr (len b))))
+    ;; and not much more: a flush reads what it flushes, and a page that is read is a page taken from the Mac. The rest was never touched; a Linux comes to it with its caches on
+    ;; (that a guest without them finds zeros there too, Arbace's guest tree.s asks: no Mac has yet)
+    (let [size (len b)]
+      (when (> (.-Written (.-cfg v)) 0)
+        (set! size (min size (.-Written (.-cfg v)))))
+      (range [_ n (lit (slice string) "sys_dcache_flush" "sys_icache_invalidate")]
+        (when (not (.has (.-fw v) n))
+          (return (fmt/Errorf "%s: this macOS has no function of that name" n)))
+        (.call (.-fw v) n at (conv uintptr size))))
     (set! (values (.-mem v) (.-base v)) (values b addr))
     (.try v "hv_vm_map" at (conv uintptr addr) (conv uintptr (len b)) hvRWX)))
 
 (go/method Processor [^{:tag (* hvfVM)} v ^int k ^Machine m] :results [^Processor p ^error err]
   (runtime/LockOSThread) ; a processor belongs to the thread that made it
-  (let [s (addr (lit hvf :vm v :m m :seen (lit (map string (* kind)))))]
+  (when (== (aget (.-tallies v) k) nil)
+    (aset (.-tallies v) k (addr (lit tally :seen (lit (map string (* kind)))))))
+  (let [s (addr (lit hvf :vm v :m m :tally (aget (.-tallies v) k)))]
     (when [(set! err (.try v "hv_vcpu_create" (address (addr (.-id s))) (address (addr (.-exit s))) 0))] (!= err nil)
       (return nil err))
     (when (== (.-exit s) nil)
@@ -115,6 +135,14 @@
       (.Close s)
       (return nil err))
     (return s nil)))
+
+(go/method Kinds "Kinds are the processor K's exits, whether it is there or not.\n" ^{:tag (slice string)} [^{:tag (* hvfVM)} v ^int k] (.Kinds (aget (.-tallies v) k)))
+
+(go/method Kicks "Kicks is a line for the report when the framework refused some: whoever was meant may not have come back. \"\": none.\n" ^string [^{:tag (* hvfVM)} v]
+  (let [n (.Load (.-denied v))]
+    (when (== n 0)
+      (return ""))
+    (fmt/Sprintf "the framework refused %d kicks, the last with %#x %s" n (.Load (.-why v)) (aget hvErrors (.Load (.-why v))))))
 
 (go/method Close ^error [^{:tag (* hvfVM)} v] (.try v "hv_vm_destroy"))
 
@@ -221,7 +249,7 @@
     (inc! (.-n k))
     (.Unlock (.-mu s))))
 
-(go/method Kinds "Kinds are the exits by kind, for a report.\n" ^{:tag (slice string)} [^{:tag (* hvf)} s]
+(go/method Kinds "Kinds are the exits by kind, for a report.\n" ^{:tag (slice string)} [^{:tag (* tally)} s]
   (.Lock (.-mu s))
   (defer (.Unlock (.-mu s)))
   (let [^{:tag (slice string)} l (zero (slice string))]
@@ -410,7 +438,10 @@
   [^{:tag (* hvf)} s]
   (.Store (.-kicked s) true)
   (when (not (.Load (.-closed s)))
-    (.call (.-fw (.-vm s)) "hv_vcpus_exit" (address (addr (.-id s))) 1)))
+    (let [r (conv uint32 (.call (.-fw (.-vm s)) "hv_vcpus_exit" (address (addr (.-id s))) 1))]
+      (when (!= r 0)
+        (.Store (.-why (.-vm s)) r)
+        (.Add (.-denied (.-vm s)) 1)))))
 
 (go/method Count "Count is the guest's CNTVCT_EL0: the host's counter less the offset.\n" [^{:tag (* hvf)} s] :results [^uint64 now ^uint64 hz]
   (let [v (.-vm s)]

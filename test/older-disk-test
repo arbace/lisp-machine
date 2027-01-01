@@ -22,8 +22,10 @@ held() {
 }
 case ${1:-} in
   '') ;;
-  --line) [[ ${2:-} =~ ^[^[:space:]#=]+$ ]] || { echo "older-disk-test --line NAME: a name without spaces" >&2; exit 2; }; line "$2" "$t/now.txt"; exit ;;
-  --published) [ "$(tail -1 "$published" | cut -d' ' -f2-)" = "$(line x "$t/now.txt" | cut -d' ' -f2-)" ] && { echo "older-disk-test: ok: the last version in init/claude/published has these files"; exit; }
+  --line | --published) # with the key of the commands' program, by which a later version knows it on a disk
+    key=$("$repo/bin/commands" --key) && [[ $key =~ ^[0-9a-f]{16}$ ]] || { echo "older-disk-test: no key of the commands (bin/commands --key)" >&2; exit 1; } ;;&
+  --line) [[ ${2:-} =~ ^[^[:space:]#=]+$ ]] || { echo "older-disk-test --line NAME: a name without spaces" >&2; exit 2; }; echo "$(line "$2" "$t/now.txt") commands=$key"; exit ;;
+  --published) [ "$(tail -1 "$published" | cut -d' ' -f2-)" = "$(line x "$t/now.txt" | cut -d' ' -f2-) commands=$key" ] && { echo "older-disk-test: ok: the last version in init/claude/published has these files"; exit; }
     echo "older-disk-test: init/claude/published has no line of these files at its end (--line NAME)"; exit 1 ;;
   *) echo "older-disk-test: $1?" >&2; exit 2 ;;
 esac
@@ -31,6 +33,10 @@ esac
 versions=$(grep -vc '^#' "$published")
 held "$t/now.txt" "$older" "$published" > "$t/said"
 [ ! -s "$t/said" ] || { echo "older-disk-test: FAIL: a disk of an earlier version would not be brought up to date:"; sed 's/^/  /' "$t/said"; echo "  (the digest of the version before goes into init/claude/older, all of it: git show VERSION:FILE | sha256sum)"; exit 1; }
+
+# the commands' programs: from the first version that has one each line has its key, and the update gets them all
+keyless() { awk '/^#/ || NF == 0 { next } { k = ""; for (i = 2; i <= NF; i++) if ($i ~ /^commands=/) k = substr($i, 10) } k ~ /^[0-9a-f]+$/ && length(k) == 16 { some = 1; next } some || k != "" { print $1 ": no key of its commands" } END { if (!some) print "no version has one" }' "$1"; }
+keyless "$published" > "$t/said"; [ ! -s "$t/said" ] || { echo "older-disk-test: FAIL: init/claude/published: $(cat "$t/said") (commands=KEY, bin/commands --key)"; exit 1; }
 
 told=0 planted=0
 plant() { planted=$((planted + 1)); if [ "$2" = "$(cut -d' ' -f1-3 "$t/said" | sort -u)" ]; then told=$((told + 1)); else echo "older-disk-test: FAIL: $1: $(cat "$t/said")"; fi; } # WHAT WANTED
@@ -43,5 +49,8 @@ done < "$t/now.txt"
 gone=$(grep -v '^#\|^-' "$older" | while read -r d f; do ! grep -q " $f=${d:0:16}" "$published" || { echo "$d  $f"; break; }; done)
 grep -vxF -e "$gone" "$older" > "$t/older"; held "$t/now.txt" "$t/older" "$published" | sed 's/^[^ ]*/some:/' | sort -u > "$t/said"; plant "a digest gone from init/claude/older" "some: its ${gone##* }"
 { line short "$t/now.txt" | sed 's/ etc\/start=[^ ]*//'; } > "$t/published"; held "$t/now.txt" "$older" "$t/published" > "$t/said"; plant "a version's line without a file" "short: its line"
+sed '$s/ commands=[0-9a-f]*//' "$published" > "$t/published"; keyless "$t/published" > "$t/said"; plant "a version's line without the key of its commands" "$(tail -1 "$published" | cut -d' ' -f1): no key"
+given=$(sed -n "s/^  \(sed -n '.*\) \"\$repo.init.claude.published\" | sort -u .*/\1/p" "$repo/bin/boot-claude"); [ -n "$given" ] || { echo "older-disk-test: FAIL: reads bin/boot-claude wrongly"; exit 1; }
+{ eval "$given \"$published\"" | sort -u; grep -v '^#' "$published" | tr ' ' '\n' | sed -n 's/^commands=//p' | sort -u | sed 's/^/=/'; } > "$t/said"; [ "$(grep -v '^=' "$t/said")" = "$(sed -n 's/^=//p' "$t/said")" ] || { echo "older-disk-test: FAIL: the update doesn't get the keys"; cat "$t/said"; exit 1; }
 [ "$told" = "$planted" ] || exit 1
 echo "older-disk-test: ok: $n files of a disk of Claude's machine as $versions versions had them, each the present one or in init/claude/older; $told of $planted controls as they must be"

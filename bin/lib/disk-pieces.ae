@@ -1,0 +1,17 @@
+;; disk-pieces.ae IMAGE OUT: a sparse disk made small enough to be carried: OUT.gz has its blocks of 64 KiB that aren't all zero, one after the other, and OUT.list says where they go: the disk's
+;; blocks, the SHA-256 of the pieces as they lie one after the other, then a line for each run, its first block and how many. Its first line is the SHA-256 of all the others. bin/lib/disk-unpack (sh, dd, gunzip) makes the disk of them again.
+(load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
+(ns disk-pieces (:require [arbace.string :as str] [host]) (:import (java.io FileInputStream FileOutputStream) (java.util Arrays) (java.util.zip GZIPOutputStream)))
+(let [[image out] *command-line-args* bs 65536 none (byte-array bs) digest #(java.security.MessageDigest/getInstance "SHA-256") hex #(str/join (map (fn [b] (format "%02x" (bit-and (long b) 0xff))) %)) ^java.security.MessageDigest sum (digest) n (.length (java.io.File. ^String image))]
+  (when-not (zero? (rem n bs)) (host/die (str "disk-pieces: " image " has no whole number of blocks of 64 KiB")))
+  (with-open [in (FileInputStream. ^String image) gz (GZIPOutputStream. (FileOutputStream. (str out ".gz")))]
+    (let [runs (loop [k 0 runs []]
+                 (let [^bytes b (.readNBytes in bs)]
+                   (cond (zero? (alength b)) runs
+                         (Arrays/equals b none) (recur (inc k) runs)
+                         :else (do (.write gz b) (.update sum b)
+                                   (let [[at len] (peek runs)] (recur (inc k) (if (= k (+ (or at 0) (or len -1))) (conj (pop runs) [at (inc len)]) (conj runs [k 1]))))))))]
+      (let [lines (str "blocks " (quot n bs) "\nsha256 " (hex (.digest sum)) "\n" (str/join (for [[at len] runs] (str at " " len "\n"))))]
+        (host/write! (str out ".list") (str "list " (hex (.digest ^java.security.MessageDigest (digest) (.getBytes ^String lines "UTF-8"))) "\n" lines)))
+      (host/say (str "disk-pieces: " (count runs) " runs, " (reduce + (map second runs)) " of " (quot n bs) " blocks of 64 KiB")))))
+(host/end 0)

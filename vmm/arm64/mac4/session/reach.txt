@@ -1,0 +1,15 @@
+# the way out tried: one small file from a listed name, then everything that must be refused, then the installer fetched and shown, not run
+date -u +%Y; ls /sys/class/net
+curl -fsS -m 60 -o small https://downloads.claude.ai/claude-code-releases/2.1.358/manifest.json; echo "small file: status $?, $(grep -c '"linux-arm64-musl"' small) of it as expected"
+curl -sS -m 30 https://example.com/ > out 2>&1; echo "a sixth name: status $?"
+curl -sS -m 30 http://downloads.claude.ai/ > out 2>&1; echo "port 80: status $?"
+curl -sS -m 30 https://192.0.2.77/ > out 2>&1; echo "a bare address: status $?"
+curl -sS -m 30 https://10.0.2.2/ > out 2>&1; echo "the gateway: status $?"
+curl -sS -m 30 http://169.254.169.254/ > out 2>&1; echo "a cloud's own address: status $?"
+curl -sS -m 30 --connect-to example.com:443:downloads.claude.ai:443 https://example.com/ > out 2>&1; echo "another name in the greeting: status $?"
+curl -sS -m 30 http://downloads.claude.ai:443/ > out 2>&1; echo "plain text on port 443: status $?"
+rm -f install.sh; curl -fsSL -m 60 -o install.sh https://claude.ai/install.sh; echo "installer: status $?, $(wc -l < install.sh) lines, $(wc -c < install.sh) bytes, sha256 $(sha256sum install.sh | cut -c1-64)"
+v=$(curl -fsS -m 60 https://downloads.claude.ai/claude-code-releases/latest); case $v in [0-9]*.[0-9]*.[0-9]*) ;; *) v=unknown ;; esac; echo "version: $v"
+curl -fsS -m 60 -o manifest.json https://downloads.claude.ai/claude-code-releases/$v/manifest.json; echo "size: $(tr -d ' \n\r\t' < manifest.json | sed -n 's/.*"linux-arm64-musl":{\([^}]*\)}.*/\1/p' | sed -n 's/.*"size":\([0-9]*\).*/\1/p') bytes"
+echo "-----installer begins-----"; base64 install.sh; echo "-----installer ends-----"
+exit

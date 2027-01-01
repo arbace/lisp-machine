@@ -1,0 +1,163 @@
+== aside
+a machine is started: 20270101T000001Z-aaaaaaaa
+- bad one
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000001Z-aaaaaaaa
+not taken
+KEPT: the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad one
+- bad one
+boot-user: what the machine left can't be your disk (it has faults); the same, but for times, is put aside already: KEPT.left-20270101T000001Z-aaaaaaaa
+not taken
+KEPT: the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad one
+- 
+not taken
+KEPT: the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad one
+- bad, and the kept one
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad one
+- open, empty
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000001Z-aaaaaaaa-2
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad one
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, empty
+- bad two
+boot-user: what the machine left is compared with your disk, file by file; that takes some seconds
+boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place of what the same machine left before: KEPT.left-20270101T000001Z-aaaaaaaa
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad two
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, empty
+- worse
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000001Z-aaaaaaaa-3
+boot-user: 3 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad two
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, empty
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+- cut off
+boot-user: what the machine left is compared with your disk, file by file; that takes some seconds
+boot-user: what the machine left can't be your disk (it is cut short); it is put aside: KEPT.left-20270101T000001Z-aaaaaaaa-cut
+boot-user: 4 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad two
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, empty
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+- cut again
+boot-user: what the machine left can't be your disk (it is cut short); it is put aside: KEPT.left-20270101T000001Z-aaaaaaaa-cut-2
+boot-user: 5 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad two
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, empty
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+- open, with more
+boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place of what the same machine left before: KEPT.left-20270101T000001Z-aaaaaaaa-2
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad two
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+- bad three, and worse
+boot-user: what the machine left can't be your disk (it has faults); it is put aside, in the place of what the same machine left before: KEPT.left-20270101T000001Z-aaaaaaaa
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+a machine is started: 20270101T000002Z-aaaaaaaa
+- bad three
+boot-user: what the machine left is compared with your disk, file by file; that takes some seconds
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000002Z-aaaaaaaa
+boot-user: 6 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+KEPT.left-20270101T000002Z-aaaaaaaa: bad three
+a machine is started: 20270101T000002Z-aaaaaaaa.2
+- bad four
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000002Z-aaaaaaaa.2
+boot-user: 7 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-KEEP THIS: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+KEPT.left-20270101T000002Z-aaaaaaaa: bad three
+KEPT.left-20270101T000002Z-aaaaaaaa.2: bad four
+- whole, before a restart
+boot-user: what the machine left can't be your disk (this computer was started anew since, and it may lack what was written last); it is put aside, in the place of what the same machine left before: KEPT.left-20270101T000002Z-aaaaaaaa.2
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-KEEP THIS: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+KEPT.left-20270101T000002Z-aaaaaaaa: bad three
+KEPT.left-20270101T000002Z-aaaaaaaa.2: whole, before a restart
+- open at last
+boot-user: what the machine left can't be your disk (it has faults); it is put aside: KEPT.left-20270101T000002Z-aaaaaaaa.2-2
+boot-user: 8 such disks lie beside yours now, 1 MiB; no program deletes them, that is yours to do: KEPT.left-*
+not taken
+KEPT: bad, and the kept one
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-KEEP THIS: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+KEPT.left-20270101T000002Z-aaaaaaaa: bad three
+KEPT.left-20270101T000002Z-aaaaaaaa.2: whole, before a restart
+KEPT.left-20270101T000002Z-aaaaaaaa.2-2: open at last
+a machine is started: 20270101T000003Z-aaaaaaaa
+- whole
+taken
+KEPT: whole
+KEPT.left-20270101T000001Z-aaaaaaaa-2: open, with more
+KEPT.left-20270101T000001Z-aaaaaaaa-3: worse
+KEPT.left-20270101T000001Z-aaaaaaaa-KEEP THIS: bad three, and worse
+KEPT.left-20270101T000001Z-aaaaaaaa-cut: cut off
+KEPT.left-20270101T000001Z-aaaaaaaa-cut-2: cut again
+KEPT.left-20270101T000002Z-aaaaaaaa: bad three
+KEPT.left-20270101T000002Z-aaaaaaaa.2: whole, before a restart
+KEPT.left-20270101T000002Z-aaaaaaaa.2-2: open at last
+== yours
+- my first
+boot-user: the machine's own files on your disk are the new ones: words.ae
+boot-user: yours are beside them: words.ae.yours
+words.ae.yours: my first
+- my second
+boot-user: the machine's own files on your disk are the new ones: words.ae
+boot-user: yours are beside them: words.ae.yours-2
+words.ae.yours: my first
+words.ae.yours-2: my second
+- my first
+boot-user: the machine's own files on your disk are the new ones: words.ae
+boot-user: yours are beside them: words.ae.yours
+words.ae.yours: my first
+words.ae.yours-2: my second
+- my third
+boot-user: the machine's own files on your disk are the new ones: words.ae
+boot-user: yours are beside them: words.ae.yours-3
+words.ae.yours: my first
+words.ae.yours-2: my second
+words.ae.yours-3: my third
+== end

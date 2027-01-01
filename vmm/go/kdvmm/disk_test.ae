@@ -1,7 +1,7 @@
 ;; Shared with arm64's program: no in-ns, the file is of whichever package loads it (plan/MONITOR.md).
 
 (go/file "disk_test.go"
-  :imports [[binary "encoding/binary"] [errors "errors"] [os "os"] [filepath "path/filepath"] [strings "strings"] [testing "testing"]])
+  :imports [[binary "encoding/binary"] [errors "errors"] [os "os"] [filepath "path/filepath"] [signal "os/signal"] [strings "strings"] [syscall "syscall"] [testing "testing"]])
 
 (go/var ^uint64 rigBase) ; where the memory of a guest by hand begins: 0, a PC's; TestAtBase has the same tests at another (memory_test.ae)
 
@@ -146,6 +146,44 @@
           (.Fatal t err))
         (when (or (!= (flush) 1) (there) (!= (len (.-kept d)) 1))
           (.Error t "the command fails and the guest isn't told"))))))
+
+(go/func TestDiskNotKept "Why a keeping failed stands behind the disk's name, until the next one; and half a disk doesn't stay.\n" [^{:tag (* testing/T)} t]
+  (let [(values d mem _) (rig false)
+        out (filepath/Join (.TempDir t) "out")
+        ^syscall/Rlimit was (zero syscall/Rlimit)]
+    (set! (.-data d) (make (slice byte) 4096))
+    (copy (subslice (.-data d) (+ 1024 56)) (lit (slice byte) 0x53 0xef 1))
+    (range [_ c (lit (slice (array 3 string)) (lit _ "/dev/full" "true" " full") (lit _ out "exit 3" " refused") (lit _ out "exit 1" " failed") (lit _ (+ out "/none") "true" " failed") (lit _ out "true" ""))]
+      (set! (.-keep d) (.keeper d (aget c 0) (aget c 1)))
+      (desc mem 0 0x4000 16 1 1)
+      (desc mem 1 0x6000 1 2 0)
+      (when [err (ask d mem 4 0)] (!= err nil)
+        (.Fatal t err))
+      (when (!= (== (aget mem 0x6000) 0) (== (aget c 2) ""))
+        (.Errorf t "%q: the answer is %d" c (aget mem 0x6000)))
+      (chain mem 20 2)
+      (when [err (ask d mem 8 0)] (!= err nil)
+        (.Fatal t err))
+      (when [name (strings/TrimRight (conv string (subslice mem 0x5000 0x5014)) "\u0000")] (!= name (+ "kdvmm" (aget c 2)))
+        (.Errorf t "%q: the name is %q" c name)))
+    (signal/Ignore syscall/SIGXFSZ)
+    (when [err (syscall/Getrlimit syscall/RLIMIT_FSIZE (addr was))] (!= err nil)
+      (.Fatal t err))
+    (let [less was]
+      (set! (.-Cur less) 100000) ; (the test's own log is a file too)
+      (syscall/Setrlimit syscall/RLIMIT_FSIZE (addr less))
+      (let [(values kept last) (values (leave out (make (slice byte) 300000) false) (conv error nil))
+            (values _ there) (os/Stat (+ out ".part"))]
+        (set! last (leave out (make (slice byte) 300000) true))
+        (syscall/Setrlimit syscall/RLIMIT_FSIZE (addr was))
+        (when (or (== kept nil) (== there nil))
+          (.Error t "half a disk stays where the machine goes on" kept there))
+        (let [(values part _) (os/ReadFile (+ out ".part"))
+              (values whole _) (os/ReadFile out)]
+          (when (or (== last nil) (!= (len part) 100000) (not (strings/Contains (.Error last) "has 100000 of 300000 bytes")))
+            (.Error t "at the end what could be written doesn't stay, or isn't named" last (len part)))
+          (when (!= (conv string whole) (conv string (.-data d)))
+            (.Error t "the earlier whole one is cut" (len whole))))))))
 
 (go/func TestWhoSays "What this host can't do is said under the program's name, kdvmm unless it says otherwise.\n" [^{:tag (* testing/T)} t]
   (let [(values was old) (values program os/Stderr)

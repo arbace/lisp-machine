@@ -1,9 +1,14 @@
-;; vmm64 [-on soft | hvf] [-mem MIB] [-cmdline S] [-initrd FILE] [-idregs FILE] [-real] [-lenient] [-clock N] [-timeout D] [-session FILE [-prompt TEXT] | -tty] [-disk FILE [-disk-ro] | -disk-file FILE | -disk-layers TOP] [-disk2 FILE] [-net inside] IMAGE: an arm64 kernel, an Image or an ELF file, on the
-;; processor in software (soft.ae), or on macOS with -on hvf in hardware (hvf.ae), with the devices of QEMU's `virt`: the serial line on stdout, one line on stderr. Without -timeout a minute is the limit, with -tty there is none. Status 0 when the guest switched
-;; its machine off, or asked for a restart, which ends it here as with kdvmm (a line says so); 1 when it ended otherwise, a panic's restart among it, 124 at the timeout, 5 when a guest ended well on a disk that lasts and a flush had failed or the last one does (a line says which). The time jumps over wfi, and so a run is the same each time; -real: it sleeps.
+;; vmm64 [-on soft | hvf] [-mem MIB] [-cpus N] [-seed host | fixed | none] [-cmdline S] [-initrd FILE] [-idregs FILE] [-real] [-lenient] [-clock N] [-timeout D] [-with-parent] [-session FILE [-prompt TEXT] | -tty] [-disk FILE [-disk-ro] | -disk-file FILE | -disk-layers TOP] [-disk2 FILE] [-net inside | outside -net-names LIST -net-log LOG] IMAGE: an arm64 kernel, an Image or an ELF file, on the
+;; processor in software (soft.ae), or on macOS with -on hvf in hardware (hvf.ae), with the devices of QEMU's `virt`: the serial line on stdout, one line on stderr. Without -timeout a minute is the limit, with -tty there is none. -with-parent: when the program that started it is gone, it ends too. Status 0 when the guest switched
+;; its machine off, or asked for a restart, which ends it here as with kdvmm (a line says so); 1 when it ended otherwise, a panic's restart among it, 6 when a guest ended well and a processor didn't come back or couldn't be closed, 3 when the limit was over and nothing here answered any more, 124 at the timeout, 5 when a guest ended well on a disk that lasts and a flush had failed or the last one does (a line says which). The time jumps over wfi, and so a run is the same each time; -real: it sleeps.
 ;; -session: FILE's lines are typed, each at the prompt (session.ae, one of the files shared with kdvmm), and stderr has a line more: when each was. -tty: what comes on stdin is typed; Ctrl-] ends the machine.
 ;; -disk FILE: a disk, /dev/vda to a Linux with virtio's modules, read whole and never written back; -disk-file and -disk-layers: one that lasts; -disk2: a second, only read; -net inside: a network
-;; card with an invented outside (devices.ae; disk.ae, store.ae and inside.ae of kdvmm). With a card the machine sleeps by the clock, as with -real.
+;; card with an invented outside (devices.ae; disk.ae, store.ae and inside.ae of kdvmm). -net outside -net-names LIST -net-log LOG: the real one, in the build of bin/vmm64 --outside alone (outward.ae); -outside-list says for which list.
+;; With a network the program closes behind itself before the guest runs: Linux's cage (cage.ae), or on macOS the wall (wall.ae). With a card the machine sleeps by the clock, as with -real.
+;; -mem MIB: 4 to 64512 (128): the framework's addresses end at 64 GiB, and the first is the devices'. Only what the guest touches is taken from this host.
+;; -cpus N: 1 to 4 processors (1), with -on hvf alone: the one in software has no second beside it. The guest switches the others on itself, by PSCI.
+;; -seed: what the guest's random source begins with, which has none of its own here (chance.ae): `host`, this host's, new at each start; `fixed`, the same each time, for no secret, which a line says;
+;; `none`. Without the option it is `host` where the machine sleeps by the clock, on hvf always, and `fixed` where a run is the same each time.
 ;; -clock N: the date at the start, in seconds since 1970, which 0 is; without it a fixed one, 23 December 2026, and this host's own in a machine that sleeps by the clock.
 ;; -loose: a system register that neither the processor nor the monitor has reads as 0 and is counted in the report. A run that doesn't end by the machine's
 ;; power-off leaves the processor's registers on stderr, with -kinds each run the exits by their kinds (hvf).
@@ -29,14 +34,14 @@
     b))
 
 (go/func assemble
-  "assemble is a machine with the kernel in its memory, its processor at the entry.\n"
-  [^{:tag (func [Config] [VM error])} open ^{:tag (map uint32 uint64)} id ^int mib ^{:tag (slice byte)} image ^string cmdline ^{:tag (slice byte)} initrd ^uint64 clock ^bool real ^bool lenient
+  "assemble is a machine with the kernel in its memory, its first processor at the entry, the others there and switched off.\n"
+  [^{:tag (func [Config] [VM error])} open ^{:tag (map uint32 uint64)} id ^int mib ^int cpus ^{:tag (slice byte)} image ^string cmdline ^{:tag (slice byte)} initrd ^uint64 clock ^bool real ^bool lenient
    ^{:tag (func [^byte b])} out ^{:tag (func [] [byte bool])} in & ^{:tag (slice plug)} plugs] :results [(* monitor) error]
   (let [(values mem room err) (newMemory (<< mib 20))]
     (when (!= err nil)
       (return nil err))
-    (let [m (newMonitor mem clock real out in (spread plugs))]
-      (set! err (.assemble m mem (lit Config :ID id :Lenient lenient) open image cmdline initrd))
+    (let [m (newMonitor mem cpus clock real out in (spread plugs))]
+      (set! err (.assemble m mem (lit Config :CPUs cpus :ID id :Lenient lenient) open image cmdline initrd))
       (set! (values (.-room m) (.-id m)) (values room id))
       (when (!= err nil)
         (.close m)
@@ -48,38 +53,53 @@
   (let [(values k err) (.LoadKernel (.-b m) image)]
     (when (!= err nil)
       (return err))
-    (let [(values tree _ err) (.Boot (.-b m) k cmdline initrd nil)]
+    (let [(values tree said err) (.Boot (.-b m) k cmdline initrd nil)]
       (when (!= err nil)
         (return err))
+      (set! (.-Written cfg) (conv int (- (+ tree (conv uint64 (len said))) board/Base))) ; the kernel, the initial disk, the tree, in this order
+      (spent said)
       (let [(values v err) (open cfg)]
         (when (!= err nil)
           (return err))
         (set! (.-vm m) v)
         (when [err (.Map v mem board/Base)] (!= err nil)
           (return err))
-        (let [(values p err) (.Processor v 0 m)]
-          (when (!= err nil)
-            (return err))
-          (set! (.-p m) p)
-          (set! (values (.-born m) _) (.Count p)) ; the framework's counter may be the Mac's own
-          (when [err (.Set p PC (.-Entry k))] (!= err nil)
-            (return err))
-          (return (.Set p 0 tree)))))))
+        (set! err (.start m 0 (fn ^error [^Processor p]
+              (set! (values (.-born m) _) (.Count p)) ; the framework's counter may be the Mac's own
+              (when [err (.Set p PC (.-Entry k))] (!= err nil)
+                (return err))
+              (.Set p 0 tree))))
+        (for [n 1] (and (== err nil) (< n (len (.-cpus m)))) (inc! n) ; one after the other, all before the first runs: each has the first one's counter
+          (set! err (.start m n (fn ^error [^Processor p] nil))))
+        (return err)))))
 
 (go/func exits "exits tells the processor's exits by their kinds, where it counts them; from any goroutine.\n" [^{:tag (* monitor)} m]
-  (when [(values h ok) (assert (interface (Kinds ^{:tag (slice string)} [])) (.-p m))] ok
-    (range [_ l (.Kinds h)]
-      (fmt/Fprintln os/Stderr "vmm64: exit:" l))))
+  (when [(values v ok) (assert (interface (Kinds ^{:tag (slice string)} [^int k])) (.-vm m))] ok ; not of the processors, which are made anew and closed
+    (range [k _ (.-cpus m)]
+      (range [_ l (.Kinds v k)]
+        (fmt/Fprintln os/Stderr "vmm64: exit:" l)))))
+
+(go/func follows
+  "follows ends the run when the program that started this one is gone, however it went: nobody watches a machine whose script was ended by force. PARENT is its number at the start; macOS has no other word for it.\n"
+  [^int parent ^{:tag (* monitor)} m]
+  (while (== (os/Getppid) parent)
+    (time/Sleep (/ time/Second 2)))
+  (time/AfterFunc (* 5 time/Second) (fn [] (os/Exit 3))) ; a processor that doesn't come back; before the halt, which waits for the lock
+  (.halt m "whoever started this is gone"))
 
 (go/func main []
   (let [mem (flag/Int "mem" 128 "")
+      cpus (flag/Int "cpus" 1 "")
       cmdline (flag/String "cmdline" "console=ttyAMA0" "")
       initrd (flag/String "initrd" "" "")
       ids (flag/String "idregs" "" "")
       real (flag/Bool "real" false "")
       lenient (flag/Bool "lenient" false "")
+      seed (flag/String "seed" "" "")
       clock (flag/Uint64 "clock" (<< 1 63) "") ; none given
       limit (flag/Duration "timeout" 0 "")
+      leashed (flag/Bool "with-parent" false "")
+      parent (os/Getppid)
       script (flag/String "session" "" "")
       prompt (flag/String "prompt" "user=> " "")
       tty (flag/Bool "tty" false "")
@@ -93,6 +113,9 @@
       layers (flag/String "disk-layers" "" "")
       second (flag/String "disk2" "" "")
       net (flag/String "net" "" "")
+      names (flag/String "net-names" "" "")
+      log (flag/String "net-log" "" "")
+      which (flag/Bool "outside-list" false "")
       ^drives has (zero drives)
       ^time/Time over (zero time/Time)
       ^{:tag (atomic/Pointer monitor)} made (zero (atomic/Pointer monitor))
@@ -102,6 +125,10 @@
       ^{:tag (* session)} typing (zero (* session))]
     (set! (values started program) (values (time/Now) "vmm64"))
     (flag/Parse)
+    (when @which
+      (fmt/Println (+ "vmm64: " (outward)))
+      (return))
+    (set! (values (.-names has) (.-log has) (.-dated has)) (values @names @log (!= @clock (<< 1 63))))
     (when (and (!= @question "") (== @on "hvf") (== (flag/NArg) 0))
       (time/AfterFunc (* 12 time/Second) (fn []
           (fmt/Println "NOT ANSWERED: the processor didn't come back")
@@ -109,8 +136,12 @@
       (when [err (ask @question os/Stdout)] (!= err nil)
         (fail "%v" err))
       (return))
-    (when (or (!= (flag/NArg) 1) (< @mem 4) (> @mem 3072) (and (!= @on "soft") (!= @on "hvf")) (== (== @ids "") (== @on "soft")))
-      (fail "[OPTION...] IMAGE: -on soft with -idregs FILE, or -on hvf without; -mem 4 to 3072 (all options: the head of main.ae). an initial disk stands in the memory twice for a moment: one of 170 MB takes -mem 576, 512 is too little"))
+    (when (or (!= (flag/NArg) 1) (and (!= @on "soft") (!= @on "hvf")) (== (== @ids "") (== @on "soft")))
+      (fail "[OPTION...] IMAGE: -on soft with -idregs FILE, or -on hvf without; -mem 4 to %d (all options: the head of main.ae). an initial disk stands in the memory twice for a moment: one of 170 MB takes -mem 576, 512 is too little" mostMiB))
+    (when [why (memRefusal @mem)] (!= why "")
+      (fail "%s" why))
+    (when (or (< @cpus 1) (> @cpus mostCPUs) (and (> @cpus 1) (!= @on "hvf")))
+      (fail "-cpus %d: 1 to %d with -on hvf, and with -on soft 1" @cpus mostCPUs))
     (if (== @on "hvf")
       (set! open openHVF)
       (do
@@ -132,52 +163,65 @@
         (set! @clock 1797984000)
         (when (or @real @tty (== @on "hvf") (!= @net ""))
           (set! @clock (conv uint64 (.Unix (time/Now))))))
+      (when [err (giveChance @seed (or @real @tty (== @on "hvf") (!= @net "")) os/Stderr)] (!= err nil)
+        (fail "%v" err))
       ;; the limit counts from here, the memory's making among it; a processor that doesn't come back can't be asked for anything
       (set! over (.Add (time/Now) @limit))
       (time/AfterFunc (+ @limit (* 5 time/Second)) (fn []
           (fmt/Fprintf os/Stderr "vmm64: %v are over, and the processor didn't come back in five seconds more\n" @limit)
           (when [m (.Load (addr made))] (!= m nil)
-            (exits m))
+            (exits m)
+            (when (.TryLock (.-mu m)) ; (who has it doesn't give it back; the log then has the connections' beginnings alone)
+              (.last (addr has))))
           (os/Exit 3)))
-      (let [(values m err) (assemble open id @mem (contents (flag/Arg 0)) @cmdline (contents @initrd) @clock (or @real @tty (== @on "hvf") (!= @net "")) @lenient nil nil
+      (let [(values m err) (assemble open id @mem @cpus (contents (flag/Arg 0)) @cmdline (contents @initrd) @clock (or @real @tty (== @on "hvf") (!= @net "")) @lenient nil nil
             (spread (.plugs (addr has) @disk @readOnly @lasting @layers @second @net)))]
         (when (!= err nil)
           (fail "%v" err))
         (set! (values (.-typing m) (.-shows m)) (values typing (fn ^bool [^byte b] (or @tty (== b \newline) (== @on "hvf"))))) ; there at once: the end may come without a word
         (set! (.-loose m) @loose)
         (.Store (addr made) m)
+        (when (!= @net "") ; the last thing before the guest runs
+          (when [err (shut @net)] (!= err nil)
+            (when [(values st e) (os/Stat @log)] (and (== e nil) (== (.Size st) 0)) ; nothing has run: no empty log stays
+              (os/Remove @log))
+            (fail "-net %s: %v" @net err))
+          (when (!= @net "inside")
+            (fmt/Fprintln os/Stderr "vmm64:" (outward))))
         (time/AfterFunc (time/Until over) (.-stop m))
+        (when @leashed
+          (go (follows parent m)))
         (when @tty
           (go (typist m))
           (go (windows m))) ; on macOS by the same call, with that system's own number and the same four halfwords (Go's syscall for darwin, by reading): no Mac has been asked. A terminal that gives no lines is passed over
         (let [began (time/Now)
             (values ended err) (.run m)
-            (values pc _) (.Get (.-p m) PC)
-            (values now _) (.Count (.-p m))
-            code 1]
+            code (status ended err)
+            c (aget (.-cpus m) 0)]
           (show m)
-          (cond (!= err nil)
-            (set! ended (.Error err))
-            (== ended "SYSTEM_OFF")
-            (set! code 0))
-          (when (or (== ended gone) (== ended again)) ; (a machine here starts once)
-            (set! code 0))
-          (when (and (!= err nil) (== ended "timeout"))
-            (set! code 124))
-          (fmt/Fprintf os/Stderr "vmm64: %s; pc %#x, %d ticks, asked %v, %v, of them %v asleep\n" ended pc now (.-asked m)
-            (.Round (time/Since began) time/Millisecond) (.Round (.-slept m) time/Millisecond))
+          (when (!= err nil)
+            (set! ended (.Error err)))
+          (.Lock (.-mu m)) ; the wire's goroutines go on, and a processor that isn't back may still come
+          (fmt/Fprintf os/Stderr "vmm64: %s; %s, asked %v, %v, of them %v asleep\n" ended (.place c) (.-asked m)
+            (.Round (time/Since began) time/Millisecond) (.Round (.-slept c) time/Millisecond))
+          (range [_ c (subslice (.-cpus m) 1)]
+            (fmt/Fprintf os/Stderr "vmm64: the processor %d: %s, %v asleep\n" (.-k c) (.place c) (.Round (.-slept c) time/Millisecond)))
           (when (> (len (.-lost m)) 0)
             (fmt/Fprintf os/Stderr "vmm64: system registers that nobody has: %v\n" (.-lost m)))
-          (.Lock (.-mu m)) ; (the wire's goroutines go on)
+          (when [(values v ok) (assert (interface (Kicks ^string [])) (.-vm m))] ok
+            (when [l (.Kicks v)] (!= l "")
+              (fmt/Fprintln os/Stderr "vmm64:" l)))
           (set! code (.end (addr has) os/Stderr code))
           (.Unlock (.-mu m))
-          (when (or @kinds (== code 1) (== code 124))
+          (when (or @kinds (== code 1) (== code 124) (> (len (.-missing m)) 0))
             (exits m))
           (when (or (== code 1) (== code 124))
             (range [_ l (.state m)]
               (fmt/Fprintln os/Stderr "vmm64:" l)))
           (when [err (.close m)] (!= err nil)
-            (fmt/Fprintln os/Stderr "vmm64: at the end:" err))
+            (fmt/Fprintln os/Stderr "vmm64: at the end:" err)
+            (when (== code 0)
+              (set! code 6)))
           (when (!= typing nil)
             (let [^{:tag (slice time/Duration)} at (zero (slice time/Duration))]
               (range [_ ms (.-at typing)]

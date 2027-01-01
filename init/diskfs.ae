@@ -20,6 +20,10 @@
 (defn- text [^bytes b at n]
   (let [n (loop [i 0] (if (and (< i (long n)) (not (zero? (aget b (+ (long at) i))))) (recur (inc i)) i))]
     (String. b (int at) (int n) "UTF-8")))
+(defn- named "N bytes of B as a text, a different one for different bytes: what is no UTF-8 as disk/utf8 has it." [^bytes b at n]
+  (let [s (String. b (int at) (int n) "UTF-8")]
+    (if (java.util.Arrays/equals (.getBytes s "UTF-8") (java.util.Arrays/copyOfRange b (int at) (int (+ (long at) (long n))))) s
+      (apply str (for [i (range n) :let [c (bit-and (aget b (+ (long at) (long i))) 0xff)]] (char (if (< c 128) c (+ 0xdc00 c))))))))
 (defn- uuid-text [^bytes b at]
   (let [h (apply str (for [i (range 16)] (format "%02x" (bit-and (aget b (+ (long at) (long i))) 0xff))))]
     (str (subs h 0 8) "-" (subs h 8 12) "-" (subs h 12 16) "-" (subs h 16 20) "-" (subs h 20))))
@@ -164,7 +168,7 @@
     out))
 
 (defn link-target [d n]
-  (if (fast-link? d n) (text (:raw-block n) 0 (:size n)) (String. (content d n) "UTF-8")))
+  (if (fast-link? d n) (named (:raw-block n) 0 (:size n)) (let [b (content d n)] (named b 0 (alength b)))))
 
 (defn entries-in
   "The entries in the directory block B: [{:at :len :ino :name :type}], those of no inode too; fails where the block is no list of entries."
@@ -175,7 +179,7 @@
         (do (when (> (+ at 8) end) (fault where ": an entry past the block's end"))
             (let [ino (u32 x at), len (u16 x (+ at 4)), nl (u8 x (+ at 6))]
               (when (or (< len 8) (pos? (rem len 4)) (> (+ at len) end) (> (+ 8 nl) len)) (fault where ": an entry of " len " bytes at " at))
-              (recur (+ at len) (conj! out {:at at :len len :ino ino :name (String. b (int (+ at 8)) (int nl) "UTF-8") :type (u8 x (+ at 7))}))))))))
+              (recur (+ at len) (conj! out {:at at :len len :ino ino :name (named b (+ at 8) nl) :type (u8 x (+ at 7))}))))))))
 
 (defn dir-entries "The names in the directory of the inode N, . and .. among them, and what they name." [d n]
   (let [{:keys [data wild]} (blocks-of d n)]
@@ -332,7 +336,6 @@
                                     (if first? (visit to ino sub)
                                       (when (= :dir (:type n)) (fault! sub " is a second name of a directory")))))))))))
               (recur))))
-        (when-not (lookup d "/lost+found") (fault! "there is no /lost+found"))
         ;; links, and inodes in use that nothing names
         (let [inode-used (boolean-array inodes)]
           (dotimes [i 10] (aset inode-used i true))
@@ -369,6 +372,50 @@
             (when-not (= @free-inodes (:free-inodes super)) (fault! "the disk counts " (:free-inodes super) " free inodes and has " @free-inodes))))
         (vec faults)))
     (catch Exception e (if (::fault (ex-data e)) [(.getMessage e)] (throw e)))))
+
+;; ---------------------------------------------------------------- whether two disks hold the same
+(defn- digest-of "SHA-256 of what FILL hands to the function it is given (buffer offset length)." [fill]
+  (let [m (java.security.MessageDigest/getInstance "SHA-256")]
+    (fill (fn [^bytes b off len] (.update m b (int off) (int len))))
+    (vec (.digest m))))
+
+(defn holds
+  "All that the disk of PATH holds for a person, to be compared with another's: each name with its kind, rights, owner, flags, size and digest, or where it leads,
+  or its device, and which other name is the same file; no time and no count of the superblock's. nil where that can't be told for sure: the check finds anything but that it was not closed (so
+  a file whose name or place wasn't written yet too), it has a journal, whose changes may still be to come, or attributes beside a file. What stands in the free
+  blocks is held as well: it may be a file's bytes that nothing leads to yet."
+  [path]
+  (when (empty? (remove #(.startsWith ^String % "it isn't marked clean") (check path)))
+    (with-disk [d path]
+      (let [{:keys [super shape groups]} d, bs (long (:bs shape)), isize (long (:inode-size super))
+            beside? (fn [n] (or (pos? (long (:acl n)))
+                                (and (> isize 128)
+                                     (let [b (disk/le (bytes-at (:file d) (inode-at d (:ino n)) isize)), at (+ 128 (u16 b 128))]
+                                       (and (<= (+ at 4) isize) (pos? (u32 b at)))))))
+            all (vec (walk d))
+            firsts (reduce (fn [m [p n]] (if (m (:ino n)) m (assoc m (:ino n) p))) {} all)]
+        (when-not (some #(beside? (second %)) all)
+          [(vec (for [[p n] all]
+                  [p (:type n) (:mode n) (:uid n) (:gid n) (:links n) (bit-and-not (long (:flags n)) 0x1000)     ; (a directory's index is no word of anybody's)
+                   (case (:type n)
+                     :file [(:size n) (digest-of #(read-content d n %))]
+                     :link (link-target d n)
+                     (:chr :blk) (vec (take 2 (:roots n)))
+                     nil)
+                   (firsts (:ino n))]))                                                    ; (which names are one file)
+           (digest-of
+             (fn [emit]
+               (dotimes [g (:groups shape)]
+                 (let [bits (block-bytes d (:block-bitmap (nth groups g))), start (long (disk/group-start shape g))]
+                   (dotimes [i (disk/group-size shape g)]
+                     (when-not (bit? bits i)
+                       (let [b (block-bytes d (+ start i))]
+                         (when-not (java.util.Arrays/equals b (byte-array bs))
+                           (let [^bytes name (.getBytes (str (+ start i) "\n") "UTF-8")] (emit name 0 (alength name)))
+                           (emit b 0 bs)))))))))])))))
+
+(defn same? "Do the disks of A and B hold the same? false too where that can't be told." [a b]
+  (try (let [x (holds a)] (and (some? x) (= x (holds b)))) (catch Exception _ false)))
 
 ;; ---------------------------------------------------------------- a file put into a disk that is there
 ;; What the machine does to the user's disk (kept-renew): a file replaced or added, a directory added. Only the first superblock and descriptors are

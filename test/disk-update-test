@@ -20,21 +20,25 @@ lay() { # lay SCRIPT: the first root in memory, with that script, and an older d
   cat > "$r/bin/busybox" <<'W'
 #!/bin/sh
 case $1 in cp | mv | ln | rm | mkdir | rmdir | chmod | chown | fsync | sync)
-  n=$(($(/bin/busybox-itself cat /count) + 1)); echo $n > /count
+  n=$(($(/bin/busybox-itself cat /count) + 1)); echo $n > /count; echo "$n $1" >> /steps
   if [ $n = "$CUT" ]; then [ $1 != cp ] || /bin/busybox-itself head -c 7 "$2" > "$3"; kill -9 $PPID; exit 9; fi ;;
 esac
 case $1 in fsync | sync) exit 0 ;; esac
+[ "$1 $2" != "stat -f" ] || exec /bin/busybox-itself cat /inodes
+case "$1 $*" in find*-xdev*) /bin/busybox-itself "$@"; exit "$(/bin/busybox-itself cat /blind)" ;; esac
 exec /bin/busybox-itself "$@"
 W
   chmod 755 "$r/bin/busybox" "$r/update/update"
+  echo 1000 > "$r/inodes"; echo 0 > "$r/blind" # how many files the disk has room for, and whether it can't be looked through
   echo '/dev/vda /new ext4 rw,relatime 0 0' > "$r/proc/mounts"; { head -c 1082 /dev/zero; printf '\1\0'; } > "$r/dev/vda"; echo 0 > "$r/sys/fs/ext4/vda/errors_count"
-  (cd "$r/update/new"; mkdir -p etc usr/bin $bin; for f in etc/{inittab,start,console} usr/bin/arbace usr/lib/lispm/{init.ae,path} $bin/commands-bbbb; do echo "the new $f" > $f; done
-    chmod 755 etc/start $bin/commands-bbbb; for f in cat ls sort; do ln -s commands-bbbb $bin/$f; done; find . -type f -exec sha256sum {} + > ../sums)
-  (cd "$n"; mkdir -p etc usr/bin $bin home/lisp; for f in etc/{inittab,start,console} usr/lib/lispm/init.ae $bin/commands-aaaa; do echo "the old $f" > $f; done; for f in cat ls; do ln -s commands-aaaa $bin/$f; done; chmod 755 etc/start
+  printf '%s\n' aaaaaaaaaaaaaaaa cccccccccccccccc dddddddddddddddd eeeeeeeeeeeeeeee 1111111111111111 3333333333333333 bbbbbbbbbbbbbbbb > "$r/update/given"
+  (cd "$r/update/new"; mkdir -p etc usr/bin $bin; for f in etc/{inittab,start,console} usr/bin/arbace usr/lib/lispm/{init.ae,path} $bin/commands-bbbbbbbbbbbbbbbb; do echo "the new $f" > $f; done
+    chmod 755 etc/start $bin/commands-bbbbbbbbbbbbbbbb; for f in cat ls sort; do ln -s commands-bbbbbbbbbbbbbbbb $bin/$f; done; find . -type f -exec sha256sum {} + > ../sums)
+  (cd "$n"; mkdir -p etc usr/bin $bin home/lisp; for f in etc/{inittab,start,console} usr/lib/lispm/init.ae $bin/commands-aaaaaaaaaaaaaaaa; do echo "the old $f" > $f; done; for f in cat ls; do ln -s commands-aaaaaaaaaaaaaaaa $bin/$f; done; chmod 755 etc/start
     { sha256sum etc/* usr/lib/lispm/init.ae; printf -- '-  %s\n' usr/bin/arbace usr/lib/lispm/path; } > ../update/older)
 }
-start() { echo 0 > "$r/count"; "${jail[@]}" "$r" /bin/sh -c "CUT=${1:-none}; export CUT; exec /bin/sh /update/update /new" > "$t/said" 2>&1; } # start [CUT]
-newest() { local f; for f in $(cd "$r/update/new" && find . ! -type d); do { [ ! -L "$r/update/new/$f" ] || [ "$(readlink "$n/$f")" = "$(readlink "$r/update/new/$f")" ]; } && cmp -s "$r/update/new/$f" "$n/$f" || return 1; done; [ -z "$(find "$n" -name '*.new-*')" ]; }
+start() { echo 0 > "$r/count"; : > "$r/steps"; "${jail[@]}" "$r" /bin/sh -c "CUT=${1:-none}; export CUT; exec /bin/sh /update/update /new" > "$t/said" 2>&1; } # start [CUT]
+newest() { local f; for f in $(cd "$r/update/new" && find . ! -type d); do { [ ! -L "$r/update/new/$f" ] || [ "$(readlink "$n/$f")" = "$(readlink "$r/update/new/$f")" ]; } && cmp -s "$r/update/new/$f" "$n/$f" 2> /dev/null || return 1; done; [ -z "$(find "$n" -name '*.new-*')" ]; }
 looks() { (cd "$n" && find . -printf '%p %y %m %l\n' | sort; find . -type f -exec sha256sum {} + | sort); }
 
 # the trials: each lays a disk, and is true when the script did as it should
@@ -44,7 +48,7 @@ t_cut() {
   for ((c = 1; c <= steps; c += 5)); do
     lay "$1"; ! start "$c" 2> /dev/null || return 1
     for f in etc/{inittab,start,console} usr/lib/lispm/init.ae; do grep -qxE "the (old|new) $f" "$n/$f" || return 1; done
-    for f in usr/bin/arbace usr/lib/lispm/path $bin/commands-bbbb; do [ ! -e "$n/$f" ] || grep -qx "the new $f" "$n/$f" || return 1; done
+    for f in usr/bin/arbace usr/lib/lispm/path $bin/commands-bbbbbbbbbbbbbbbb; do [ ! -e "$n/$f" ] || grep -qx "the new $f" "$n/$f" || return 1; done
     start && newest || return 1
   done
 }
@@ -63,16 +67,48 @@ t_forms() { # the folders of the commands' forms, which the prompt loads with it
 t_nobody() { lay "$1"; echo x > "$n/etc/passwd"; chmod 700 "$n/usr/lib/lispm" "$n/etc/start"; echo x > "$n/etc/motd"; chmod 600 "$n/etc/passwd" "$n/etc/motd"; start && newest && [ "$(modes etc/start etc/passwd etc/motd usr/lib/lispm)" = "755 etc/start 644 etc/passwd 600 etc/motd 755 usr/lib/lispm " ]; } # one made by umask 077
 t_link() { # a link of somebody's in the place of a file or a folder
   lay "$1"; echo mine > "$n/home/lisp/mine"; chmod 666 "$n/home/lisp/mine"; ln -s ../home/lisp/mine "$n/etc/passwd"; mv "$n/usr/lib/lispm/bin" "$n/home/lisp/"; chmod 777 "$n/home/lisp/bin"; ln -s ../../../home/lisp/bin "$n/usr/lib/lispm/bin"
-  echo x > "$n/home/lisp/bin/commands-bbbb"; chmod 666 "$n/home/lisp/bin/commands-bbbb"; start || true; [ "$(modes home/lisp/{mine,bin,bin/commands-bbbb})" = "666 home/lisp/mine 777 home/lisp/bin 666 home/lisp/bin/commands-bbbb " ]
+  echo x > "$n/home/lisp/bin/commands-bbbbbbbbbbbbbbbb"; chmod 666 "$n/home/lisp/bin/commands-bbbbbbbbbbbbbbbb"; start || true; [ "$(modes home/lisp/{mine,bin,bin/commands-bbbbbbbbbbbbbbbb})" = "666 home/lisp/mine 777 home/lisp/bin 666 home/lisp/bin/commands-bbbbbbbbbbbbbbbb " ]
 }
 t_theirs() { lay "$1"; echo mine > "$n/etc/fstab"; chmod 666 "$n/etc/fstab"; [ "$(id -u)" != 0 ] || chown 1000 "$n/etc/fstab"; start && { [ "$(id -u)" != 0 ] || [ "$(modes etc/fstab)" = "666 etc/fstab " ]; }; } # a file that isn't root's (only root can make one here)
 t_ro() { lay "$1"; echo x > "$n/etc/passwd"; chmod 666 "$n/etc/passwd"; echo '/dev/vda /new ext4 ro,relatime 0 0' > "$r/proc/mounts"; refused 'passwd has the mode 666, .* stays so: .* not mounted for writing'; }
 t_damaged() { lay "$1"; printf 'the n' > "$r/update/new/etc/start"; refused 'did not come whole'; }
 t_lacking() { lay "$1"; rm "$r/update/new/etc/start"; refused 'did not come whole'; }
 t_folder() { lay "$1"; mkdir "$r/elsewhere"; mv "$n/usr/lib/lispm" "$n/home/lisp/"; ln -s /elsewhere "$n/usr/lib/lispm"; refused ': /usr/lib/lispm ' && [ -z "$(ls "$r/elsewhere")" ]; }
-t_program() { lay "$1"; printf 'the n' > "$n/$bin/commands-bbbb"; start && newest; }
-t_directory() { lay "$1"; mkdir "$n/$bin/commands-bbbb"; refused ": /$bin/commands-bbbb"; }
+t_program() { lay "$1"; printf 'the n' > "$n/$bin/commands-bbbbbbbbbbbbbbbb"; start && newest; }
+t_directory() { lay "$1"; mkdir "$n/$bin/commands-bbbbbbbbbbbbbbbb"; echo mine > "$n/$bin/commands-bbbbbbbbbbbbbbbb/mine"; refused ": /$bin/commands-bbbbbbbbbbbbbbbb"; }
 t_beside() { lay "$1"; mkdir "$n/etc/start.new-0101"; refused '/etc/start could not be written'; }
+t_inodes() { lay "$1"; echo 8 > "$r/inodes"; refused 'need room for 9 more files (inodes), and the disk has it for 8' && echo 9 > "$r/inodes" && start && newest; } # seven files, one link that is missing, one to make the others anew
+t_inodes_left() { local f; lay "$1"; for f in etc/{inittab,start,console} usr/bin/arbace usr/lib/lispm/{init.ae,path} $bin/commands-bbbbbbbbbbbbbbbb; do echo half > "$n/$f.new-0101"; done; echo 2 > "$r/inodes"; start && newest; } # a broken-off start's own
+t_unread() { lay "$1"; echo > "$r/inodes"; refused "room for can't be read"; }
+t_ungiven() { lay "$1"; rm "$r/update/given"; start && newest && [ -f "$n/$bin/commands-aaaaaaaaaaaaaaaa" ]; } # no list came with the start
+t_programs() { # of versions given out before: one that the list hasn't, what a link leads to, what isn't root's, what has a second name or another than ours stays
+  local p=commands- a=$n/$bin f; lay "$1"; for f in cccccccccccccccc dddddddddddddddd eeeeeeeeeeeeeeee 1111111111111111 ffffffffffffffff mine aaaaaaaaaaaaaaaa.before-00000000; do echo $f > "$a/$p$f"; done
+  ln -s /$bin/${p}dddddddddddddddd "$n/home/lisp/mine"; chown 1000 "$a/${p}eeeeeeeeeeeeeeee"; ln "$a/${p}1111111111111111" "$n/home/lisp/second"; echo theirs > "$n/home/lisp/theirs"; ln -s /home/lisp/theirs "$a/${p}3333333333333333"
+  start && newest && [ "$(cd "$a" && echo $p*)" = "${p}1111111111111111 ${p}3333333333333333 ${p}aaaaaaaaaaaaaaaa.before-00000000 ${p}bbbbbbbbbbbbbbbb ${p}dddddddddddddddd ${p}eeeeeeeeeeeeeeee ${p}ffffffffffffffff ${p}mine" ] &&
+    grep -q "they are deleted: ${p}aaaaaaaaaaaaaaaa ${p}cccccccccccccccc\.$" "$t/said" && start && [ ! -s "$t/said" ]
+}
+t_blind() { lay "$1"; echo 1 > "$r/blind"; start && newest && [ -f "$n/$bin/commands-aaaaaaaaaaaaaaaa" ] && ! grep -q deleted "$t/said"; }
+t_words() { # the same files but for the commands: which version is the newer one isn't known, and not said
+  local f; lay "$1"; start && newest && grep -q "the disk has the machine's newer files now" "$t/said" || return 1
+  (cd "$r/update/new/$bin"; mv commands-bbbbbbbbbbbbbbbb commands-9999999999999999; echo another > commands-9999999999999999; for f in cat ls sort; do ln -sfn commands-9999999999999999 $f; done; cd ../../../..; find . -type f -exec sha256sum {} + > ../sums)
+  start && newest && ! grep -q "newer files now" "$t/said" && grep -q "an older or a newer one: commands-bbbbbbbbbbbbbbbb\.$" "$t/said"
+}
+t_hollow() { # an empty folder in the place of a file; the power goes at each step that puts something in its place
+  local c steps; lay "$1"; rm "$n/etc/start"; mkdir "$n/etc/start" "$n/$bin/commands-bbbbbbbbbbbbbbbb"; start && newest && grep -q "empty folder .* is gone: /etc/start /$bin/commands-b*\.$\|empty folder .* is gone: /$bin/commands-b* /etc/start\.$" "$t/said" || return 1
+  steps=$(sed -n "s/ \(mv\|rmdir\)\$//p" "$r/steps"); [ "$(wc -w <<< "$steps")" -ge 9 ] || return 1; for c in $steps; do lay "$1"; rm "$n/etc/start"; mkdir "$n/etc/start" "$n/$bin/commands-bbbbbbbbbbbbbbbb"; ! start "$c" 2> /dev/null && start && newest || return 1; done
+}
+t_hollow_other() { # the power goes right after such a folder is gone, and another version is started next
+  local c; lay "$1"; rm "$n/etc/start"; mkdir "$n/etc/start"; start || return 1; c=$(sed -n 's/ rmdir$//p' "$r/steps" | tail -1)
+  lay "$1"; rm "$n/etc/start"; mkdir "$n/etc/start"; ! start $((c + 1)) 2> /dev/null && [ ! -e "$n/etc/start" ] || return 1
+  echo "another etc/start" > "$r/update/new/etc/start"; (cd "$r/update/new" && find . -type f -exec sha256sum {} + > ../sums); start && newest
+}
+t_last() { # the power goes right before an older program does
+  local c; lay "$1"; start || return 1; c=$(sed -n 's/ rm$//p' "$r/steps" | tail -1); lay "$1"; ! start "$c" 2> /dev/null && [ -f "$n/$bin/commands-aaaaaaaaaaaaaaaa" ] && start && newest && [ ! -e "$n/$bin/commands-aaaaaaaaaaaaaaaa" ] &&
+    grep -q 'they are deleted: commands-aaaaaaaaaaaaaaaa\.$' "$t/said" && start && [ ! -s "$t/said" ]
+}
+t_mine() { lay "$1"; echo mine > "$n/$bin/commands-mine"; ln -sfn commands-mine "$n/$bin/ls"; start && [ "$(readlink "$n/$bin/ls") $(readlink "$n/$bin/cat")" = "commands-mine commands-bbbbbbbbbbbbbbbb" ] && ! grep -q mine "$t/said"; }
+t_modes_said() { lay "$1"; echo x > "$n/etc/passwd"; chmod 666 "$n/etc/passwd"; echo mine >> "$n/etc/start"; ! start && grep -q 'But for the modes named above no file on the disk was changed' "$t/said" && lay "$1" && echo mine >> "$n/etc/start" && refused 'No file on the disk was changed'; }
+t_hollow_theirs() { lay "$1"; rm "$n/etc/start"; mkdir "$n/etc/start"; chown 1000 "$n/etc/start"; refused ': /etc/start\.'; }
 
 without() { # without OLD NEW FILE: FILE with one rule out, in $t/faulty
   many=$(grep -cF -- "$1" "$3") || true; [ "$many" = 1 ] || { echo "disk-update-test: FAIL: $3 has not once: $1"; exit 1; }
@@ -81,6 +117,15 @@ without() { # without OLD NEW FILE: FILE with one rule out, in $t/faulty
 good() { if "$1" "$2"; then :; else echo "disk-update-test: FAIL: $3: $(cat "$t/said")"; failed=1; fi; }        # TRIAL FILE WHAT
 bad() { planted=$((planted + 1)); if "$1" "$t/faulty"; then echo "disk-update-test: FAIL: the planted fault isn't told: $2"; failed=1; else told=$((told + 1)); fi; } # TRIAL WHAT
 update=$repo/init/claude/update
+
+good t_hollow_other "$update" "a folder gone, and another version"
+without '[ "$(/bin/busybox stat -c %u "$at.new-0101")" = 0 ]; then' '[ "$(sum "$at.new-0101")" = "$(sum "$f")" ]; then' "$update"; bad t_hollow_other "another version's new file is taken for somebody's change"
+good t_last "$update" "the power goes right before an older program does"
+without '[ -n "$u" ] || older_go; exit 0' 'exit 0' "$update"; bad t_last "an older program stays for good"
+good t_mine "$update" "a program of a person's own beside ours"
+without 'is_ours "$have" || continue' 'case $have in commands-*) ;; *) continue ;; esac' "$update"; bad t_mine "a link to it is led to ours"
+good t_modes_said "$update" "what is said after a mode was changed"
+without '&& moded=1 && echo' '&& echo' "$update"; bad t_modes_said "no file is said to be changed after one was"
 
 good t_brought "$update" "an older disk gets the newer files, once"
 good t_cut "$update" "the power goes, and the next start does the rest"
@@ -115,6 +160,21 @@ without "case \$have in link | '') other=\"\$other /\$f\" ;; *) todo=\"\$todo \$
 good t_directory "$update" "a folder where the commands' program stands"
 good t_beside "$update" "a folder where the new file is written first"
 without 'rm -f "$at.new-0101" && cp "$f"' 'cp "$f"' "$update"; bad t_beside "the new file goes into that folder"
+good t_inodes "$update" "room for the files themselves"; good t_inodes_left "$update" "that, where a start was broken off"; good t_unread "$update" "room that can't be read"
+without '[ "$have" -ge "$need" ] ||' 'true ||' "$update"; bad t_inodes "the files are begun without room for all"
+without 'need=$((need - 1))' ':' "$update"; bad t_inodes_left "what a broken-off start left isn't counted as free"
+good t_programs "$update" "the programs of earlier versions"; good t_blind "$update" "a disk that can't be looked through"
+without 'case $all in *"$f"*) ;; *) rm -f "$at"' 'case $all in *) rm -f "$at"' "$update"; bad t_programs "a program that somebody's link leads to is deleted"
+without "= '0 1' ]" "!= '' ]" "$update"; bad t_programs "one that isn't root's, or has a second name, is deleted"
+without 'grep -qxF -e "${f#commands-}" /update/given 2> /dev/null || continue' '' "$update"; bad t_programs "one of a version that isn't known is deleted"; bad t_ungiven "without the list any is"
+good t_ungiven "$update" "a start without the list"
+without '|| break; looked=1' '; looked=1' "$update"; bad t_blind "nothing seen is taken for nothing there"
+good t_words "$update" "another version's commands"
+without '*) only= ;; esac; done' '*) ;; esac; done; only=' "$update"; bad t_words "an older version's are called newer"
+good t_hollow "$update" "an empty folder in a file's place"; good t_hollow_theirs "$update" "one that isn't root's"
+without '{ [ ! -d "$disk/$f" ] || rmdir "$disk/$f"; } && mv -f' 'mv -f' "$update"; bad t_hollow "the file goes into the folder"
+without '[ "$(/bin/busybox stat -c %u "$at.new-0101")" = 0 ]; then todo="$todo $f"; continue; fi' 'false; then :; fi' "$update"; bad t_hollow "the power goes between the folder and the file"
+without '[ "$(/bin/busybox stat -c %u "$1")" = 0 ] && ' '' "$update"; bad t_hollow_theirs "somebody's folder is deleted"
 
 [ "$told" = "$planted" ] && [ "$failed" = 0 ] || exit 1
-echo "disk-update-test: ok: an older disk of Claude's machine gets the newer files whole, also when the power goes, what isn't ours stays, and of an older disk's modes only root's own are put right; $told of $planted planted faults told"
+echo "disk-update-test: ok: an older disk of Claude's machine gets the newer files whole, also when the power goes, what isn't ours stays; with too few inodes nothing is begun; programs of versions given out before go when no link leads to them; of an older disk's modes only root's own are put right; $told of $planted planted faults told"

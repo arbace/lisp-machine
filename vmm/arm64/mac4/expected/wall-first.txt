@@ -1,0 +1,7 @@
+the wall is on
+the wall holds: three of three not permitted
+a guest within the wall: the end, x0 0x0
+more memory within the wall: <nil>
+a guest in a loop, called back within the wall: reason 0, pc +0, <nil>
+hv_vcpu_destroy within the wall: <nil>
+hv_vm_destroy within the wall: <nil>

@@ -1,13 +1,14 @@
 ;; alpine-root.ae DEST PACKAGE...: a tree of the named Alpine packages and all they need, as this host has them installed, for a disk in the store and never for a repository.
 ;; A file is taken only when its SHA-1 is the one that apk's database has for it: so it is the package's, and nothing that was changed on this host. One that differs is left out and
-;; named. DEST.tsv lists what was taken: the package and its version, the mode, the owner, the path, the digest. Run as root, for the owners.
+;; named. DEST.tsv lists what was taken: the package and its version, the mode, the owner, the path, the digest; DEST.dirs the
+;; directories, path, mode and owner; DEST.packages the packages: name, version, license, apk's checksum, where it is from. Run as root, for the owners.
 (load-file (str (.getParent (java.io.File. ^String *file*)) "/host.ae"))
 (ns alpine-root (:require [arbace.string :as str] [host]) (:import (java.nio.file Files LinkOption Path) (java.nio.file.attribute FileAttribute)))
 
 (def database (first (filter #(.exists (host/file %)) ["/lib/apk/db/installed" "/usr/lib/apk/db/installed"])))
 (def packages "{NAME {:lines [[LETTER VALUE]...] :version :needs :gives}} of all that is installed."
-  (into {} (for [block (str/split (host/text database) #"\n\n") :let [ls (for [l (str/split-lines block) :when (str/includes? l ":")] (str/split l #":" 2)), all (into {} (filter #(#{"P" "V" "D" "p"} (first %)) ls))] :when (all "P")]
-             [(all "P") {:lines ls :version (all "V") :needs (remove str/blank? (str/split (all "D" "") #" ")) :gives (remove str/blank? (str/split (all "p" "") #" "))}])))
+  (into {} (for [block (str/split (host/text database) #"\n\n") :let [ls (for [l (str/split-lines block) :when (str/includes? l ":")] (str/split l #":" 2)), all (into {} (filter #(#{"P" "V" "D" "p" "L" "C" "U"} (first %)) ls))] :when (all "P")]
+             [(all "P") {:license (all "L") :sum (all "C") :home (all "U") :lines ls :version (all "V") :needs (remove str/blank? (str/split (all "D" "") #" ")) :gives (remove str/blank? (str/split (all "p" "") #" "))}])))
 (defn- bare "A dependency's name without the version it asks for." [s] (first (str/split s #"[<>=~]" 2)))
 (def giver "{NAME PACKAGE}: who gives a library, a command or a name." (into {} (concat (for [[p {:keys [gives]}] (sort packages) g gives] [(bare g) p]) (for [p (keys packages)] [p p]))))
 (defn- all-of "The packages named and what they need, and what those need." [names]
@@ -46,6 +47,8 @@
     (doseq [[owner cells] (group-by #(nth % 3) taken) :when (not= owner "0:0")] (change "chown" owner cells))
     (doseq [[mode cells] (group-by #(nth % 2) taken) :when mode] (change "chmod" mode cells))   ; (after the owners: a change of owner takes a set-user bit away)
     (host/write! (str dest ".tsv") (str/join (for [[name path mode owner sum] taken :when sum] (str (str/join "\t" [name (or mode "link") owner path sum]) "\n"))))
+    (host/write! (str dest ".dirs") (str/join (for [[path mode owner] (vals (into (sorted-map) (for [[_ path mode owner sum] taken :when (not sum)] [path [path mode owner]])))] (str (str/join "\t" [path mode owner]) "\n"))))
+    (host/write! (str dest ".packages") (str/join (for [p all :let [{:keys [version license sum home]} (packages p)]] (str (str/join "\t" [p version license sum home]) "\n"))))
     (doseq [{:keys [left]} (filter map? done)] (host/say "left out:" left))
     (host/say (str "alpine-root: " (count (filter #(nth % 4 nil) taken)) " files of " (count all) " packages, " (count (filter map? done)) " left out: " (str/join " " all)))))
 (host/end 0)

@@ -1,0 +1,163 @@
+;; The seed of the guest's random source and the size of its memory: by a small guest that reads the tree (Arbace's test/asm/a64m/tree.s), on both processors and by the whole
+;; program, and by a Linux whose first program looks at both ends of it (guests/chance.s).
+(in-ns 'go.vmm64)
+
+(go/file "chance_test.go"
+  :build ["//go:build !darwin"]
+  :imports [[bytes "bytes"] [binary "encoding/binary"] [hex "encoding/hex"] [fmt "fmt"] [os "os"] [exec "os/exec"] [strings "strings"] [syscall "syscall"] [testing "testing"] [time "time"]])
+
+(go/type listens "listens is the sham that keeps how much of the memory the host's caches were flushed of.\n" (struct (* sham) ^{:tag (slice uintptr)} flushed))
+
+(go/method call ^uint64 [^{:tag (* listens)} l ^string name & ^{:tag (slice uintptr)} a]
+  (when (== name "sys_dcache_flush")
+    (set! (.-flushed l) (append (.-flushed l) (aget a 1))))
+  (.call (.-sham l) name (spread a)))
+
+(go/func numbers "numbers is a seed as the guest `tree` prints it.\n" ^string [^string seed]
+  (let [said ""]
+    (for [i 0] (<= (+ i 8) (len seed)) (set! i + 8)
+      (set! said + (fmt/Sprintf " %016x" (.Uint64 binary/BigEndian (conv (slice byte) (subslice seed i))))))
+    (when (== said "")
+      (return " none"))
+    said))
+
+(go/func treeSays "treeSays is what the guest `tree` prints in a machine of MIB with SEED.\n" ^string [^int mib ^string seed]
+  (let [size (<< (conv uint64 mib) 20)
+      (values first last) (values (conv uint64 0x40000000) (- (+ 0x40000000 size) 8))]
+    (fmt/Sprintf "memory %016x %016x\nseed%s\nfound 0000000000000000\nfirst %016x %016x\nlast %016x %016x\nend\n" first size (numbers seed) first (bit-not first) last (bit-not last))))
+
+(go/func TestTree
+  "The tree and the memory, from little to the most: the seed stands in the tree, and here it is forgotten; the first and the last eight bytes hold what was written.
+Of 63 GiB only a few pages are touched, neither by the guest nor by a flush of the caches.\n"
+  [^{:tag (* testing/T)} t]
+  (let [seed "each of its bytes stands for one"
+      ^syscall/Rlimit room (zero syscall/Rlimit)
+      n 0]
+    (when [err (syscall/Getrlimit syscall/RLIMIT_AS (addr room))] (!= err nil)
+      (.Fatal t err))
+    (range [_ hard (lit (slice bool) false true)]
+      (range [_ mib (lit (slice int) 5 16 3073 8192 mostMiB)]
+        (range [_ s (lit (slice string) "" seed)]
+          (when (< (.-Cur room) (<< (conv uint64 (+ mib 4096)) 20))
+            (continue))
+          (let [(values open id) (values openSoft (ids t))
+              fw (addr (lit listens :sham (newSham t a53 (lit ways) false)))
+              ^{:tag (slice byte)} out (zero (slice byte))
+              given (conv (slice byte) s)]
+            (when hard
+              (set! apple fw)
+              (set! (values open id) (values openHVF nil)))
+            (set! chance given)
+            (let [(values m err) (assemble open id mib 1 (guest t "tree") "" nil 0 false false (fn [^byte b] (set! out (append out b))) nil)]
+              (when (!= err nil)
+                (.Fatal t mib err))
+              (when (or (!= chance nil) (!= (bytes/Count given (lit (slice byte) 0)) (len s)))
+                (.Errorf t "hard %v, %d MiB: the seed is kept" hard mib))
+              (when [(values ended err) (.run (addr (lit rig :m m)))] (or (!= err nil) (!= ended "SYSTEM_OFF") (!= (conv string out) (treeSays mib s)))
+                (.Errorf t "hard %v, %d MiB: %q %v\n%s\nnot\n%s" hard mib ended err out (treeSays mib s)))
+              (when (and hard (or (!= (len (.-flushed fw)) 1) (< (aget (.-flushed fw) 0) (<< 2 20)) (> (aget (.-flushed fw) 0) (<< 200 20))))
+                (.Errorf t "%d MiB: flushed %v" mib (.-flushed fw)))
+              (inc! n))))))
+    (when (< n 20)
+      (.Skipf t "%d of 20: the others need more addresses than this shell allows, %d MiB (ulimit -v)" n (>> (.-Cur room) 20)))))
+
+(go/func TestTreeMem "How much memory may be: refused by name below and above.\n" [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^int mib ^string why)) (lit _ 4 "") (lit _ mostMiB "") (lit _ 8192 "") (lit _ 3 "-mem 3: too little, 4 to 64512 MiB") (lit _ -1 "-mem -1: too little")
+        (lit _ 64513 "-mem 64513: too much, 4 to 64512 MiB: its addresses end at 64 GiB"))]
+    (when [why (memRefusal (.-mib c))] (or (!= (== why "") (== (.-why c) "")) (not (strings/HasPrefix why (.-why c))))
+      (.Errorf t "%d: %q" (.-mib c) why)))
+  (when (!= (+ 0x40000000 (<< mostMiB 20)) (<< 1 36))
+    (.Error t "the most memory doesn't end at 36 bits")))
+
+(go/func wholly "wholly is a run of the whole program, on the sham where the options say hvf.\n" [^{:tag (* testing/T)} t ^string guest & ^{:tag (slice string)} options] :results [^string out ^string told ^int status]
+  (let [c (exec/Command (aget os/Args 0) (spread (append options (+ (os/Getenv "VMM64_GUESTS") "/" guest))))
+      ^strings/Builder o (zero strings/Builder)
+      ^strings/Builder e (zero strings/Builder)]
+    (set! (.-Env c) (append (os/Environ) "VMM64_SHAM=1"))
+    (set! (values (.-Stdout c) (.-Stderr c)) (values (addr o) (addr e)))
+    (.Run c)
+    (return (.String o) (.String e) (.ExitCode (.-ProcessState c)))))
+
+(go/func TestStarts
+  "Each start by the whole program: two on the framework's stand-in differ, two on the processor in software are the same, and the fixed seed is there only where a line
+says so. What the program tells never has the seed in it, at a bad end neither.\n"
+  [^{:tag (* testing/T)} t]
+  (let [soft (lit (slice string) "-on" "soft" "-mem" "16" "-idregs" (+ (os/Getenv "VMM64_SOURCES") m2))
+      hvf (lit (slice string) "-on" "hvf" "-mem" "16")
+      seen (lit (map string int))
+      with (fn ^{:tag (slice string)} [^{:tag (slice string)} a & ^{:tag (slice string)} more] (append (subslice a _ (len a) (len a)) (spread more)))
+      hidden (fn [^string name ^string told ^string said]
+          (range [_ w (strings/Fields said)]
+            (when (or (strings/Contains told w) (strings/Contains told (+ (subslice w 8) (subslice w _ 8))))
+              (.Errorf t "%s: the seed is told:\n%s" name told))))]
+    (range [i c (lit (slice (struct ^{:tag (slice string)} options ^string kind))
+          (lit _ hvf "host") (lit _ hvf "host") (lit _ soft "fixed") (lit _ soft "fixed") (lit _ (with soft "-real") "host") (lit _ (with soft "-seed" "host") "host")
+          (lit _ (with hvf "-seed" "fixed") "fixed") (lit _ (with hvf "-seed" "none") "none"))]
+      (let [(values out told status) (wholly t "tree" (spread (.-options c)))
+          (values _ rest _) (strings/Cut out "\nseed")
+          (values said _ ok) (strings/Cut rest "\n")
+          want 1]
+        (when (or (!= status 0) (not ok))
+          (.Fatalf t "%d: status %d\n%s%s" i status out told))
+        (inc! (aget seen said))
+        (when (== (.-kind c) "fixed")
+          (set! want (aget seen (numbers known))))
+        (when (or (!= (aget seen said) want) (!= (== (.-kind c) "fixed") (== said (numbers known))) (!= (== (.-kind c) "none") (== said " none")) (!= (len out) (len (treeSays 16 known))) )
+          (when (not (and (== (.-kind c) "none") (== out (treeSays 16 ""))))
+            (.Errorf t "%v: the seed%s, %d times" (.-options c) said (aget seen said))))
+        (when (or (!= (== (.-kind c) "fixed") (strings/Contains told "NOT FIT FOR SECRETS")) (!= (== (.-kind c) "none") (strings/Contains told "no seed:")))
+          (.Errorf t "%v: told\n%s" (.-options c) told))
+        (when (!= (.-kind c) "none")
+          (hidden "a good end" told said))))
+    (let [(values _ told status) (wholly t "pair" (spread (with hvf "-seed" "fixed")))]
+      (when (or (!= status 1) (not (strings/Contains told "ttbr1_el1")))
+        (.Errorf t "a bad end: status %d\n%s" status told))
+      (hidden "a bad end" told (numbers known)))
+    (range [_ c (lit (slice (struct ^{:tag (slice string)} options ^string why)) (lit _ (with hvf "-seed" "0") "vmm64: -seed 0: host, fixed or none\n")
+          (lit _ (with hvf "-mem" "3") (+ "vmm64: " (memRefusal 3) "\n")) (lit _ (with soft "-mem" "64513") (+ "vmm64: " (memRefusal 64513) "\n")))]
+      (when [(values out told status) (wholly t "tree" (spread (.-options c)))] (or (!= status 2) (!= out "") (!= told (.-why c)))
+        (.Errorf t "%v: status %d, %q" (.-options c) status told)))))
+
+(go/func TestChanceLinux
+  "A Linux with a seed has its random source ready before its first program, by its own line at the time 0, and the seed is no longer in the tree that it shows, nor anywhere in
+its memory. The control has none: the source isn't ready.\n"
+  [^{:tag (* testing/T)} t]
+  (let [name (os/Getenv "VMM64_LINUX")]
+    (when (== name "")
+      (.Skip t "VMM64_LINUX names no Image"))
+    (let [(values image disk) (values (read t name) (archive (guest t "chance")))
+        line "console=ttyAMA0 aword=here"]
+      (range [_ seed (lit (slice string) known "")]
+        (let [^{:tag (slice byte)} out (zero (slice byte))]
+          (set! chance (conv (slice byte) seed))
+          (let [(values m err) (assemble openSoft (idsOf t m2) 512 1 image line disk 1797984000 false false (fn [^byte b] (set! out (append out b))) nil)]
+            (when (!= err nil)
+              (.Fatal t err))
+            (let [timer (time/AfterFunc (* 4 time/Minute) (.-stop m))
+                (values ended err) (.run m)
+                said (strings/ReplaceAll (conv string out) "\r" "")
+                has (fn [^bool so ^string what] (when (!= (strings/Contains said what) so) (.Errorf t "seed %q: %q: not %v" seed what so)))
+                in (!= seed "")]
+              (.Stop timer)
+              (when (or (!= err nil) (!= ended "SYSTEM_OFF"))
+                (.Errorf t "seed %q: %q %v" seed ended err))
+              (has in "[    0.000000] random: crng init done\n")
+              (has in "chance: at once\n")
+              (has (not in) "chance: not yet\n")
+              (has true "tree: a command line\n")
+              (has true "tree: no seed\n")
+              (let [(values _ rest _) (strings/Cut said "\ntree: d00dfeed")
+                  (values digits _ _) (strings/Cut rest "\n")
+                  (values tree err) (hex/DecodeString digits)
+                  wiped (bytes/Contains tree (bytes/Repeat (lit (slice byte) 0 0 0 4) 11))] ; the property: three words and the seed's eight
+                (when (or (!= err nil) (< (len tree) 500) (not (bytes/Contains tree (conv (slice byte) line))) (!= (bytes/Contains tree (conv (slice byte) "rng-seed")) in) (!= wiped in))
+                  (.Errorf t "seed %q: the tree, %d bytes, %v, wiped %v" seed (len tree) err wiped))
+                (when in
+                  (range [_ w (lit (slice string) seed (subslice seed _ 8) (subslice seed 24))]
+                    (when (or (bytes/Contains tree (conv (slice byte) w)) (strings/Contains said w))
+                      (.Errorf t "the seed's %q is shown" w))
+                    (when [n (bytes/Count (.-mem (.-vm (softOf m))) (conv (slice byte) w))] (!= n 0)
+                      (.Errorf t "the seed's %q stands %d times in the guest's memory" w n)))))
+              (when (.Failed t)
+                (.Logf t "%s" (subslice said (max 0 (- (len said) 9000)))))
+              (.close m))))))))

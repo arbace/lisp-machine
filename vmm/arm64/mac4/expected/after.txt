@@ -1,0 +1,14 @@
+user=> (slurp "note")
+"before"
+user=> (defn body [i] (apply str (repeat (* 3000 (inc (rem i 5))) (str i " "))))
+#'user/body
+user=> (defn held? [i] (= (body i) (try (slurp (str "w" i)) (catch Exception _ nil))))
+#'user/held?
+user=> (every? held? (range 1 (inc FILES)))
+true
+user=> (held? (+ 50 FILES))
+false
+user=> (let [f (java.io.File. "unkept")] (or (not (.exists f)) (let [s (slurp f)] (boolean (some #(.startsWith ^String (body (+ 1000 %)) s) (range 1 (+ 9 FILES)))))))
+true
+user=> (halt)
+init: the end

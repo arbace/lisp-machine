@@ -13,7 +13,7 @@ case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
 arb=${ARBACE_EXE:-$ARBACE/target/seed/$arch/arbace}; [ -x "$arb" ] || fail "no Arbace at $arb (ARBACE_EXE)"
 [ -x "$LISPM_GO" ] || fail "no Go toolchain at $LISPM_GO (LISPM_GO, ARBACE_GOROOT)"
 head=$repo/test/shared/go/shared.ae
-go_() { (cd "$t/go" && CGO_ENABLED=0 GOOS=${for_os:-linux} GOARCH=${for_arch:-$arch} GOFLAGS= GOWORK=off GOPROXY=off GOCACHE=$cache GOTOOLCHAIN=local "$LISPM_GO" "$@" 2>&1); }
+go_() { (cd "$t/go" && CGO_ENABLED=0 GOOS=${for_os:-linux} GOARCH=${for_arch:-$arch} GOENV=off GOFLAGS= GOWORK=off GOPROXY=off GOCACHE=$cache GOTOOLCHAIN=local "$LISPM_GO" "$@" 2>&1); }
 shared() { (cd "$1" && grep -L "^(in-ns " -- *.ae | sed 's/\.ae$//' | sort); } # DIR
 listed() { sed -n 's|^(load "../../../vmm/go/kdvmm/\(.*\)")$|\1|p' "$head" | sort; }
 [ "$(shared "$repo/vmm/go/kdvmm")" = "$(listed)" ] || fail "test/shared/go/shared.ae doesn't load the files of vmm/go/kdvmm/ that have no in-ns"

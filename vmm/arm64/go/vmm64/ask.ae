@@ -8,7 +8,7 @@
 
 (go/type asker (struct
     ^{:tag (* hvf)} s
-    ^{:tag (* monitor)} m
+    ^{:tag (* cpu)} m ; the processor in its machine
     ^{:tag (slice byte)} mem
     ^io/Writer w
     ^bool up ; the interrupt is said to be pending before each run
@@ -25,14 +25,18 @@
     ["written" (method-expr (* asker) written)] ["instructions" (method-expr (* asker) instructions)] ["timer" (method-expr (* asker) timer)]
     ["cost" (method-expr (* asker) cost)] ["pair" (method-expr (* asker) pair)] ["wfi" (method-expr (* asker) wfi)] ["wake" (method-expr (* asker) wake)]))
 
+(go/var ^{:doc "firsts is what a question does before there is a machine.\n"} firsts (lit (map string (func [^io/Writer w]))))
+
 (go/func ask "ask puts the question NAME.\n" ^error [^string name ^io/Writer w]
   (let [f (aget questions name)]
     (when (== f nil)
       (return (fmt/Errorf "no question %q: %s" name (strings/Join (slices/Sorted (maps/Keys questions)) ", "))))
+    (when [f (aget firsts name)] (!= f nil)
+      (f w))
     (let [(values mem room err) (newMemory (<< 2 20))]
       (when (!= err nil)
         (return err))
-      (let [m (newMonitor mem 0 true (fn [^byte b]) nil)]
+      (let [m (newMonitor mem 1 0 true (fn [^byte b]) nil)]
         (set! (.-room m) room)
         (for [i 0] (< i 16) (inc! i) ; the vectors: hvc #(256 + number), and then nothing
           (.PutUint32 binary/LittleEndian (subslice mem (+ (- vectorsAt board/Base) (* 128 i))) (bit-or 0xd4002002 (<< (conv uint32 i) 5)))
@@ -44,10 +48,12 @@
           (set! (.-vm m) v)
           (set! err (.Map v mem board/Base))
           (when (== err nil)
-            (set! (values (.-p m) err) (.Processor v 0 m)))
-          (when (== err nil)
-            (let [a (addr (lit asker :s (assert (* hvf) (.-p m)) :m m :mem mem :w w))]
-              (set! err (f a))))
+            (let [c (aget (.-cpus m) 0)] ; this goroutine is its owner
+              (set! (values (.-p c) err) (.Processor v 0 c))
+              (when (== err nil)
+                (set! err (f (addr (lit asker :s (assert (* hvf) (.-p c)) :m c :mem mem :w w))))
+                (when (!= (.-p c) nil)
+                  (set! (.-atClose c) (.Close (.-p c)))))))
           (when [e (.close m)] (== err nil)
             (set! err e))
           (return err))))))
@@ -183,7 +189,7 @@
       (for [i 0] (< i 100) (inc! i)
         (when [err (.put a (.-first c) insBack)] (!= err nil)
           (return err))
-        (set! (.-stopped m) "")
+        (set! (.-over m) false)
         (let [told (make (chan time/Time) 1)
             wait (+ (.-from c) (* (conv time/Duration i) (.-step c)))
             began (time/Now)]
@@ -193,8 +199,9 @@
               (let [at (time/Now)]
                 (.halt m "woken")
                 (>! told at)))))
-          (let [(values ended err) (.run m)
-              over (time/Now)]
+          (.loop m)
+          (let [over (time/Now)
+              (values ended err) (values (.-ended m) (.-err m))]
             (when (or (== err nil) (!= (.Error err) "woken"))
               (return (fmt/Errorf "%s, number %d: ended by %q, %v" (.-where c) i ended err)))
             (set! took (append took (.Sub over (<! told)))))))

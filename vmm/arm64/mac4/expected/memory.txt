@@ -1,0 +1,10 @@
+lisp:~$ awk '/^MemTotal/ { print ($2 > 7700000 && $2 < 8400000) ? "some 8 GB" : $2 }' /proc/meminfo
+some 8 GB
+lisp:~$ cat /proc/sys/kernel/random/entropy_avail
+256
+lisp:~$ exit
+logout
+The system is going down NOW!
+Sent SIGTERM to all processes
+Sent SIGKILL to all processes
+Requesting system poweroff

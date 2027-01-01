@@ -53,7 +53,9 @@
         (set! why (conv string b))))
     (+ "dlopen of " hvPath ": " why)))
 
-(go/method name "name is a function's address, 0 when there is none: the framework's, else any library's that is loaded.\n" ^uintptr [^{:tag (* library)} l ^string s]
+(go/method name "name is a function's address, 0 when there is none or it is not to be asked for (mayAsk): the framework's, else any library's that is loaded.\n" ^uintptr [^{:tag (* library)} l ^string s]
+  (when (not (aget mayAsk s))
+    (return 0))
   (.Lock (.-lock l))
   (defer (.Unlock (.-lock l)))
   (let [(values a ok) (aget (.-found l) s)]

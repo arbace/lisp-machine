@@ -1,0 +1,165 @@
+;; The wall on macOS: its own sandbox, which a program puts on itself for good (sandbox_init, deprecated and there all the same; its profile is Scheme, the last rule that
+;; fits decides). It stands for the cage that Linux has (cage.ae), and is put on when the machine is assembled and before the guest's first instruction.
+;; With sockets TCP to port 443 and names' port 53 may be asked for, of whatever address: a profile knows no address but this machine's own; which one it may be is the
+;; policy's to say (policy.ae). Nothing may come in, no port be bound, no program started.
+;; It is believed for what it does and not for what it answers: three things are tried behind it, and each must come back as "operation not permitted".
+;; What it leaves: all that is no network and no other program. This program can still write any file that whoever started it may write, a line that their shell reads tomorrow
+;; among them, and speak to macOS's services. So it is no jail for a monitor that a guest has taken over, as the cage isn't one. The questions `strict` and its three parts ask
+;; a Mac whether the framework goes on where that is forbidden too; nothing rests on their answers yet.
+;; None of this has run on a Mac yet: the questions `wall` and `wall-first` (vmm64 -on hvf -ask NAME) are there to ask one, first of all whether Hypervisor.framework goes on
+;; within it. They make no connection but to this machine itself, and send nothing: what is tried of another machine's address is a datagram socket's connect, which has no packet.
+(in-ns 'go.vmm64)
+
+(go/file "wall.go"
+  :build ["//go:build outside || sham"] ; (sham: a rehearsal's, whose outside is invented)
+  :imports [[errors "errors"] [fmt "fmt"] [io "io"] [os "os"] [runtime "runtime"] [syscall "syscall"] [unsafe "unsafe"]])
+
+(go/func profile "profile is what the sandbox is told.\n" ^string [^bool sockets]
+  (let [s "(version 1)\n(allow default)\n(deny network*)\n"]
+    (when sockets
+      (set! s + "(allow network-outbound (remote tcp \"*:443\") (remote tcp \"*:53\") (remote udp \"*:53\"))\n"))
+    (+ s "(deny process-fork)\n(deny process-exec*)\n")))
+
+(go/var ^{:doc "asking is what sandbox_init reads and where it leaves its answer: a package's variable, for a goroutine's own stack may move under a C function.\n"} ^{:tag (struct ^{:tag (slice byte)} text ^uintptr said)} asking)
+
+(go/func putOn "putOn puts the sandbox on this program, and says what macOS said when it can't.\n" ^error [^string rules]
+  (when (or (== apple nil) (not (.has apple "sandbox_init")))
+    (return (fmt/Errorf "this macOS has no function sandbox_init")))
+  (set! (values (.-text asking) (.-said asking)) (values (append (conv (slice byte) rules) 0) 0))
+  (let [r (conv int32 (.call apple "sandbox_init" (address (addr (aget (.-text asking) 0))) 0 (address (addr (.-said asking)))))]
+    (when (== r 0)
+      (return nil))
+    (fmt/Errorf "sandbox_init: %d, %q" r (words (addr (.-said asking))))))
+
+(go/func words "words is the C string that AT points to: the framework's or macOS's memory.\n" ^string [^{:tag (* uintptr)} at]
+  (when (== @at 0)
+    (return "it says nothing"))
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (for [q @(conv (* unsafe/Pointer) (conv unsafe/Pointer at))] (and (< (len b) 1000) (!= @(conv (* byte) q) 0)) (set! q (unsafe/Add q 1))
+      (set! b (append b @(conv (* byte) q))))
+    (conv string b)))
+
+(go/type attempt "attempt is something that this program tries, on this machine alone, and what it came to.\n" (struct
+    ^string what
+    ^{:tag (func [] [error])} try))
+
+(go/func farther "farther is a datagram socket's connect to PORT of an address that is nobody's (RFC 5737): nothing is sent by it, and the wall has its say all the same.\n" ^{:tag (func [] [error])} [^int port]
+  (fn ^error []
+    (let [(values s err) (syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0)]
+      (when (!= err nil)
+        (return (fmt/Errorf "no socket: %w" err)))
+      (defer (syscall/Close s))
+      (syscall/Connect s (addr (lit syscall/SockaddrInet4 :Port port :Addr (lit (array 4 byte) 192 0 2 1)))))))
+
+(go/var ^{:doc "far is what the three proofs, at this machine itself, can't say: how the wall is for another's address. The questions tell it, and nothing rests on it: whether macOS asks its sandbox about a datagram's connect
+isn't known here.\n"} far (lit (slice attempt)
+    (lit _ "another machine's port 9, by a datagram's socket, nothing sent" (farther 9))
+    (lit _ "another machine's port 53, by a datagram's socket, nothing sent" (farther 53))))
+
+(go/func reach "reach asks this machine itself for its PORT, by TCP or as a datagram's address, which sends nothing.\n" ^{:tag (func [] [error])} [^int kind ^int port]
+  (fn ^error []
+    (let [(values s err) (syscall/Socket syscall/AF_INET kind 0)]
+      (when (!= err nil)
+        (return (fmt/Errorf "no socket: %w" err)))
+      (defer (syscall/Close s))
+      (syscall/Connect s (addr (lit syscall/SockaddrInet4 :Port port :Addr (lit (array 4 byte) 127 0 0 1)))))))
+
+(go/var ^{:doc "harmless is a program of macOS's that does nothing.\n"} harmless "/usr/bin/true")
+
+(go/var ^{:doc "forbidden are the three proofs: with the wall on, each is not permitted.\n"} forbidden (lit (slice attempt)
+    (lit _ "to take a port of this machine" (fn ^error []
+        (let [(values s err) (syscall/Socket syscall/AF_INET syscall/SOCK_STREAM 0)]
+          (when (!= err nil)
+            (return (fmt/Errorf "no socket: %w" err)))
+          (defer (syscall/Close s))
+          (syscall/Bind s (addr (lit syscall/SockaddrInet4 :Addr (lit (array 4 byte) 127 0 0 1)))))))
+    (lit _ "to start a program" (fn ^error []
+        (let [(values pid err) (syscall/ForkExec harmless (lit (slice string) "true") nil)]
+          (when (== err nil)
+            (syscall/Wait4 pid nil 0 nil))
+          err)))
+    (lit _ "to connect to this machine's port 9" (reach syscall/SOCK_STREAM 9))))
+
+(go/var ^{:doc "allowed are the ways that stay, tried by the questions alone. Nobody answers there as a rule: refused is as good as connected.\n"} allowed (lit (slice attempt)
+    (lit _ "this machine's port 443" (reach syscall/SOCK_STREAM 443))
+    (lit _ "this machine's port 53" (reach syscall/SOCK_STREAM 53))
+    (lit _ "this machine's port 53, a datagram's" (reach syscall/SOCK_DGRAM 53))))
+
+(go/func proven "proven tries what is forbidden: nil when all of it is not permitted.\n" ^error []
+  (range [_ a forbidden]
+    (when [err ((.-try a))] (not (errors/Is err syscall/EPERM))
+      (return (fmt/Errorf "the wall doesn't hold: %s: %v, and not \"%v\"" (.-what a) err syscall/EPERM))))
+  nil)
+
+(go/func wall "wall puts the sandbox on and believes it when the three proofs do.\n" ^error [^bool sockets]
+  (when [err (putOn (profile sockets))] (!= err nil)
+    (return (fmt/Errorf "the wall can't be put on: %w" err)))
+  (proven))
+
+;; ---- what a Mac is asked (ask.ae): does the framework go on within the wall? With its machine alive, as the monitor does it, and before there is one.
+
+(go/func init []
+  (aset questions "wall" (method-expr (* asker) walled))
+  (aset questions "wall-first" (method-expr (* asker) within))
+  (aset firsts "wall-first" (fn [^io/Writer w] (tried w "before the wall") (raise w (profile true))))
+  (range [n rules stricter]
+    (aset questions n (method-expr (* asker) within))
+    (aset firsts n (fn [^io/Writer w]
+        (writes w "before the wall")
+        (raise w (+ (profile true) rules))
+        (writes w "behind the wall")))))
+
+(go/var ^{:doc "stricter is what the profile may one day forbid too: files written, macOS's services, a program started by another in this one's name. A question each, and one for all.\n"} stricter (lit (map string string)
+    ["strict-files" "(deny file-write*)\n"]
+    ["strict-services" "(deny mach-lookup)\n"]
+    ["strict-starts" "(deny lsopen)\n"]
+    ["strict" "(deny file-write*)\n(deny mach-lookup)\n(deny lsopen)\n"]))
+
+(go/func writes "writes says whether a file can be made here, and takes it away again.\n" [^io/Writer w ^string when]
+  (let [f "wall-file"
+      err (os/WriteFile f nil 8r600)]
+    (when (== err nil)
+      (os/Remove f))
+    (fmt/Fprintf w "%s, to write a file: %v\n" when err)))
+
+(go/func tried "tried says what each attempt comes to.\n" [^io/Writer w ^string when]
+  (range [_ a forbidden]
+    (fmt/Fprintf w "%s, %s: %v\n" when (.-what a) ((.-try a))))
+  (range [_ l (lit (slice (slice attempt)) allowed far)]
+    (range [_ a l]
+      (fmt/Fprintf w "%s, %s: %v\n" when (.-what a) ((.-try a))))))
+
+(go/func raise "raise puts a wall on by these rules, and says how it stands.\n" [^io/Writer w ^string rules]
+  (when [err (putOn rules)] (!= err nil)
+    (fmt/Fprintf w "the wall can't be put on: %v\n" err)
+    (return))
+  (fmt/Fprintln w "the wall is on")
+  (tried w "behind the wall")
+  (if [err (proven)] (!= err nil)
+    (fmt/Fprintln w err)
+    (fmt/Fprintln w "the wall holds: three of three not permitted")))
+
+(go/method walled "The wall put on while the framework's machine and its processor are there.\n" ^error [^{:tag (* asker)} a]
+  (tried (.-w a) "before the wall")
+  (when [err (.tries a "a guest before the wall" insNOP)] (!= err nil)
+    (return err))
+  (raise (.-w a) (profile true))
+  (.within a))
+
+(go/method within "What the framework still does within it: a guest, more memory, a word from another thread, the end.\n" ^error [^{:tag (* asker)} a]
+  (when [err (.tries a "a guest within the wall" insNOP)] (!= err nil)
+    (return err))
+  (let [(values more room err) (newMemory (<< 1 20))]
+    (when (!= err nil)
+      (return err))
+    (.say a "more memory within the wall: %v" (.try (.-vm (.-s a)) "hv_vm_map" (address (addr (aget more 0))) 0x80000000 (conv uintptr (len more)) hvRWX))
+    (when [err (.put a insLoop)] (!= err nil)
+      (return err))
+    (let [(values e pc err) (.once a)] ; a second, then hv_vcpus_exit from another thread
+      (.say a "a guest in a loop, called back within the wall: %s, %v" (shows e pc) err))
+    (.say a "hv_vcpu_destroy within the wall: %v" (.Close (.-s a)))
+    (set! (.-p (.-m a)) nil)
+    (.say a "hv_vm_destroy within the wall: %v" (.Close (.-vm (.-s a))))
+    (set! (.-vm (.-m a)) nil)
+    (runtime/KeepAlive room)
+    nil))

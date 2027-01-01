@@ -32,6 +32,18 @@
    ["a refused range missing" "policy.go" "\"198.18.0.0/15\", " ""]
    ["a refused range too small" "policy.go" "\"172.16.0.0/12\"" "\"172.16.0.0/13\""]
    ["this host can be reached" "policy.go" " || slices.Contains(p.mine, a)" ""]
+   ["this host's own addresses not known" "outside.go" "p.mine = append(p.mine, n.Addr().Unmap())" "_ = n"]
+   ["a name asked for with this host's domains behind it" "outside.go" "o.asks(c, name+\".\")" "o.asks(c, name)"]
+   ["one more of the refused ranges missing" "policy.go" "\"192.88.99.0/24\", " ""]
+   ["log: a connection without its first line" "tcp.go" "if !w.policy.begins(w.now(), name, at.to.String()) {" "if false {"]
+   ["log: made though its line could not be written" "tcp.go" "if !w.policy.begins(w.now(), name, at.to.String()) {" "if w.policy.begins(w.now(), name, at.to.String()); false {"]
+   ["log: what was never let out counted as out" "tcp.go" "f.up = append(f.up, data[:n]...)" "f.up, f.moved[0] = append(f.up, data[:n]...), f.moved[0]+uint64(n)"]
+   ["log: nothing said of what is open at the end" "tcp.go" "f.forget(\"open when the machine ended\")" "_ = f"]
+   ["log: one limit for all kinds" "policy.go" "kind, k := verdict+\": \"+what" "kind, k := verdict"]
+   ["log: no word that it is full" "policy.go" "if p.kinds[kind] > mostSaid {" "if p.kinds[kind] > mostSaid {\n\t\treturn\n\t}\n\tif false {"]
+   ["log: a line that can't be written forgotten" "policy.go" "p.lost = fmt.Errorf(" "_ = fmt.Errorf("]
+   ["log: the run goes on without it" "wire.go" "err := w.policy.trouble(); err != nil" "err := w.policy.trouble(); false && err != nil"]
+   ["log: an encrypted name not noted" "hello.go" "w.policy.notes(\"beside" "_ = (*policy).notes; (func(...string) {})(\"beside"]
    ["any port of a listed name" "policy.go" "slices.Contains(p.names[name], to.Port())" "true"]
    ["a pattern in the list" "policy.go" "0123456789-_\"" "0123456789-_*\""]
    ["a SYN sent to the guest" "tcp.go" "f.rcv, flags|flagACK, free" "f.rcv, flags, free"]
@@ -114,15 +126,23 @@
    ["the window's size told for ever" "session.go" "asked.Store(h > l)" "asked.Store(true)"]
    ["an order for it written out where it comes in pieces" "session.go" "n > 0; n--" "n > 9; n--"]])
 
+(def way-out "The files on the way out that the arm64 monitor takes from kdvmm, each with its tests." #{"inside.go" "outside.go" "policy.go" "hello.go" "tcp.go" "wire.go" "dhcp.go" "secret.go" "cage.go"})
+(def arm64 "The same faults, those on the way out, and what is written differently there."
+  (concat (for [[what file from to :as fault] faults :let [file (if (str/includes? from "outsideList == ") "way.go" file)] :when (or (way-out file) (= file "way.go"))] [what file from to])
+          [["the network's own disk refusal forgotten" "way.go" "case keep:" "case keep && false:"]
+           ["listen by another number, arm64" "callsarm64.go" "198, 202, 200, 201, 199" "198, 202, 200, 50, 199"]
+           ["a mount by another number, arm64" "callsarm64.go" "41, 51, 40, 39, 142" "41, 51, 165, 39, 142"]
+           ["another architecture's name, arm64" "callsarm64.go" "0xc00000b7" "0xc000003e"]]))
+
 (def go "Go's compiler, TamaGo's, by bin/lib/store.bash." (System/getenv "LISPM_GO"))
-(def settings "Its environment: nothing of the host's, nothing fetched." ["CGO_ENABLED=0" "GOFLAGS=" "GOTOOLCHAIN=local" "GOPROXY=off" (str "GOCACHE=" (System/getenv "LISPM_STORE") "/gocache")])
+(def settings "Its environment: nothing of the host's, nothing fetched." ["CGO_ENABLED=0" "GOENV=off" "GOFLAGS=" "GOWORK=off" "GOTOOLCHAIN=local" "GOPROXY=off" (str "GOCACHE=" (System/getenv "LISPM_STORE") "/gocache")])
 
 (defn- planted "TEXT with the fault in it." [text [what file from to]]
   (let [[before behind & more] (str/split text (re-pattern (java.util.regex.Pattern/quote from)) -1)]
     (when (or (nil? behind) more) (host/die (str "net-mutants: \"" what "\": " file " hasn't once: " from)))
     (str before to behind)))
 (defn- tests "Runs the tests of the Go text in the directory AT: nil when they pass, else the test that fails, or the panic; WHAT is said when it doesn't compile." [at what]
-  (let [{:keys [exit out err]} (apply host/run {:in at} "env" (concat settings [go "test" "-vet=off" "-timeout" "30s" "."])), said (str out err)]
+  (let [{:keys [exit out err]} (apply host/run {:in at} "env" (concat settings [go "test" "-vet=off" "-tags" "outside" "-timeout" "30s" "."])), said (str out err)]
     (when (re-find #"\[(build|setup) failed\]" said) (host/die (str "net-mutants: \"" what "\" does not compile:\n" (subs said 0 (min 2000 (count said))))))
     (when-not (zero? exit) (let [[_ test panic] (re-find #"--- FAIL: (\w+)|panic: (.{1,60})" said)] (or test panic "")))))
 (defn- told-by "The test that tells the fault, nil when none does; the Go text in the directory AT is whole again after it." [at [what file :as fault]]
@@ -130,7 +150,8 @@
     (host/write! path (planted whole fault))
     (try (tests at what) (finally (host/write! path whole)))))
 
-(let [[place word] *command-line-args*, at (str place "/go"), _ (host/out-of {} (str host/repo "/bin/kdvmm") "--go" at)
+(let [[place & more] *command-line-args*, arm64? (= "--arm64" (first more)), word (if arm64? (second more) (first more)), faults (if arm64? arm64 faults)
+      at (str place "/go"), _ (host/out-of {} (str host/repo (if arm64? "/bin/vmm64" "/bin/kdvmm")) "--go" at)
       _ (when (tests at "nothing changed") (host/die "net-mutants: FAIL: the tests fail without a fault"))
       told (doall (for [[what :as fault] faults :when (str/includes? what (or word "")) :let [test (told-by at fault)]] (do (host/say (format "%-45s %s" what (if test (str "told by " test) "NOT TOLD"))) (some? test))))
       n (count (filter true? told)), all? (= n (count told))]

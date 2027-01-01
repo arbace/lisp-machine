@@ -21,7 +21,13 @@
 (defn- u16! [^ByteBuffer b at v] (.putShort b (int at) (unchecked-short v)))
 (defn- u8! [^ByteBuffer b at v] (.put b (int at) (unchecked-byte v)))
 (defn- put! [^ByteBuffer b at ^bytes s] (System/arraycopy s 0 (.array b) at (alength s)))
-(defn utf8 ^bytes [^String s] (.getBytes s "UTF-8"))
+(defn utf8
+  "The bytes of the text S. A name on a disk that is no UTF-8 is a text here too (diskfs/named): each of its bytes from 128 on is the character 0xdc00 more, which no other text has, and is that byte again."
+  ^bytes [^String s]
+  (let [n (.length s), byte? #(let [c (int (.charAt s (int %)))] (<= 0xdc80 c 0xdcff)), plain? #(< (int (.charAt s (int %))) 128)]
+    (if (and (some byte? (range n)) (every? #(or (plain? %) (byte? %)) (range n)))
+      (byte-array (map #(unchecked-byte (bit-and (int (.charAt s (int %))) 0xff)) (range n)))
+      (.getBytes s "UTF-8"))))
 (defn uuid-bytes "The 16 bytes of a UUID's text." ^bytes [^String s]
   (let [h (.replace s "-" "")]
     (when-not (re-matches #"[0-9a-fA-F]{32}" h) (throw (ex-info (str "disk: no UUID: " s) {})))

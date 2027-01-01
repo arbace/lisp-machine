@@ -18,7 +18,7 @@
   [mostFlows 256]
   [burstMost 64] ; connections and questions for names that may go out at once, and then one each perToken: a loop in the guest is no flood outside
   [perToken (/ time/Second 20)]
-  [mostConnections 100000] ; in a run: each has its line in the log, some 10 MB; then there are no more
+  [mostConnections 100000] ; in a run: each has its two lines in the log, some 20 MB; then there are no more
   [mostLive (* 4 mostFlows)] ; goroutines: a guest that gives up at once what it begins leaves the outside's part under way
 
   [tickEach (* 100 time/Millisecond)]
@@ -66,7 +66,7 @@
     ^bool due ; in the wire's list
     ^bool dead ; forgotten: its goroutines are to end
     ^bool gated ; nothing goes out before the guest has named the server it wants (hello.ae)
-    ^{:tag (array 2 uint64)} moved ; bytes out and in
+    ^{:tag (array 2 uint64)} moved ; bytes handed to the outside, and come from it
 
     ;; towards the guest: down holds what is not acknowledged, from number una on; nxt is the next to be sent, top the highest ever sent
     ^uint32 una ^uint32 nxt ^uint32 top
@@ -131,6 +131,9 @@
           (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
           (return true))
         (when (not (.spend w)) ; no answer: the guest asks again after a second
+          (return true))
+        (when (not (.begins (.-policy w) ((.-now w)) name (.String (.-to at)))) ; no connection without its line
+          (.unreachable w ip 13 (addr (lit cause :kind "icmp" :left 1)))
           (return true))
         (set! f (addr (lit flow :w w :at at :name name :gated (.tls (.-policy w) (.Port (.-to at))) :began ((.-now w))
                            :syn (append (conv (slice byte) nil) (spread (subslice ip _ (min (len ip) (+ (* (conv int (bit-and (aget ip 0) 15)) 4) 8)))))
@@ -252,6 +255,12 @@
   (.ended (.-policy (.-w f)) (.-began f) (.-name f) (.String (.-to (.-at f))) how (.-moved f))
   (.Broadcast (.-more f)))
 
+(go/method closing
+  "closing gives every connection that still stands its last line: the machine has ended. The caller has the lock.\n"
+  [^{:tag (* wire)} w]
+  (range [_ f (.-flows w)]
+    (.forget f "open when the machine ended")))
+
 (go/method finish
   "finish forgets the connection when both sides have ended and know it.\n"
   [^{:tag (* flow)} f]
@@ -316,7 +325,6 @@
     (let [n (min (len data) (.free f))]
       (set! (.-up f) (append (.-up f) (spread (subslice data _ n))))
       (set! (.-rcv f) + (conv uint32 n))
-      (set! (aget (.-moved f) 0) + (conv uint64 n))
       (when (and (== n (len data)) (!= (bit-and flags flagFIN) 0))
         (inc! (.-rcv f))
         (set! (values (.-upEnd f) (.-alive f)) (values true ((.-now (.-w f)))))
@@ -468,6 +476,7 @@
       (return))
     (let [b (.-up f)]
       (set! (values (.-up f) (.-busy f)) (values nil (len b)))
+      (set! (aget (.-moved f) 0) + (conv uint64 (len b))) ; here: what the guest said and nobody let out is no byte out
       (.Unlock (.-mu (.-w f)))
       (let [^error err (zero error)]
         (if (> (len b) 0)

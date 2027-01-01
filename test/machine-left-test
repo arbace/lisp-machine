@@ -1,6 +1,7 @@
 #!/bin/bash
-# test/machine-left-test: init/machine.ae's kept-adopt and kept-ready, as test/asked-steps-test asks bin/boot-user's: what a machine left is whole and can't take the kept disk's place. It stays,
-# no machine is started that would write over it, and the next start takes it. The planted fault deletes it. No guest; needs Arbace's stage 0 (ARBACE_EXE).
+# test/machine-left-test: init/machine.ae's rules for a person's kept disk are bin/boot-user's (test/asked-steps-test, test/kept-own-test). What a machine left whole, and can't take the kept disk's place, stays, and no machine is started over it.
+# What can't be gone on with is put aside, and no earlier NAME.yours is removed, on disks made here: both say and leave what test/kept-own.txt has. The lock is one for both programs, and the files are for their person alone.
+# Each rule has its planted fault. No guest; needs Arbace's stage 0 (ARBACE_EXE).
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,4 +30,270 @@ A
 want='whole [false "before" "after" "refused" true "after"]'
 grep -qxF "$want" "$t/said" && grep -q 'the next start tries again' "$t/err" || { echo "machine-left-test: FAIL: not $want:"; cat "$t/said" "$t/err"; exit 1; }
 grep -qF 'planted [false "before" nil ' "$t/said" || { echo "machine-left-test: FAIL: the planted fault isn't told:"; cat "$t/said"; exit 1; }
-echo "machine-left-test: ok: what a machine left stays when it can't take the kept disk's place, no machine is started over it, and the next start takes it; the planted fault told"
+
+part() { sed -n "/^== $1\$/,/^== /p" "$repo/test/kept-own.txt" | sed '/^== /d'; }
+cat > "$t/own.ae" <<'A'
+(load-file (System/getenv "MACHINE"))
+(in-ns 'machine)
+(def t (System/getenv "TMPDIR"))
+(def kept (str t "/own/kept.img"))
+(def repo (:repo @places))
+(.mkdirs (File. (str t "/own")))
+(defn clean [] (doseq [^File f (reverse (file-seq (File. (str t "/own")))) :when (not= (str f) (str t "/own"))] (.delete f)))
+(defn heard "What F says, on either stream." [f] (let [w (java.io.StringWriter.)] (binding [*out* w *err* w] (f)) (str/replace (str w) kept "KEPT")))
+(defn left [what]
+  (let [after (str kept ".after"), _ (spit after what), taken (volatile! nil), said (heard #(vreset! taken (kept-adopt)))]
+    (println (str "- " what)) (print said) (println (if @taken "taken" "not taken"))
+    (doseq [n (sort (.list (File. (str t "/own")))) :when (or (= n "kept.img") (str/starts-with? n "kept.img.left-"))] (println (str (str/replace n "kept.img" "KEPT") ": " (slurp (str t "/own/" n)))))))
+(defn begun [n] (spit (str kept ".boot") (boot-id)) (spit (str kept ".start") (str n "\n")) (println (str "a machine is started: " n)))
+(defn aside []
+  (clean) (spit kept "the kept one")
+  (with-redefs [place (fn [_] kept) kept-state (fn [f] (let [s (slurp f)] (case (re-find #"^(?:cut|bad|worse|open)" s) "cut" [false [(str "cut short, " (count s) " bytes")]] "bad" [true ["one"]] "worse" [true ["one" "two"]] "open" [false ["one"]] [true []])))
+                kept-why (fn [f] (let [s (slurp f)] (cond (or (= s "") (str/starts-with? s "cut")) "it is cut short" (re-find #"^(bad|worse|open)" s) "it has faults")))]
+    (begun "20270101T000001Z-aaaaaaaa") (left "bad one") (left "bad one") (left "") (spit kept "bad, and the kept one") (left "bad, and the kept one")
+    (left "open, empty") (left "bad two") (left "worse") (left "cut off") (left "cut again") (left "open, with more") (left "bad three, and worse")
+    (begun "20270101T000002Z-aaaaaaaa") (left "bad three") (move! (str kept ".left-20270101T000001Z-aaaaaaaa") (str kept ".left-20270101T000001Z-aaaaaaaa-KEEP THIS"))
+    (begun "20270101T000002Z-aaaaaaaa.2") (left "bad four") (spit (str kept ".boot") "another") (.setLastModified (File. (str kept ".boot")) 978307200000) (left "whole, before a restart") (left "open at last")
+    (begun "20270101T000003Z-aaaaaaaa") (left "whole")))
+;; the next start has a place of its own, and what an earlier checkout's machine left; one that is taken; the three newest of a size
+(defn names [] (vec (filter #(str/includes? % ".left-") (sort (.list (File. (str t "/own")))))))
+(declare disks)
+(defn worse []
+  (disks)
+  (let [n #(str t "/own/" %), at (fn [f off & bs] (with-open [o (RandomAccessFile. ^String (n f) "rw")] (.seek o (long off)) (.write o (byte-array bs))))
+        links (fn [f path] (diskfs/with-disk [d (n f) true] (#'diskfs/patch-inode! d (:ino (diskfs/lookup d path)) [26 2 3])))
+        made (fn [f from] (copy! (if (= from "kept") kept (n from)) (n f)))
+        says (fn [what a b] (println (str what ": " (if (yields? (kept-state (if (= a "kept") kept (n a))) (kept-state (if (= b "kept") kept (n b)))) "gives way" "stays"))))]
+    ;; the lasting fault: an inode's count of links, and a bit of the block bitmap too many, whose numbers change with each file
+    (made "fault" "kept") (links "fault" "/words.ae") (diskfs/with-disk [d (n "fault") true] (#'diskfs/mark! d (:block-bitmap (first (:groups d))) 4000 true))
+    (made "more" "fault") (diskfs/with-disk [d (n "more") true] (diskfs/put! d "/mine" (byte-array 9000) 0644))
+    (doseq [[f sectors] [["grown-1" 7] ["grown-2" 9]]] (made f "kept") (diskfs/with-disk [d (n f) true] (#'diskfs/patch-inode! d (:ino (diskfs/lookup d "/words.ae")) [28 4 sectors])))
+    (made "plug" "fault") (at "plug" 1082 0 0)
+    (made "two" "fault") (links "two" "/init.ae")
+    (made "open" "kept") (at "open" 1082 0 0)
+    (made "cut" "fault") (with-open [o (RandomAccessFile. ^String (n "cut") "rw")] (.setLength o 9000000))
+    (made "sums" "kept") (at "sums" 1036 1 0 0 0) (at "sums" 1040 1 0 0 0)
+    (says "more written, the same faults" "fault" "more") (says "the plug pulled, the same faults" "fault" "plug") (says "a fault more" "fault" "two")
+    (says "no fault" "fault" "kept") (says "no fault, but the plug" "kept" "open") (says "one cut short" "fault" "cut") (says "the same fault with another number" "grown-1" "grown-2")
+    (made "label" "kept") (at "label" 1144 97 27 93 48 59 98 0 0 0 0 0 0) (println "a label:" (subs (kept-why (n "label")) 41))
+    (println "the sums of what is free:" (or (kept-why (n "sums")) "no fault"))
+    (with-redefs [place (fn [_] kept)]
+      (spit (str kept ".boot") (boot-id)) (spit (str kept ".start") "20270101T000001Z-aaaaaaaa\n")
+      (copy! (n "cut") (str kept ".after.part")) (copy! (n "sums") (str kept ".after"))
+      (let [said (heard kept-adopt)] (println "parts:" (if (and (exists? (str kept ".left-20270101T000001Z-aaaaaaaa-cut")) (not (exists? (str kept ".after.part")))) "cut short beside it," said)
+                                              (if (same-bytes? kept (n "sums")) "the earlier whole one in its place" "FAIL")))
+      (copy! (n "fault") (str kept ".after")) (copy! (n "more") (str kept ".after.part"))
+      (let [said (heard kept-adopt), left (str kept ".left-20270101T000001Z-aaaaaaaa")] (println "both with the same fault:" (if (and (exists? left) (same-bytes? left (n "more"))) "the later one has the place" said)))
+      (.delete (File. kept)) (copy! (n "open") kept) (at "kept.img" 1082 1 0))
+    (doseq [[w s] [["halted" "kdvmm: system halted; x"] ["cut" "kdvmm: the machine ended (system halted), and its disk could not be written: x"] ["plug" "kdvmm: pulled; x"]]] (println (str w ":") (end-said s)))))
+(defn places-trial []
+  (clean) (spit kept "kept_")
+  (with-redefs [place (fn [_] kept), places (atom {:dir (str t "/own") :kept kept}), kept-why (fn [f] (when (not= (str f) kept) "the check finds faults in it")), kept-lock (constantly 0), kept-renew (constantly nil)]
+    (let [n #(str/trim (slurp (str kept ".start"))), put #(slurp (str kept ".left-" %)), leave (fn [s] (spit (str kept ".after") s))]
+      (heard #(kept-ready false))
+      (let [a (n)] (leave "first") (heard #(kept-ready false))
+        (let [b (n)] (leave "other") (heard kept-adopt) (println "the next start:" (not= a b) (put a) (put b))
+          (.setLastModified (File. (str kept ".boot")) (+ 3600000 (System/currentTimeMillis))) (leave "third") (heard kept-adopt)
+          (println "an earlier checkout's:" (put a) (put b) (count (names)))))
+      (clean) (spit kept "kept_")
+      (with-redefs [dated (constantly "20270101T000000Z")]
+        (let [b (str "20270101T000000Z-" (subs (boot-id) 0 8))]
+          (spit (str kept ".left-" b "-MINE") "mine") (spit (str kept ".left-" b ".2") "mine")
+          (let [n (kept-named true)] (.mkdir (File. (str kept ".left-" n))) (leave "after") (heard kept-adopt) (println "taken:" (subs n (count b)) (put (str n "-2"))))))
+      (clean) (spit kept "kept_") (doseq [i (range 1 6)] (spit (str kept ".left-" i) (str "left" i)) (.setLastModified (File. (str kept ".left-" i)) (- 1000000000000 (* 1000 i)))) (spit (str kept ".left-6") "another size") (leave "after")
+      (let [asked (atom [])] (with-redefs [same-disk? (fn [_ b] (swap! asked conj (str/replace b kept "KEPT")) false)] (heard kept-adopt)) (println "asked:" (str/join " " @asked))))))
+;; what e2fsck -fn says of a disk, ends with 0, the check says too: no /lost+found; two names that differ in a byte that is no UTF-8. And by their bytes names, targets and which names are one file are told apart
+(defn bytes-trial []
+  (disks)
+  (let [n #(str t "/own/" %), raw (fn [c] (str "caf" (char (+ 0xdc00 c)))), hard (fn [d a b] (let [[dir nm] (#'diskfs/place-of d b), i (diskfs/lookup d a)] (#'diskfs/add-entry! d dir nm (:ino i) :file) (#'diskfs/patch-inode! d (:ino i) [26 2 2])))
+        made (fn [f fill] (copy! kept (n f)) (diskfs/with-disk [d (n f) true] (fill d)))]
+    (made "two-names" (fn [d] (diskfs/put! d (str "/" (raw 0xe9)) (.getBytes "one") 0644) (diskfs/put! d (str "/" (raw 0xe8)) (.getBytes "two") 0644)))
+    (made "name-1" (fn [d] (diskfs/put! d (str "/" (raw 0xe9)) (.getBytes "one") 0644)))
+    (made "name-2" (fn [d] (diskfs/put! d (str "/" (raw 0xe8)) (.getBytes "one") 0644)))
+    (doseq [[f x y] [["hard-1" "/b" "/d"] ["hard-2" "/d" "/b"]]] (made f (fn [d] (diskfs/put! d "/a" (.getBytes "one") 0644) (diskfs/put! d "/c" (.getBytes "one") 0644) (hard d "/a" x) (hard d "/c" y))))
+    (doseq [[f c] [["link-1" 0xe9] ["link-2" 0xe8]]]
+      (made f (fn [d] (diskfs/put! d "/l" (byte-array 0) 0777)
+                (let [b (disk/utf8 (raw c)), i (#'diskfs/remove-entry! d 2 "l")] (#'diskfs/add-entry! d 2 "l" i :link) (#'diskfs/patch-inode! d i [0 2 0120777] [4 4 4] [40 4 (.getInt (disk/le b) 0)])))))
+    (made "no-lost" (fn [d] (let [l (diskfs/lookup d "/lost+found"), i (:ino l), {:keys [data indirect]} (diskfs/blocks-of d l), root (diskfs/lookup d "/")]
+                              (#'diskfs/remove-entry! d 2 "lost+found") (doseq [b (concat (remove zero? (seq data)) indirect)] (#'diskfs/free-block! d b))
+                              (#'diskfs/write-inode! d i (byte-array (:inode-size (:super d)))) (#'diskfs/mark! d (:inode-bitmap (first (:groups d))) (dec i) false) (#'diskfs/counted! d 0 1 :inodes)
+                              (#'diskfs/patch-inode! d 2 [26 2 (dec (:links root))])
+                              (#'diskfs/bump! (:file d) (+ 4096 16) 2 -1)))) ; (the group's count of directories)
+    (doseq [f ["two-names" "no-lost" "hard-1"]] (println (str f ":") (or (first (diskfs/check (n f))) "no fault")))
+    (doseq [f ["name" "hard" "link"]] (println (str f ":") (if (diskfs/same? (n (str f "-1")) (n (str f "-2"))) "the same" "another") (if (diskfs/same? (n (str f "-1")) (n (str f "-1"))) "and itself the same" "and itself another")))))
+;; a whole disk, as `image` makes it, and the person's with the kept disk's label; words.ae is changed on it as a machine does, with a date
+(spit (str t "/first") "the machine's first")
+(defn disks [] (clean)
+  (write-disk (str t "/own/prompt.img") (user-tree (of-repo repo (str t "/first")) {}) user-disk)
+  (copy! (str t "/own/prompt.img") kept) (relabel! kept kept-label))
+(defn change [text]
+  (diskfs/with-disk [d kept true]
+    (diskfs/put! d "/words.ae" (.getBytes ^String text "UTF-8") 0644)
+    (#'diskfs/patch-inode! d (:ino (diskfs/lookup d "/words.ae")) [16 4 5])))
+(defn yours []
+  (disks)
+  (with-redefs [places (atom {:dir (str t "/own") :kept kept :repo repo})]
+    (doseq [text ["my first" "my second" "my first" "my third"]]
+      (change text) (println (str "- " text)) (print (heard #(#'kept-renew true)))
+      (let [names (diskfs/with-disk [d kept] (sort (for [[p] (diskfs/walk d) :when (str/starts-with? p "/words.ae.")] p)))]
+        (doseq [n names] (println (str (subs n 1) ": " (diskfs/with-disk [d kept] (String. ^bytes (diskfs/file-bytes d n) "UTF-8")))))))
+    (when-let [why (kept-why kept)] (println "the disk is not whole:" why))))
+(defn same [] ; real disks: the person's as a machine left it, its plug pulled, and then one thing more on it
+  (disks)
+  (let [after (str kept ".after"), patch (fn [f path & ps] (diskfs/with-disk [d f true] (apply @#'diskfs/patch-inode! d (:ino (diskfs/lookup d path)) ps)))
+        raw-at (fn [f at bytes] (with-open [o (RandomAccessFile. ^String f "rw")] (.seek o (long at)) (.write o (byte-array bytes))))
+        pulled (fn [f] (raw-at f 1082 [0 0]) (raw-at f 1072 [1 2 3 4]) (patch f "/words.ae" [8 4 77]))                                ; not clean, other times
+        block (fn [f path] (diskfs/with-disk [d f] (* 4096 (long (aget ^ints (:data (diskfs/blocks-of d (diskfs/lookup d path))) 0)))))
+        kinds [["nothing more" (fn [f])]
+               ["one byte of one file" (fn [f] (raw-at f (block f "/words.ae") [1]))]
+               ["one mode" (fn [f] (patch f "/words.ae" [0 2 0100600]))]
+               ["one owner" (fn [f] (patch f "/words.ae" [2 2 7]))]
+               ["one file more" (fn [f] (diskfs/with-disk [d f true] (diskfs/put! d "/mine" (byte-array 0) 0644)))]
+               ["bytes that no name leads to" (fn [f] (raw-at f (- (.length (File. ^String f)) 4096) [1]))]
+               ["a count that is wrong" (fn [f] (raw-at f 1036 [1 0 0 0]))]
+               ["a journal" (fn [f] (raw-at f (+ 1024 92) [4 0 0 0]))]
+               ["cut short" (fn [f] (with-open [o (RandomAccessFile. ^String f "rw")] (.setLength o 9000000)))]]]
+    (spit (str kept ".boot") (boot-id))
+    (with-redefs [place (fn [_] kept)]
+      (doseq [[what change] kinds]
+        (copy! kept after) (pulled after) (change after)
+        (let [said (heard kept-adopt), left (put-aside)]
+          (println (str what ": " (if (seq left) "put aside" "the same") (when (= "boot-user: what the machine left is compared with your disk, file by file; that takes some seconds\n" said) ", only the wait said")))
+          (when (and (= what "one mode") (seq left)) (copy! (first left) after) (raw-at after 1072 [9 9 9 9]) (println "again:" (if (str/includes? (heard kept-adopt) "the same, but for times, is put aside already") "there already" "FAIL")))
+          (doseq [^String p (put-aside)] (.delete (File. p)))))
+      ;; and a kept disk that is itself faulty can't be compared with
+      (patch kept "/words.ae" [26 2 3]) (copy! kept after) (patch after "/words.ae" [26 2 2]) (kept-adopt) (println "two that can't be told:" (if (seq (put-aside)) "put aside" "the same")))))
+(defn forgets "diskfs/holds without the part I of each file." [i] (let [f diskfs/holds] (fn [p] (when-let [[names free] (f p)] [(mapv #(assoc % i nil) names) free]))))
+(defn modes [] (str/join " " (for [n (sort (.list (File. (str t "/own"))))] (str n " " (format "%o" (bit-and 07777 (mode-of (str t "/own/" n))))))))
+(defn private-files []
+  (clean) ((term 'Umask) 022) (spit kept "x") (spit (str t "/away") "x") (Files/createSymbolicLink (path (str kept ".new")) (path (str t "/away")) (make-array java.nio.file.attribute.FileAttribute 0))
+  (with-redefs [place (fn [_] kept)]
+    (let [fd (volatile! nil), said (heard #(vreset! fd (kept-lock)))]
+      (print said) (spit (str kept ".after") "x") (kept-end @fd) (spit (str t "/own/other") "x")
+      (.delete (File. (str kept ".new"))) (println (modes) "and through a link" (format "%o" (bit-and 07777 (mode-of (str t "/away"))))))))
+(defn held [] (with-redefs [place (fn [_] kept)] (println (try (let [fd (kept-lock)] (kept-end fd) "has it") (catch Exception e (if (str/includes? (.getMessage e) "another machine runs") "refused" (str e)))))))
+(case (System/getenv "TRIAL")
+  "same" (same) "left" (do (disks) (copy! kept (str kept ".after")) (diskfs/with-disk [d (str kept ".after") true] (#'diskfs/patch-inode! d (:ino (diskfs/lookup d "/words.ae")) [8 4 77])))
+  "same-mode" (with-redefs [diskfs/holds (forgets 2)] (same))
+  "same-byte" (with-redefs [diskfs/holds (forgets 7)] (same))
+  "same-more" (with-redefs [diskfs/holds (let [f diskfs/holds] (fn [p] (when-let [[names free] (f p)] [(filterv #(not= "/mine" (first %)) names) free])))] (same))
+  "same-failed" (with-redefs [diskfs/same? (fn [a b] (= (diskfs/holds a) (diskfs/holds b)))] (same))
+  "places" (places-trial) "places-planted" (let [f kept-named] (with-redefs [kept-named (fn [new?] (let [s (str kept ".start")] (if (and (not new?) (exists? s)) (str/trim (slurp s)) (f true))))] (places-trial)))
+  "bytes" (bytes-trial) "bytes-planted" (with-redefs [diskfs/named (fn [b at n] (String. ^bytes b (int at) (int n) "UTF-8"))] (bytes-trial))
+  "faulty" (do (disks) (doseq [n ["faulty" "later"]] (copy! kept (str t "/own/" n)) (diskfs/with-disk [d (str t "/own/" n) true] (#'diskfs/patch-inode! d (:ino (diskfs/lookup d "/words.ae")) [26 2 2]) (when (= n "later") (diskfs/put! d "/mine" (byte-array 9000) 0644)))))
+  "worse" (worse) "worse-numbers" (with-redefs [kind identity] (worse)) "worse-planted" (with-redefs [yields? (fn [[_ a] [_ b]] (or (empty? b) (= a b)))] (worse))
+  "lockless" (let [f term] (spit kept "x") (with-redefs [place (fn [_] kept), term (fn [n] (if (= n 'Lock) (constantly -3) (f n)))] (println (try (kept-lock) "goes on" (catch Exception e (.getMessage e))))))
+  "aside" (aside) "yours" (yours) "private" (private-files) "held" (held)
+  "hold" (with-redefs [place (fn [_] kept)] (kept-lock) (spit (str t "/holds") "x") (read-line))
+  "aside-planted" (with-redefs [kept-aside (fn [_] (delete! (str kept ".after")))] (aside))
+  "private-planted" (let [f term] (with-redefs [term (fn [n] (if (= n 'Umask) (fn [_] 022) (f n)))] (private-files))))
+A
+run() { TRIAL=$1 "$exe" "$t/own.ae" > "$t/said" 2> "$t/err"; } # (each in a process of its own: a umask is a whole process's)
+fail() { echo "machine-left-test: FAIL: $1"; cat "$t/said" "$t/err"; exit 1; }
+# the planted fault of `yours` is in a checkout that is this one by links but for init/: the earlier NAME.yours is written over
+mkdir "$t/faulty"; ln -s "$repo"/* "$t/faulty/"; rm "$t/faulty/init"; cp -r "$repo/init" "$t/faulty/init"
+old='(filter #(or (nil? (diskfs/lookup d (str "/" %))) (same? %)) ' put='(when-not (diskfs/lookup d (str "/" y)) (diskfs/put!'
+[ "$(grep -cF "$old" "$repo/init/machine.ae")" = 1 ] && [ "$(grep -cF "$put" "$repo/init/machine.ae")" = 1 ] || { echo "machine-left-test: FAIL: init/machine.ae reads otherwise"; exit 1; }
+OLD=$old PUT=$put awk '{ i = index($0, ENVIRON["OLD"]); if (i) $0 = substr($0, 1, i - 1) "(identity " substr($0, i + length(ENVIRON["OLD"])); i = index($0, ENVIRON["PUT"]); if (i) $0 = substr($0, 1, i - 1) "(do (diskfs/put!" substr($0, i + length(ENVIRON["PUT"])); print }' \
+  "$repo/init/machine.ae" > "$t/faulty/init/machine.ae"
+for trial in aside yours; do
+  run $trial && part $trial | diff - <(grep -v '^machine: steps: ' "$t/said") || fail "$trial: not what test/kept-own.txt has"
+  ! { if [ $trial = yours ]; then MACHINE=$t/faulty/init/machine.ae run yours; else run $trial-planted; fi && part $trial | diff - <(grep -v '^machine: steps: ' "$t/said") > "$t/diff"; } || fail "$trial: the planted fault isn't told"
+  [ $trial != yours ] || grep -qx 'words.ae.yours: my third' "$t/said" || fail "the planted fault is told for another reason"
+done
+# what holds the same, by the files: on real disks, and bin/boot-user with this very program
+want='nothing more: the same, only the wait said
+one byte of one file: put aside
+one mode: put aside
+again: there already
+one owner: put aside
+one file more: put aside
+bytes that no name leads to: put aside
+a count that is wrong: put aside
+a journal: put aside
+cut short: put aside
+two that can'"'"'t be told: put aside'
+run same && [ "$(grep -v '^machine: steps: ' "$t/said")" = "$want" ] || fail "what holds the same"
+for fault in 'same-mode:one mode' 'same-byte:one byte of one file' 'same-more:one file more' "same-failed:two that can't be told"; do
+  run "${fault%%:*}" && grep -q "^${fault#*:}: the same" "$t/said" || fail "the planted fault isn't told: $fault"
+done
+. "$repo/bin/lib/private.bash"; eval "$(sed -n -e '/^kept_say() {/p' -e '/^kept_same() {/,/^}/p' -e '/^kept_named() {/,/^}/p' -e '/^kept_state() {/,/^}/p' -e '/^kept_yields() {/,/^}/p' -e '/^kept_aside() {/,/^}/p' "$repo/bin/boot-user")"
+own() { "$exe" "$repo/init/machine.ae" "$@"; }; raw="" taking=""
+run left || fail "no disk to compare"
+kept=$t/own/kept.img; ! cmp -s "$kept" "$kept.after" && cp "$kept.after" "$t/once" && kept_aside trial 2> "$t/err" && [ "$(cat "$t/err")" = "boot-user: what the machine left is compared with your disk, file by file; that takes some seconds" ] && [ ! -e "$kept.after" ] && [ -z "$(ls "$t/own" | grep left)" ] || fail "bin/boot-user doesn't see that it holds the same"
+{ head -c -4096 "$t/once"; printf x; tail -c 4095 "$t/once"; } > "$kept.after"; kept_aside trial 2> "$t/err"; [ -n "$(ls "$t/own" | grep left)" ] || fail "bin/boot-user doesn't see that it holds more"
+want='boot-user: others on this computer could read these files of yours, now only you can: KEPT (was 644)
+kept.img 600 kept.img.after 600 kept.img.lock 600 other 644 and through a link 644'
+run private && [ "$(grep -v '^machine: steps: ' "$t/said")" = "$want" ] || fail "the files are not for their person alone"
+run private-planted && [ "$(grep -v '^machine: steps: ' "$t/said")" != "$want" ] || fail "the planted umask isn't told"
+want="the next start: true first other
+an earlier checkout's: first other 3
+taken: .3 after
+asked: KEPT KEPT.left-1 KEPT.left-2 KEPT.left-3"
+run places && [ "$(grep -v '^machine: steps: ' "$t/said")" = "$want" ] || fail "the places"
+run places-planted || true; grep -q "^an earlier checkout's: " "$t/said" && ! grep -q '^an earlier .*: first other 3$' "$t/said" || fail "the planted fault isn't told: a place under another machine's record"
+want='two-names: no fault
+no-lost: no fault
+hard-1: no fault
+name: another and itself the same
+hard: another and itself the same
+link: another and itself the same'
+run bytes && [ "$(grep -v '^machine: steps: ' "$t/said")" = "$want" ] || fail "names as bytes"
+[ -z "$(command -v e2fsck)" ] || for f in two-names no-lost hard-1 link-1; do e2fsck -fn "$t/own/$f" > "$t/fsck" 2>&1 || { cat "$t/fsck"; fail "e2fsck finds a fault in $f"; }; done
+cp "$t/own/no-lost" "$t/no-lost"
+run bytes-planted && grep -q '^two-names: .* stands twice' "$t/said" && grep -q '^name: the same' "$t/said" && grep -q '^link: the same' "$t/said" || fail "the planted fault isn't told: names as texts"
+# a session by the program itself, each save a process of its own: a disk without /lost+found is kept; three that have a fault are put aside at one place, and what an earlier machine left stays
+run faulty || fail "no faulty disk"
+mkdir "$t/session"; s=$t/session/kept.img; cp "$t/own/kept.img" "$s"; echo early > "$s.left-20261201T000000Z"; cp /proc/sys/kernel/random/boot_id "$s.boot"; echo 20270101T000001Z-aaaaaaaa > "$s.start"
+take() { cp "$1" "$s.after"; st=0; DIR=$t/session "$exe" "$repo/init/machine.ae" kept-take > "$t/said" 2> "$t/err" || st=$?; }
+take "$t/no-lost"; [ $st = 0 ] && cmp -s "$s" "$t/no-lost" || fail "a disk without /lost+found isn't kept"
+for f in faulty later faulty; do take "$t/own/$f"; [ $st = 3 ] || fail "a faulty disk: $st"; done
+[ "$(cd "$t/session" && echo kept.img.left-*)" = "kept.img.left-20261201T000000Z kept.img.left-20270101T000001Z-aaaaaaaa" ] && cmp -s "$s" "$t/no-lost" && cmp -s "$s".left-*-aaaaaaaa "$t/own/faulty" || { ls -l "$t/session"; fail "three refused saves"; }
+# the planted fault: a save that makes itself a new place each time
+old='(str kept ".left-" (kept-named false)'; [ "$(grep -cF "$old" "$repo/init/machine.ae")" = 1 ] || { echo "machine-left-test: FAIL: init/machine.ae reads otherwise"; exit 1; }
+OLD=$old awk '{ i = index($0, ENVIRON["OLD"]); if (i) $0 = substr($0, 1, i - 1) "(str kept \".left-\" (kept-named true)" substr($0, i + length(ENVIRON["OLD"])); print }' "$repo/init/machine.ae" > "$t/faulty/init/machine.ae"
+cp "$t/own/later" "$s.after"; DIR=$t/session "$exe" "$t/faulty/init/machine.ae" kept-take > "$t/said" 2> "$t/err" || true; [ "$(cd "$t/session" && ls -d kept.img.left-* | wc -l)" = 3 ] || fail "the planted fault isn't told: each save has a place of its own"
+run lockless && grep -q "can't be locked where it lies, and two machines" "$t/said" && grep -q 'KEPT=0' "$t/said" || fail "a place without locks"
+# what gives way to what, on real disks: a lasting fault has one place however much is free; the same fault on a disk that isn't closed, and another fault, don't take it. Our check, and e2fsck where it is, say the same
+want='more written, the same faults: gives way
+the plug pulled, the same faults: stays
+a fault more: stays
+no fault: gives way
+no fault, but the plug: stays
+one cut short: stays
+the same fault with another number: gives way
+a label: its label is '"'a?]0;b', not 'demo-kept-1'"'
+the sums of what is free: no fault
+parts: cut short beside it, the earlier whole one in its place
+both with the same fault: the later one has the place
+halted: The machine halted, but its disk can'"'"'t take the place of yours (above).
+cut: The machine ended, and its disk could not be written whole (above).
+plug: The machine did not halt.'
+run worse && [ "$(grep -v '^machine: steps: ' "$t/said")" = "$want" ] || fail "what gives way"
+run worse-planted && grep -q '^the plug pulled, the same faults: gives way' "$t/said" || fail "the planted fault isn't told: one that isn't closed takes the place of one that is"
+run worse-numbers && grep -q '^the same fault with another number: stays' "$t/said" || fail "the planted fault isn't told: another number is another fault"
+old='(loop [took false]'; [ "$(grep -cF "$old" "$repo/init/machine.ae")" = 1 ] || fail "init/machine.ae reads otherwise"
+OLD=$old awk '{ i = index($0, ENVIRON["OLD"]); if (i) $0 = substr($0, 1, i - 1) "(when (and (exists? part) (exists? after)) (move! after (str after \".x\")) (move! part after) (move! (str after \".x\") part)) " substr($0, i); print }' "$repo/init/machine.ae" > "$t/faulty/init/machine.ae"
+MACHINE=$t/faulty/init/machine.ae run worse && grep -q '^both with the same fault: ' "$t/said" && ! grep -q '^both with the same fault: the later' "$t/said" || fail "the planted fault isn't told: the later one comes before the earlier"
+run worse # (the disks for e2fsck)
+if [ -n "$(command -v e2fsck)" ]; then
+  dumpe2fs() { local n; n=$(od -An -tu4 -j1028 -N4 "$2") || return 1; echo "Filesystem state:         $([ "$(od -An -tu2 -j1082 -N2 "$2" | tr -d ' ')" = 1 ] && echo clean || echo 'not clean')"; echo "Block count: $n"; echo "Block size: 4096"; } # (the host may have none)
+  says() { if kept_yields "$(kept_state "$t/own/$1")" "$(kept_state "$t/own/$2")"; then echo "$1 $2: gives way"; else echo "$1 $2: stays"; fi; }
+  [ "$(says fault more; says fault plug; says fault two; says fault kept.img; says kept.img open; says fault cut; says grown-1 grown-2)" = "fault more: gives way
+fault plug: stays
+fault two: stays
+fault kept.img: gives way
+kept.img open: stays
+fault cut: stays
+grown-1 grown-2: gives way" ] || { kept_state "$t/own/grown-1"; kept_state "$t/own/fault"; kept_state "$t/own/more"; says fault more; says fault plug; says fault two; says fault kept.img; says kept.img open; says fault cut; fail "what gives way, by e2fsck"; }
+  e2fsck -fn "$t/own/sums" > "$t/fsck" 2>&1 || fail "e2fsck finds more than is said"
+fi
+# one lock for both programs: bin/boot-user's has it, and then init/machine.ae's
+eval "$(sed -n -e '/^kept_lock() {/,/^}/p' -e '/^kept_end() {/p' "$repo/bin/boot-user")"
+kept=$t/own/kept.img; kept_lock > "$t/second"; run held && grep -qx refused "$t/said" || fail "bin/boot-user's lock doesn't hold init/machine.ae off"
+kept_end; run held && grep -qx 'has it' "$t/said" || fail "a lock that was given back"
+mkfifo "$t/end"; TRIAL=hold "$exe" "$t/own.ae" < "$t/end" > "$t/said" 2> "$t/err" & holder=$!; exec 6> "$t/end"
+for ((i = 0; i < 600; i++)); do [ ! -s "$t/holds" ] || break; sleep .1; done; [ -s "$t/holds" ] || fail "init/machine.ae doesn't get the lock"
+! (kept_lock) 2> "$t/second" && grep -q 'another machine runs' "$t/second" || fail "init/machine.ae's lock doesn't hold bin/boot-user off"
+kill -9 $holder; wait $holder 2> "$t/second" || true; exec 6>&-; kept_lock; kept_end
+echo "machine-left-test: ok: what a machine left stays or is put aside, and no NAME.yours is removed, in the same words as bin/boot-user; one lock for both, which a killed program doesn't hold; the files are for their person alone; by its files what a machine left is told from what is kept; 14 of 14 planted faults told"

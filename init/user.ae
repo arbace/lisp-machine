@@ -191,7 +191,8 @@
   [] (while (let [own (set (map :pid (serve/services)))] (some #(and (= 1 (:parent %)) (not= "Z" (:state %)) (not (own (:pid %)))) (all))) (Thread/sleep 100)) (Thread/sleep 1000))
 (words/add! "what runs" #'run #'reaped)
 (when (some #{"kept"} *command-line-args*)               ; the monitor has a disk file for this machine
-  (reset! words/keeper #(let [e (@words/rooted (fn [] (go.disk/Keep true)))] (case e 0 nil -1 "a file that was removed is still open in a program" 5 "the host could not write its file" (str "error " e)))))
+  (reset! words/keeper #(let [e (@words/rooted (fn [] (go.disk/Keep true)))] (case e 0 nil -1 "a file that was removed is still open in a program" 5 (let [s (try (slurp "/sys/block/vda/serial") (catch Throwable _ ""))] ; (the monitor's word for why: vmm/go/kdvmm/disk.ae)
+                                                                                                    (cond (str/includes? s "refused") "the host put the disk aside, it has faults" (str/includes? s "full") "the host has no room for it" :else "the host could not write its file")) (str "error " e)))))
 (defn keep "Has this machine's disk on the host's file now, whole, as (halt) does at the end: what is written stays, even if the machine is cut off right after. The editor does it
   at each save. With a function it is the language's own keep."
   ([] (if-let [f @words/keeper]

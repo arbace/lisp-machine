@@ -3,11 +3,14 @@
 
 (go/package main
   :path "shared"
-  :files ["datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go"
+  :files ["cage.go" "callsamd64.go" "callsarm64.go" "datasync.go" "dhcp.go" "disk.go" "ends.go" "hello.go" "inside.go" "layers.go" "memory.go" "nic.go" "outside.go"
           "policy.go" "secret.go" "session.go" "store.go" "tcp.go" "virtio.go" "wire.go" "program.go"]
   :test-files ["dhcp_test.go" "disk_test.go" "ends_test.go" "hello_test.go" "layers_test.go" "memory_test.go" "nic_test.go"
                "secret_test.go" "session_test.go" "tcp_test.go" "virtio_test.go" "wire_test.go" "program_test.go"])
 
+(load "../../../vmm/go/kdvmm/cage")
+(load "../../../vmm/go/kdvmm/callsamd64")
+(load "../../../vmm/go/kdvmm/callsarm64")
 (load "../../../vmm/go/kdvmm/datasync")
 (load "../../../vmm/go/kdvmm/dhcp")
 (load "../../../vmm/go/kdvmm/disk")

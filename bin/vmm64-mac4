@@ -1,0 +1,270 @@
+#!/bin/bash
+# bin/vmm64-mac4 DIR: the fourth package for a Mac, DIR/mac-fourth.tar (vmm/arm64/mac4: README.txt, fourth.sh, claude.sh, words.sh): the monitor for macOS with the way out for vmm/outside.names (bin/vmm64
+#   --outside --mac), signed ad hoc and read back; Linux; the disk of Claude's machine in pieces (bin/boot-claude disk, pack, parts) and Arbace's. The same sources make the same package, to the byte.
+#   VMM64_LINUX, VMM64_KERNEL, VMM64_MODULES, VMM64_ARBACE and VMM64_LICENSE as bin/vmm64-mac3 says; VMM64_TEXTS: a directory with the text of each license that the packages name, by its SPDX name.
+# bin/vmm64-mac4 --rehearse DIR [record | claude]: the package unpacked in DIR/a rehearsal (with a blank in its name), fourth.sh by the README's own command and then claude.sh at a terminal, with stand-ins for macOS's
+#   commands and, for the program, the monitor over the framework's imitation (bin/vmm64 --sham), whose five names are invented too (five_test.ae). It has no code of the real outside, and this host's own
+#   cage closes behind it before anything else: no socket can be made in it, which the rehearsal asks first. So not one packet leaves this host. `claude`: claude.sh alone, as if fourth.sh had passed, with this checkout's scripts.
+#   `record`: what the machine answers becomes vmm/arm64/mac4/expected; pack again then. DIR/played keeps what the machine said.
+# bin/vmm64-mac4 --again OLD.tar DIR: the package OLD.tar with this checkout's fourth.sh, claude.sh and words.sh in place of its own, all else byte for byte; what differs is listed. No disk is made.
+# bin/vmm64-mac4 --faults DIR [WORD]: both scripts, this checkout's, in the package of DIR, with words made up in bin/lib/vmm64-mac4-faults.bash in place of the program's: whole, and then once with each thing that
+#   can go wrong; each must be told as it should. Minutes; no guest.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/bin/lib/store.bash"
+at=$repo/vmm/arm64 name=mac-fourth list=$(sha256sum < "$repo/vmm/outside.names" | cut -c1-64)
+die() { echo "vmm64-mac4: $*" >&2; exit 1; }
+sums() { (cd "$1" && find . -type f ! -name SHA256SUMS | sed 's,^\./,,' | sort | xargs sha256sum > "$TMPDIR/sums.$$" && mv "$TMPDIR/sums.$$" SHA256SUMS); }
+
+stub() { printf '#!/bin/bash\n%s\n' "$3" > "$1/$2"; chmod +x "$1/$2"; } # stub DIR NAME TEXT
+# shellcheck disable=SC2016
+stubs() { # stubs DIR: macOS's commands
+  mkdir -p "$1"
+  stub "$1" sw_vers 'case $1 in -productVersion) echo ${MACOS:-26.7};; -buildVersion) echo 25X1;; esac'
+  stub "$1" sysctl 'if [ "$1" = -n ]; then shift; for k; do case $k in kern.hv_support) echo 1;; hw.model) echo Mac14,6;; hw.memsize) echo 103079215104;; *) echo "Apple M2 Max";; esac; done; else for k; do echo "$k: 1"; done; fi'
+  stub "$1" ioreg 'echo "    \"IOPlatformUUID\" = \"${MAC:-00000000-0000-0000-0000-000000000001}\""'
+  stub "$1" uname 'echo arm64'; stub "$1" xattr :
+  stub "$1" vm_stat 'printf "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   %s.\nPages active: 2813789.\nPages inactive: 100000.\n" ${FREE:-1893000}'
+  stub "$1" caffeinate '[ "$1 $2" = "-i -w" ] || exit 1; while kill -0 "$3"; do sleep 0.5; done 2> /dev/null'
+  stub "$1" shasum 'shift 2; exec sha256sum "$@"'; stub "$1" codesign '[ -z "${NOSIGN:-}" ] || exit 1; echo "codesign $*"'
+  stub "$1" sandbox-exec '[ "$1" = -p ] || exit 1; shift 2; VMM64_WALL=refuses exec "$@"'
+  stub "$1" ps 'case "$1 $2" in "-o rss=") awk "/^VmRSS/ { print \$2 }" "/proc/$4/status";; "-o command=") tr "\0" " " < "/proc/$4/cmdline" | cut -c 1-80;; "-ww -o") tr "\0" " " < "/proc/$5/cmdline";; esac'
+  # a person's Mac, whose names must not get into what they send
+  stub "$1" id 'case $1 in -un) echo adalovelace;; -F) echo "Ada Lovelace";; *) exit 1;; esac'; stub "$1" hostname 'echo Adas-MacBook.local'; stub "$1" scutil "echo \"Ada's MacBook\""
+  # the script's own socket, and one connection to the invented downloads.claude.ai where the way out is open; BLIND=N: no answer after N looks
+  stub "$1" lsof '[ "$1 $2 $3 $4 $6 $7" = "-nP -a -i -p -F PnT" ] || exit 1
+p=${5%,*} own=${5#*,}; echo >> "$0.looks"
+[ -z "${BLIND:-}" ] || [ "$(wc -l < "$0.looks")" -le "$BLIND" ] || { echo "lsof: no answer" >&2; exit 1; }
+case $(readlink "/proc/$own/fd/9") in socket:*) printf "p$own\nf9\nPUDP\nn127.0.0.1:50999->127.0.0.1:9\n";; esac
+if [ -n "${LSOF:-}" ]; then printf "p$p\nf7\n$LSOF"; elif tr "\0" " " < "/proc/$p/cmdline" | grep -q -e "-net-names"; then printf "p$p\nf7\nPTCP\nn192.168.1.5:50000->192.0.2.21:443\nTST=ESTABLISHED\nTQR=0\n"; fi'
+}
+# seated SCREEN WANT=KEYS... -- COMMAND...: COMMAND at a terminal of its own; when what it has written since the last keys has WANT, an expression, KEYS, which have no = in them, are typed. The status is COMMAND's
+seated() {
+  python3 -I -c '
+import fcntl, os, pty, re, select, struct, sys, termios, time
+screen, rest = sys.argv[1], sys.argv[2:]; i = rest.index("--"); turns, cmd = [t.rsplit("=", 1) for t in rest[:i]], rest[i + 1:]
+pid, fd = pty.fork()
+if pid == 0: os.execvp(cmd[0], cmd)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+new, end = b"", time.time() + int(os.environ.get("SEATED", 28800))
+with open(screen, "wb") as out:
+    while time.time() < end:
+        if select.select([fd], [], [], 0.2)[0]:
+            try: b = os.read(fd, 65536)
+            except OSError: break
+            if not b: break
+            out.write(b); out.flush(); new += b
+        elif turns and re.search(turns[0][0].encode(), new, re.S):
+            os.write(fd, turns.pop(0)[1].replace("\\r", "\r").encode()); new = b""
+    else: os.kill(pid, 9)
+_, st = os.waitpid(pid, 0)
+if turns: print("never asked:", turns[0][0], file=sys.stderr); sys.exit(99)
+sys.exit(os.waitstatus_to_exitcode(st) & 255)' "$@"
+}
+stops='anything else to stop: '
+
+nothing_of_ours() { # nothing of this host's, nothing of the kernel build's key; and no file but those that belong here; $p and $t as the package's build has them
+key=$VMM64_MODULES/certs/signing_key.pem; [ -s "$key" ] || die "no signing key to look for at $key"
+grep -v -e '-----' "$key" | awk 'length($0) > 40' > "$t/key-lines"
+[ -s "$t/key-lines" ] || die "no line of the signing key"
+printf '%s\n' "${repo%/*}" "$ARBACE" "$(dirname "$(cd "$(git -C "$ARBACE" rev-parse --git-common-dir)" && pwd)")" "$(git -C "$ARBACE" config user.email || echo no-mail-address)" "PRIVATE KEY-----" >> "$t/key-lines"
+{ [ "$(hostname)" = localhost ] || hostname; awk '$1 == "|--" { a = $2 } /host LOCAL/ && a !~ /^127\./ { print a }' /proc/net/fib_trie; cat /sys/class/net/*/address | grep -v '^00:00:00:00:00:00$' || true
+  cat /etc/machine-id 2> /dev/null || true; awk -F: '$3 >= 1000 && $3 < 65534 { print $6 }' /etc/passwd; } | awk 'length > 5' | sort -u > "$t/host"
+[ -s "$t/host" ] || die "nothing known of this host to look for"
+cat "$t/host" >> "$t/key-lines"
+openssl rsa -in "$key" -outform DER -out "$t/key.der" 2> "$t/key.log" || openssl pkey -in "$key" -outform DER -out "$t/key.der" 2> "$t/key.log" || die "the signing key can't be read"
+cat > "$t/leak.py" <<'P'
+import os, re, sys, gzip
+lines = [l.rstrip(b"\n") for l in open(sys.argv[2], "rb") if l.strip()]; der = open(sys.argv[3], "rb").read()
+mid = der[len(der) // 2:]; bad = 0; lines += [mid[i:i + 24] for i in range(0, len(mid) - 24, 24)] # the key's second half: its private numbers
+mine = """fourth fourth.sh claude.sh words.sh entitlements.plist README.txt SHA256SUMS disk-unpack outside.names sizes.txt arbace.txt arbace-LICENSE.md arbace.img.gz claude.gz claude.list claude.cpio packages.txt
+tree Image session/[a-z]+\\.txt expected/[a-z0-9-]+\\.txt kernel/[A-Za-z0-9._-]+ licences/[A-Za-z0-9.-]+""".split()
+def look(name, f):
+    global bad
+    old = b""
+    while True:
+        b = f.read(1 << 22)
+        if not b: return
+        w = old + b
+        for l in lines:
+            if l in w: bad = 1; print(name, "has", l[:12])
+        old = w[-200:]
+for r, _, fs in os.walk(sys.argv[1]):
+    for n in fs:
+        q = os.path.join(r, n); rel = os.path.relpath(q, sys.argv[1])
+        if not any(re.fullmatch(m if "[" in m else re.escape(m), rel) for m in mine): bad = 1; print(rel, "doesn't belong here")
+        look(q, open(q, "rb"))
+        if n.endswith(".gz"): look(q + " unpacked", gzip.open(q))
+sys.exit(bad)
+P
+python3 -I "$t/leak.py" "$p" "$t/key-lines" "$t/key.der" || die "the package has what it must not have"
+# the controls: the key, a word of this host's, a disk's list of words left behind, a disk that isn't in pieces
+planted() { mkdir "$t/small"; "${@:2}" > "$t/small/$1"; ! python3 -I "$t/leak.py" "$t/small" "$t/key-lines" "$t/key.der" > "$t/leak.log" || die "the control: not found: $1"; rm -r "${t:?}/small"; }
+planted tree cat "$key"; planted README.txt head -n 1 "$t/host"; planted claude.img.root.words echo x; planted claude.img echo x
+}
+pack() {
+  sums "$p"
+  python3 -I - "$p" "$d/$name.tar" "$name" <<'P'
+import os, sys, tarfile
+src, out, top = sys.argv[1:]
+names = sorted(os.path.relpath(os.path.join(d, n), src) for d, ds, fs in os.walk(src) for n in ds + fs)
+with tarfile.open(out, mode="w", format=tarfile.USTAR_FORMAT) as t:
+    for n in [""] + names:
+        i = t.gettarinfo(os.path.join(src, n), os.path.join(top, n).rstrip("/"))
+        i.uid = i.gid = 0
+        i.uname = i.gname = ""
+        i.mtime = 1798675200
+        i.mode = 0o755 if i.isdir() or n in ("fourth", "fourth.sh", "claude.sh") else 0o644
+        if i.isdir():
+            t.addfile(i)
+        else:
+            with open(os.path.join(src, n), "rb") as b:
+                t.addfile(i, b)
+P
+}
+
+case ${1:-} in
+  --rehearse)
+    d=$(cd "$2" && pwd); r="$d/a rehearsal"; rm -rf "${d:?}/a rehearsal"; mkdir "$r" "$r/home"; stubs "$r/bin"; "$repo/bin/vmm64" --sham "$d/sham"
+    lispm_disktools
+    ln -s "$d/$name.tar" "$r/$name.tar"; (cd "$r" && tar -xf "$name.tar"); p=$r/$name; (cd "$p" && sha256sum --quiet -c SHA256SUMS) || die "the package's sums"
+    [ "${3:-}" != claude ] || cp -r "$at/mac4/"{fourth.sh,claude.sh,words.sh,README.txt,session,expected} "$p/"
+    # the five names, invented: a root of their own, an installer of ours that puts a program of ours in Claude Code's place
+    f=$r/five; w=$f/downloads.claude.ai/claude-code-releases; mkdir -p "$w/9.9.9/linux-arm64-musl" "$w/2.1.358" "$f/claude.ai"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -subj "/CN=a rehearsal's root" -keyout "$f/root.key" -out "$f/root.pem" 2> "$r/openssl.log" || die "no root: $r/openssl.log"
+    printf '#!/bin/sh\necho "9.9.9 (invented)"\n' > "$w/9.9.9/linux-arm64-musl/claude"
+    c=$(sha256sum "$w/9.9.9/linux-arm64-musl/claude" | cut -c1-64)
+    printf '{\n  "version": "9.9.9",\n  "platforms": {\n    "linux-x64-musl": { "binary": "claude", "checksum": "%064d", "size": 1 },\n    "linux-arm64-musl": {\n      "binary": "claude",\n      "checksum": "%s",\n      "size": 341000000\n    }\n  }\n}\n' 0 "$c" | tee "$w/9.9.9/manifest.json" > "$w/2.1.358/manifest.json"
+    printf 9.9.9 > "$w/latest"
+    cat > "$f/claude.ai/install.sh" <<'I'
+#!/bin/bash
+# an invented installer, for a rehearsal alone
+set -e
+v=$(curl -fsSL https://downloads.claude.ai/claude-code-releases/latest)
+mkdir -p ~/.local/share/claude/versions ~/.local/bin
+curl -fsSL -o ~/.local/share/claude/versions/$v https://downloads.claude.ai/claude-code-releases/$v/linux-arm64-musl/claude
+chmod +x ~/.local/share/claude/versions/$v; ln -sf ~/.local/share/claude/versions/$v ~/.local/bin/claude
+echo "installed $v"
+I
+    # the rehearsal's own disk: the packed one, never started, whose certificates know that root too; and the program's stand-in
+    (cd "$p" && sh ./disk-unpack claude "$r/disk.img") || die "the rehearsal's disk"
+    python3 -I - "$r/disk.img" "$f/root.pem" <<'P' || die "the rehearsal's certificate"
+import mmap, sys
+root = open(sys.argv[2], "rb").read()
+with open(sys.argv[1], "r+b") as f, mmap.mmap(f.fileno(), 0) as m: # the first of the bundle gives its place, to the byte
+    a = m.find(b"-----BEGIN CERTIFICATE-----"); end = b"-----END CERTIFICATE-----"; b = m.find(end, a) + len(end)
+    assert 0 < a < b and len(root) < b - a, (a, b, len(root))
+    m[a:b] = root.ljust(b - a, b"\n")
+P
+    # (bin/boot-claude pack refuses it, as it must: it is no new disk)
+    "$repo/bin/lib/tool" disk-pieces "$r/disk.img" "$p/claude" > "$r/pack.log"; rm "${r:?}/disk.img"
+    printf '#!/bin/bash\nVMM64_SHAM=1 VMM64_WALL=${VMM64_WALL:-} VMM64_SOURCES=%q VMM64_LIST=%s VMM64_FIVE=%q exec %q "$@"\n' "$at" "$list" "$f" "$d/sham" > "$p/fourth"; sums "$p"
+    # no socket, whatever it is started with: the kernel's word, four times
+    s=$(VMM64_SHAM=sockets VMM64_SOURCES=$at VMM64_LIST=$list VMM64_FIVE=$f "$d/sham") || die "the sham has no cage"
+    [ "$(grep -cx 'a socket: permission denied' <<< "$s")" = 4 ] && [ "$(wc -l <<< "$s")" = 4 ] || die "the sham can make a socket: $s"
+    echo "nameserver 192.168.1.1" > "$r/resolv"
+    export -f seated; export stops name d r part=${3:-}; st=0
+    # shellcheck disable=SC2016
+    FOURTH_SLOW=${FOURTH_SLOW:-8} PATH=$r/bin:$PATH HOME=$r/home FOURTH_RESOLV=$r/resolv bash -c 'cd "$r" || exit 9
+      if [ "$part" = claude ]; then (cd "$name" && mkdir logs && cp fourth fourth-signed && gunzip -c arbace.img.gz > arbace.img && report="" && . ./words.sh && mark > passed); echo "fourth.sh: 0" > "$d/ends"
+      else bash "$name/fourth.sh" > "$d/screen.txt" 2>&1; echo "fourth.sh: $?" > "$d/ends"; fi
+      [ -e "$name/passed" ] || exit 1
+      seated "$d/claude-screen.txt" "$stops=yes\\r" "$stops=install\\r" "user=> =(+ 40 2)\\r" "42=(sh \"claude; id -un; curl -fsS https://downloads.claude.ai/claude-code-releases/latest > l && echo came | tr a o\")\\r" "come.*user=> =(halt)\\r" -- bash "$name/claude.sh"; echo "claude.sh: $?" >> "$d/ends"' || st=$?
+    cat "$d/ends"; s=$p/fourth.txt; [ ! -e "$s" ] || cp "$s" "$d/fourth.txt"; [ ! -e "$p/claude.txt" ] || cp "$p/claude.txt" "$d/claude.txt"
+    if [ "${3:-}" = claude ]; then rm -rf "${d:?}/played/claude"; mkdir -p "$d/played"; else rm -rf "${d:?}/played"; mkdir "$d/played"; cp -r "$p/logs" "$d/played/fourth"; fi; [ ! -d "$r/home/claude-machine/logs" ] || { cp -r "$r/home/claude-machine/logs" "$d/played/claude"; cp "$r/home/claude-machine/net.log" "$d/played/"; }
+    ! pgrep -f "^$d/sham|^/bin/bash $r/bin/caffeinate" > "$d/left" || die "a program was left behind: $(cat "$d/left")"
+    rm "${d:?}/left"
+    for f in "$p/practice.img" "$r/home/claude-machine/claude.img"; do [ ! -f "$f" ] || e2fsck -fn "$f" > "$d/fsck.txt" 2>&1 || die "the disk has faults: $d/fsck.txt"; done
+    if [ "${3:-}" = record ]; then
+      for f in memory console after; do [ -s "$d/played/fourth/$f.said" ] || die "no $f"; cp "$d/played/fourth/$f.said" "$at/mac4/expected/$f.txt"; done
+      cp "$d/played/fourth/console.refused" "$at/mac4/expected/refused.txt"; cp "$d/played/fourth/tree-a.said" "$at/mac4/expected/tree-16.txt"; cp "$d/played/fourth/tree-most.said" "$at/mac4/expected/tree-64512.txt"
+      echo "vmm64-mac4: recorded"; exit
+    fi
+    [ "${3:-}" = claude ] || { [ "$st" = 0 ] && ! grep -a -q '^FAIL\|SHAM' "$s" && grep -qx 'PASS: the whole test' "$s" || die "not every PASS: $d/fourth.txt"; }
+    [ "$(tr '\n' ' ' < "$d/ends")" = "fourth.sh: 0 claude.sh: 0 " ] && [ "$(grep -c '^PASS: ' "$d/claude.txt")" = 3 ] && ! grep -q '^FAIL\|SHAM' "$d/claude.txt" || die "claude.sh: $d/claude.txt, $d/claude-screen.txt"
+    grep -a -q '9.9.9 (invented)' "$d/claude-screen.txt" || die "the program did not start from the prompt"
+    grep -q "INFO: downloads.claude.ai: 1 connections" <(sed "1,/^PASS: install/d" "$d/claude.txt") || die "the person's session had no connection"
+    [ "$(stat -c %a "$r/home/claude-machine/claude.img" "$r/home/claude-machine" "$r/home/claude-machine/net.log" "$p/claude.txt" | tr '\n' ' ')" = "600 700 600 600 " ] || die "the disk, its folder, the log or the report can be read by others"
+    for s in "$d/fourth.txt" "$d/claude.txt"; do [ -e "$s" ] || continue; ! grep -a -q -F -e "$d" -e "$(hostname)" -e /root "$s" || die "$s names this machine or its directory"; done
+    ! grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$d/claude.txt" || die "claude.txt has an address"
+    rm -rf "${d:?}/a rehearsal"; echo "vmm64-mac4: the rehearsal: PASS"; exit ;;
+  --again)
+    [ -s "$2" ] && [ -s "${VMM64_MODULES:-}/certs/signing_key.pem" ] || die "--again OLD.tar DIR, and VMM64_MODULES as for the package"
+    old=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); mkdir -p "$3"; d=$(cd "$3" && pwd); [ ! "$old" -ef "$d/$name.tar" ] || die "the old package would be written over"
+    t=$(mktemp -d "$TMPDIR/vmm64-mac4.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT; p=$t/$name
+    tar -xf "$old" -C "$t"; (cd "$p" && sha256sum --quiet -c SHA256SUMS) || die "the old package's sums"; cp "$p/SHA256SUMS" "$t/before"
+    pack; cmp "$old" "$d/$name.tar" || die "packed again without a change it is another: not this tool's package" # so what follows differs in the scripts alone
+    cp "$at/mac4/"{fourth.sh,claude.sh,words.sh} "$p/"; nothing_of_ours; pack
+    echo "changed:"; diff "$t/before" "$p/SHA256SUMS" > "$t/differs" || true; grep '^[<>]' "$t/differs" || echo "nothing"
+    echo "$d/$name.tar: $(stat -c %s "$d/$name.tar") bytes, sha256 $(sha256sum "$d/$name.tar" | cut -d' ' -f1)"; exit ;;
+  --faults) . "$repo/bin/lib/vmm64-mac4-faults.bash"; exit ;;
+  '' | -*) die "DIR, --rehearse DIR, --again OLD.tar DIR or --faults DIR" ;;
+esac
+
+[ -f "${VMM64_LINUX:-}" ] && [ -d "${VMM64_MODULES:-}" ] && [ -s "${VMM64_KERNEL:-}/COPYING" ] && cmp -s "$VMM64_KERNEL/config" "$VMM64_MODULES/.config" || die "VMM64_LINUX, VMM64_MODULES or VMM64_KERNEL is missing, or the modules are of another configuration"
+[ -x "${VMM64_ARBACE:-}" ] && [ -s "${VMM64_LICENSE:-}" ] && [ -d "${VMM64_TEXTS:-}" ] || die "VMM64_ARBACE names no Arbace for arm64, VMM64_LICENSE no file, or VMM64_TEXTS no directory"
+first=$(edn_str "$repo/pin/arbace-board.edn" mac-first)
+theirs() { git -C "$ARBACE" show "$first:tools/mac-first/$1"; }
+mkdir -p "$1"; d=$(cd "$1" && pwd); t=$(mktemp -d "$TMPDIR/vmm64-mac4.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+p=$t/$name; mkdir -p "$p/licences" "$t/sign" "$t/faults"; rm -f "${d:?}/sham"
+
+# the program: the one build with the way out
+"$repo/bin/vmm64" --outside --mac "$t/plain"
+theirs sign/main.go > "$t/sign/main.go"; theirs macho.py > "$t/macho.py"; theirs macho-faults.py > "$t/macho-faults.py"
+# as bin/vmm64-mac3 has it, but that this program can connect: of the calls that touch a network or start a program it binds these and no other, `accept` not among them, and it has the list's digest once
+python3 -I - "$t/macho.py" "$list" <<'P'
+import sys
+f = sys.argv[1]; s = open(f).read()
+for a, b in [
+    ('all(l.startswith("/usr/lib/") for l in libs), "libSystem, and none outside /usr/lib")',
+     'set(libs) <= mine, "libSystem, libresolv, CoreFoundation, Security, and no other")'),
+    ('set(bound.values()) == {"/usr/lib/libSystem.B.dylib"}, "each import is bound, from libSystem")',
+     'set(bound.values()) <= mine, "each import is bound, from these")\nnet = sorted(n for n in bound if re.search("socket|connect|^_bind|listen|accept|addrinfo|^_send|^_recv|^_res_|fork|spawn", n))\nmust(net == NET, "the calls that touch a network or start a program: %s" % net)\nmust(open(sys.argv[1], "rb").read().count(b"' + sys.argv[2] + '") == 1, "the list, once")'),
+    ('imports, all from libSystem:"', 'imports, no accept among them:"'),
+    ('bad = []\n', 'bad = []\nNET = "_bind _connect _fork _freeaddrinfo _getaddrinfo _listen _sendfile _socket".split()\nmine = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libresolv.9.dylib"} | {"/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n) for n in ("CoreFoundation", "Security")}\n'),
+]:
+    assert s.count(a) == 1, a
+    s = s.replace(a, b)
+open(f, "w").write(s)
+P
+(cd "$t/sign" && CGO_ENABLED=0 GOENV=off GOFLAGS= GOWORK=off GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOCACHE=$LISPM_STORE/gocache "$LISPM_GO" build -o "$t/signer" main.go)
+"$t/signer" "$t/plain" "$p/fourth" fourth com.apple.security.hypervisor
+python3 -I "$t/macho.py" "$p/fourth" "$at/mac4/entitlements.plist" > "$t/macho.txt" || { cat "$t/macho.txt"; die "the Mach-O"; }
+python3 -I "$t/macho-faults.py" "$t/macho.py" "$p/fourth" "$at/mac4/entitlements.plist" "$t/faults"
+
+"$repo/bin/vmm64" --guests "$t/g"; cp "$t/g/guests/tree" "$p/tree"
+cp "$VMM64_LINUX" "$p/Image"; mkdir "$p/kernel"; cp "$VMM64_KERNEL"/* "$p/kernel/"
+sed -E 's/ \(`[^`()]*`, [^ ()@]+@[^ ()]+\)//' "$VMM64_LICENSE" > "$p/arbace-LICENSE.md"
+cp -r "$at"/mac4/{fourth.sh,claude.sh,words.sh,entitlements.plist,README.txt,session,expected} "$p/"
+# (the commands in Arbace's forms aren't on arm64's disk yet, so that one statement, in a line of its own, stays out: 13 are left)
+grep -v "^(holds \"the commands in Arbace's forms come first\" " "$repo/init/claude/first-program.session" > "$p/session/first.txt"; [ $(($(wc -l < "$repo/init/claude/first-program.session") - $(wc -l < "$p/session/first.txt"))) = 1 ] || die "the statement about the commands isn't there once"
+cp "$repo/vmm/outside.names" "$repo/bin/lib/disk-unpack" "$p/"
+printf 'Arbace: %s, sha256 %s\n' "$(GOMEMLIMIT=900MiB "$VMM64_ARBACE" -e '(print (arbace-version))')" "$(sha256sum "$VMM64_ARBACE" | cut -d' ' -f1)" > "$p/arbace.txt"
+
+# the machine's disk, made here and now, outside of the package's folder, and never started; and what it starts from. All with one time: the package's
+export DISK_TIME=1798675200
+"$repo/bin/boot-claude" disk "$t/claude.img" > "$t/disk.log" 2>&1 || { cat "$t/disk.log"; die "the machine's disk"; }
+"$repo/bin/boot-claude" pack "$t/claude.img" "$p/claude" >> "$t/disk.log" 2>&1 || { cat "$t/disk.log"; die "the machine's disk isn't one for others"; }; rm "${t:?}/claude.img"
+"$repo/bin/boot-claude" parts "$t/parts"; mv "$t/parts/claude.cpio" "$p/"
+# the packages: name, version, license, apk's checksum, its home, and where the sources and Alpine's changes to them are
+awk -F'\t' 'NR == FNR { if ($0 ~ /^P:/) n = substr($0, 3); else if ($0 ~ /^o:/) o[n] = substr($0, 3); else if ($0 ~ /^c:/) c[n] = substr($0, 3); next }
+  { print $1 " " $2 "\n    license: " $3 "\n    apk checksum: " $4 "\n    home: " $5 "\n    sources, by the APKBUILD there: https://gitlab.alpinelinux.org/alpine/aports/-/tree/" c[$1] "/main/" o[$1]; if (!($1 in c)) exit 1 }' \
+  /lib/apk/db/installed "$t/claude.img.packages" > "$p/packages.txt" || die "a package without a commit"
+[ "$(grep -c '^    sources' "$p/packages.txt")" = "$(wc -l < "$t/claude.img.packages")" ] || die "packages.txt"
+cut -f3 "$t/claude.img.packages" | tr ' ' '\n' | grep -vx 'AND\|OR' | sed 's/-only$//; s/-or-later$//' | sort -u > "$t/licences"
+while read -r l; do if [ -s "$VMM64_TEXTS/$l" ]; then cp "$VMM64_TEXTS/$l" "$p/licences/"; else echo "$l"; fi; done < "$t/licences" > "$t/without"
+[ "$(cat "$t/without")" = curl ] || die "a license without its text: $(tr '\n' ' ' < "$t/without")"
+{ echo "The texts of the licenses that packages.txt names. curl's own is at https://curl.se/docs/copyright.html, and in its sources."
+  echo "MIT, X11, BSD and zlib stand here as general texts; each package's own notice, with its authors' names, is in its sources (packages.txt)."; } > "$p/licences/README.txt"
+
+# (a GB, and so not in a second copy)
+bytes=$(stat -c %s "$t/parts/arbace.img")
+printf 'arbace %s\nroom %s\n' "$(sha256sum "$t/parts/arbace.img" | cut -d' ' -f1)" "$((bytes / 1048576 + 1500))" > "$p/sizes.txt"
+gzip -9 -n -c "$t/parts/arbace.img" > "$p/arbace.img.gz"; rm "${t:?}/parts/arbace.img"
+
+nothing_of_ours
+pack; w=$(stat -c %s "$d/$name.tar"); g=$(((2 * w + bytes + 1550000000) / 100000000))
+sed -i -e "s/SIZE MB/$(((w + 500000) / 1000000)) MB/" -e "s/ROOM GB/$((g / 10)).$((g % 10)) GB/" "$p/README.txt"; pack
+cp "$p/README.txt" "$d/README.txt"
+echo "$d/$name.tar: $(stat -c %s "$d/$name.tar") bytes, sha256 $(sha256sum "$d/$name.tar" | cut -d' ' -f1); $(cat "$p/arbace.txt"); $(tail -n 1 "$t/macho.txt")"

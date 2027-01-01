@@ -1,0 +1,9 @@
+#!/bin/bash
+# test/texts-stand-test: the texts that trials in guests rest on are still there, read on any host, no guest and nothing started but the printer of the monitor's forms: each text that a control takes out stands once in its file
+# (test/net-mutants.ae in the printed Go, bin/lib/user{kept,-prompt}.ae, test/commands-faults.ae, test/commands-files-faults.ae), and each sentence that the kept disk's trials wait for is still said by a program of ours
+# (bin/boot-user, init/, or the kernel's own). A trial that meets another text fails only where it runs, after many minutes. Its controls: a changed text in each, which must be told. (test/texts-stand.ae; a quarter of a minute)
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/texts-stand-test.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+env -u LISPM_RESOLVE_ONLY LISPM_STORE="$t/store" TMPDIR="$t" "$repo/bin/kdvmm" --go "$t/go"
+"$repo/bin/lib/tool" test/texts-stand "$t/go"

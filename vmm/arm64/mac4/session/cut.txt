@@ -1,0 +1,3 @@
+(spit "note" "before")
+(defn body [i] (apply str (repeat (* 3000 (inc (rem i 5))) (str i " "))))
+(doseq [i (rest (range))] (spit (str "w" i) (body i)) (go.syscall/Sync) (println "kept" i) (flush) (spit "unkept" (body (+ 1000 i))))

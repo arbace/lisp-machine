@@ -33,7 +33,9 @@ them calls the processor, but for End.\n"
     (Wait ^uint64 [^uint64 at ^bool armed])))
 
 (go/type Config (struct
+    ^int CPUs ; how many processors there will be; 0 is one
     ^{:tag (map uint32 uint64)} ID ; the ID registers the guest is to read, by encoding; a backend that can't give one refuses by its name
+    ^int Written ; how many of the memory's first bytes the host has written when Map comes; 0: it may be all. The others it hasn't touched
     ^bool EL2                      ; start at EL2: prepared, refused by name
     ^bool Lenient))                ; soft: also carries out a device's load or store that the framework couldn't describe. False: the run ends by its name
 

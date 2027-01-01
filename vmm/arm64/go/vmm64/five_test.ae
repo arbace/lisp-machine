@@ -1,0 +1,77 @@
+;; The five names, invented: what a rehearsal of vmm/arm64/mac4/claude.sh has in the real outside's place (bin/vmm64-mac4 --rehearse). VMM64_FIVE is a directory: root.pem and root.key, a root that the
+;; rehearsal has made for itself, and HOST/PATH for each page. No name is asked of anybody and no socket is made: opens is another function here, and the real one isn't reached.
+(in-ns 'go.vmm64)
+
+(go/file "five_test.go"
+  :imports [[bufio "bufio"] [ecdsa "crypto/ecdsa"] [elliptic "crypto/elliptic"] [rand "crypto/rand"] [tls "crypto/tls"] [x509 "crypto/x509"] [pkix "crypto/x509/pkix"] [fmt "fmt"] [io "io"]
+            [big "math/big"] [netip "net/netip"] [os "os"] [filepath "path/filepath"] [strings "strings"] [time "time"]])
+
+(go/var ^{:doc "fiveAddrs are the names of vmm/outside.names, each at an address that is nobody's.\n"} fiveAddrs (lit (map string netip/Addr)
+    ["downloads.claude.ai" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 21))]
+    ["claude.ai" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 22))]
+    ["api.anthropic.com" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 23))]
+    ["claude.com" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 24))]
+    ["platform.claude.com" (netip/AddrFrom4 (lit (array 4 byte) 192 0 2 25))]))
+
+(go/type five (struct ^{:tag (* policy)} policy ^string dir ^tls/Certificate pair))
+
+(go/func newFive "newFive is the invented five, for the directory DIR; the list that the program was given stays the policy's.\n" [^string dir ^{:tag (* policy)} p] :results [outside error]
+  (let [(values root err) (tls/LoadX509KeyPair (filepath/Join dir "root.pem") (filepath/Join dir "root.key"))]
+    (when (!= err nil)
+      (return nil err))
+    (let [(values ca ^:assign err) (x509/ParseCertificate (aget (.-Certificate root) 0))]
+      (when (!= err nil)
+        (return nil err))
+      (let [(values key ^:assign err) (ecdsa/GenerateKey (elliptic/P256) rand/Reader)]
+        (when (!= err nil)
+          (return nil err))
+        (let [^{:tag (slice string)} all (zero (slice string))]
+          (range [n a fiveAddrs]
+            (set! all (append all n))
+            (set! (.-invented p) (append (.-invented p) a)))
+          (let [now (time/Now)
+              leaf (addr (lit x509/Certificate :SerialNumber (big/NewInt 2) :Subject (lit pkix/Name :CommonName "five") :DNSNames all
+                              :NotBefore (.Add now (- time/Hour)) :NotAfter (.Add now (* 24 time/Hour)) :KeyUsage x509/KeyUsageDigitalSignature
+                              :ExtKeyUsage (lit (slice x509/ExtKeyUsage) x509/ExtKeyUsageServerAuth)))
+              (values b ^:assign err) (x509/CreateCertificate rand/Reader leaf ca (addr (.-PublicKey key)) (.-PrivateKey root))]
+            (when (!= err nil)
+              (return nil err))
+            (return (addr (lit five p dir (lit tls/Certificate :Certificate (lit (slice (slice byte)) b) :PrivateKey key))) nil)))))))
+
+(go/method resolve [^{:tag (* five)} o ^string name] :results [(slice netip/Addr) error]
+  (when [(values a ok) (aget fiveAddrs name)] ok
+    (return (lit (slice netip/Addr) a) nil))
+  (return nil (fmt/Errorf "no name %s" name)))
+
+(go/method dial [^{:tag (* five)} o ^netip/AddrPort to] :results [stream error]
+  (when (== (.allows (.-policy o) to) "")
+    (return nil errForbidden))
+  (let [(values a b) (newPipe)]
+    (go (.serve o b))
+    (return a nil)))
+
+(go/method serve "serve answers what is asked by HTTP/1.1, one page after the other: the file HOST/PATH, else a 404.\n" [^{:tag (* five)} o ^{:tag (* pipeEnd)} e]
+  (let [s (tls/Server (lit pipeConn e) (addr (lit tls/Config :Certificates (lit (slice tls/Certificate) (.-pair o)) :NextProtos (lit (slice string) "http/1.1"))))
+      r (bufio/NewReader s)]
+    (defer (.Close s))
+    (while true
+      (let [(values ask err) (.ReadString r \newline)
+          w (strings/Fields ask)
+          host ""]
+        (when (or (!= err nil) (< (len w) 2))
+          (return))
+        (while true
+          (let [(values h err) (.ReadString r \newline)]
+            (when (!= err nil)
+              (return))
+            (when (== (strings/TrimSpace h) "")
+              (break))
+            (when [(values n v _) (strings/Cut h ":")] (strings/EqualFold n "host")
+              (set! host (strings/TrimSpace v)))))
+        (let [(values body err) (os/ReadFile (filepath/Join (.-dir o) host (filepath/Clean (+ "/" (aget w 1)))))
+            code "200 OK"]
+          (when (!= err nil)
+            (set! (values code body) (values "404 Not Found" nil)))
+          (fmt/Fprintf s "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n" code (len body))
+          (when [(values _ err) (.Write s body)] (or (!= err nil) (== err io/EOF))
+            (return)))))))

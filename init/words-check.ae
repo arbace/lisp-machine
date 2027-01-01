@@ -95,6 +95,8 @@
 (left-behind (str "; again\r" (ctrl \r)))
 (spit "l.ae" "") (play "l.ae" "x" (ctrl \q) (ctrl \q)) (println (count @w/unsaved))
 (play (first (keys @w/unsaved)) :look (ctrl \s) (ctrl \q)) (println (pr-str (slurp "k.ae")) (count @w/unsaved))
+;; a save that the host refuses says why, and that the text is still there
+(spit "m.ae" "") (reset! w/keeper (constantly "the host put the disk aside, it has faults")) (play "m.ae" "x" (ctrl \s) :look (ctrl \q)) (reset! w/keeper nil) (println (pr-str (slurp "m.ae")))
 (println "---- refused")
 (say (edit "../trial-outside")) (spit "n" "x\u0000") (say (edit "n")) (mkdir "dir") (say (edit "dir"))
 (play "../trial-outside/kept" "x" (ctrl \s) :look (ctrl \q) (ctrl \q))

@@ -1,5 +1,6 @@
-;; test/net-outgoing-test's program: that the monitor has no code by which anything could come in, and one place alone that connects outwards. The monitor's forms (vmm/go/kdvmm) are read
-;; as data, every symbol of them, those in types and hints too; nothing of them is loaded. Arguments: the checkout. The controls: the same faults planted in copies, each of which must be told.
+;; test/net-outgoing-test's program: that neither monitor has code by which anything could come in, and that one place alone connects outwards. The forms of both (vmm/go/kdvmm; vmm/arm64/go/vmm64,
+;; whose files are named arm64/NAME here) are read as data, every symbol of them, those in types and hints too; nothing of them is loaded. Arguments: the checkout. The controls: the same faults
+;; planted in copies, each of which must be told. What the arm64 monitor takes from Arbace's repository (its processor in software, its board) isn't read here.
 (ns net-outgoing (:require [arbace.string :as str]) (:import (java.io File PushbackReader StringReader)))
 (def root (first *command-line-args*))
 
@@ -12,6 +13,23 @@
 (def raw #{"Syscall" "Syscall6" "RawSyscall" "RawSyscall6" "Syscall9" "RawSyscallNoError" "AllThreadsSyscall" "AllThreadsSyscall6"})
 (def numbers "The raw system calls, by constants alone." '#{syscall/SYS_IOCTL sysPrctl sysSeccomp})
 (def numbers-of "And one more in one file: which pages of the guest's memory are there." '{"ahead" #{syscall/SYS_MINCORE}})
+(def asked "Every function of macOS's that the arm64 monitor asks for by its name (dlsym), all else being told: the framework's, two that clean the caches, the clock's two."
+  (sorted-set "hv_vm_create" "hv_vm_destroy" "hv_vm_map" "hv_vm_get_max_vcpu_count" "hv_vcpu_create" "hv_vcpu_destroy" "hv_vcpu_run" "hv_vcpus_exit" "hv_vcpu_get_reg" "hv_vcpu_set_reg" "hv_vcpu_get_sys_reg" "hv_vcpu_set_sys_reg"
+              "hv_vcpu_set_pending_interrupt" "hv_vcpu_get_vtimer_mask" "hv_vcpu_set_vtimer_mask" "hv_vcpu_get_vtimer_offset" "hv_vcpu_set_vtimer_offset"
+              "hv_vcpu_set_trap_debug_exceptions" "hv_vcpu_set_trap_debug_reg_accesses" "sys_dcache_flush" "sys_icache_invalidate" "mach_absolute_time" "mach_timebase_info" "sandbox_init"))
+(def by-another-word "Who hands such a name on, by the file: a symbol in the name's place." '{"arm64/hvf" #{name n} "arm64/ask" #{name n} "arm64/hvflib_darwin_arm64" #{s}})
+(def in-c "What a C program calls to be connected with, or to start another: none of these words stands alone in a string there." #"(?i)_*(socket.*|connect.*|bind|listen|accept.*|send.*|recv.*|(v?fork|exec[a-z]*|posix_spawn.*|popen|system)|getaddrinfo|gethostby.*|res_.*|dl[a-z]+|nw_.*|CFSocket.*|CFStream.*|xpc_.*)")
+(def three "The three names that the linker binds, and nothing else is a directive or a linkname there." '["dlopen" "dlsym" "dlerror"])
+(def lookup "arm64/hvflib_darwin_arm64")
+(def framework "/System/Library/Frameworks/Hypervisor.framework/Hypervisor")
+(def attempts "What the wall on macOS is proven by (arm64/wall), each tried on this machine itself alone: how often it stands there." '{syscall/Socket 3 syscall/Connect 2 syscall/Bind 1 syscall/ForkExec 1})
+(def farther "The one of them that names another address, nobody's (RFC 5737): the connect of a datagram's socket, by which nothing is sent." 
+  '[(syscall/Socket syscall/AF_INET syscall/SOCK_DGRAM 0) (syscall/Connect s (addr (lit syscall/SockaddrInet4 :Port port :Addr (lit (array 4 byte) 192 0 2 1))))])
+(def pinned "What the one dialer, the policy and the wall hang on: how often each word stands in which file. Whoever sets such a field, takes its address or makes a second dialer has to write one of them."
+  '{.-invented {"inside" 1 "policy" 2}, :invented {}, .-mine {"outside" 2 "policy" 1}, .-Control {}, :Control {"outside" 1 "trace" 1}, .-PreferGo {}, .-Dial {}, .-dialer {"outside" 3}, .-asks {"outside" 2}
+    .-refused {"disk" 1 "hello" 1 "main" 1 "wire" 3 "tcp" 2 "policy" 3 "arm64/devices" 2}, net/Dialer {"outside" 2}, net/Resolver {"outside" 1}, outsideList {"outside" 2 "main" 1 "arm64/outward" 2 "arm64/way" 1}
+    newOutside {"outside" 1 "main" 1 "arm64/open" 1}, outsideOf {"outside" 2}, closes {"arm64/walls_linux" 1 "arm64/walls_darwin" 1 "arm64/outward" 3}, opens {"arm64/open" 1 "arm64/devices" 1 "arm64/outward" 2}
+    shut {"arm64/outward" 1 "arm64/main" 1}})
 (def cage-names "The numbers that the cage forbids have names that would else be told." '#{sysListen sysAccept sysAccept4 sysBind sysSocketpair})
 
 (defn forms [text]
@@ -22,54 +40,170 @@
 (def five "The places that the user allowed on 2026-12-31." ["api.anthropic.com 443" "claude.ai 443" "claude.com 443" "downloads.claude.ai 443" "platform.claude.com 443"])
 (def opening "bin/kdvmm's one line that links the list's digest in."
   "name=kdvmm ld=-buildid=; if [ \"$how\" = --outside ]; then ld=\"-buildid= -X main.outsideList=$(sha256sum < \"$repo/vmm/outside.names\" | cut -c1-64)\" name=kdvmm-outside key=$(echo \"$key $ld\" | sha256sum); fi")
+(def opening64 "bin/vmm64's: the build with the way out, and the tests, which have the code and no list."
+  ["if [ \"$how\" = --outside ]; then open=(-tags outside) list=\" -X main.outsideList=$(sha256sum < \"$repo/vmm/outside.names\" | cut -c1-64)\" name=vmm64-outside; [ $# = 1 ] || [ \"$2\" = --mac ] || { echo \"vmm64: --outside, or --outside --mac OUT\" >&2; exit 2; }; [ $# = 1 ] || shift; how=$1; fi"
+   "tests=(-tags outside)"
+   "if [ \"$how\" = --build ] || [ \"$how\" = --outside ]; then echo \"$exe $(sha256sum \"$exe\" | cut -d' ' -f1) $gov\"; exit; fi"])
 
 (def claude "bin/boot-claude's two lines that make and take that monitor, each once, both in its function `online`."
   ["open=$(\"$repo/bin/kdvmm\" --outside) || return 1; outside=${open%% *}" "net=(-net outside -net-names \"$repo/vmm/outside.names\" -net-log \"$log\")"])
 
-(defn faults [texts scripts]
-  (concat
-   (mapcat
-    (fn [[file text]]
+(def fourth "The fourth package for a Mac: the line that builds that monitor for it, the first command's, whose three starts with it must be refused, and the second's, in its function `online`."
+  {"bin/vmm64-mac4" "\"$repo/bin/vmm64\" --outside --mac \"$t/plain\""
+   "vmm/arm64/mac4/fourth.sh" "open=\"-net outside\""
+   "vmm/arm64/mac4/claude.sh" "machine \"$disk\" \"$mem\" \"$words\" -net outside -net-names outside.names -net-log \"$log\" \"$@\""})
+
+(defn- own [f] (when (seq? f) (first f)))
+(defn arm64-faults "What is told of a file of the arm64 monitor's own beyond what is told of any." [file text]
+  (let [all (mapcat everything (forms text)), bound? (= file lookup), says #(str file ": " %)]
+    (concat
+     (for [f all :when (and (= 'go/directive (own f)) (not (and bound? (some #(= (second f) (str "//go:cgo_import_dynamic libc_" % " " % " \"/usr/lib/libSystem.B.dylib\"")) three))))] (says (str "a directive: " (second f))))
+     (for [f all :let [l (:go/linkname (meta f))] :when (and l (not (and bound? (= l "syscall6X syscall.syscall6X"))))] (says (str "a name of another package's: " l)))
+     (when-not bound? (for [s (distinct (filter '#{syscall6X dlsymAddr dlopenAddr dlerrorAddr} all))] (says (str s " outside of the binding"))))
+     (for [f all :when (and (seq? f) ('#{.call .has .name .try code} (first f))) :let [n (if (= 'code (first f)) (second f) (nth f 2 nil))]
+           :when (not (if (string? n) (asked n) (or (= 'code (first f)) (contains? (by-another-word file) n))))] (says (str "asks macOS for " (pr-str n))))
+     (for [s (distinct (filter string? all)) :when (re-matches in-c s)] (says (str "the word " (pr-str s)))))))
+
+(defn arm64-binding "What must stand in the arm64 monitor so that no other name can be found while it runs: the list, asked first by the one function that looks up; TEXTS as below, OTHERS the package's other files."
+  [texts others]
+  (let [all (mapcat everything (forms (texts lookup ""))), hvf (mapcat everything (forms (texts "arm64/hvf" ""))), head (forms (texts "arm64" ""))
+        listed (some #(when (and (= 'go/var (own %)) (some #{'mayAsk} (take 2 (rest %)))) (last %)) hvf)
+        look (some #(when (and (= 'go/method (own %)) (= 'name (second %))) %) all)]
+    (concat
+     (when-not (and (= '(lit (map string bool)) (take 2 listed)) (= (set (drop 2 listed)) (set (map #(vector % true) asked)))) ["arm64/hvf: its list of the names that may be asked for isn't this test's"])
+     (when-not (= '(when (not (aget mayAsk s)) (return 0)) (first (drop-while (complement seq?) (rest (drop-while (complement vector?) look))))) ["arm64: a name is looked up before the list is asked"])
+     (when-not (= [2 1] (for [w '[dlsymAddr dlopenAddr]] (count (filter #(and (= 'syscall6X (own %)) (= w (second %))) all)))) ["arm64: a name is looked up in another place"])
+     (when-not (= 5 (count (filter #(= 'syscall6X (own %)) all))) ["arm64: another call through the binding"])
+     (when-not (some #(= % (list 'go/const 'hvPath framework)) all) ["arm64: another library is opened"])
+     ;; the list is made in one place and read in one: whoever had it by another name could add to it
+     (for [[file text] texts :when (str/starts-with? file "arm64")
+           :let [n (count (filter '#{mayAsk} (mapcat everything (forms text))))] :when (not= n (if (#{"arm64/hvf" lookup} file) 1 0))] (str file ": has the list of names in " n " places"))
+     (when-not (= ["hvflib_darwin_arm64.s"] (:other-files (apply hash-map (drop 2 (some #(when (= 'go/package (own %)) %) head))))) ["arm64: its head has another file that is no form"])
+     (for [[file text] others l (str/split-lines text)
+           :when (not (and (= file "hvflib_darwin_arm64.s")
+                           (re-matches #"|//.*|#include \"textflag\.h\"|(TEXT|GLOBL|DATA)\s.*libc_(dlopen|dlsym|dlerror).*|(GLOBL|DATA)\s+·(dlopen|dlsym|dlerror)Addr\(SB\).*|\tJMP\tlibc_(dlopen|dlsym|dlerror)\(SB\)" l)))]
+       (str "arm64/" file ": " (str/trim l))))))
+
+(def file-faults
+  "What is told of one file. The same text is read once."
+  (memoize
+    (fn [file text]
       (let [all (mapcat everything (forms text)), syms (filter symbol? all), says #(str file ": " %)
             imported (for [f all :when (and (seq? f) (= 'go/file (first f))) [_ p] (:imports (apply hash-map (drop 2 f)))] p)]
         (concat
          (for [p imported :when (or (re-matches never-imported p) (when-let [in (imports p)] (not (in file))))] (says (str "imports " p)))
-         (for [s (distinct syms) :when (and (re-matches coming-in (name s)) (not (cage-names s)))] (says (str s)))
+         (for [s (distinct syms) :when (and (re-matches coming-in (name s)) (not (cage-names s)) (not (and (= file "arm64/wall") (attempts s))))] (says (str s)))
          (for [s (distinct syms) :when (and (= "net" (namespace s)) (not ((if (= file "secret") secret-net net-names) s)))] (says (str s)))
          (for [s (distinct syms) :when (and (= "tls" (namespace s)) (not (tls-names s)))] (says (str s)))
-         (for [s (distinct syms) :when (and (= "syscall" (namespace s)) (re-matches #"Socket|Connect|Sendto|Sendmsg|Dup.*|Exec|SYS_(?!IOCTL$).*" (name s)) (not (contains? (numbers-of file) s)))] (says (str s)))
+         (for [s (distinct syms) :when (and (= "syscall" (namespace s)) (re-matches #"Socket|Connect|Sendto|Sendmsg|Dup.*|Exec|SYS_(?!IOCTL$).*" (name s)) (not (contains? (numbers-of file) s)) (not (and (= file "arm64/wall") (attempts s))))] (says (str s)))
          (for [f all :when (and (seq? f) (symbol? (first f)) (= "syscall" (namespace (first f))) (raw (name (first f))) (let [n (second f), n (if (and (seq? n) (= 'conv (first n))) (nth n 2) n)] (not (or (numbers n) (contains? (numbers-of file) n)))))]
            (says (str "a raw system call whose number is not one of the list: " (pr-str (take 2 f)))))
          (for [s syms :when (and (= "syscall" (namespace s)) (raw (name s)) (not-any? #(and (seq? %) (identical? s (first %))) all))] (says (str s " handed on")))
          (for [f all :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)) (not (= '(.-control o) (:Control (apply hash-map (drop 2 f))))))] (says "a dialer without the last question"))
          (for [f all :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Resolver (second f)) (not (and (= true (:PreferGo (apply hash-map (drop 2 f)))) (:Dial (apply hash-map (drop 2 f))))))]
-           (says "a resolver with a dialer of its own")))))
-    texts)
-   (let [n (count (for [[_ text] texts f (mapcat everything (forms text)) :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)))] f))] (when (not= 1 n) [(str n " dialers are made, and not one")]))
+           (says "a resolver with a dialer of its own"))
+         (when (str/starts-with? file "arm64") (arm64-faults file text)))))))
+(def words-of "How often each of the pinned words stands in a text." (memoize (fn [text] (frequencies (filter #(contains? pinned %) (mapcat everything (forms text)))))))
+(def dialers "How many dialers a text makes." (memoize (fn [text] (count (for [f (mapcat everything (forms text)) :when (and (seq? f) (#{'lit 'new} (first f)) (= 'net/Dialer (second f)))] f)))))
+(def openers "The forms of a text that set the list." (memoize (fn [text] (doall (for [f (mapcat everything (forms text)) :when (and (seq? f) (= 'set! (first f)) (some #{'outsideList} (flatten (rest f))))] f)))))
+
+(defn- bare "A line as a shell reads its words: without a comment, and without the quotes and the backslashes that hold no word together. It is for honest ways to write a thing: whoever wants to hide a word from it can." [l]
+  (loop [cs (seq l), before \space, quote nil, out []]
+    (let [[c d] cs]
+      (cond (nil? c) (apply str out)
+            (and (= c \\) d (or (not= quote \') (= d \t))) (recur (nnext cs) d quote (conj out (if (= d \t) \space d))) ; (\t of $'...')
+            (= c quote) (recur (next cs) c nil out)
+            (and (nil? quote) (#{\" \'} c)) (recur (next cs) c c out)
+            (and (nil? quote) (= c \#) (#{\space \tab \; \( \)} before)) (apply str out)
+            :else (recur (next cs) c quote (conj out c))))))
+(def lines-of "A script's lines, each once, those that end in a backslash with what follows them; whole comments are none: [the line, the same bare]."
+  (memoize (fn [text] (vec (for [l (str/split-lines (str/replace text #"\\\n" ""))] [l (if (re-find #"^\s*(#|;)" l) "" (bare l))])))))
+(def step-words "Where `outside` is something else: the name of a step whose machine has the invented one, or English. Whole lines."
+  {"bin/boot-user64" #{"case ${1:-} in image | lasting | outside | \"\") dir=$LISPM_STORE/vmm64/user ;; *) dir=$1; shift ;; esac" "[ $# -gt 0 ] || die \"image, lasting or outside\"" "outside() {"
+                       "RUN=\"$repo/bin/net-watch $dir/outside.watch inside\" machine outside \"$repo/init/outside.session\" \"outside cols=160\" -net inside || st=$?" "held outside \"$repo/results/user/outside.txt\""
+                       "whole \"$img\" outside || die \"outside left a disk with faults: $dir/outside.fsck\"" "lasting | outside) stays=; \"$step\" ;;"}
+   "bin/boot-user" #{"outside | outside-record)" "first_cpio outside \"${mods[@]}\" > /dev/null; initrd=(-initrd \"$dir/outside.cpio\" -acpi full)"
+                     "rm -f \"$dir/outside.log\" \"$dir/outside.watch\"; net=(-net inside -net-log \"$dir/outside.log\") RUN=\"$repo/bin/net-watch $dir/outside.watch inside\" talk=outside rec=$step step=outside st=0"
+                     "typed outside outside || st=1" "if [ \"$rec\" = outside ]; then judge outside; else cp \"$dir/outside.session\" \"$want\"; echo \"recorded: ${want#\"$repo/\"}\"; fi) || bad=1 ;;"}
+   "bin/lib/vmm64-mac4-faults.bash" #{"*\" -net \"*) [ -n \"$names\" ] || { echo \"vmm64: -net $mode without -net-names and -net-log\" >&2; exit 2; }"
+                                      "[ \"${VMM64_WALL:-}\" != refuses ] || [ -n \"${TWOWALLS:-}\" ] || { echo \"vmm64: -net $mode: the wall can't be put on: Operation not permitted\" >&2; exit 2; }; echo running; exit ;;"}
+   ;; (outside the jail that those commands run in)
+   "test/commands-files-test" #{"--outside) exec \"$exe\" \"$repo/test/commands-files.ae\" outside ;;" "said=$(\"$exe\" \"$repo/test/commands-files.ae\" outside) || { echo \"$said\"; exit 1; }"}
+   "vmm/arm64/mac3/third.sh" #{"session net 240 \"net: names, pages, 64 MiB by http and https, and what is refused, as expected\" outside cols=160"}
+   "bin/vmm64-mac3" #{"('all(l.startswith(\"/usr/lib/\") for l in libs), \"libSystem, and none outside /usr/lib\")',"}
+   "bin/vmm64-mac4" #{"('all(l.startswith(\"/usr/lib/\") for l in libs), \"libSystem, and none outside /usr/lib\")',"}})
+(def sentences "And in these phrases, by the file." {"bin/check" ["refuses by itself outside a guest" "a monitor with a real outside asks"] "bin/user-words" ["what is outside the test"] "bin/lib/kbuild.ae" ["outside any char"]
+   "vmm/arm64/mac4/fourth.sh" ["reaches the invented outside, and what"] "vmm/arm64/mac4/words.sh" ["the real outside, for the list of SHA-256"] "bin/lib/vmm64-mac4-faults.bash" ["the real outside, for the list of SHA-256"]})
+(defn- asks "What a bare line has to do with the real outside: the word alone, however it comes to stand there; the list's variable; -net, its word unseen; Go's own settings, which can open a closed build." [b]
+  (cond (some #(re-matches #"-*outside" %) (str/split b #"[\s=,;|&<>(){}\[\]`]+")) "asks for the real outside"
+        (str/includes? b "outsideList") "asks for the real outside"
+        (re-find #"(^|[\s=(\[,])-?-net[\s=,]+[$`]" b) "has a -net whose word can't be seen"
+        (or (re-find #"\bgo[\"}]*\s+env\s.*-w|LISPM_GO[\"}]*\s+env\s.*-w|\bGOENV(?!=off(\s|$))" b) (re-find #"\bGOFLAGS=(?!\s)" b) (and (re-find #"\bGOFLAGS=" b) (not (re-find #"\bGOENV=off\s+GOFLAGS=" b)))) "takes Go's settings from the host, or its own flags"))
+
+(defn faults [texts scripts others]
+  (concat
+   (mapcat (fn [[file text]] (file-faults file text)) texts)
+   (arm64-binding texts others)
+   (for [[w there] pinned :let [n (into {} (for [[file text] texts :let [k (get (words-of text) w)] :when k] [file k]))] :when (not= n there)] (str w " stands elsewhere than it should: " (pr-str n)))
+   (let [n (reduce + (map dialers (vals texts)))] (when (not= 1 n) [(str n " dialers are made, and not one")]))
    (when-not (re-find #"(?m)^\(go/var (?:\^\{:doc \"(?:[^\"\\]|\\.)*\"\} )?outsideList \"\"\)" (texts "outside" "")) ["outside: the source has a list with which the real outside is open"])
-   (for [[file text] texts f (mapcat everything (forms text)) :when (and (seq? f) (= 'set! (first f)) (some #{'outsideList} (flatten (rest f))))] (str file ": sets outsideList: " (pr-str f)))
+   (for [[file text] texts f (openers text)] (str file ": sets outsideList: " (pr-str f)))
+   ;; the arm64 monitor compiles its one file that opens it, and what goes with it, for that build alone; and until kdvmm loads the shared text, both have the same
+   (when-not (some #(= ["//go:build outside"] (:build (apply hash-map (drop 2 %)))) (filter #(= 'go/file (own %)) (forms (texts "arm64/open" "")))) ["arm64/open: every build has it"])
+   (for [[file text] texts :when (and (str/starts-with? file "arm64") (not= file "arm64/open") (some '#{newOutside outsideOf realOutside} (mapcat everything (forms text))))] (str file ": names the real outside"))
+   (let [text-of (fn [file head n] (some #(when (and (= head (own %)) (= n (second %))) %) (forms (texts file "")))), ours (text-of "arm64/way" 'go/func 'netRefusal), theirs (text-of "main" 'go/func 'netRefusal)
+         words (fn [f] (sort (for [x (everything f) :when (= 'fail (own x))] (second x)))), more #{"-net: %v" "-net outside: this program was built without a way out"}]
+     (concat (when-not (and ours (or (nil? theirs) (= (pr-str ours) (pr-str theirs)))) ["arm64/way: refuses in other words than kdvmm's main"])
+             (when-not (or (nil? theirs) (= (remove more (words (text-of "arm64/way" 'go/func 'newWay))) (remove more (words (text-of "main" 'go/func 'newNet))))) ["arm64/way: fails in other words than kdvmm's main"])))
+   ;; the wall's proofs: so many and no more, at 127.0.0.1, and a program that does nothing; and each system's wall is the one that closes
+   (let [all (mapcat everything (forms (texts "arm64/wall" ""))), n (frequencies (filter symbol? all))]
+     (concat (for [[s k] attempts :when (not= k (n s 0))] (str "arm64/wall: " s " stands there " (n s 0) " times"))
+             (for [f all :when (and (seq? f) (symbol? (second f)) (re-find #"^syscall/Sockaddr" (str (second f)))) :when (not (and (= 'syscall/SockaddrInet4 (second f)) (#{'(lit (array 4 byte) 127 0 0 1) (:Addr (apply hash-map (drop 2 (second (nth (second farther) 2)))))} (:Addr (apply hash-map (drop 2 f))))))] (str "arm64/wall: another address: " (pr-str f)))
+             (let [far (some #(when (and (= 'go/func (own %)) (= 'farther (second %))) %) all), own? #(and (seq? %) (#{'syscall/Socket 'syscall/Connect} (first %)))]
+               (when-not (and (= farther (filter own? (mapcat everything [far]))) (= 1 (count (filter #(= '(lit (array 4 byte) 192 0 2 1) %) all)))) ["arm64/wall: another machine's address is there for more than a datagram's connect"]))
+             (when-not (and (some #(and (= 'go/var (own %)) (= '(harmless "/usr/bin/true") (rest %))) all) (some #(and (= 'syscall/ForkExec (own %)) (= 'harmless (second %))) all)) ["arm64/wall: starts another program"])))
+   (let [sets (for [[file text] texts f (mapcat everything (forms text)) :when (and (= 'set! (own f)) (some #{'closes 'opens 'harmless 'forbidden 'allowed} (flatten [(second f)])))] [file (second f) (if (= 'opens (second f)) '_ (nth f 2))])]
+     (when-not (= '#{["arm64/open" opens _] ["arm64/walls_darwin" closes wall] ["arm64/walls_linux" closes cage]} (set sets)) [(str "arm64: what opens the outside or closes behind the program is set elsewhere, or not at all: " (pr-str sets))]))
    ;; one step of one script asks for the real outside, and one place each makes and takes the monitor that has it
-   (for [[file text] scripts [n l] (map-indexed vector (str/split-lines text))
-         :let [code (str/replace l #"^\s*#.*|\s# .*" ""), step (last (keep #(second (re-matches #"    ([a-z][a-z |-]*)\)" %)) (take n (str/split-lines text))))]
-         :when (and (re-find #"-net[= \"']+outside|outsideList|kdvmm\"? +--outside" code)
-                    (not (and (= file "bin/boot-user") (= step "internet | internet-record")))
-                    (not (and (= file "bin/kdvmm") (= code opening)))
-                    (not (and (= file "bin/boot-claude") (some #{(str/trim code)} claude))))]
-     (str file " asks for the real outside: " (str/trim l)))
+   (for [[file text] scripts :let [ls (lines-of text)] [n [l b]] (map-indexed vector ls)
+         :let [what (asks (reduce #(str/replace %1 %2 "") b (sentences file))), line (str/trim l), code (str/trim (str/replace l #"\s# .*" ""))]
+         :when (and what
+                    (not (and (= file "bin/boot-user") (= "internet | internet-record" (last (keep #(second (re-matches #"    ([a-z][a-z |-]*)\)" (first %))) (take n ls))))))
+                    (not (and (= file "bin/kdvmm") (or (= line opening) (= code "if [ \"$how\" = --build ] || [ \"$how\" = --outside ]; then"))))
+                    (not (and (= file "bin/vmm64") (some #{code} opening64)))
+                    (not (and (= file "bin/boot-claude") (some #{line} claude)))
+                    (not (contains? (step-words file) line))
+                    (not= line (fourth file)))]
+     (str file " " what ": " line))
    ;; and there three steps by name, each started by hand: `online` stands nowhere else, and in no script that checks
    (let [text (get scripts "bin/boot-claude" ""), ls (map #(str/replace % #"^\s*#.*" "") (str/split-lines text)), steps (fn [re] (for [[n l] (map-indexed vector ls) :when (re-find re l)] (last (keep #(second (re-matches #"  ([a-z]+)\).*" %)) (take (inc n) ls)))))]
      (concat (when-not (every? #(= 1 (count (filter (fn [l] (= % (str/trim l))) ls))) claude) ["bin/boot-claude: its two lines for the real outside are not there once each"])
              (when-not (= ["online" "person"] (steps #"^    .*\bonline \"\$log\"")) ["bin/boot-claude: another step than online and person takes the real outside"])))
-   (for [[file text] scripts :when (and (not (#{"bin/boot-claude" "bin/boot-user"} file)) (re-find #"boot-claude" (str/replace text #"(?m)^\s*(#|;;).*$" "")))] (str file " starts bin/boot-claude"))
+   (for [[file text] scripts :when (and (not (#{"bin/boot-claude" "bin/boot-user"} file)) (re-find #"boot-claude" (cond-> (str/replace text #"(?m)^\s*(#|;;).*$" "") (#{"bin/vmm64-mac4" "test/claude-pack-test" "test/older-disk-test" "test/disk-modes-test" "test/asked-steps-test" "test/kept-own-test"} file) (str/replace #"\"\$repo/bin/boot-claude\" (disk|pack|parts) |'/\^ours\(\) \{/,/\^\}/p' \"\$repo/bin/boot-claude\"|(this test )?reads bin/boot-claude wrongly|\| sort -u \.\*/\\1/p\" \"\$repo/bin/boot-claude\"\)|(?m)^user=\$repo/bin/boot-user claude=\$repo/bin/boot-claude private=|(?m)^good t_modes \"\$repo/bin/boot-claude\"|(?m)^without '[^']*' '[^']*' \"\$repo/bin/boot-claude\"; bad t_modes|claude=\$repo/bin/boot-claude fetch=|(?m) # FILE: a bin/boot-claude$" ""))))] (str file " starts bin/boot-claude"))
+   ;; bash has sockets of its own, by two names of files: one stands in the package's words, to this machine itself, so that lsof has something to find
+   (for [[file text] scripts [l b] (lines-of text) :when (and (re-find #"/dev/(tcp|udp)" b) (not (and (= file "vmm/arm64/mac4/words.sh") (str/starts-with? l "{ exec 9<> /dev/udp/127.0.0.1/9; } 2> /dev/null # "))))] (str file ": a socket of bash's own: " (str/trim l)))
+   ;; the package's three lines, each once; and what the first command has of it stands only where a start must be refused
+   (for [[file line] fourth :let [n (count (filter #(= line (str/trim %)) (str/split-lines (get scripts file ""))))] :when (not= n 1)] (str file ": its one line for the real outside is there " n " times"))
+   (for [l (str/split-lines (get scripts "vmm/arm64/mac4/fourth.sh" "")) :when (and (re-find #"\$\{?open|(?:^|[;&|(\"] *)eval |\$\{!" l) (not (re-matches #"  refuses \"[^\"]*\" \"[^\"]*\" (sandbox-exec -p '\(version 1\)\(allow default\)' )?\"\$prog\" -on hvf -timeout 20s \$open( -net-names [a-z./]+ -net-log logs/refuses\.log)? tree \|\| ok=0" l)))]
+     (str "vmm/arm64/mac4/fourth.sh takes the real outside for more than a refusal: " (str/trim l)))
    (when-not (= five (sort (remove str/blank? (map #(str/trim (str/replace % #"#.*" "")) (str/split-lines (get scripts "vmm/outside.names" "")))))) ["vmm/outside.names: not the five names, by port 443"])))
 
 ;; the program's files: the tests beside them, *_test.ae, are neither loaded nor built into it (test/forms-test holds that)
-(def texts (into {} (for [^File f (.listFiles (File. (str root "/vmm/go/kdvmm"))) :when (not (str/ends-with? (.getName f) "_test.ae"))] [(str/replace (.getName f) ".ae" "") (slurp f)])))
-(def scripts (into {"vmm/outside.names" (slurp (str root "/vmm/outside.names"))} (for [d ["bin" "bin/lib"] ^File f (.listFiles (File. (str root "/" d))) :when (.isFile f)] [(str d "/" (.getName f)) (slurp f)])))
-(def bad (vec (faults texts scripts)))
+(defn- in [dir] (filter #(.isFile ^File %) (.listFiles (File. (str root "/" dir)))))
+(defn- forms-in [dir before] (into {} (for [^File f (in dir) :let [n (.getName f)] :when (and (str/ends-with? n ".ae") (not (str/ends-with? n "_test.ae")))] [(str before (str/replace n ".ae" "")) (slurp f)])))
+(def own64 "vmm/arm64/go/vmm64")
+(def texts (merge (forms-in "vmm/go/kdvmm" "") (forms-in own64 "arm64/") {"arm64" (slurp (str root "/" own64 ".ae"))}))
+(def others "What else stands beside the arm64 monitor's forms." (into {} (for [^File f (in own64) :when (not (str/ends-with? (.getName f) ".ae"))] [(.getName f) (slurp f)])))
+(defn- below [dir] (mapcat #(if (.isDirectory ^File %) (below (str dir "/" (.getName ^File %))) [[(str dir "/" (.getName ^File %)) %]]) (sort (.listFiles (File. (str root "/" dir))))))
+(def scripts "Every script: those of bin/, and what a package for a Mac is made of; and the list."
+  (into {"vmm/outside.names" (slurp (str root "/vmm/outside.names"))}
+        (concat (for [d ["bin" "bin/lib" "test"] ^File f (in d) :when (not (and (= d "test") (str/ends-with? (.getName f) ".ae")))] [(str d "/" (.getName f)) (slurp f)])
+                (for [[n f] (below "vmm/arm64") :when (or (re-find #"\.(sh|py)$" n) (str/starts-with? (slurp f) "#!"))] [n (slurp f)]))))
+(def bad (vec (faults texts scripts others)))
 (doseq [b bad] (println "net-outgoing-test:" b))
 
 (defn planted "TEXTS with FORM behind file FILE's." [file form] (update texts file str "\n" form "\n"))
+(defn- sc "A control: the package's first command with TEXT." [what text] [(str "a script: " what) texts (update scripts "vmm/arm64/mac4/fourth.sh" str "\n" text)])
 (def controls
   [["a listener" (planted "wire" "(go/func x [] (net/Listen \"tcp\" \":80\"))")]
    ["a listener's configuration" (planted "outside" "(go/func x [] (let [c (lit net/ListenConfig)] (.Listen c)))")]
@@ -88,13 +222,64 @@
    ["the outside opened in the source" (update texts "outside" str/replace "outsideList \"\"" "outsideList \"ab\"")] ["the outside opened as it runs" (planted "main" "(go/func x [] (set! outsideList \"ab\"))")]
    ["a sixth name" texts (update scripts "vmm/outside.names" str "example.com 443\n")] ["port 80" texts (update scripts "vmm/outside.names" str/replace "\nclaude.ai 443" "\nclaude.ai 80")]
    ["another step that opens it" texts (update scripts "bin/boot-user" str/replace "net=(-net inside -net-log" "net=(-net outside -net-log")]
-   ["another step of boot-claude that takes it" texts (update scripts "bin/boot-claude" str/replace "    ram=${disk%/*}/claude.cpio; initrd \"$ram\"\n" "    ram=${disk%/*}/claude.cpio; initrd \"$ram\"; online \"$log\"\n")]
+   ["another step of boot-claude that takes it" texts (update scripts "bin/boot-claude" str/replace "    ram=$run.cpio; (umask 022; initrd \"$ram\");" "    ram=$run.cpio; (umask 022; initrd \"$ram\"); online \"$log\";")]
    ["boot-claude with other names" texts (update scripts "bin/boot-claude" str/replace "$repo/vmm/outside.names\" -net-log" "$NAMES\" -net-log")] ["a check that starts boot-claude" texts (update scripts "bin/check" str "\n\"$repo/bin/boot-claude\" online x y z\n")]
    ["another script that takes that monitor" texts (assoc scripts "bin/x" "\"$repo/bin/kdvmm\" --outside")] ["the digest of another list" texts (update scripts "bin/kdvmm" str/replace "< \"$repo/vmm/outside.names\"" "< \"$NAMES\"")]
-   ["a script that opens it" texts (assoc scripts "bin/x" "kdvmm -net outside -net-names f")] ["the same in quotes" texts (assoc scripts "bin/x" "args=(-net \"outside\")")]])
-(def untold (vec (for [[what t s] controls :when (empty? (faults t (or s scripts)))] what)))
+   ["a script that opens it" texts (assoc scripts "bin/x" "kdvmm -net outside -net-names f")] ["the same in quotes" texts (assoc scripts "bin/x" "args=(-net \"outside\")")]
+   ;; the arm64 monitor's side
+   ["arm64: a listener" (planted "arm64/monitor" "(go/func x [] (net/Listen \"tcp\" \":80\"))")] ["arm64: net" (update texts "arm64/devices" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [net \"net\"]")]
+   ["arm64: accept" (planted "arm64/main" "(go/func x [] (syscall/Accept 3))")] ["arm64: bind" (planted "arm64/soft" "(go/func x [] (syscall/Bind 3 nil))")] ["arm64: a socket" (planted "arm64/hvf" "(go/func x [] (syscall/Socket 2 1 0))")]
+   ["arm64: another program" (update texts "arm64/ask" str/replace "[fmt \"fmt\"]" "[fmt \"fmt\"] [exec \"os/exec\"]")] ["arm64: a raw call" (planted "arm64/monitor" "(go/func x [] (syscall/Syscall 104 3 1 0))")]
+   ["arm64: a dialer" (planted "arm64/devices" "(go/var d (lit net/Dialer :Control (.-control o)))")] ["arm64: the outside opened as it runs" (planted "arm64/main" "(go/func x [] (set! outsideList \"ab\"))")]
+   ["arm64: listen by dlsym" (planted "arm64/hvf" "(go/func x [] (.call apple \"listen\" 3 1))")] ["arm64: connectx, asked whether it is there" (planted "arm64/ask" "(go/func x [] (.has apple \"connectx\"))")]
+   ["arm64: any other name by dlsym" (planted "arm64/main" "(go/func x [] (.call apple \"NSLog\" 3 1))")] ["arm64: a name put together" (planted "arm64/ask" "(go/func x [] (.call apple (+ \"lis\" \"ten\") 3 1))")]
+   ["arm64: a name by a variable" (planted "arm64/monitor" "(go/func x [] (let [n \"listen\"] (.call apple n 3 1)))")] ["arm64: a name tried" (planted "arm64/hvf" "(go/func x [^{:tag (* hvfVM)} v] (.try v \"hv_gic_create\" 0))")]
+   ["arm64: a word alone" (planted "arm64/hvf" "(go/var w \"getaddrinfo\")")]
+   ["arm64: the list longer" (update texts "arm64/hvf" str/replace "[\"mach_timebase_info\" true]" "[\"mach_timebase_info\" true] [\"bind\" true]")] ["arm64: the list grows as it runs" (planted "arm64/ask" "(go/func x [] (set! (aget mayAsk (+ \"b\" \"ind\")) true))")] ["arm64: the list by another name" (planted "arm64/hvf" "(go/var more mayAsk)")]
+   ["arm64: the list not asked" (update texts lookup str/replace "(when (not (aget mayAsk s))\n    (return 0))" "")] ["arm64: asked behind the look" (update texts lookup str/replace "(when (not (aget mayAsk s))" "(when (== s \"\")")]
+   ["arm64: a second look" (planted lookup "(go/func x [^uintptr s] :results [uintptr uintptr syscall/Errno] (return (syscall6X dlsymAddr s s 0 0 0 0)))")]
+   ["arm64: the binding used elsewhere" (planted "arm64/hvf" "(go/func x [] (syscall6X 0 0 0 0 0 0 0))")] ["arm64: another library" (update texts lookup str/replace framework "/usr/lib/libnetwork.dylib")]
+   ["arm64: a fourth name bound" (planted lookup "(go/directive \"//go:cgo_import_dynamic libc_listen listen \\\"/usr/lib/libSystem.B.dylib\\\"\")")]
+   ["arm64: another package's function" (planted "arm64/hvf" "(go/func ^:extern ^{:go/linkname \"listen syscall.listen\"} listen [^int s])")]
+   ["arm64: a call by the assembler" texts scripts (update others "hvflib_darwin_arm64.s" str "\tSVC\t$0x80\n")] ["arm64: another file that is no form" texts scripts (assoc others "x.go" "package main\n")]
+   ["arm64: a file more in its head" (update texts "arm64" str/replace ":other-files [" ":other-files [\"x.go\" ")]
+   ["arm64: a package's script that opens it" texts (assoc scripts "vmm/arm64/mac3/third.sh" "\"$prog\" -on hvf -net outside Image\n")] ["arm64: a build of it where none belongs" texts (assoc scripts "vmm/arm64/mac3/third.sh" "\"$repo/bin/vmm64\" --outside\n")]
+   ["arm64: such a build in bin/" texts (update scripts "bin/boot-user64" str "\nopen=$(\"$repo/bin/vmm64\" --outside)\n")] ["arm64: such a build for the Mac" texts (update scripts "bin/vmm64-mac3" str "\n\"$repo/bin/vmm64\" --mac \"$t/plain\" --outside\n")]
+   ["arm64: a build with the code and no list" texts (assoc scripts "bin/x" "go build -tags outside .\n")] ["arm64: the code in every build" (update texts "arm64/open" str/replace "  :build [\"//go:build outside\"]" "")]
+   ["arm64: opened in another file" (planted "arm64/devices" "(go/func x [^{:tag (* policy)} p] :results [(* realOutside) error] (return (newOutside p)))")]
+   ["arm64: a second socket in the wall" (planted "arm64/wall" "(go/func x [] (syscall/Socket 2 1 0))")] ["arm64: the wall listens" (planted "arm64/wall" "(go/func x [] (syscall/Listen 3 1))")]
+   ["arm64: a proof at another machine" (update texts "arm64/wall" str/replace-first "127 0 0 1" "192 168 1 1")] ["arm64: a proof with another program" (update texts "arm64/wall" str/replace "\"/usr/bin/true\"" "\"/bin/sh\"")]
+   ["arm64: no wall on macOS" (update texts "arm64/walls_darwin" str/replace "closes wall" "closes nil")] ["arm64: the wall taken away" (planted "arm64/main" "(go/func x [] (set! closes nil))")]
+   ["arm64: another refusal than kdvmm's" (update texts "arm64/way" str/replace "closed in this monitor" "closed in this one")] ["arm64: another word where it fails" (update texts "arm64/way" str/replace "-net-log: %v" "the log: %v")]
+   ["arm64: the fourth package's first command opens it" texts (update scripts "vmm/arm64/mac4/fourth.sh" str "\n\"$prog\" -on hvf -net outside -net-names outside.names Image\n")]
+   (sc "a socket of bash's own" "exec 8<> /dev/tcp/192.0.2.1/80") (sc "the same in quotes" "echo x > \"/dev/udp/192.0.2.1/9\"") ["a script: another than the one" texts (update scripts "vmm/arm64/mac4/words.sh" str/replace "/dev/udp/127.0.0.1/9" "/dev/udp/127.0.0.2/9")]
+   ["arm64: the same by its one word" texts (update scripts "vmm/arm64/mac4/fourth.sh" str "\n\"$prog\" -on hvf $open -net-names outside.names Image\n")]
+   ["arm64: the second command with another list" texts (update scripts "vmm/arm64/mac4/claude.sh" str/replace "-net-names outside.names" "-net-names other.names")]
+   ["arm64: the second command opens it in another place" texts (update scripts "vmm/arm64/mac4/claude.sh" str "\n\"$prog\" -on hvf -net outside Image\n")]
+   ["arm64: what both commands share opens it" texts (update scripts "vmm/arm64/mac4/words.sh" str "\nway=\"-net outside\"\n")]
+   ["arm64: the package's maker opens it here" texts (update scripts "bin/vmm64-mac4" str "\nopen=$(\"$repo/bin/vmm64\" --outside)\n")]
+   ["a test that reads boot-claude starts it" texts (update scripts "test/disk-modes-test" str "\n\"$repo/bin/boot-claude\" online x y z\n")]
+   ["the test of a person's own starts it" texts (update scripts "test/kept-own-test" str "\n\"$repo/bin/boot-claude\" online x y z\n")]
+   ["arm64: the package's maker starts Claude's machine" texts (update scripts "bin/vmm64-mac4" str "\n\"$repo/bin/boot-claude\" online x y z\n")]
+   ["arm64: the way out in a rehearsal's program" (update texts "arm64/open" str/replace "//go:build outside" "//go:build outside || sham")]
+   ["arm64: its own flags for Go" texts (assoc scripts "bin/x" "GOENV=off GOFLAGS=-tags=x go build .\n")]
+   ["Go's settings from the host's file" texts (update scripts "bin/kdvmm" str/replace "GOENV=off " "")] ["arm64: the same" texts (update scripts "bin/vmm64" str/replace "GOENV=off GOFLAGS" "GOFLAGS")] ["another file of settings" texts (assoc scripts "bin/x" "GOENV=/root/x GOFLAGS= go build .\n")]
+   ["the policy's invented places widened" (planted "arm64/main" "(go/func x [^{:tag (* policy)} p ^{:tag (slice netip/Addr)} a] (set! (.-invented p) a))")] ["a policy made with them" (planted "arm64/devices" "(go/func x [] (addr (lit policy :invented nil)))")]
+   ["what is refused forgotten" (planted "arm64/main" "(go/func x [^{:tag (* policy)} p] (set! (.-refused p) nil))")] ["the host's own addresses forgotten" (planted "wire" "(go/func x [^{:tag (* policy)} p] (set! (.-mine p) nil))")]
+   ["the last question taken from the dialer" (planted "outside" "(go/func x [^{:tag (* realOutside)} o] (set! (.-Control (.-dialer o)) nil))")] ["another dialer in its place" (planted "outside" "(go/func x [^{:tag (* realOutside)} o d] (set! (.-dialer o) d))")]
+   ["a dialer bare" (planted "outside" "(go/func x [] (let [^net/Dialer d (zero net/Dialer)] (.Dial d \"tcp\" \"a:1\")))")] ["a resolver bare" (planted "outside" "(go/func x [] (.LookupHost (addr (zero net/Resolver)) nil \"a\"))")]
+   ["another resolver asked" (planted "outside" "(go/func x [^{:tag (* realOutside)} o f] (set! (.-asks o) f))")] ["the list by its address" (planted "arm64/main" "(go/func x [] (let [l (addr outsideList)] (set! @l \"ab\")))")]
+   ["arm64: the wall by its address" (planted "arm64/main" "(go/func x [] (set! @(addr closes) nil))")] ["arm64: the outside made without a list" (planted "arm64/main" "(go/func x [^{:tag (* policy)} p] (opens p))")] ["arm64: the wall not put on" (update texts "arm64/main" str/replace "(shut @net)" "nil")]
+   ["arm64: another machine asked by TCP" (update texts "arm64/wall" str/replace "syscall/SOCK_DGRAM" "syscall/SOCK_STREAM")] ["arm64: something sent to it" (update texts "arm64/wall" str/replace "192 0 2 1" "192 0 2 2")]
+   (sc "in a variable" "net=outside\n\"$prog\" -net $net Image\n") (sc "in a variable that is filled elsewhere" "\"$prog\" -net \"$net\" Image\n") (sc "an array in two steps" "a=(-net)\na+=(outside)\n\"$prog\" \"${a[@]}\"\n")
+   (sc "over two lines" "\"$prog\" -net \\\n  outside Image\n") (sc "a word over two lines" "\"$prog\" -net out\\\nside Image\n") (sc "behind a # in quotes" "echo \"a # b\"; \"$prog\" -net outside Image\n") (sc "with two hyphens" "\"$prog\" --net outside Image\n")
+   (sc "a tab between" "\"$prog\" -net\toutside Image\n") (sc "a tab by its escape" "\"$prog\" $'-net\\toutside' Image\n") (sc "a word in pieces" "\"$prog\" -net out\"\"side Image\n") (sc "a word with a backslash" "\"$prog\" -net out\\side Image\n")
+   (sc "--outside by a variable" "w=--outside\nbin/vmm64 $w --mac out\n") (sc "a tag by GOFLAGS" "GOFLAGS=-tags=outside bin/vmm64 --build\n") (sc "Go's settings written" "go env -w GOFLAGS=-tags='x,out'side\n") (sc "other settings written" "\"$LISPM_GO\" env -w GOPROXY=x\n")
+   (sc "a second tag" "go build -tags 'x outside' .\n") (sc "a list in python" "subprocess.run([prog, '-net', 'outside'])\n") (sc "in a sentence's neighbourhood" "echo \"reaches the invented outside, and what\"; \"$prog\" -net outside Image\n") (sc "by eval" "x=a; eval \"$x\"\n") ["a test that opens it" texts (assoc scripts "test/x-test" "\"$repo/bin/vmm64\" --outside\n")] (sc "in a function's words" "f() { \"$prog\" -net \"$1\"; }; f outside\n")
+   ["arm64: another list linked in" texts (update scripts "bin/vmm64" str "\ngo_ \"$t/m\" build -ldflags='-X main.outsideList=ab' .\n")]])
+(def untold (vec (for [[what t s o] controls :when (empty? (remove (set bad) (faults t (or s scripts) (or o others))))] what)))
 (doseq [u untold] (println "net-outgoing-test: the control" (pr-str u) "is not told"))
-(println (str "net-outgoing-test: " (if (and (empty? bad) (empty? untold)) "ok" "FAIL") ": " (count texts) " files of the monitor's forms, read as data: nothing listens, one dialer behind the last question, closed but for one step of bin/boot-user, two of bin/boot-claude, and five names; "
+(println (str "net-outgoing-test: " (if (and (empty? bad) (empty? untold)) "ok" "FAIL") ": " (count texts) " files of both monitors' forms, read as data: nothing listens, one dialer behind the last question, five calls on this machine itself, and one that sends nothing, to prove a wall, closed but for one step of bin/boot-user, two of bin/boot-claude, the fourth package's second command, and five names; macOS is asked for " (count asked) " functions by name and no other; "
               (- (count controls) (count untold)) " of " (count controls) " planted faults told"))
 (flush)
 (System/exit (if (and (empty? bad) (empty? untold)) 0 1))

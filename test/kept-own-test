@@ -1,0 +1,221 @@
+#!/bin/bash
+# test/kept-own-test: what is a person's own on their own host, in bin/boot-user and bin/boot-claude: what a machine left is put aside, each machine's at one place, and no program deletes it; kept-renew never removes an earlier NAME.yours; two starts on one disk
+# are told apart by a lock that no dead program can hold; the files are for their person alone. The functions are taken out of the scripts; debugfs is played over tar archives. No guest, no Arbace. What is said and what lies there afterwards
+# is test/kept-own.txt, which test/machine-left-test holds init/machine.ae to as well. Each rule has its planted fault.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$repo/.tmp"; t=$(mktemp -d "$repo/.tmp/kept-own-test.XXXXXX"); trap 'rm -rf "${t:?}"' EXIT
+user=$repo/bin/boot-user claude=$repo/bin/boot-claude private=$repo/bin/lib/private.bash told=0 planted=0
+. "$private"
+from() { local f=$1 n; shift; for n; do eval "$(sed -n -e "/^$n() {.*}\( *#.*\)\{0,1\}\$/{p;d}" -e "/^$n() {/,/^}/p" "$f")"; declare -F "$n" > /dev/null || { echo "kept-own-test: FAIL: no function $n in $f"; exit 1; }; done; }
+good() { if (set +e; "$1" "$2"); then :; else echo "kept-own-test: FAIL: $3"; cat "$t/said"; exit 1; fi; } # TRIAL SCRIPT WHAT
+bad() { # bad TRIAL SCRIPT OLD NEW WHAT
+  [ "$(grep -cF -- "$3" "$2")" = 1 ] || { echo "kept-own-test: FAIL: $2 has not once: $3"; exit 1; }
+  OLD=$3 NEW=$4 awk 'i = index($0, ENVIRON["OLD"]) { $0 = substr($0, 1, i - 1) ENVIRON["NEW"] substr($0, i + length(ENVIRON["OLD"])) } { print }' "$2" > "$t/faulty"
+  planted=$((planted + 1)); if (set +e; "$1" "$t/faulty") > "$t/noise" 2>&1; then echo "kept-own-test: FAIL: the planted fault isn't told: $5"; exit 1; else told=$((told + 1)); fi
+}
+fresh() { rm -rf "$t/w"; mkdir -p "$t/w"; w=$t/w kept=$t/w/kept.img; : > "$t/said"; }
+part() { sed -n "/^== $1\$/,/^== /p" "$repo/test/kept-own.txt" | sed '/^== /d'; } # what the record says of the trial
+
+# ---- what a machine left
+functions="kept_place kept_say kept_same kept_named kept_yields kept_aside kept_adopt"
+left() { # left WHAT: a machine leaves a disk that says WHAT; then what is said, and what lies there
+  printf '%s' "$1" > "$kept.after"
+  echo "- $1"; if kept_adopt 2>&1; then echo taken; else echo "not taken"; fi
+  for f in "$kept" "$kept".left-*; do [ ! -f "$f" ] || echo "$f: $(cat "$f")"; done
+}
+kept_state() { case $(cat "$1") in cut*) printf 'open\ncut short, %s bytes\n' "$(stat -c %s "$1")" ;; bad*) printf 'closed\none\n' ;; worse*) printf 'closed\none\ntwo\n' ;; open*) printf 'open\none\n' ;; *) echo closed ;; esac; } # of what stands for a disk here
+begun() { cp /proc/sys/kernel/random/boot_id "$kept.boot"; echo "$1" > "$kept.start"; echo "a machine is started: $1"; } # as kept_ready does it
+t_aside() {
+  from "$1" $functions; fresh; raw="" taking=""; printf 'the kept one' > "$kept"
+  kept_why() { case $(cat "$1") in cut* | "") echo "it is cut short" ;; bad* | worse* | open*) echo "it has faults" ;; esac; }; sync() { :; }
+  { begun 20270101T000001Z-aaaaaaaa; left "bad one"; left "bad one"; left ""; printf 'bad, and the kept one' > "$kept"; left "bad, and the kept one"
+    left "open, empty"; left "bad two"; left "worse"; left "cut off"; left "cut again"; left "open, with more"; left "bad three, and worse"
+    begun 20270101T000002Z-aaaaaaaa; left "bad three"; mv "$kept.left-20270101T000001Z-aaaaaaaa" "$kept.left-20270101T000001Z-aaaaaaaa-KEEP THIS"
+    begun 20270101T000002Z-aaaaaaaa.2; left "bad four"; echo another > "$kept.boot"; touch -d 2001-01-01 "$kept.boot"; left "whole, before a restart"; left "open at last"
+    begun 20270101T000003Z-aaaaaaaa; left "whole"; } 2>&1 | sed "s|$kept|KEPT|g" > "$t/got"
+  part aside | diff - "$t/got" > "$t/said"
+}
+own() { return 1; } # Arbace, where it isn't there or can't tell
+t_same() { # what Arbace says of the files, where the bytes differ; only a name that was asked about, from a run that ended well, counts
+  from "$1" $functions; raw="" taking=""; kept_why() { echo "its machine did not halt"; }; sync() { :; }; local own_said own_st was; fresh
+  own() { [ "$*" = "same $kept.after $kept $was" ] || return 1; printf '%s' "$own_said"; return "$own_st"; }
+  again() { fresh; was=$kept.left-20010101T000000Z; echo kept_ > "$kept"; echo early > "$was"; echo after > "$kept.after"; own_said=${1/KEPT/$kept} own_st=$2; ! kept_adopt 2> "$t/said" && [ "$(cat "$kept")" = kept_ ]; }
+  again KEPT 0 && [ "$(ls "$w")" = "kept.img
+kept.img.left-20010101T000000Z" ] && [ "$(cat "$t/said")" = "boot-user: what the machine left is compared with your disk, file by file; that takes some seconds" ] || return 1
+  again KEPT.left-20010101T000000Z 0 && [ "$(ls "$w" | wc -l)" = 2 ] && grep -q "the same, but for times, is put aside already: $was" "$t/said" || return 1
+  again KEPT 1 && [ "$(ls "$w"/*.left-* | wc -l)" = 2 ] || return 1
+  again "" 0 && [ "$(ls "$w"/*.left-* | wc -l)" = 2 ] && again "something else" 0 && [ "$(ls "$w"/*.left-* | wc -l)" = 2 ]
+}
+t_some() { # asked are the kept disk and the three newest of its size
+  from "$1" $functions; fresh; raw="" taking="" kept_why=; kept_why() { echo "its machine did not halt"; }; local i; echo kept_ > "$kept"; echo after > "$kept.after"
+  for i in 1 2 3 4 5; do echo "left$i" > "$kept.left-$i"; touch -d "@$((1000000000 - i))" "$kept.left-$i"; done; echo "another size" > "$kept.left-6"
+  own() { echo "$*" > "$w/asked"; return 1; }; ! kept_adopt 2> "$t/said" && [ "$(cat "$w/asked")" = "same $kept.after $kept $kept.left-1 $kept.left-2 $kept.left-3" ]
+}
+t_saves() { # a machine whose saves are all refused, each answered by a process of its own: it has one place, an earlier machine's disk stays, and no save waits for a comparison
+  from "$1" $functions; fresh; raw="" taking=1; kept_why() { echo "e2fsck finds faults in it"; }; kept_state() { printf 'closed\none\n'; }; own() { : > "$w/compared"; return 1; }; local i; echo kept_ > "$kept"; echo early > "$kept.left-20261201T000000Z"; cp /proc/sys/kernel/random/boot_id "$kept.boot"
+  for i in 1 2 3 4; do echo "save$i" > "$kept.after"; ! (kept_adopt) 2>> "$t/said" || return 1; done
+  [ "$(cat "$kept.left-20261201T000000Z")" = early ] && [ "$(ls "$w"/*.left-* | wc -l)" = 2 ] && [ "$(cat "$kept.left-$(cat "$kept.start")")" = save4 ] && [ ! -e "$w/compared" ]
+}
+t_next() { # what a killed script left is its own machine's; the next start's has another place. One whose .boot an earlier checkout wrote has a place of its own
+  from "$1" $functions kept_ready; fresh; raw="" taking="" dir=$w; kept_why() { [ "$1" = "$kept" ] || echo "e2fsck finds faults in it"; }; kept_lock() { :; }; kept_renew() { :; }; sync() { :; }; own() { return 1; }; local a b
+  echo kept_ > "$kept"; (kept_ready) > "$t/said" 2>&1 || return 1; a=$(cat "$kept.start"); echo first > "$kept.after"; (kept_ready) > "$t/said" 2>&1 || return 1; b=$(cat "$kept.start")
+  echo other > "$kept.after"; ! (kept_adopt) 2>> "$t/said" && [ "$a" != "$b" ] && [ "$(cat "$kept.left-$a" "$kept.left-$b" | tr '\n' ' ')" = "first other " ] || return 1
+  touch -d "+1 hour" "$kept.boot"; echo third > "$kept.after"; ! (kept_adopt) 2>> "$t/said" && [ "$(cat "$kept.left-$a" "$kept.left-$b" | tr '\n' ' ')" = "first other " ] && [ "$(ls "$w"/*.left-* | wc -l)" = 3 ]
+}
+t_named() { # the same second twice, and a folder where the place should be
+  from "$1" $functions; fresh; raw="" taking=""; date() { echo 20270101T000000Z; }; kept_why() { echo "e2fsck finds faults in it"; }; kept_state() { printf 'closed\none\n'; }; local b; b=20270101T000000Z-$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+  echo mine > "$kept.left-$b-MINE"; echo mine > "$kept.left-$b.2"; kept_named new && [ "$kept_n" = "$b.3" ] && mkdir "$kept.left-$b.3" && echo after > "$kept.after" && ! kept_adopt 2> "$t/said" && [ "$(cat "$kept.left-$b.3-2")" = after ] && [ -z "$(ls "$kept.left-$b.3")" ]
+}
+t_part() { # the monitor had no room for all of it at the end, or was killed as it wrote: that is put aside under a name that says so; an .after from before, whole, is not touched by it and takes its place
+  from "$1" $functions; fresh; raw="" taking=""; kept_why() { case $(cat "$1") in cut*) echo "it is cut short" ;; esac; }; sync() { :; }; local n=20270101T000001Z-aaaaaaaa; echo kept_ > "$kept"; begun $n > "$w/begun"
+  echo "cut off" > "$kept.after.part"; ! kept_adopt 2> "$t/said" && [ "$(cat "$kept" "$kept.left-$n-cut" | tr '\n' ' ')" = "kept_ cut off " ] && [ ! -e "$kept.after.part" ] || return 1
+  echo "cut, too" > "$kept.after.part"; echo whole > "$kept.after"; ! kept_adopt 2> "$t/said" && [ "$(cat "$kept" "$kept.left-$n-cut-2" | tr '\n' ' ')" = "whole cut, too " ] && [ ! -e "$kept.after.part" ] || return 1
+  echo later > "$kept.after.part"; echo earlier > "$kept.after"; (mv() { return 1; }; ! kept_adopt) 2> "$t/said" && [ "$(cat "$kept.after" "$kept.after.part" | tr '\n' ' ')" = "earlier later " ] || return 1
+  rm "$kept.after" "$kept.after.part"; kept_why() { case $(cat "$1") in bad*) echo "it has faults" ;; esac; }; kept_state() { printf 'closed\none\n'; }
+  echo "bad later" > "$kept.after.part"; echo "bad earlier" > "$kept.after"; ! kept_adopt 2> "$t/said" && [ "$(cat "$kept.left-$n")" = "bad later" ] && [ "$(ls "$w" | grep -c 'left')" = 3 ] || return 1
+  echo "whole later" > "$kept.after.part"; echo "whole earlier" > "$kept.after"; kept_adopt 2> "$t/said" && [ "$(cat "$kept")" = "whole later" ] && grep -q "what it wrote last comes next" "$t/said"
+}
+t_kinds() { # a lasting fault whose numbers are others at each save is one; the same in another inode is another
+  from "$1" kept_state; fresh; : > "$w/disk"; dumpe2fs() { printf 'Filesystem state:         clean\nBlock count: 0\nBlock size: 4096\n'; }; local a b c
+  e2fsck() { printf 'e2fsck 1.47.4 (6-Mar-2025)\nPass 1: Checking\nInode %s, i_blocks is %s, should be %s.  Fix? no\n\nInode %s ref count is 3, should be %s.  Fix? no\n\nBlock bitmap differences:  -%s\nFix? no\n\nFile /a%s (inode #%s, mod time Fri Jan  1 07:%s:00 2027)\n\nx: 73/16384 files (0.0%% non-contiguous), %s/4096 blocks\n' "$i" "$n" "$n" "$i" "$n" "$n" "$i" "$i" "$n" "$n"; return 4; }
+  i=12 n=16; a=$(kept_state "$w/disk"); i=12 n=24; b=$(kept_state "$w/disk"); i=13 n=16; c=$(kept_state "$w/disk"); printf '%s\n' "$a" "$b" > "$t/said"; [ "$a" = "$b" ] && [ "$a" != "$c" ] && [ "$(wc -l <<< "$a")" = 5 ]
+}
+once() { [ "$(grep -oF -- "$1" "$2" | wc -l)" = 1 ]; }
+t_texts() { # the trials in guests (bin/lib/userkept.ae) run seldom: each text that a control of theirs takes out stands once in bin/boot-user, which is a script without it too, and each reason they wait for is said there
+  local old new n=0 m=0 why text; : > "$t/said"; text=$(cat "$1")
+  while IFS=$'\t' read -r old new; do n=$((n + 1)); once "$old" "$1" || { echo "not once: $old" > "$t/said"; return 1; }; printf '%s\n' "${text/"$old"/"$new"}" > "$t/without"; bash -n "$t/without" 2> "$t/said" || return 1
+  done < <(grep -v '^(defn' "$repo/bin/lib/userkept.ae" | sed -nE 's/.*\(faulty "(([^"\\]|\\.)*)" "(([^"\\]|\\.)*)"\).*/\1\t\3/p' | sed -E 's/\\(["\\])/\1/g')
+  while IFS= read -r why; do m=$((m + 1)); grep -qF -- "echo \"$why" "$1" || { echo "not said: $why" > "$t/said"; return 1; }
+  done < <(sed -nE "s/^  \(refused \"[^\"]*\" \"([^\"]*)\" .*/\1/p" "$repo/bin/lib/userkept.ae" | sed -E "s/'(demo-kept-0|user)'\$//")
+  [ $n = "$(grep -v '^(defn' "$repo/bin/lib/userkept.ae" | grep -o '(faulty ' | wc -l)" ] && [ $m = "$(grep -c '^  (refused "' "$repo/bin/lib/userkept.ae")" ] && [ $n -ge 4 ] && [ $m -ge 6 ] || { echo "$n controls, $m reasons read" > "$t/said"; return 1; }
+}
+t_end() { # how it ended, by the monitor's words
+  from "$1" kept_ended kept_end_said; fresh; local was=
+  for s in "system halted; x" "the machine ended (system halted), and its disk could not be written: x" "the plug is pulled; x"; do echo "kdvmm: $s" > "$w/err"; was="$was$(kept_end_said "$w/err")$(kept_ended "$w/err" && echo ended) "; done
+  [ "$was" = "The machine halted, but its disk can't take the place of yours (above).ended The machine ended, and its disk could not be written whole (above).ended The machine did not halt. " ]
+}
+t_label() { # the guest's label can't speak to the terminal
+  from "$1" kept_why; fresh; kept_label=demo-kept-1; dumpe2fs() { printf 'Filesystem volume name:   a\033]0;b\007c\233\n'; }; [ "$(kept_why x)" = "it is of another version of the machine: its label is 'a?]0;b?c?', not 'demo-kept-1'" ]
+}
+t_taken() { # kept-take's answer: 3 where the disk is put aside, 1 where it stays as it lay
+  from "$1" $functions; fresh; raw=""; kept_why() { echo "e2fsck finds faults in it"; }; kept_state() { printf 'closed\none\n'; }; local step st; echo kept_ > "$kept"; step=$(sed -n '/^    kept-take)/,/ ;;/p' "$1" | sed 's/^    kept-take)//; s/ ;;.*//')
+  echo after > "$kept.after"; st=0; (eval "$step") 2> "$t/said" || st=$?; [ $st = 3 ] || return 1
+  echo after2 > "$kept.after"; st=0; (mv() { return 1; }; eval "$step") 2> "$t/said" || st=$?; [ $st = 1 ] && [ "$(cat "$kept.after")" = after2 ]
+}
+good t_aside "$user" "what a machine left"; good t_same "$user" "what holds the same"; good t_some "$user" "what is asked"; good t_saves "$user" "saves that are refused"; good t_next "$user" "the next start"; good t_named "$user" "a place that is taken"; good t_taken "$user" "the answer"; good t_part "$user" "what was not written whole"; good t_kinds "$user" "numbers that change"; good t_texts "$user" "the texts of the trials in guests"; good t_end "$user" "how it ended"; good t_label "$user" "a label with control characters"
+bad t_same "$user" '2> /dev/null) || return 1' '2> /dev/null) || true' "a comparison that failed is taken for the same"
+bad t_same "$user" 'kept_say "what the machine left is compared with your disk, file by file; that takes some seconds"' : "nobody is told of the wait"
+bad t_same "$user" '[ "$said" != "$f" ] || {' '{' "any answer is taken for the same"
+bad t_some "$user" '| head -3 |' '|' "all of them are compared"
+bad t_some "$user" "awk -v s=\"\$size\" '\$1 == s'" cat "one of another size is compared"
+bad t_aside "$user" 'kept_aside "$why" || return 1' 'rm -f "$kept.after"' "what a machine left is deleted"
+bad t_aside "$user" '! kept_yields "$(kept_state "$to")" "$state" ||' 'false ||' "the worse takes the place of the better"
+bad t_aside "$user" '[ "$later" != "$2" ] || [ "$earlier" = "$1" ] || return 1' : "one that isn't closed takes the place of one that is"
+bad t_aside "$user" '[ -z "$later" ] || [ "$later" = "$earlier" ]' : "other faults are taken for the same"
+bad t_part "$user" 'base=$base-cut ;;' ':;;' "the name doesn't say that it is cut"
+bad t_part "$user" 'if [ ! -e "$kept.after" ]; then' 'if [ -f "$kept.after.part" ] || [ ! -e "$kept.after" ]; then' "an earlier whole one is written over"
+bad t_part "$user" 'local why took=1' 'local why took=1; [ ! -f "$kept.after.part" ] || [ ! -f "$kept.after" ] || { cp "$kept.after" "$kept.x"; cat "$kept.after.part" > "$kept.after"; cat "$kept.x" > "$kept.after.part"; rm "$kept.x"; }' "the later one comes before the earlier"
+bad t_kinds "$user" 's/ is [0-9]+, should be [0-9]+/ is, should be/; ' '' "another number is another fault"
+bad t_kinds "$user" 's/, mod time [^)]*\)/)/' '' "another date is another fault"
+bad t_kinds "$user" 's/ is [0-9]+, should be [0-9]+/ is, should be/; ' 's/[0-9]+/N/g; ' "another inode is the same fault"
+bad t_texts "$user" 'said=$(flock -n 7 2>&1) || st=$?' 'said=$(flock -n 7 2>&1) || st=1' "a text of a control is there no more"
+bad t_texts "$user" "it isn't marked closed: its machine" "it is not marked closed: its machine" "a reason is said otherwise"
+bad t_end "$user" 'echo "The machine halted, but' 'echo "The machine did not halt."; : "' "a refused halt is called none"
+bad t_label "$user" "\$(LC_ALL=C tr -c '\\040-\\176\\n' '?' <<< \"\$label\")" '$label' "the label goes to the terminal raw"
+bad t_aside "$user" '[ $n -lt 3 ] ||' 'true ||' "nobody is told how many there are"
+bad t_saves "$user" 'kept_named || true; base' 'kept_named new || true; base' "each save has a place of its own"
+bad t_saves "$user" '[ ${#others[@]} != 0 ] && [ -z "$taking" ]' '[ ${#others[@]} != 0 ]' "a save waits for the comparison"
+bad t_next "$user" 'kept_named new || {' 'true || {' "the next start has the place of the one before"
+bad t_next "$user" ' && [ ! "$kept.boot" -nt "$kept.start" ]' '' "a place under another machine's record"
+bad t_named "$user" '[ ! -f "$to" ] || [ -L "$to" ] || ! kept_yields' '! kept_yields' "a folder is taken for the place"
+bad t_named "$user" 'do i=$((i + 1)) kept_n=$base.$i; done' 'do break; done' "the same name twice"
+bad t_taken "$user" '[ -e "$kept.after" ] || exit 3; ' '' "the machine isn't told that it is put aside"
+
+# ---- a second kept-renew
+debugfs() { # as test/kept-full-test's, but that write refuses a name that is there, as the real one does; a file whose text begins with "my" is the person's, by its date
+  local w="" c disk=${*: -1} d=$t/opened at=/ a b
+  [ "$1" != -w ] || { w=1; shift; }
+  rm -rf "$d"; mkdir "$d"; tar xf "$disk" -C "$d"
+  while read -r c a b; do
+    case $c in
+      cd) at=$a ;; rm) rm -f "$d$a" ;; mkdir) mkdir -p "$d$a" ;; write) [ -e "$d$at/$b" ] || cp -p "$a" "$d$at/$b" ;; dump) [ ! -f "$d$a" ] || cp "$d$a" "$b" ;; rdump) [ ! -e "$d$a" ] || cp -r "$d$a" "$b/" ;;
+      stat) [ ! -e "$d$a" ] || printf 'Inode: 12   Type: regular\nUser: 0   Size: %s\n mtime: 0x%s:0\n' "$(stat -c %s "$d$a")" "$(if grep -q '^my' "$d$a" 2> /dev/null; then echo 00000005; else echo 00000000; fi)" ;;
+    esac
+  done < <(if [ "$1" = -R ]; then echo "$2"; else cat; fi)
+  [ -z "$w" ] || tar cf "$disk" -C "$d" .
+}
+t_yours() {
+  local text own_files=(words.ae)
+  from "$1" kept_place dumped kept_renew; fresh; dir=$w; kept_why() { :; }; sync() { :; }
+  umask 077 # (as under the lock)
+  mkdir -p "$w/image/commands/text"; for f in first words.ae commands/text/a.ae; do echo "the machine's $f" > "$w/image/$f"; done; tar cf "$w/prompt.img" -C "$w/image" .; cp -r "$w/image" "$w/yours"
+  tar cf "$kept" -C "$w/yours" .
+  for text in "my first" "my second" "my first" "my third"; do
+    rm -rf "$w/yours"; mkdir "$w/yours"; tar xf "$kept" -C "$w/yours"; echo "$text" > "$w/yours/words.ae"; tar cf "$kept" -C "$w/yours" .
+    echo "- $text"; kept_renew all 2>&1 || echo "not renewed"
+    rm -rf "$w/yours"; mkdir "$w/yours"; tar xf "$kept" -C "$w/yours"; for f in "$w"/yours/words.ae?*; do echo "${f##*/}: $(cat "$f")"; done
+  done > "$t/got"
+  part yours | diff - "$t/got" > "$t/said" && [ "$(tar tvf "$kept" | grep -c '^-rw-r--r-- .*/words\.ae\.yours')" = 3 ]
+}
+good t_yours "$user" "a second kept-renew"
+bad t_yours "$user" "printf 'cd %s\\nwrite %s %s\\n' \"\$at\" \"\$t/old\" \"\${y##*/}\"" "y=\$f.yours; printf 'cd %s\\nrm /%s\\nwrite %s %s\\n' \"\$at\" \"\$y\" \"\$t/old\" \"\${y##*/}\"" "the earlier NAME.yours is removed"
+bad t_yours "$user" 'chmod 644 "$t/old"' : "NAME.yours has the mode of a file here"
+bad t_yours "$user" '|| { n=0; break; }' '|| true' "the same text is put there again"
+
+# ---- two starts on one disk
+start() { # start SCRIPT COMMANDS: one that takes the lock and says so; its process is $pid
+  rm -f "$w/has"; bash -c "$(sed -n '/^hold() {/,/^}/p' "$1"); disk=$w/disk run=$w/disk.run; sleep() { command sleep .02; }; hold; echo has > $w/has; $2" 2> "$w/err" & pid=$!
+  local i; for ((i = 0; i < 300; i++)); do [ ! -s "$w/has" ] || return 0; [ "$(cut -d' ' -f3 "/proc/$pid/stat" 2> /dev/null || echo Z)" != Z ] || { wait "$pid"; [ -s "$w/has" ]; return; }; command sleep .02; done; return 1
+}
+t_lock() {
+  fresh; echo x > "$w/disk"; trap 'kill -9 $(cat "$w"/pids 2> /dev/null) 2> /dev/null; trap - RETURN' RETURN
+  start "$1" "command sleep 30 & echo \$! >> $w/pids; wait" || { echo "the first is refused" > "$t/said"; return 1; }
+  local first=$pid; echo "$pid" >> "$w/pids"; for ((i = 0; i < 100; i++)); do [ "$(wc -l < "$w/pids")" != 2 ] || break; command sleep .02; done
+  ! start "$1" : && grep -q "begun as process $first, has $w/disk" "$w/err" || { echo "the second isn't refused" > "$t/said"; kill -9 "$first"; return 1; }
+  [ "$(stat -c %a "$w/disk.run.lock")" = 600 ] || { echo "the lock can be read" > "$t/said"; return 1; }
+  # the first is killed, and with it what it started, which has the lock too: nobody tidies up, and the next start has it
+  kill -9 $(cat "$w/pids"); wait "$first" 2> /dev/null
+  start "$1" : || { echo "the lock of a killed one holds" > "$t/said"; return 1; }; wait "$pid"
+  echo 1 > "$w/disk.run.lock" # one from before a restart, that names a process which is there, and another
+  start "$1" : || { echo "the file alone holds somebody out" > "$t/said"; return 1; }; wait "$pid"
+  # killed, but what it started lives on: that still has it, until its end
+  start "$1" "command sleep 2 & echo \$! > $w/child; wait" || return 1; first=$pid; for ((i = 0; i < 100; i++)); do [ -s "$w/child" ] && break; command sleep .02; done
+  kill -9 "$first"; wait "$first" 2> /dev/null; ! start "$1" : || { echo "a machine whose script was killed doesn't hold the disk" > "$t/said"; return 1; }
+  while kill -0 "$(cat "$w/child")" 2> /dev/null; do command sleep .05; done; start "$1" : || { echo "its end doesn't give it back" > "$t/said"; return 1; }; wait "$pid"
+}
+t_first_step() { # in both steps that take a person's disk the lock is the first thing that is done to it
+  local s first
+  for s in person reset online session tty; do first=$(sed -n "/^  $s)/,/;;\$/p" "$1" | sed 1d | grep -nE '(^ *|; )(hold|free|private|online|rm)\b|initrd ') || true; [[ $first =~ ^[0-9]+:\ *hold\; ]] || { echo "$s: the lock isn't the first step" > "$t/said"; return 1; }; done
+}
+good t_lock "$claude" "the lock"; good t_first_step "$claude" "the lock's place"
+bad t_lock "$claude" 'said=$(flock -n 8 2>&1) ||' 'said= ||' "two start at once"
+bad t_lock "$claude" 'exec 8<> "$run.lock"' 'exec 8<> "$run.lock"; [ ! -s "$run.lock" ] || exit 1' "a file that is there is the lock"
+t_lockless() { # a place where files can't be locked: nothing starts on Claude's disk, which is written in place, and nothing on the kept disk, whose two machines would take each other's
+  from "$1" "$2"; fresh; run=$w/run disk=$w/disk; flock() { echo "flock: No locks available" >&2; return 1; }; sleep() { : > "$w/waited"; }
+  if [ "$2" = hold ]; then ! (hold) 2> "$t/said" && grep -q "can't be locked where it lies (flock: No locks available)" "$t/said"; else ! (kept_lock) 2> "$t/said" && grep -q "can't be locked where it lies (flock: No locks available)" "$t/said" && grep -q 'KEPT=0' "$t/said"; fi && [ ! -e "$w/waited" ]
+}
+t_lockless_claude() { t_lockless "$1" hold; }; t_lockless_user() { t_lockless "$1" kept_lock; }
+good t_lockless_claude "$claude" "no locks, Claude's disk"; good t_lockless_user "$user" "no locks, the kept disk"
+bad t_lockless_claude "$claude" '[ $st = 1 ] && [ -z "$said" ] || {' 'true || {' "somebody else is said to have it"; bad t_lockless_user "$user" '{ [ $st = 1 ] && [ -z "$said" ]; } || {' 'true || {' "somebody else is said to have the kept disk"
+bad t_first_step "$claude" '    hold; free; private' '    free; private' "a start without it"
+
+# ---- for their person alone
+t_private() {
+  . "$1"; fresh; local f; for f in a b c d; do echo "$f" > "$w/$f"; done; chmod 644 "$w/a"; chmod 666 "$w/b"; chmod 600 "$w/c"; chmod 644 "$w/d"; ln -s "$w/d" "$w/e"
+  private boot-user "$w"/{a,b,c,e,none} > "$t/got"; [ "$(stat -c %a "$w"/{a,b,c,d} | tr '\n' ' ')" = "600 600 600 644 " ] || return 1
+  [ "$(cat "$t/got")" = "boot-user: others on this computer could read these files of yours, now only you can: $w/a (was 644) $w/b (was 666)" ] || return 1
+  private boot-user "$w"/{a,b,c,e,none} > "$t/got"; [ ! -s "$t/got" ]
+}
+t_modes() { # what is made under the lock, and the umask that the starter had again afterwards
+  from "$1" kept_lock kept_end; fresh; rm -r "$w"; local was; was=$(umask); umask 022
+  kept_lock || return 1; echo x > "$kept"; echo x > "$kept.after"; kept_end; echo x > "$w/other"
+  [ "$(stat -c %a "$w" "$kept" "$kept".{after,lock} "$w/other" | tr '\n' ' ')" = "700 600 600 600 644 " ] || { umask "$was"; return 1; }
+  chmod 644 "$kept" "$kept.after"; kept_lock > "$t/got"; kept_end; umask "$was"; [ "$(stat -c %a "$kept" "$kept.after" | tr '\n' ' ')" = "600 600 " ] && grep -q "now only you can: $kept (was 644) $kept.after (was 644)\$" "$t/got"
+}
+good t_private "$private" "older files"; good t_modes "$user" "new files"
+bad t_private "$private" '[ ! -L "$f" ] && ' '' "a file is changed through a link"
+bad t_modes "$user" 'kept_mask=$(umask); umask 077' 'kept_mask=$(umask)' "the kept disk can be read by others"
+bad t_modes "$user" 'kept_end() { umask "$kept_mask";' 'kept_end() {' "the starter's umask isn't given back"
+echo "kept-own-test: ok: what a machine left is put aside at its machine's place and stays; no NAME.yours is removed; one start at a time, and no dead one holds the lock; the files are for their person alone; $told of $planted planted faults told"
